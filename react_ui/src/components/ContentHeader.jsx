@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useRef, useEffect } from 'react'
 import { Globe, RefreshCw } from 'lucide-react'
 import { Tooltip } from './Tooltip'
 import ThemeToggle from './ThemeToggle'
@@ -24,6 +24,13 @@ export default function ContentHeader({
 }) {
   const [editingHost, setEditingHost] = useState(false)
   const [inputHost, setInputHost] = useState(robotHost)
+  const hostInputRef = useRef(null)
+
+  useEffect(() => {
+    if (editingHost) {
+      hostInputRef.current?.focus()
+    }
+  }, [editingHost])
 
   const handleHostSubmit = (e) => {
     e.preventDefault()
@@ -54,12 +61,15 @@ export default function ContentHeader({
       <div className="flux-header-tools">
         {/* Connection Status Pill */}
         <div className="flux-pill-chip">
-          <span style={{
-            width: '8px', height: '8px', borderRadius: '50%',
-            background: connected ? '#10B981' : '#F43F5E',
-            boxShadow: connected ? '0 0 8px rgba(16, 185, 129, 0.6)' : 'none',
-            display: 'inline-block'
-          }} />
+          <span
+            aria-hidden="true"
+            style={{
+              width: '8px', height: '8px', borderRadius: '50%',
+              background: connected ? '#10B981' : '#F43F5E',
+              boxShadow: connected ? '0 0 8px rgba(16, 185, 129, 0.6)' : 'none',
+              display: 'inline-block'
+            }}
+          />
           <span style={{ fontSize: '11px', fontWeight: 800 }}>
             {connected ? 'ONLINE' : 'OFFLINE'}
           </span>
@@ -83,29 +93,38 @@ export default function ContentHeader({
 
         {/* Target Host Switcher */}
         {editingHost ? (
-          <form onSubmit={handleHostSubmit} style={{ display: 'flex', gap: '6px' }}>
+          <form onSubmit={handleHostSubmit} style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
             <input
+              ref={hostInputRef}
               type="text"
               value={inputHost}
+              maxLength={120}
+              aria-label="Robot host URL"
               onChange={(e) => setInputHost(e.target.value)}
               placeholder="e.g. kiwi.local"
               style={{
                 padding: '6px 12px', fontSize: '12px', width: '150px',
                 borderRadius: '999px', border: '1px solid var(--border-light)',
-                background: 'var(--card-white)', color: 'var(--text-dark)', outline: 'none'
+                background: 'var(--card-white)', color: 'var(--text-dark)'
               }}
-              autoFocus
             />
-            <button type="submit" className="flux-btn" style={{ padding: '6px 12px', fontSize: '11px' }}>
+            <button type="submit" className="flux-btn" style={{ padding: '6px 12px', fontSize: '11px', minHeight: '36px' }}>
               Set
             </button>
-            <button type="button" onClick={() => setEditingHost(false)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: '4px 6px', color: 'var(--text-muted)' }}>
+            <button
+              type="button"
+              className="flux-hit-btn"
+              onClick={() => setEditingHost(false)}
+              aria-label="Cancel host change"
+              style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: '4px 6px', color: 'var(--text-muted)' }}
+            >
               ✕
             </button>
           </form>
         ) : (
           <Tooltip title="Target Host">
             <button
+              type="button"
               onClick={() => { setInputHost(robotHost); setEditingHost(true) }}
               className="flux-pill-chip"
               style={{ cursor: 'pointer' }}
@@ -121,6 +140,7 @@ export default function ContentHeader({
           <ThemeToggle
             isDark={theme === 'dark'}
             onToggle={onToggleTheme}
+            className="flux-hit-btn"
             style={{ width: '34px', height: '34px' }}
           />
         </Tooltip>
@@ -128,8 +148,9 @@ export default function ContentHeader({
         {/* Refresh Telemetry */}
         <Tooltip title="Refresh">
           <button
+            type="button"
             onClick={onRefresh}
-            className="flux-header-btn"
+            className="flux-header-btn flux-hit-btn"
             aria-label="Refresh Telemetry"
           >
             <RefreshCw size={13} color="var(--text-muted)" />

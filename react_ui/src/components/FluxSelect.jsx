@@ -8,6 +8,7 @@ import { ChevronDown, Check } from 'lucide-react'
  * by card overflow containers or pushed off-screen near mobile bottom navigation.
  */
 export default function FluxSelect({
+  id,
   name,
   value,
   onChange,
@@ -165,6 +166,7 @@ export default function FluxSelect({
 
       {/* Trigger Button (Untitled UI Rounded Select Field) */}
       <button
+        id={id}
         type="button"
         disabled={disabled}
         onClick={handleToggleOpen}
@@ -189,7 +191,6 @@ export default function FluxSelect({
           fontWeight: 600,
           fontFamily: 'inherit',
           cursor: disabled ? 'not-allowed' : 'pointer',
-          outline: 'none',
           boxShadow: open
             ? '0 0 0 3px rgba(56, 189, 248, 0.16)'
             : 'none',
@@ -249,13 +250,18 @@ export default function FluxSelect({
             const isSelected = opt.value === String(value)
 
             return (
-              <div
+              <button
                 key={opt.value}
+                type="button"
                 ref={isSelected ? selectedRef : null}
                 role="option"
                 aria-selected={isSelected}
                 onClick={() => handleSelect(opt.value)}
                 style={{
+                  width: '100%',
+                  border: 0,
+                  textAlign: 'left',
+                  fontFamily: 'inherit',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
@@ -294,7 +300,7 @@ export default function FluxSelect({
                     }}
                   />
                 )}
-              </div>
+              </button>
             )
           })}
         </div>,

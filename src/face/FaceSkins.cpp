@@ -14,38 +14,8 @@ static inline float clampf(float v, float lo, float hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// Precomputed 32-point unit squircle table (n = 4 superellipse: |cos t|^(1/2),
-// |sin t|^(1/2))
-static float squircleUnitX[32];
-static float squircleUnitY[32];
-static bool squircleTableReady = false;
-
-static void initSquircleTable() {
-  if (squircleTableReady)
-    return;
-  for (int i = 0; i < 32; i++) {
-    float t = (float)i * (6.283185307f / 32.0f);
-    float c = cosf(t);
-    float s = sinf(t);
-    float signC = (c >= 0.0f) ? 1.0f : -1.0f;
-    float signS = (s >= 0.0f) ? 1.0f : -1.0f;
-    squircleUnitX[i] = signC * sqrtf(fabsf(c));
-    squircleUnitY[i] = signS * sqrtf(fabsf(s));
-  }
-  squircleTableReady = true;
-}
-
-static void computeSquirclePoints(int cx, int cy, int w, int h, int ptsX[32],
-                                  int ptsY[32]) {
-  initSquircleTable();
-  float a = (float)w * 0.5f;
-  float b = (float)h * 0.5f;
-  for (int i = 0; i < 32; i++) {
-    ptsX[i] = (int)lroundf((float)cx + a * squircleUnitX[i]);
-    ptsY[i] = (int)lroundf((float)cy + b * squircleUnitY[i]);
-  }
-}
-
+// Fast 4-way quadrant-symmetric superellipse (|x/a|^4 + |y/b|^4 <= 1).
+// Eliminates full polygon scan and int64 division.
 static void fillSquircle(int x0, int top, int w, int h, int cx, int cy) {
   if (w < 12 || h < 10) {
     int rad = minI(w, h) / 3;
@@ -54,56 +24,40 @@ static void fillSquircle(int x0, int top, int w, int h, int cx, int cy) {
     display.fillRoundRect(x0, top, w, h, rad, SSD1306_WHITE);
     return;
   }
-  int ptsX[32];
-  int ptsY[32];
-  computeSquirclePoints(cx, cy, w, h, ptsX, ptsY);
 
-  int minY = ptsY[0], maxY = ptsY[0];
-  for (int i = 1; i < 32; i++) {
-    if (ptsY[i] < minY)
-      minY = ptsY[i];
-    if (ptsY[i] > maxY)
-      maxY = ptsY[i];
-  }
-  if (minY < top)
-    minY = top;
-  if (maxY > top + h - 1)
-    maxY = top + h - 1;
+  const float a = (float)w * 0.5f;
+  const float b = (float)h * 0.5f;
+  const int yMin = top;
+  const int yMax = top + h - 1;
+  const int xMin = x0;
+  const int xMax = x0 + w - 1;
+  const int maxDy = maxI(yMax - cy, cy - yMin);
 
-  for (int y = minY; y <= maxY; y++) {
-    int minX = 9999;
-    int maxX = -9999;
-    for (int i = 0; i < 32; i++) {
-      int j = (i + 1) % 32;
-      int y1 = ptsY[i];
-      int y2 = ptsY[j];
-      int x1 = ptsX[i];
-      int x2 = ptsX[j];
-      if (y1 == y2) {
-        if (y1 == y) {
-          int lx = minI(x1, x2);
-          int rx = maxI(x1, x2);
-          if (lx < minX)
-            minX = lx;
-          if (rx > maxX)
-            maxX = rx;
-        }
-        continue;
-      }
-      if ((y1 <= y && y <= y2) || (y2 <= y && y <= y1)) {
-        int xCross = x1 + (int)((int64_t)(y - y1) * (x2 - x1) / (y2 - y1));
-        if (xCross < minX)
-          minX = xCross;
-        if (xCross > maxX)
-          maxX = xCross;
-      }
+  for (int dy = 0; dy <= maxDy; dy++) {
+    float v = (float)dy / b;
+    float dxF = 0.0f;
+    if (v < 1.0f) {
+      float v2 = v * v;
+      float rem = 1.0f - v2 * v2;
+      if (rem > 0.0f)
+        dxF = a * sqrtf(sqrtf(rem));
     }
-    if (minX <= maxX) {
-      if (minX < x0)
-        minX = x0;
-      if (maxX > x0 + w - 1)
-        maxX = x0 + w - 1;
-      display.drawFastHLine(minX, y, maxX - minX + 1, SSD1306_WHITE);
+    int dx = (int)lroundf(dxF);
+    int lx = maxI(xMin, cx - dx);
+    int rx = minI(xMax, cx + dx);
+    int span = rx - lx + 1;
+    if (span <= 0)
+      continue;
+
+    int yTop = cy - dy;
+    if (yTop >= yMin && yTop <= yMax) {
+      display.drawFastHLine(lx, yTop, span, SSD1306_WHITE);
+    }
+    if (dy > 0) {
+      int yBot = cy + dy;
+      if (yBot >= yMin && yBot <= yMax) {
+        display.drawFastHLine(lx, yBot, span, SSD1306_WHITE);
+      }
     }
   }
 }
@@ -165,91 +119,103 @@ static void drawSkinHeartEye(int cx, int cy, int w, int h, bool pixelated) {
   }
 }
 
+static void drawKiwiStyleEye(int cx, int cy, int x0, int x1, int top, int bot,
+                             int w, int h, int r, int lidIn, int lidOut,
+                             int cheek, bool isLeft, bool glint,
+                             bool isHeartMood) {
+  if (h <= 3) {
+    display.fillRoundRect(x0, cy - 1, w, maxI(2, h), 1, SSD1306_WHITE);
+    return;
+  }
+  if (isHeartMood) {
+    drawSkinHeartEye(cx, cy, w, h, false);
+    return;
+  }
+
+  int rBottom = (r > 2) ? r : minI(7, h / 3);
+  if (rBottom * 2 > h)
+    rBottom = h / 2;
+
+  // Outer sclera: flat top edge, rounded lower edge
+  display.fillRect(x0, top, w, h - rBottom, SSD1306_WHITE);
+  display.fillRoundRect(x0, bot - rBottom * 2, w, rBottom * 2, rBottom,
+                        SSD1306_WHITE);
+
+  // Dynamic pupil cutout (scales with emotional dilation and moves with 3D
+  // parallax)
+  float pScale = clampf(faceNow.pupilScale, 0.65f, 1.45f);
+  int pw = (int)lroundf(w * 0.44f * pScale);
+  if (pw < 5)
+    pw = 5;
+  if (pw > w - 4)
+    pw = w - 4;
+  int ph = (int)lroundf(h * 0.58f * pScale);
+  if (ph < 4)
+    ph = 4;
+  if (ph > h - 2)
+    ph = h - 2;
+  int pr = minI(4, maxI(2, pw / 4));
+
+  // 3D Parallax shift: pupil moves faster than sclera for 3D depth illusion
+  int pupilShiftX = (int)lroundf(gazeX * 0.85f);
+  int px = cx + pupilShiftX - pw / 2;
+  if (px < x0 + 2)
+    px = x0 + 2;
+  if (px + pw > x1 - 2)
+    px = x1 - 2 - pw;
+
+  int pupilShiftY = (int)lroundf(gazeY * 0.75f);
+  int py = top + pupilShiftY;
+  if (py < top)
+    py = top;
+  if (py + ph > bot - 2)
+    py = bot - 2 - ph;
+
+  display.fillRect(px, py, pw, ph - pr, SSD1306_BLACK);
+  display.fillRoundRect(px, py + ph - pr * 2, pw, pr * 2, pr, SSD1306_BLACK);
+
+  // Specular catchlight / glint dot in upper-right corner of pupil
+  int dotSize = (pw >= 12 && ph >= 12) ? 3 : 2;
+  int dotX = px + pw - dotSize - 2;
+  int dotY = py + 2;
+  if (h > 12) {
+    display.fillRect(dotX, dotY, dotSize, dotSize, SSD1306_WHITE);
+    if ((glint || pScale > 1.20f) && dotSize >= 3) {
+      display.drawPixel(dotX - 1, dotY + dotSize, SSD1306_WHITE);
+    }
+  }
+
+  maskLids(x0, x1, top, lidIn, lidOut, isLeft);
+  maskCheek(cx, bot, w, cheek);
+}
+
 void drawEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
              int cheek, bool isLeft, bool glint) {
+  drawEyeWithSkin(currentEyeSkin.load(), currentEmotion.load(), petMood.load(),
+                  cx, cy, w, h, r, lidIn, lidOut, cheek, isLeft, glint);
+}
+
+void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
+                     int w, int h, int r, int lidIn, int lidOut, int cheek,
+                     bool isLeft, bool glint) {
   int x0 = cx - w / 2;
   int x1 = x0 + w;
   int top = cy - h / 2;
   int bot = top + h;
 
   bool isHeartMood =
-      (h > 6) &&
-      (currentEmotion == EMOTION_HEARTS ||
-       currentEmotion == EMOTION_LOVESTRUCK ||
-       (currentEmotion == EMOTION_PETTED && petMood == PET_LOVE));
+      (h > 6) && (emotion == EMOTION_HEARTS || emotion == EMOTION_LOVESTRUCK ||
+                  (emotion == EMOTION_PETTED && pm == PET_LOVE));
 
-  // 1. KIWI EYES (Desk Buddy): Flat upper edge, rounded bottom base,
-  // U-shaped deep pupil cutout with floating top-right catchlight glint dot.
-  if (currentEyeSkin == SKIN_KIWI) {
-    if (h <= 3) {
-      display.fillRoundRect(x0, cy - 1, w, maxI(2, h), 1, SSD1306_WHITE);
-      return;
-    }
-    if (isHeartMood) {
-      drawSkinHeartEye(cx, cy, w, h, false);
-      return;
-    }
-
-    int rBottom = (r > 2) ? r : minI(7, h / 3);
-    if (rBottom * 2 > h)
-      rBottom = h / 2;
-
-    // Outer sclera: flat top edge, rounded lower edge
-    display.fillRect(x0, top, w, h - rBottom, SSD1306_WHITE);
-    display.fillRoundRect(x0, bot - rBottom * 2, w, rBottom * 2, rBottom,
-                          SSD1306_WHITE);
-
-    // Dynamic pupil cutout (scales with emotional dilation and moves with 3D
-    // parallax)
-    float pScale = clampf(faceNow.pupilScale, 0.65f, 1.45f);
-    int pw = (int)lroundf(w * 0.44f * pScale);
-    if (pw < 5)
-      pw = 5;
-    if (pw > w - 4)
-      pw = w - 4;
-    int ph = (int)lroundf(h * 0.58f * pScale);
-    if (ph < 4)
-      ph = 4;
-    if (ph > h - 2)
-      ph = h - 2;
-    int pr = minI(4, maxI(2, pw / 4));
-
-    // 3D Parallax shift: pupil moves faster than sclera for 3D depth illusion
-    int pupilShiftX = (int)lroundf(gazeX * 0.85f);
-    int px = cx + pupilShiftX - pw / 2;
-    if (px < x0 + 2)
-      px = x0 + 2;
-    if (px + pw > x1 - 2)
-      px = x1 - 2 - pw;
-
-    int pupilShiftY = (int)lroundf(gazeY * 0.75f);
-    int py = top + pupilShiftY;
-    if (py < top)
-      py = top;
-    if (py + ph > bot - 2)
-      py = bot - 2 - ph;
-
-    display.fillRect(px, py, pw, ph - pr, SSD1306_BLACK);
-    display.fillRoundRect(px, py + ph - pr * 2, pw, pr * 2, pr, SSD1306_BLACK);
-
-    // Specular catchlight / glint dot in upper-right corner of pupil
-    int dotSize = (pw >= 12 && ph >= 12) ? 3 : 2;
-    int dotX = px + pw - dotSize - 2;
-    int dotY = py + 2;
-    if (h > 12) {
-      display.fillRect(dotX, dotY, dotSize, dotSize, SSD1306_WHITE);
-      if ((glint || pScale > 1.20f) && dotSize >= 3) {
-        display.drawPixel(dotX - 1, dotY + dotSize, SSD1306_WHITE);
-      }
-    }
-
-    maskLids(x0, x1, top, lidIn, lidOut, isLeft);
-    maskCheek(cx, bot, w, cheek);
+  // 1. KIWI EYES (Desk Buddy)
+  if (skin == SKIN_KIWI) {
+    drawKiwiStyleEye(cx, cy, x0, x1, top, bot, w, h, r, lidIn, lidOut, cheek,
+                     isLeft, glint, isHeartMood);
     return;
   }
 
   // 2. PIXEL 8-BIT (Retro 8-Bit Arcade)
-  if (currentEyeSkin == SKIN_PIXEL) {
+  if (skin == SKIN_PIXEL) {
     if (h <= 3) {
       display.fillRect(x0, cy - 1, w, maxI(2, h), SSD1306_WHITE);
       return;
@@ -271,19 +237,27 @@ void drawEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
       float pScale = clampf(faceNow.pupilScale, 0.70f, 1.35f);
       int pw = ((int)lroundf(w * 0.34f * pScale) / 2) * 2;
       int ph = ((int)lroundf(h * 0.42f * pScale) / 2) * 2;
-      if (pw < 4) pw = 4;
-      if (ph < 4) ph = 4;
-      if (pw > w - 8) pw = maxI(4, w - 8);
-      if (ph > h - 6) ph = maxI(4, h - 6);
+      if (pw < 4)
+        pw = 4;
+      if (ph < 4)
+        ph = 4;
+      if (pw > w - 8)
+        pw = maxI(4, w - 8);
+      if (ph > h - 6)
+        ph = maxI(4, h - 6);
 
       int shiftX = ((int)lroundf(gazeX * 0.80f) / 2) * 2;
       int shiftY = ((int)lroundf(gazeY * 0.70f) / 2) * 2;
       int px = cx + shiftX - pw / 2;
       int py = cy + shiftY - ph / 2;
-      if (px < x0 + step) px = x0 + step;
-      if (px + pw > x1 - step) px = x1 - step - pw;
-      if (py < top + 2) py = top + 2;
-      if (py + ph > bot - 2) py = bot - 2 - ph;
+      if (px < x0 + step)
+        px = x0 + step;
+      if (px + pw > x1 - step)
+        px = x1 - step - pw;
+      if (py < top + 2)
+        py = top + 2;
+      if (py + ph > bot - 2)
+        py = bot - 2 - ph;
 
       display.fillRect(px, py, pw, ph, SSD1306_BLACK);
       if (pw >= 6 && ph >= 6) {
@@ -297,7 +271,7 @@ void drawEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
   }
 
   // 3. LUMINA SPARK (Squircle Glint)
-  if (currentEyeSkin == SKIN_LUMINA_SPARK) {
+  if (skin == SKIN_LUMINA_SPARK) {
     if (h <= 3) {
       display.fillRoundRect(x0, cy - 1, w, maxI(2, h), 1, SSD1306_WHITE);
       return;
@@ -359,7 +333,8 @@ void drawEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
   // 6. MECHA: Tall rectangular solid outer eye with floating tall rounded
   // rectangular pupil, 3D parallax inertia physics, and specular glint dot
   // inside (extended upward into unused top space on 128x64 0.96" OLED).
-  if (currentEyeSkin == SKIN_MECHA) {
+  // 4. MECHA / CYBERPUNK
+  if (skin == SKIN_MECHA) {
     if (h <= 3) {
       display.fillRoundRect(x0, cy - 1, w, maxI(2, h), 1, SSD1306_WHITE);
       return;
@@ -507,14 +482,15 @@ void drawEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
 
   // 7. EMO-STYLE: Large solid rounded-rectangular eyes, no pupils, with
   // prominent corner radius
-  if (currentEyeSkin == SKIN_EMO) {
-    drawEmoEye(cx, cy, w, h, r, lidIn, lidOut, cheek, isLeft, glint);
+  if (skin == SKIN_EMO) {
+    drawEmoEyeForState(emotion, pm, cx, cy, w, h, r, lidIn, lidOut, cheek,
+                       isLeft, glint);
     return;
   }
 
   // 8. KIWI+ (Kiwi Evolution): Soft-shouldered plush U-sclera, bright upper
   // rim, deep rounded U-iris with 3D parallax & dual glossy anime catchlights.
-  if (currentEyeSkin == SKIN_KIWI_PLUS) {
+  if (skin == SKIN_KIWI_PLUS) {
     if (h <= 3) {
       display.fillRoundRect(x0, cy - 1, w, maxI(2, h), 1, SSD1306_WHITE);
       return;
@@ -535,9 +511,12 @@ void drawEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
     // Soft curved top shoulders + deep pillowy U-bottom contour
     int rTop = maxI(2, minI(5, w / 7));
     int rBottom = maxI(rTop + 1, minI(13, (minI(w, h) * 42) / 100));
-    if (rBottom * 2 > h) rBottom = h / 2;
-    if (rBottom * 2 > w) rBottom = w / 2;
-    if (rTop * 2 > h) rTop = h / 2;
+    if (rBottom * 2 > h)
+      rBottom = h / 2;
+    if (rBottom * 2 > w)
+      rBottom = w / 2;
+    if (rTop * 2 > h)
+      rTop = h / 2;
 
     int upperH = maxI(rTop * 2, (h * 2) / 3);
     int lowerY = top + h / 4;
@@ -551,8 +530,10 @@ void drawEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
     int ph = maxI(5, minI((int)lroundf(h * 0.62f * pScale), h - 4));
     int prTop = maxI(2, minI(5, pw / 4));
     int prBot = maxI(prTop, minI(8, (minI(pw, ph) * 45) / 100));
-    if (prBot * 2 > ph) prBot = ph / 2;
-    if (prBot * 2 > pw) prBot = pw / 2;
+    if (prBot * 2 > ph)
+      prBot = ph / 2;
+    if (prBot * 2 > pw)
+      prBot = pw / 2;
 
     int maxShiftX = maxI(0, (w - pw) / 2 - 2);
     int shiftX = maxI(-maxShiftX, minI(maxShiftX, (int)lroundf(gazeX * 0.85f)));
@@ -562,16 +543,19 @@ void drawEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
     int maxShiftY = maxI(0, h - ph - rimGap - 2);
     int shiftY = maxI(0, minI(maxShiftY, (int)lroundf((gazeY + 1.0f) * 0.70f)));
     int py = top + rimGap + shiftY;
-    if (py + ph > bot - 2) py = maxI(top + 1, bot - 2 - ph);
+    if (py + ph > bot - 2)
+      py = maxI(top + 1, bot - 2 - ph);
 
     int pUpperH = maxI(prTop * 2, ph / 2 + 1);
-    if (pUpperH > ph) pUpperH = ph;
+    if (pUpperH > ph)
+      pUpperH = ph;
     int pLowerY = py + ph / 3;
     int pLowerH = ph - ph / 3;
     display.fillRoundRect(px, py, pw, pUpperH, prTop, SSD1306_BLACK);
     display.fillRoundRect(px, pLowerY, pw, pLowerH, prBot, SSD1306_BLACK);
 
-    // Dual liquid-glass anime catchlights (main upper-right pearl + lower-left sparkle)
+    // Dual liquid-glass anime catchlights (main upper-right pearl + lower-left
+    // sparkle)
     if (h > 12 && pw >= 10 && ph >= 10) {
       int dotSize = (pw >= 14 && ph >= 14) ? 4 : 3;
       int dotX = px + pw - dotSize - 2;
@@ -592,7 +576,8 @@ void drawEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
       }
 
       // Excited sparkle wing pixel
-      if ((glint || pScale > 1.15f) && dotX > px + 2 && dotY + dotSize + 1 < py + ph) {
+      if ((glint || pScale > 1.15f) && dotX > px + 2 &&
+          dotY + dotSize + 1 < py + ph) {
         display.drawPixel(dotX - 1, dotY + dotSize, SSD1306_WHITE);
       }
     }
@@ -602,49 +587,7 @@ void drawEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
     return;
   }
 
-  // DEFAULT FALLBACK: Render Kiwi eyes if unknown skin enum is encountered
-  if (h <= 3) {
-    display.fillRoundRect(x0, cy - 1, w, maxI(2, h), 1, SSD1306_WHITE);
-    return;
-  }
-  int rBottom = (r > 2) ? r : minI(7, h / 3);
-  if (rBottom * 2 > h)
-    rBottom = h / 2;
-  display.fillRect(x0, top, w, h - rBottom, SSD1306_WHITE);
-  display.fillRoundRect(x0, bot - rBottom * 2, w, rBottom * 2, rBottom,
-                        SSD1306_WHITE);
-  float pScale = clampf(faceNow.pupilScale, 0.65f, 1.45f);
-  int pw = (int)lroundf(w * 0.44f * pScale);
-  if (pw < 6)
-    pw = 6;
-  if (pw > w - 4)
-    pw = w - 4;
-  int ph = (int)lroundf(h * 0.58f * pScale);
-  if (ph < 4)
-    ph = 4;
-  if (ph > h - 2)
-    ph = h - 2;
-  int pr = minI(4, maxI(2, pw / 4));
-  int pupilShiftX = (int)lroundf(gazeX * 0.85f);
-  int px = cx + pupilShiftX - pw / 2;
-  if (px < x0 + 2)
-    px = x0 + 2;
-  if (px + pw > x1 - 2)
-    px = x1 - 2 - pw;
-  int pupilShiftY = (int)lroundf(gazeY * 0.75f);
-  int py = top + pupilShiftY;
-  if (py < top)
-    py = top;
-  if (py + ph > bot - 2)
-    py = bot - 2 - ph;
-  display.fillRect(px, py, pw, ph - pr, SSD1306_BLACK);
-  display.fillRoundRect(px, py + ph - pr * 2, pw, pr * 2, pr, SSD1306_BLACK);
-  int dotSize = (pw >= 12 && ph >= 12) ? 3 : 2;
-  int dotX = px + pw - dotSize - 2;
-  int dotY = py + 2;
-  if (h > 12) {
-    display.fillRect(dotX, dotY, dotSize, dotSize, SSD1306_WHITE);
-  }
-  maskLids(x0, x1, top, lidIn, lidOut, isLeft);
-  maskCheek(cx, bot, w, cheek);
+  // DEFAULT FALLBACK: Reuse shared Kiwi eye renderer
+  drawKiwiStyleEye(cx, cy, x0, x1, top, bot, w, h, r, lidIn, lidOut, cheek,
+                   isLeft, glint, isHeartMood);
 }

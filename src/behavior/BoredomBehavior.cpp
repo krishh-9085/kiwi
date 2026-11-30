@@ -11,6 +11,7 @@
 #include "face/AnimationEngine.h"
 #include "face/FaceEngine.h"
 #include "hardware/AudioEngine.h"
+#include "hardware/TouchController.h"
 #include "memory/MemoryService.h"
 #include "web/WebPortal.h"
 #include <WiFi.h>
@@ -36,7 +37,8 @@ static bool s_pendingGiggleHappy = false;
 static uint32_t s_giggleHappyAt = 0;
 
 static uint32_t computeBoredomIntervalMs(uint8_t unansweredCount) {
-  uint32_t baseMs = (uint32_t)boredomMinutes * 60000UL;
+  int mins = (boredomMinutes < 1) ? 1 : boredomMinutes;
+  uint32_t baseMs = (uint32_t)mins * 60000UL;
   // Gently stretch intervals when nobody responds so Kiwi avoids repeating
   // itself or wasting API calls in an empty room (1x -> 1.5x -> 2x -> 3x).
   uint32_t scaledMs = baseMs;
@@ -96,14 +98,12 @@ static void executePhysicalQuirk(bool withSound) {
   } else if (quirk == 1) {
     setEmotion(EMOTION_SINGING);
     if (withSound) soundPetPlayful();
-    flourish = FL_NOTE;
-    flourishT0 = now;
+    setFlourish(FL_NOTE, now);
     returnIdleAt = now + 3500;
   } else if (quirk == 2) {
     setEmotion(EMOTION_CUTE);
     if (withSound) soundPetSparkle();
-    flourish = FL_SPARKLE;
-    flourishT0 = now;
+    setFlourish(FL_SPARKLE, now);
     returnIdleAt = now + 2500;
   } else {
     setEmotion(EMOTION_LAUGHING);
@@ -111,7 +111,7 @@ static void executePhysicalQuirk(bool withSound) {
     s_pendingGiggleHappy = true;
     s_giggleHappyAt = now + 700;
     returnIdleAt = now + 3200;
-    emotionAutoReturnAt = returnIdleAt;
+    emotionAutoReturnAt = returnIdleAt.load();
   }
 }
 
@@ -142,18 +142,28 @@ static String buildDynamicIdlePrompt() {
     const char *days[] = {
         "Sunday", "Monday", "Tuesday", "Wednesday",
         "Thursday", "Friday", "Saturday"};
-    String dayDesc = (curWday >= 0 && curWday < 7) ? days[curWday] : "Today";
-    timeLine = "Time: " + timePhase + " | Day: " + dayDesc + "\n";
+    const char *dayDesc = (curWday >= 0 && curWday < 7) ? days[curWday] : "Today";
+    timeLine.reserve(80);
+    timeLine = F("Time: ");
+    timeLine += timePhase;
+    timeLine += F(" | Day: ");
+    timeLine += dayDesc;
+    timeLine += '\n';
   } else {
-    timeLine = "Time: unavailable\n";
+    timeLine = F("Time: unavailable\n");
   }
 
-  String weatherInfo = "";
+  String weatherInfo;
   bool hasWeather = (weatherDesc.length() > 0);
   if (hasWeather) {
-    weatherInfo = weatherDesc + ", " + String((int)weatherTemp) + "C";
+    weatherInfo.reserve(64);
+    weatherInfo = weatherDesc;
+    weatherInfo += F(", ");
+    weatherInfo += String((int)weatherTemp);
+    weatherInfo += 'C';
     if (weatherCity.length() > 0) {
-      weatherInfo += " in " + weatherCity;
+      weatherInfo += F(" in ");
+      weatherInfo += weatherCity;
     }
   }
 
@@ -201,33 +211,49 @@ static String buildDynamicIdlePrompt() {
     langRule = "natural conversational Hinglish (light Hindi + everyday English)";
   }
 
+  String activePersona = normalizePersonalityMode(personalityMode);
   String prompt;
-  prompt.reserve(1280);
-  prompt = "[AUTONOMOUS DESK BUDDY BANTER]\n";
-  prompt += "You are Kiwi, a robotic desk companion sitting on your owner's desk.\n";
-  prompt += getPersonalityStyleHint() + "\n";
+  prompt.reserve(1408);
+  prompt = F("[AUTONOMOUS DESK BUDDY BANTER]\nYou are Kiwi, a boy robotic desk companion (he/him) sitting on your owner's desk.\n");
+  if (activePersona != "custom") {
+    prompt += getPersonalityStyleHint();
+    prompt += '\n';
+  } else {
+    prompt += F("Active Personality (Custom): Follow your System Prompt personality strictly.\n");
+  }
   if (owner.length() > 0) {
-    prompt += "Owner Name: " + owner + "\n";
+    prompt += F("Owner Name: ");
+    prompt += owner;
+    prompt += '\n';
   }
   if (friends.length() > 0) {
-    prompt += "Owner's Friends/Family: " + friends + "\n";
+    prompt += F("Owner's Friends/Family: ");
+    prompt += friends;
+    prompt += '\n';
   }
   if (hasMemories && themeIdx == 7) {
     int mIdx = random(0, kiwiMemory.memoryCount);
-    prompt += "Remembered Fact: " + kiwiMemory.memories[mIdx] + "\n";
+    prompt += F("Remembered Fact: ");
+    prompt += kiwiMemory.memories[mIdx];
+    prompt += '\n';
   }
   prompt += timeLine;
   if (hasWeather) {
-    prompt += "Weather: " + weatherInfo + "\n";
+    prompt += F("Weather: ");
+    prompt += weatherInfo;
+    prompt += '\n';
   }
-  prompt += String(THEMES[themeIdx]) + "\n";
+  prompt += THEMES[themeIdx];
+  prompt += '\n';
 
   if (s_recentIdleCount > 0) {
-    prompt += "\nDO NOT REPEAT OR PARAPHRASE THESE RECENT LINES:\n";
+    prompt += F("\nDO NOT REPEAT OR PARAPHRASE THESE RECENT LINES:\n");
     for (int i = 0; i < s_recentIdleCount; i++) {
       int idx = (s_recentIdleWrite - 1 - i + MAX_RECENT_IDLE_THOUGHTS) %
                 MAX_RECENT_IDLE_THOUGHTS;
-      prompt += "- " + s_recentIdleThoughts[idx] + "\n";
+      prompt += F("- ");
+      prompt += s_recentIdleThoughts[idx];
+      prompt += '\n';
     }
   }
 
@@ -265,34 +291,39 @@ static String buildDynamicIdlePrompt() {
        "- 'Chota sa posture check {n}, thoda seedhe baith ke paani pi lo! [ACTION: emotion cute]'\n",
        "- 'Itna sannata kyu hai {n}, kaam smoothly chal raha hai kya? [ACTION: emotion curious]'\n"}};
 
-  String activePersona = normalizePersonalityMode(personalityMode);
-  const IdleStyleRef *chosen = &STYLE_REFS[4];
-  for (size_t i = 0; i < sizeof(STYLE_REFS) / sizeof(STYLE_REFS[0]); i++) {
-    if (activePersona == STYLE_REFS[i].mode) {
-      chosen = &STYLE_REFS[i];
-      break;
+  if (activePersona != "custom") {
+    const IdleStyleRef *chosen = &STYLE_REFS[4];
+    for (size_t i = 0; i < sizeof(STYLE_REFS) / sizeof(STYLE_REFS[0]); i++) {
+      if (activePersona == STYLE_REFS[i].mode) {
+        chosen = &STYLE_REFS[i];
+        break;
+      }
     }
+    String refBlock;
+    refBlock.reserve(220);
+    refBlock += (replyLang == "en" ? chosen->en1 : chosen->hi1);
+    refBlock += (replyLang == "en" ? chosen->en2 : chosen->hi2);
+    refBlock.replace("{n}", exName);
+    prompt += F("\nSTYLE REFERENCE (match this active personality tone, invent a fresh line):\n");
+    prompt += refBlock;
   }
-  String refBlock = String(replyLang == "en" ? chosen->en1 : chosen->hi1) +
-                    String(replyLang == "en" ? chosen->en2 : chosen->hi2);
-  refBlock.replace("{n}", exName);
-  prompt += "\nSTYLE REFERENCE (match this active personality tone, invent a fresh line):\n";
-  prompt += refBlock;
 
-  prompt += "\nSTRICT RULES:\n";
-  prompt += "1. Keep it grounded, fresh, and strictly in your Active Personality voice—no sci-fi nonsense.\n";
+  prompt += F("\nSTRICT RULES:\n"
+              "1. Keep it grounded, fresh, and strictly in your Active Personality voice—no sci-fi nonsense.\n");
   if (!gotTime) {
-    prompt += "2. Time is unavailable—NEVER mention morning, afternoon, evening, night, or day of the week.\n";
+    prompt += F("2. Time is unavailable—NEVER mention morning, afternoon, evening, night, or day of the week.\n");
   } else {
-    prompt += "2. Match the current Time above—NEVER say 'Good morning' unless Time explicitly says Morning.\n";
+    prompt += F("2. Match the current Time above—NEVER say 'Good morning' unless Time explicitly says Morning.\n");
   }
-  prompt += "3. Write 1 short, complete sentence (8-15 words) in " + langRule + ".\n";
-  prompt += "4. End with exactly 1 emotion action tag: [ACTION: emotion smug], [ACTION: emotion wink], [ACTION: emotion cool], [ACTION: emotion curious], [ACTION: emotion cute], [ACTION: emotion happy], or [ACTION: emotion laughing].";
+  prompt += F("3. Write 1 short, complete sentence (8-15 words) in ");
+  prompt += langRule;
+  prompt += F(".\n4. End with exactly 1 emotion action tag: [ACTION: emotion smug], [ACTION: emotion wink], [ACTION: emotion cool], [ACTION: emotion curious], [ACTION: emotion cute], [ACTION: emotion happy], or [ACTION: emotion laughing].");
 
   return prompt;
 }
 
 static bool finalizeIdleSpeechExit(bool cancelled) {
+  resyncTouch();
   if (cancelled) {
     cancelRequest = false;
     if (startRecording) {
@@ -324,7 +355,7 @@ void checkAutonomousBoredom() {
       s_pendingGiggleHappy = false;
       setEmotion(EMOTION_HAPPY);
       returnIdleAt = now + 2500;
-      emotionAutoReturnAt = returnIdleAt;
+      emotionAutoReturnAt = returnIdleAt.load();
       return;
     }
   }
@@ -338,7 +369,7 @@ void checkAutonomousBoredom() {
     }
   }
 
-  if (!boredomEnabled)
+  if (!boredomEnabled || isNightQuietTime())
     return;
   if (inCircadianSleep || manualSleep || busyProcessing || startRecording ||
       otaInProgress)
@@ -391,7 +422,6 @@ void checkAutonomousBoredom() {
           bool wasCancelled = cancelRequest;
           if (spoken && !wasCancelled) {
             popPendingFollowUp();
-            addChatHistory("Check in on my recent update.", q);
             lastLlmAnswer = q;
             addTerminalLog("[FOLLOWUP] Kiwi: \"" + q + "\"");
             setEmotion(EMOTION_HAPPY);
@@ -440,7 +470,7 @@ void checkAutonomousBoredom() {
     robotStateDesc = "Daydreaming...";
     setEmotion(EMOTION_THINKING);
 
-    String thought = askLLM(prompt, nullptr, false);
+    String thought = askLLM(prompt, nullptr, false, false);
 
     if (cancelRequest) {
       Serial.println("[BOREDOM] Cancelled / interrupted while thinking");
@@ -452,7 +482,6 @@ void checkAutonomousBoredom() {
       Serial.printf("[BOREDOM LLM] Kiwi: %s\n", thought.c_str());
       addTerminalLog("[IDLE BANTER] Kiwi: \"" + thought + "\"");
 
-      parseAndExecuteActions(thought);
       String cleanThought = stripRobotTags(thought);
       cleanThought.trim();
       struct tm bTi;
@@ -468,6 +497,8 @@ void checkAutonomousBoredom() {
         return;
       }
 
+      parseAndExecuteActions(thought);
+      parseAndSaveMemoriesFromLlm(thought);
       recordRecentIdleThought(cleanThought);
       lastLlmAnswer = cleanThought;
 

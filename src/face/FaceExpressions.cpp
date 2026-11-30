@@ -1,4 +1,5 @@
 #include "face/FaceExpressions.h"
+#include "behavior/CircadianEngine.h"
 #include "behavior/HungerEngine.h"
 #include "behavior/InteractionManager.h"
 #include "config/AppConfig.h"
@@ -7,16 +8,44 @@
 #include "face/FaceIdle.h"
 #include "face/FaceScreens.h"
 #include "face/SleepyWakeAnim.h"
-#include "behavior/CircadianEngine.h"
 #include "hardware/AudioEngine.h"
 
 FaceState faceNow, faceTgt;
-uint32_t emotionStartedAt = 0;
+std::atomic<uint32_t> emotionStartedAt{0};
 extern volatile int8_t pendingSound;
 
-void setFace(float w, float h, float gap, float y, float r, float lidIn,
-             float lidOut, float cheek, float blush) {
-  DisplayLockGuard lock(80);
+static portMUX_TYPE s_faceStateMux = portMUX_INITIALIZER_UNLOCKED;
+
+void faceStateLock() { portENTER_CRITICAL(&s_faceStateMux); }
+void faceStateUnlock() { portEXIT_CRITICAL(&s_faceStateMux); }
+
+void faceStateSnapshot(FaceRenderState &out) {
+  faceStateLock();
+  out.tgt = faceTgt;
+  out.emotion = currentEmotion.load();
+  out.petMood = petMood.load();
+  out.flourish = flourish.load();
+  out.emotionStartedAt = emotionStartedAt.load();
+  out.petMoodT0 = petMoodT0.load();
+  out.flourishT0 = flourishT0.load();
+  out.gazeTgtX = gazeTgtX.load();
+  out.gazeTgtY = gazeTgtY.load();
+  out.skin = currentEyeSkin.load();
+  out.showMouth = showMouth.load();
+  out.tweenMs = faceTweenMs.load();
+  faceStateUnlock();
+}
+
+void setFlourish(Flourish fl, uint32_t t0) {
+  uint32_t stamp = (t0 != 0) ? t0 : millis();
+  FaceStateGuard guard;
+  flourishT0 = stamp;
+  flourish = fl;
+}
+
+static void setFaceUnlocked(float w, float h, float gap, float y, float r,
+                            float lidIn, float lidOut, float cheek,
+                            float blush) {
   faceTgt.w = w;
   faceTgt.h = h;
   faceTgt.gap = gap;
@@ -44,6 +73,14 @@ void setFace(float w, float h, float gap, float y, float r, float lidIn,
   faceTgt.pupilScale = 1.0f;
 }
 
+static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm);
+
+void setFace(float w, float h, float gap, float y, float r, float lidIn,
+             float lidOut, float cheek, float blush) {
+  FaceStateGuard guard;
+  setFaceUnlocked(w, h, gap, y, r, lidIn, lidOut, cheek, blush);
+}
+
 // Emotions whose entrance should "pop" instead of being hidden by a blink
 static bool emotionSkipsTransitionBlink(Emotion e) {
   return e == EMOTION_SLEEPING || e == EMOTION_ERROR ||
@@ -52,40 +89,54 @@ static bool emotionSkipsTransitionBlink(Emotion e) {
 }
 
 void setEmotion(Emotion e) {
-  DisplayLockGuard lock(80);
   if (e == EMOTION_SLEEPING) {
     sleepyWakeCancel();
   } else if (!sleepyFallAsleepIsActive()) {
     sleepyFallAsleepCancel();
   }
-  Emotion prev = currentEmotion;
   uint32_t now = millis();
-  if (e != prev) {
-    lastEmotionChangeAt = now;
+  uint32_t lookJitter = (e == EMOTION_IDLE) ? (uint32_t)random(0, 500) : 0;
+  Emotion prev = currentEmotion.load();
+  {
+    FaceStateGuard guard;
+    prev = currentEmotion.load();
+    if (e != prev) {
+      lastEmotionChangeAt = now;
+    }
+    currentEmotion = e;
+    emotionStartedAt = now;
+    faceTargetsForEmotionUnlocked(e, petMood.load());
+    if (e == EMOTION_IDLE) {
+      emotionAutoReturnAt = 0;
+      nextIdleLookAt = now + 300 + lookJitter;
+    } else if (e == EMOTION_SURPRISED && returnIdleAt == 0 &&
+               emotionAutoReturnAt == 0) {
+      emotionAutoReturnAt = now + 3000;
+    }
   }
-  currentEmotion = e;
-  emotionStartedAt = now;
-  faceTargetsForEmotion(e, petMood);
   // A quick blink hides the face morph, exactly like a person changing
   // expression (only when tweening is disabled).
   if (e != prev && prev != EMOTION_SLEEPING &&
-      !emotionSkipsTransitionBlink(e) && !eyeBlinking && faceTweenMs == 0)
+      !emotionSkipsTransitionBlink(e) && !eyeBlinking &&
+      faceTweenMs.load() == 0) {
     triggerTouchBlink(now);
-  if (e == EMOTION_IDLE) {
-    emotionAutoReturnAt = 0;
-    nextIdleLookAt = now + 300 + random(0, 500);
-  } else {
-    if (!isTriggeringIdleMood())
-      resetIdleMoodTimer();
-    if (e == EMOTION_SURPRISED && returnIdleAt == 0 &&
-        emotionAutoReturnAt == 0) {
-      emotionAutoReturnAt = now + 3000;
-    }
+  }
+  if (e != EMOTION_IDLE && !isTriggeringIdleMood()) {
+    resetIdleMoodTimer();
   }
 }
 
 void faceTargetsForEmotion(Emotion e, PetMood pm) {
-  DisplayLockGuard lock(80);
+  FaceStateGuard guard;
+  faceTargetsForEmotionUnlocked(e, pm);
+}
+
+static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
+  auto setFace = [&](float w, float h, float gap, float y, float r,
+                     float lidIn = 0, float lidOut = 0, float cheek = 0,
+                     float blush = 0) {
+    setFaceUnlocked(w, h, gap, y, r, lidIn, lidOut, cheek, blush);
+  };
   switch (e) {
   case EMOTION_IDLE:
     setFace(34, 32, 30, 29, 6);
@@ -562,10 +613,15 @@ void showEmotionFor(Emotion e, uint32_t ms) {
 }
 
 void showPetMood(PetMood m, uint32_t ms) {
-  petMood = m;
-  petMoodT0 = millis();
-  flourishT0 = millis();
-  flourish = flourishForMood((int)m);
+  uint32_t now = millis();
+  Flourish fl = flourishForMood((int)m);
+  {
+    FaceStateGuard guard;
+    petMood = m;
+    petMoodT0 = now;
+    flourishT0 = now;
+    flourish = fl;
+  }
   setEmotion(EMOTION_PETTED);
   switch (m) {
   case PET_LOVE:
@@ -674,8 +730,8 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
                         : (m.e == EMOTION_CRYING
                                ? 5000
                                : (m.e == EMOTION_LAUGHING ? 5000 : 4000)));
-                               emotionAutoReturnAt = millis() + dur;
-                               returnIdleAt = millis() + dur;
+        emotionAutoReturnAt = millis() + dur;
+        returnIdleAt = millis() + dur;
       }
       if (withSound && m.e != EMOTION_SLEEPING) {
         if (m.e == EMOTION_HAPPY || m.e == EMOTION_PARTY)
@@ -733,10 +789,15 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
     } else {
       setOledDim(false);
     }
-    petMood = (PetMood)mood;
-    petMoodT0 = millis();
-    flourishT0 = millis();
-    flourish = flourishForMood(mood);
+    uint32_t now = millis();
+    Flourish fl = flourishForMood(mood);
+    {
+      FaceStateGuard guard;
+      petMood = (PetMood)mood;
+      petMoodT0 = now;
+      flourishT0 = now;
+      flourish = fl;
+    }
     setEmotion(EMOTION_PETTED);
     emotionAutoReturnAt = millis() + (holdMs > 0 ? holdMs : 4000);
     if (withSound)

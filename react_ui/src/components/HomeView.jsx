@@ -50,14 +50,6 @@ const MOBILE_BOREDOM_OPTIONS = [
   { val: '30', lbl: '30m' }
 ]
 
-const WAKE_WORD_OPTIONS = [
-  { val: '1', lbl: 'Hey Kiwi' },
-  { val: '0', lbl: 'Alexa' }
-]
-
-
-
-
 function formatTime24To12(hhmm) {
   if (!hhmm || !String(hhmm).includes(':')) return '--:--'
   const [hRaw, mRaw] = String(hhmm).split(':')
@@ -142,6 +134,79 @@ function computeVitals(status) {
 
 
 
+function QuickModeTile({ title, on, onToggle, accent, icon, sub }) {
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      aria-pressed={on}
+      onClick={onToggle}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onToggle?.()
+        }
+      }}
+      style={{
+        background: 'var(--card-muted)',
+        border: '1px solid var(--border-light)',
+        borderRadius: '11px',
+        padding: '6px 7px',
+        minHeight: '44px',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '5px',
+        cursor: 'pointer',
+        boxSizing: 'border-box',
+        transition: 'border-color 0.18s ease, background 0.18s ease'
+      }}
+    >
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '4px',
+          fontSize: '10px',
+          fontWeight: 700,
+          color: 'var(--text-dark)',
+          lineHeight: 1.2
+        }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', flexShrink: 0 }}>
+            {icon}
+          </span>
+          <span style={{
+            minWidth: 0,
+            whiteSpace: 'nowrap',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis'
+          }}>
+            {title}
+          </span>
+        </div>
+        {sub}
+      </div>
+
+      <label
+        className="flux-toggle flux-toggle-sm"
+        style={{ gap: 0, flexShrink: 0, '--toggle-accent': accent }}
+      >
+        <input
+          type="checkbox"
+          checked={on}
+          onChange={(e) => {
+            e.stopPropagation()
+            onToggle?.()
+          }}
+          onClick={(e) => e.stopPropagation()}
+          aria-label={title}
+        />
+        <span className="flux-toggle-slider" />
+      </label>
+    </div>
+  )
+}
+
 export default function HomeView({
 
   status,
@@ -162,31 +227,63 @@ export default function HomeView({
 
 }) {
 
-  const [vol, setVol] = useState(70)
-  const lastUnmutedVol = useRef(70)
-  const draggingSlidersRef = useRef({ vol: false, bright: false, nightBright: false, rgbBright: false })
-  const sliderHoldUntilRef = useRef({ vol: 0, bright: 0, nightBright: 0, rgbBright: 0 })
-  const configInitRef = useRef({ vol: false, bright: false, nightBright: false, rgbBright: false })
+  const serverVol = status?.volume != null
+    ? Math.round(status.volume / 5) * 5
+    : (config?.volume != null ? Math.round(config.volume / 5) * 5 : 70)
+  const serverBright = status?.brightness != null
+    ? Math.max(5, Math.round(status.brightness / 5) * 5)
+    : (config?.brightness != null ? Math.max(5, Math.round(config.brightness / 5) * 5) : 90)
+  const serverNightBright = status?.nightBrightness != null
+    ? Math.max(5, Math.round(status.nightBrightness / 5) * 5)
+    : (config?.nightBrightness != null ? Math.max(5, Math.round(config.nightBrightness / 5) * 5) : 10)
+  const serverRgbBright = status?.rgbLed?.brightness != null
+    ? Math.round(status.rgbLed.brightness / 5) * 5
+    : (config?.rgbLed?.brightness != null ? Math.round(config.rgbLed.brightness / 5) * 5 : 65)
 
-  const sliderCommitThrottleRef = useRef({})
+  const [sliderDrafts, setSliderDrafts] = useState({})
+  const [lastUnmutedVol, setLastUnmutedVol] = useState(70)
+  const sliderDraftTimersRef = useRef({})
+  const sliderMetaRef = useRef({})
+  const sliderTimersRef = useRef({})
 
-  useEffect(() => () => {
-    Object.values(sliderCommitThrottleRef.current).forEach((rec) => {
-      if (rec?.timer) clearTimeout(rec.timer)
-    })
+  const vol = sliderDrafts.vol ?? serverVol
+  const bright = sliderDrafts.bright ?? serverBright
+  const nightBright = sliderDrafts.nightBright ?? serverNightBright
+  const rgbBright = sliderDrafts.rgbBright ?? serverRgbBright
+
+  const clearSliderDraftSoon = useCallback((key, holdMs = 1500) => {
+    const prevTimer = sliderDraftTimersRef.current[key]
+    if (prevTimer) clearTimeout(prevTimer)
+    sliderDraftTimersRef.current[key] = setTimeout(() => {
+      delete sliderDraftTimersRef.current[key]
+      setSliderDrafts((prev) => {
+        if (!(key in prev)) return prev
+        const next = { ...prev }
+        delete next[key]
+        return next
+      })
+    }, holdMs)
   }, [])
 
+  const setSliderDraftHold = useCallback((key, nextVal, holdMs = 1500) => {
+    setSliderDrafts((prev) => ({ ...prev, [key]: nextVal }))
+    if (holdMs > 0) {
+      clearSliderDraftSoon(key, holdMs)
+    } else if (sliderDraftTimersRef.current[key]) {
+      clearTimeout(sliderDraftTimersRef.current[key])
+      delete sliderDraftTimersRef.current[key]
+    }
+  }, [clearSliderDraftSoon])
+
   const pushSliderValue = useCallback((key, url, immediate = false) => {
-    const rec = sliderCommitThrottleRef.current[key] || { lastAt: 0, lastUrl: '', timer: null }
-    sliderCommitThrottleRef.current[key] = rec
+    const rec = sliderMetaRef.current[key] || { lastAt: 0, lastUrl: '' }
     if (immediate) {
-      if (rec.timer) {
-        clearTimeout(rec.timer)
-        rec.timer = null
+      if (sliderTimersRef.current[key]) {
+        clearTimeout(sliderTimersRef.current[key])
+        delete sliderTimersRef.current[key]
       }
       if (rec.lastUrl !== url) {
-        rec.lastAt = Date.now()
-        rec.lastUrl = url
+        sliderMetaRef.current[key] = { lastAt: Date.now(), lastUrl: url }
         onTriggerAction?.(url)
       }
       return
@@ -194,122 +291,87 @@ export default function HomeView({
     const now = Date.now()
     const wait = 180 - (now - rec.lastAt)
     if (wait <= 0) {
-      if (rec.timer) {
-        clearTimeout(rec.timer)
-        rec.timer = null
+      if (sliderTimersRef.current[key]) {
+        clearTimeout(sliderTimersRef.current[key])
+        delete sliderTimersRef.current[key]
       }
-      rec.lastAt = now
-      rec.lastUrl = url
+      sliderMetaRef.current[key] = { lastAt: now, lastUrl: url }
       onTriggerAction?.(url)
     } else {
-      if (rec.timer) clearTimeout(rec.timer)
-      rec.timer = setTimeout(() => {
-        rec.timer = null
-        rec.lastAt = Date.now()
-        rec.lastUrl = url
+      if (sliderTimersRef.current[key]) clearTimeout(sliderTimersRef.current[key])
+      sliderTimersRef.current[key] = setTimeout(() => {
+        delete sliderTimersRef.current[key]
+        sliderMetaRef.current[key] = { lastAt: Date.now(), lastUrl: url }
         onTriggerAction?.(url)
       }, wait)
     }
   }, [onTriggerAction])
 
+  useEffect(() => () => {
+    Object.values(sliderTimersRef.current).forEach((t) => clearTimeout(t))
+    Object.values(sliderDraftTimersRef.current).forEach((t) => clearTimeout(t))
+    if (linkRefreshingTimerRef.current) clearTimeout(linkRefreshingTimerRef.current)
+  }, [])
+
   const handleToggleMute = useCallback(() => {
-    sliderHoldUntilRef.current.vol = Date.now() + 1500
     if (vol > 0) {
-      lastUnmutedVol.current = vol
-      setVol(0)
-      pushSliderValue('vol', '/do?vol=0', true)
+      setLastUnmutedVol(vol)
+      setSliderDraftHold('vol', 0)
+      pushSliderValue('vol', '/do?vol=0&commit=1', true)
     } else {
-      const restoreVol = lastUnmutedVol.current > 0 ? lastUnmutedVol.current : 70
-      setVol(restoreVol)
-      pushSliderValue('vol', `/do?vol=${restoreVol}`, true)
+      const restoreVol = lastUnmutedVol > 0 ? lastUnmutedVol : 70
+      setSliderDraftHold('vol', restoreVol)
+      pushSliderValue('vol', `/do?vol=${restoreVol}&commit=1`, true)
     }
-  }, [vol, pushSliderValue])
+  }, [vol, lastUnmutedVol, setSliderDraftHold, pushSliderValue])
 
   const handleSpeakerPreset = useCallback((mode) => {
-    sliderHoldUntilRef.current.vol = Date.now() + 1500
     let targetVol = 70
     if (mode === 'whisper') {
       if (vol > 0 && vol <= 30) {
-        targetVol = lastUnmutedVol.current > 30 ? lastUnmutedVol.current : 70
+        targetVol = lastUnmutedVol > 30 ? lastUnmutedVol : 70
       } else {
-        if (vol > 30) lastUnmutedVol.current = vol
+        if (vol > 30) setLastUnmutedVol(vol)
         targetVol = 25
       }
     } else if (mode === 'loud') {
       if (vol >= 90) {
         targetVol = 70
       } else {
-        if (vol > 0 && vol < 90) lastUnmutedVol.current = vol
+        if (vol > 0 && vol < 90) setLastUnmutedVol(vol)
         targetVol = 95
       }
     }
-    setVol(targetVol)
-    pushSliderValue('vol', `/do?vol=${targetVol}`, true)
+    setSliderDraftHold('vol', targetVol)
+    pushSliderValue('vol', `/do?vol=${targetVol}&commit=1`, true)
     onToast?.(
       targetVol <= 30
         ? `Whisper mode (${targetVol}%)`
         : (targetVol >= 90 ? `Loud boost (${targetVol}%)` : `Normal volume (${targetVol}%)`)
     )
-  }, [vol, pushSliderValue, onToast])
-
-  const [bright, setBright] = useState(90)
-  const [nightBright, setNightBright] = useState(10)
-
-  const [rgbBright, setRgbBright] = useState(65)
-  const [linkRefreshing, setLinkRefreshing] = useState(false)
+  }, [vol, lastUnmutedVol, setSliderDraftHold, pushSliderValue, onToast])
 
   const [promptText, setPromptText] = useState('')
 
   const [sendingPrompt, setSendingPrompt] = useState(false)
 
+  const [linkRefreshing, setLinkRefreshing] = useState(false)
 
+  const linkRefreshingTimerRef = useRef(null)
 
-  // Sync state from status / config without fighting active drags or recent commits
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(max-width: 768px)').matches
+      : false
+  )
 
   useEffect(() => {
-    const now = Date.now()
-
-    if (!draggingSlidersRef.current.vol && now >= sliderHoldUntilRef.current.vol) {
-      if (status?.volume != null) {
-        setVol(Math.round(status.volume / 5) * 5)
-        configInitRef.current.vol = true
-      } else if (!configInitRef.current.vol && config?.volume != null) {
-        setVol(Math.round(config.volume / 5) * 5)
-        configInitRef.current.vol = true
-      }
-    }
-
-    if (!draggingSlidersRef.current.bright && now >= sliderHoldUntilRef.current.bright) {
-      if (status?.brightness != null) {
-        setBright(Math.max(5, Math.round(status.brightness / 5) * 5))
-        configInitRef.current.bright = true
-      } else if (!configInitRef.current.bright && config?.brightness != null) {
-        setBright(Math.max(5, Math.round(config.brightness / 5) * 5))
-        configInitRef.current.bright = true
-      }
-    }
-
-    if (!draggingSlidersRef.current.nightBright && now >= sliderHoldUntilRef.current.nightBright) {
-      if (status?.nightBrightness != null) {
-        setNightBright(Math.max(5, Math.round(status.nightBrightness / 5) * 5))
-        configInitRef.current.nightBright = true
-      } else if (!configInitRef.current.nightBright && config?.nightBrightness != null) {
-        setNightBright(Math.max(5, Math.round(config.nightBrightness / 5) * 5))
-        configInitRef.current.nightBright = true
-      }
-    }
-
-    if (!draggingSlidersRef.current.rgbBright && now >= sliderHoldUntilRef.current.rgbBright) {
-      if (status?.rgbLed?.brightness != null) {
-        setRgbBright(Math.round(status.rgbLed.brightness / 5) * 5)
-        configInitRef.current.rgbBright = true
-      } else if (!configInitRef.current.rgbBright && config?.rgbLed?.brightness != null) {
-        setRgbBright(Math.round(config.rgbLed.brightness / 5) * 5)
-        configInitRef.current.rgbBright = true
-      }
-    }
-
-  }, [status, config])
+    if (typeof window === 'undefined' || !window.matchMedia) return
+    const mq = window.matchMedia('(max-width: 768px)')
+    const onMq = (e) => setIsMobile(e.matches)
+    mq.addEventListener?.('change', onMq)
+    return () => mq.removeEventListener?.('change', onMq)
+  }, [])
 
 
 
@@ -343,47 +405,22 @@ export default function HomeView({
   const [localGreetings, setLocalGreetings] = useState(null)
   const [localHungerEnabled, setLocalHungerEnabled] = useState(null)
   const [localWwEnabled, setLocalWwEnabled] = useState(null)
-  const [localWwModel, setLocalWwModel] = useState(null)
   const [localBoredomEnabled, setLocalBoredomEnabled] = useState(null)
   const [localBoredomMins, setLocalBoredomMins] = useState(null)
   const [localPersonality, setLocalPersonality] = useState(null)
 
-  useEffect(() => {
-    if (status?.greetings?.enabled != null) setLocalGreetings(status.greetings.enabled)
-    else if (config?.greetings?.enabled != null) setLocalGreetings((prev) => (prev === null ? config.greetings.enabled : prev))
-
-    if (status?.hunger_en != null) setLocalHungerEnabled(status.hunger_en)
-    else if (config?.hunger?.enabled != null) setLocalHungerEnabled((prev) => (prev === null ? config.hunger.enabled : prev))
-
-    if (status?.wakeWord?.enabled != null) setLocalWwEnabled(status.wakeWord.enabled)
-    else if (config?.wakeWord?.enabled != null) setLocalWwEnabled((prev) => (prev === null ? config.wakeWord.enabled : prev))
-
-    if (status?.wakeWord?.model != null) setLocalWwModel(String(status.wakeWord.model))
-    else if (config?.wakeWord?.model != null) setLocalWwModel((prev) => (prev === null ? String(config.wakeWord.model) : prev))
-
-    if (status?.boredom != null) setLocalBoredomEnabled(status.boredom)
-    else if (config?.boredom?.enabled != null) setLocalBoredomEnabled((prev) => (prev === null ? config.boredom.enabled : prev))
-
-    if (status?.boredom_mins != null) setLocalBoredomMins(String(status.boredom_mins))
-    else if (config?.boredom?.minutes != null) setLocalBoredomMins((prev) => (prev === null ? String(config.boredom.minutes) : prev))
-
-    if (status?.personality != null) setLocalPersonality(status.personality)
-    else if (config?.personality != null) setLocalPersonality((prev) => (prev === null ? config.personality : prev))
-
-    if (status?.sleeping != null) setLocalSleeping(null)
-  }, [status, config])
-
   const handleSleepToggle = async () => {
-    const prevSleeping = isSleeping
     const nextSleeping = !isSleeping
     setLocalSleeping(nextSleeping)
     if (onTriggerAction) {
       const res = await onTriggerAction(`/do?sleep=${nextSleeping ? '1' : '0'}`)
+      setLocalSleeping(null)
       if (!res || res.ok === false) {
-        setLocalSleeping(prevSleeping)
         onToast?.('Device offline — could not update sleep state')
         return
       }
+    } else {
+      setLocalSleeping(null)
     }
     if (onToast) {
       onToast(nextSleeping ? 'Putting Kiwi to sleep...' : 'Waking Kiwi up...')
@@ -392,11 +429,7 @@ export default function HomeView({
 
   // Wake Word state
   const wwEnabled = localWwEnabled ?? status?.wakeWord?.enabled ?? config?.wakeWord?.enabled ?? true
-  const wwModel = String(localWwModel ?? status?.wakeWord?.model ?? config?.wakeWord?.model ?? 1)
-
-  const getWakeWordName = (m = wwModel) => WAKE_WORD_OPTIONS.find((opt) => opt.val === String(m))?.lbl || 'Hey Kiwi'
-
-  const currentWakeWordName = localWwModel != null ? getWakeWordName(localWwModel) : (status?.wakeWord?.name || getWakeWordName(wwModel))
+  const currentWakeWordName = 'Alexa'
 
   // Boredom state
   const boredomEnabled = localBoredomEnabled ?? status?.boredom ?? config?.boredom?.enabled ?? true
@@ -513,7 +546,7 @@ export default function HomeView({
 
     setSendingPrompt(true)
 
-    const res = await onTriggerAction(`/do?ask=${encodeURIComponent(q)}`)
+    const res = await onTriggerAction('/do', { ask: q })
 
     setSendingPrompt(false)
 
@@ -540,37 +573,21 @@ export default function HomeView({
   }
 
   const handleWakeWordToggle = async (checked) => {
-    const prev = wwEnabled
     setLocalWwEnabled(checked)
     const res = await onTriggerAction(`/do?ww_en=${checked ? '1' : '0'}`)
+    setLocalWwEnabled(null)
     if (!res || res.ok === false) {
-      setLocalWwEnabled(prev)
       onToast('Device offline — Wake Word not changed')
       return
     }
     onToast(`Wake Word ${checked ? 'Activated' : 'Disabled'}`)
   }
 
-  const handleWakeWordModelChange = async (nextModel) => {
-    const valStr = String(nextModel)
-    const prev = wwModel
-    setLocalWwModel(valStr)
-    const res = await onTriggerAction(`/do?ww_model=${encodeURIComponent(valStr)}`)
-    if (!res || res.ok === false) {
-      setLocalWwModel(prev)
-      onToast('Device offline — Wake Word model not changed')
-      return
-    }
-    const label = res.name || getWakeWordName(valStr)
-    onToast(`Wake Word switched to "${label}"`)
-  }
-
   const handleBoredomToggle = async (checked) => {
-    const prev = boredomEnabled
     setLocalBoredomEnabled(checked)
     const res = await onTriggerAction(`/do?boredom=${checked ? '1' : '0'}`)
+    setLocalBoredomEnabled(null)
     if (!res || res.ok === false) {
-      setLocalBoredomEnabled(prev)
       onToast('Device offline — Idle Chatter not changed')
       return
     }
@@ -578,11 +595,10 @@ export default function HomeView({
   }
 
   const handleBoredomInterval = async (mins) => {
-    const prev = boredomMins
     setLocalBoredomMins(String(mins))
     const res = await onTriggerAction(`/do?boredom_mins=${mins}`)
+    setLocalBoredomMins(null)
     if (!res || res.ok === false) {
-      setLocalBoredomMins(prev)
       onToast('Device offline — interval not updated')
       return
     }
@@ -590,11 +606,10 @@ export default function HomeView({
   }
 
   const handleGreetingsToggle = async (checked) => {
-    const prev = greetingsEnabled
     setLocalGreetings(checked)
     const res = await onTriggerAction(`/do?greet_en=${checked ? '1' : '0'}`)
+    setLocalGreetings(null)
     if (!res || res.ok === false) {
-      setLocalGreetings(prev)
       onToast('Device offline — Greetings not changed')
       return
     }
@@ -602,11 +617,10 @@ export default function HomeView({
   }
 
   const handleHungerToggle = async (checked) => {
-    const prev = hungerEnabled
     setLocalHungerEnabled(checked)
     const res = await onTriggerAction(`/do?hunger_en=${checked ? '1' : '0'}`)
+    setLocalHungerEnabled(null)
     if (!res || res.ok === false) {
-      setLocalHungerEnabled(prev)
       onToast('Device offline — Hunger Routine not changed')
       return
     }
@@ -675,16 +689,18 @@ export default function HomeView({
     onToast(timerRinging ? 'Timer alarm silenced!' : 'Timer cancelled.')
   }
 
-  const currentPersonality = status?.personality || localPersonality || config?.personality || 'friendly'
+  const currentPersonality = localPersonality || status?.personality || config?.personality || 'friendly'
 
   const handlePersonalitySelect = async (modeId) => {
-    const prevMode = currentPersonality
     setLocalPersonality(modeId)
     const meta = getPersonalityMeta(modeId)
-    if (!onTriggerAction) return
+    if (!onTriggerAction) {
+      setLocalPersonality(null)
+      return
+    }
     const res = await onTriggerAction(`/do?personality=${encodeURIComponent(modeId)}`)
+    setLocalPersonality(null)
     if (!res || res.ok === false) {
-      setLocalPersonality(prevMode)
       onToast?.('Device offline — personality not switched')
       return
     }
@@ -874,7 +890,8 @@ export default function HomeView({
           { id: 'sparkle', lbl: 'Sparkle' },
           { id: 'love', lbl: 'Love' },
           { id: 'violin', lbl: 'Violin' },
-          { id: 'fart', lbl: 'Cheeky' }
+          { id: 'fart', lbl: 'Cheeky' },
+          { id: 'dance', lbl: 'Dance' }
         ].map((fx) => (
           <button
             key={fx.id}
@@ -995,21 +1012,19 @@ export default function HomeView({
             fillColor={isMuted ? '#64748B' : 'var(--slider-fill)'}
             trackColor="var(--slider-track)"
             crestColor="#D2FA4B"
-            onDragStart={() => { draggingSlidersRef.current.vol = true }}
+            onDragStart={() => { setSliderDraftHold('vol', vol, 0) }}
             onDragEnd={() => {
-              draggingSlidersRef.current.vol = false
-              sliderHoldUntilRef.current.vol = Date.now() + 1500
+              clearSliderDraftSoon('vol', 1500)
             }}
             onChange={(v) => {
-              sliderHoldUntilRef.current.vol = Date.now() + 1500
-              if (v > 0) lastUnmutedVol.current = v
-              setVol(v)
-              pushSliderValue('vol', `/do?vol=${v}`, false)
+              if (v > 0) setLastUnmutedVol(v)
+              setSliderDraftHold('vol', v, 0)
+              pushSliderValue('vol', `/do?vol=${v}&drag=1`, false)
             }}
             onCommit={(v) => {
-              sliderHoldUntilRef.current.vol = Date.now() + 1500
-              if (v > 0) lastUnmutedVol.current = v
-              pushSliderValue('vol', `/do?vol=${v}`, true)
+              if (v > 0) setLastUnmutedVol(v)
+              setSliderDraftHold('vol', v, 1500)
+              pushSliderValue('vol', `/do?vol=${v}&commit=1`, true)
             }}
             ariaLabel="Speaker Volume"
           />
@@ -1034,8 +1049,7 @@ export default function HomeView({
                 type="button"
                 onClick={() => {
                   const nextB = isOledLow ? 80 : 15
-                  sliderHoldUntilRef.current.bright = Date.now() + 1500
-                  setBright(nextB)
+                  setSliderDraftHold('bright', nextB, 1500)
                   pushSliderValue('bright', `/do?brightness=${nextB}`, true)
                 }}
                 style={{
@@ -1074,21 +1088,18 @@ export default function HomeView({
             fillColor="#0ea5e9"
             trackColor="var(--slider-track)"
             crestColor="#38bdf8"
-            onDragStart={() => { draggingSlidersRef.current.bright = true }}
+            onDragStart={() => { setSliderDraftHold('bright', bright, 0) }}
             onDragEnd={() => {
-              draggingSlidersRef.current.bright = false
-              sliderHoldUntilRef.current.bright = Date.now() + 1500
+              clearSliderDraftSoon('bright', 1500)
             }}
             onChange={(v) => {
               const clamped = Math.max(5, v)
-              sliderHoldUntilRef.current.bright = Date.now() + 1500
-              setBright(clamped)
+              setSliderDraftHold('bright', clamped, 0)
               pushSliderValue('bright', `/do?brightness=${clamped}`, false)
             }}
             onCommit={(v) => {
               const clamped = Math.max(5, v)
-              sliderHoldUntilRef.current.bright = Date.now() + 1500
-              setBright(clamped)
+              setSliderDraftHold('bright', clamped, 1500)
               pushSliderValue('bright', `/do?brightness=${clamped}`, true)
             }}
             ariaLabel="OLED Brightness"
@@ -1146,20 +1157,18 @@ export default function HomeView({
             fillColor={rgbEnabled ? '#10B981' : '#64748B'}
             trackColor="var(--slider-track)"
             crestColor="#34D399"
-            onDragStart={() => { draggingSlidersRef.current.rgbBright = true }}
+            onDragStart={() => { setSliderDraftHold('rgbBright', rgbBright, 0) }}
             onDragEnd={() => {
-              draggingSlidersRef.current.rgbBright = false
-              sliderHoldUntilRef.current.rgbBright = Date.now() + 1500
+              clearSliderDraftSoon('rgbBright', 1500)
             }}
             onChange={(v) => {
-              sliderHoldUntilRef.current.rgbBright = Date.now() + 1500
-              setRgbBright(v)
+              setSliderDraftHold('rgbBright', v, 0)
               if (rgbEnabled) {
                 pushSliderValue('rgbBright', `/do?rgb_bright=${v}`, false)
               }
             }}
             onCommit={(v) => {
-              sliderHoldUntilRef.current.rgbBright = Date.now() + 1500
+              setSliderDraftHold('rgbBright', v, 1500)
               if (!rgbEnabled && v > 0) {
                 onTriggerAction?.('/do?rgb_en=1')
               }
@@ -1556,8 +1565,9 @@ export default function HomeView({
 
         <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px' }}>
           <div style={{ minWidth: 0 }}>
-            <label style={{ fontSize: '10px', color: 'var(--text-muted)', display: 'block', marginBottom: '3px', fontWeight: 600 }}>Sleep At</label>
+            <label htmlFor={`circ-start-${isCompact ? 'm' : 'd'}`} style={{ fontSize: '10px', color: 'var(--text-muted)', display: 'block', marginBottom: '3px', fontWeight: 600 }}>Sleep At</label>
             <FluxSelect
+              id={`circ-start-${isCompact ? 'm' : 'd'}`}
               compact={isCompact}
               dark={false}
               value={circStart}
@@ -1566,8 +1576,9 @@ export default function HomeView({
             />
           </div>
           <div style={{ minWidth: 0 }}>
-            <label style={{ fontSize: '10px', color: 'var(--text-muted)', display: 'block', marginBottom: '3px', fontWeight: 600 }}>Wake At</label>
+            <label htmlFor={`circ-end-${isCompact ? 'm' : 'd'}`} style={{ fontSize: '10px', color: 'var(--text-muted)', display: 'block', marginBottom: '3px', fontWeight: 600 }}>Wake At</label>
             <FluxSelect
+              id={`circ-end-${isCompact ? 'm' : 'd'}`}
               compact={isCompact}
               dark={false}
               value={circEnd}
@@ -1631,18 +1642,17 @@ export default function HomeView({
                 fillColor="#6366F1"
                 trackColor="var(--slider-track)"
                 crestColor="#818CF8"
-                onDragStart={() => { draggingSlidersRef.current.nightBright = true }}
+                onDragStart={() => { setSliderDraftHold('nightBright', nightBright, 0) }}
                 onDragEnd={() => {
-                  draggingSlidersRef.current.nightBright = false
-                  sliderHoldUntilRef.current.nightBright = Date.now() + 1500
+                  clearSliderDraftSoon('nightBright', 1500)
                 }}
                 onChange={(v) => {
-                  sliderHoldUntilRef.current.nightBright = Date.now() + 1500
-                  setNightBright(v)
+                  setSliderDraftHold('nightBright', v, 0)
+                  pushSliderValue('nightBright', `/do?night_bright=${v}`)
                 }}
                 onCommit={(v) => {
-                  sliderHoldUntilRef.current.nightBright = Date.now() + 1500
-                  onTriggerAction(`/do?night_bright=${v}`)
+                  setSliderDraftHold('nightBright', v, 1500)
+                  pushSliderValue('nightBright', `/do?night_bright=${v}&commit=1`, true)
                 }}
                 ariaLabel="Night OLED Brightness"
               />
@@ -1686,11 +1696,64 @@ export default function HomeView({
     </div>
   )
 
+  const renderLastChatCard = (extraStyle = {}) => {
+    if (!(status?.question || status?.answer || (status?.history ?? 0) > 0)) return null
+    return (
+      <div
+        style={{
+          background: 'var(--card-subtle)',
+          border: '1px solid var(--border-light)',
+          borderRadius: '12px',
+          padding: '10px 12px',
+          fontSize: '12px',
+          lineHeight: 1.45,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '5px',
+          overflowWrap: 'anywhere',
+          wordBreak: 'break-word',
+          maxHeight: '170px',
+          overflowY: 'auto',
+          ...extraStyle
+        }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+          <span style={{ fontSize: '10px', fontWeight: 800, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            Last Chat{status?.history ? ` · ${status.history} turns` : ''}
+          </span>
+          <button
+            type="button"
+            className="flux-hit-btn"
+            onClick={handleClearConversation}
+            style={{
+              display: 'inline-flex', alignItems: 'center', gap: '4px',
+              padding: '4px 10px', borderRadius: '999px',
+              border: '1px solid var(--border-light)',
+              background: 'var(--card-white)',
+              color: 'var(--text-muted)',
+              fontSize: '10px', fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
+            }}
+          >
+            <RotateCcw size={10} />
+            <span>New Topic</span>
+          </button>
+        </div>
+        {status?.question && (
+          <div><strong style={{ color: 'var(--text-muted)' }}>You:</strong> {status.question}</div>
+        )}
+        {status?.answer && (
+          <div><strong style={{ color: 'var(--text-dark)' }}>Kiwi:</strong> {status.answer}</div>
+        )}
+      </div>
+    )
+  }
+
   return (
 
     <div>
 
-      {/* ================= DESKTOP VIEWPORT (Visible ONLY on > 768px) ================= */}
+      {/* ================= DESKTOP / MOBILE EXCLUSIVE LAYOUT (via matchMedia) ================= */}
+      {!isMobile ? (
       <div className="desktop-console-layout">
 
         {/* 3 EQUALLY DIVIDED COLUMNS GRID */}
@@ -1887,21 +1950,22 @@ export default function HomeView({
               <form onSubmit={(e) => { e.preventDefault(); handleSendPrompt(); }} style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
                 <input
                   type="text"
+                  aria-label="Ask Kiwi anything"
+                  maxLength={500}
                   value={promptText}
                   onChange={(e) => setPromptText(e.target.value)}
                   placeholder={isListening ? 'Listening...' : 'Ask Kiwi anything...'}
                   style={{
                     flex: 1,
                     minWidth: 0,
-                    height: '38px',
+                    height: '44px',
                     boxSizing: 'border-box',
                     padding: '0 16px',
                     borderRadius: '999px',
                     background: 'var(--card-muted)',
                     border: `1px solid ${isListening ? 'rgba(16, 185, 129, 0.5)' : 'var(--border-light)'}`,
                     color: 'var(--text-dark)',
-                    fontSize: '13px',
-                    outline: 'none'
+                    fontSize: '13px'
                   }}
                 />
                 <button
@@ -1910,8 +1974,8 @@ export default function HomeView({
                   aria-label={isListening ? 'Stop voice listening' : 'Start voice listening'}
                   title={isListening ? 'Stop listening' : 'Tap to speak'}
                   style={{
-                    width: '38px',
-                    height: '38px',
+                    width: '44px',
+                    height: '44px',
                     padding: 0,
                     borderRadius: '50%',
                     display: 'flex',
@@ -1934,8 +1998,8 @@ export default function HomeView({
                   className="flux-btn"
                   aria-label="Send prompt"
                   style={{
-                    width: '38px',
-                    height: '38px',
+                    width: '44px',
+                    height: '44px',
                     padding: 0,
                     borderRadius: '50%',
                     display: 'flex',
@@ -1951,55 +2015,7 @@ export default function HomeView({
 
 
               {/* Last Conversation Bubble */}
-
-              {(status?.question || status?.answer || (status?.history ?? 0) > 0) && (
-
-                <div style={{
-
-                  background: 'var(--card-subtle)', border: '1px solid var(--border-light)',
-
-                  borderRadius: '12px', padding: '10px 12px', marginBottom: '14px',
-
-                  fontSize: '12px', display: 'flex', flexDirection: 'column', gap: '4px'
-
-                }}>
-
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-                    <span style={{ fontSize: '10px', fontWeight: 800, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                      Last Chat{status?.history ? ` · ${status.history} turns` : ''}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handleClearConversation}
-                      style={{
-                        display: 'inline-flex', alignItems: 'center', gap: '4px',
-                        padding: '2px 8px', borderRadius: '999px',
-                        border: '1px solid var(--border-light)',
-                        background: 'var(--card-white)',
-                        color: 'var(--text-muted)',
-                        fontSize: '10px', fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
-                      }}
-                    >
-                      <RotateCcw size={10} />
-                      <span>New Topic</span>
-                    </button>
-                  </div>
-
-                  {status?.question && (
-
-                    <div><strong style={{ color: 'var(--text-muted)' }}>You:</strong> {status.question}</div>
-
-                  )}
-
-                  {status?.answer && (
-
-                    <div><strong style={{ color: 'var(--text-dark)' }}>Kiwi:</strong> {status.answer}</div>
-
-                  )}
-
-                </div>
-
-              )}
+              {renderLastChatCard({ marginBottom: '14px' })}
 
               {/* Desktop WS2812 RGB LED (Pin 48) HeroUI ColorPicker */}
               <div style={{ marginTop: '14px', marginBottom: '8px' }}>
@@ -2155,20 +2171,22 @@ export default function HomeView({
 
 
 
-                {/* Wake Word Model Switcher */}
+                {/* Active Wake Word Model */}
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <label style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', flexShrink: 0 }}>
+                  <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', flexShrink: 0 }}>
                     Model:
-                  </label>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <FluxSelect
-                      name="ww_model"
-                      compact={true}
-                      value={wwModel}
-                      onChange={(e) => handleWakeWordModelChange(e.target.value)}
-                      options={WAKE_WORD_OPTIONS}
-                    />
-                  </div>
+                  </span>
+                  <span style={{
+                    fontSize: '11.5px',
+                    fontWeight: 700,
+                    color: 'var(--text-dark)',
+                    padding: '3px 9px',
+                    borderRadius: '999px',
+                    background: 'var(--card-muted)',
+                    border: '1px solid var(--border-light)'
+                  }}>
+                    {currentWakeWordName}
+                  </span>
                 </div>
 
 
@@ -2260,13 +2278,15 @@ export default function HomeView({
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
 
-                  <label style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', flexShrink: 0 }}>
+                  <label htmlFor="home-boredom-int" style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', flexShrink: 0 }}>
 
                     Interval:
 
                   </label>
 
                   <FluxSelect
+
+                    id="home-boredom-int"
 
                     value={boredomMins}
 
@@ -2422,9 +2442,7 @@ export default function HomeView({
         </div>
 
       </div>
-
-      {/* ================= MOBILE PHONE VIEW (Visible ONLY on <= 768px) ================= */}
-
+      ) : (
       <div className="mobile-console-layout">
         {/* Hero Greeting: Welcome back, {ownerName} */}
 
@@ -2598,14 +2616,23 @@ export default function HomeView({
           {/* Right Column: Online Link (Top) + Suggestions (Bottom) */}
           <div className="mobile-bento-col">
             {/* Card 3: Top Right - Online / Offline Link Status */}
-            <div
+            <button
+              type="button"
+              aria-label="Refresh connection telemetry"
               onClick={() => {
                 setLinkRefreshing(true)
                 Promise.resolve(onRefresh?.()).finally(() => {
-                  setTimeout(() => setLinkRefreshing(false), 450)
+                  if (linkRefreshingTimerRef.current) clearTimeout(linkRefreshingTimerRef.current)
+                  linkRefreshingTimerRef.current = setTimeout(() => {
+                    setLinkRefreshing(false)
+                    linkRefreshingTimerRef.current = null
+                  }, 450)
                 })
               }}
               style={{
+                width: '100%',
+                textAlign: 'left',
+                fontFamily: 'inherit',
                 background: 'var(--card-white)',
                 backgroundImage: connected
                   ? 'radial-gradient(circle at top right, rgba(16, 185, 129, 0.16), transparent 72%)'
@@ -2716,7 +2743,7 @@ export default function HomeView({
                   {connected && status?.power?.cpuMhz ? `${status.power.cpuMhz} MHz` : (status?.version || 'v2.0')}
                 </span>
               </div>
-            </div>
+            </button>
 
             {/* Card 4: Bottom Right - Quick Auto Controls */}
             <div style={{
@@ -2756,178 +2783,116 @@ export default function HomeView({
                 })()}
               </div>
 
-              {[
-                {
-                  key: 'greetings',
-                  title: 'Greetings',
-                  on: greetingsEnabled,
-                  onToggle: () => handleGreetingsToggle(!greetingsEnabled),
-                  accent: '#10B981',
-                  icon: <Sun size={11} color="var(--text-muted)" />,
-                  sub: (
-                    <div style={{
-                      fontSize: '9px',
-                      color: greetingsEnabled ? '#10B981' : 'var(--text-muted)',
-                      fontWeight: greetingsEnabled ? 700 : 500,
-                      marginTop: '1px',
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis'
-                    }}>
-                      {greetingsEnabled ? 'Daily active' : 'Off'}
-                    </div>
-                  )
-                },
-                {
-                  key: 'wakeword',
-                  title: 'Wake Word',
-                  on: wwEnabled,
-                  onToggle: () => handleWakeWordToggle(!wwEnabled),
-                  accent: '#0EA5E9',
-                  icon: <Radio size={11} color="var(--text-muted)" />,
-                  sub: (
-                    <div
-                      onClick={(e) => e.stopPropagation()}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '5px',
-                        marginTop: '2px',
-                        maxWidth: '100%'
-                      }}
-                    >
-                      <div style={{
-                        display: 'inline-block',
-                        minWidth: '72px',
-                        opacity: wwEnabled ? 1 : 0.55,
-                        transition: 'opacity 0.15s ease'
-                      }}>
-                        <FluxSelect
-                          micro={true}
-                          value={wwModel}
-                          onChange={(e) => handleWakeWordModelChange(e.target.value)}
-                          options={WAKE_WORD_OPTIONS}
-                        />
-                      </div>
-                      <span
-                        title={wwEnabled ? (status?.wakeWord?.listening ? 'Listening Live' : 'Paused') : 'Off'}
-                        style={{
-                          width: '6px',
-                          height: '6px',
-                          borderRadius: '999px',
-                          flexShrink: 0,
-                          background: wwEnabled ? (status?.wakeWord?.listening ? '#38BDF8' : '#F59E0B') : 'var(--text-muted)'
-                        }}
-                      />
-                    </div>
-                  )
-                },
-                {
-                  key: 'boredom',
-                  title: 'Idle Chatter',
-                  on: boredomEnabled,
-                  onToggle: () => handleBoredomToggle(!boredomEnabled),
-                  accent: '#A855F7',
-                  icon: <MessageCircle size={11} color="var(--text-muted)" />,
-                  sub: (
-                    <div
-                      onClick={(e) => e.stopPropagation()}
-                      style={{
-                        display: 'inline-block',
-                        minWidth: '58px',
-                        marginTop: '2px',
-                        opacity: boredomEnabled ? 1 : 0.55,
-                        transition: 'opacity 0.15s ease'
-                      }}
-                    >
-                      <FluxSelect
-                        micro={true}
-                        value={boredomMins}
-                        onChange={(e) => handleBoredomInterval(e.target.value)}
-                        options={MOBILE_BOREDOM_OPTIONS}
-                      />
-                    </div>
-                  )
-                },
-                {
-                  key: 'speaker',
-                  title: 'Speaker',
-                  on: vol > 0,
-                  onToggle: () => handleToggleMute(),
-                  accent: '#65A30D',
-                  icon: vol > 0
-                    ? <Volume2 size={11} color="var(--text-muted)" />
-                    : <VolumeX size={11} color="#F43F5E" />,
-                  sub: (
-                    <div style={{
-                      fontSize: '9px',
-                      color: vol > 0 ? '#10B981' : '#F43F5E',
-                      fontWeight: 700,
-                      marginTop: '1px',
-                      fontVariantNumeric: 'tabular-nums'
-                    }}>
-                      {vol > 0 ? `On · ${vol}%` : 'Muted'}
-                    </div>
-                  )
-                }
-              ].map((tile) => (
-                <div
-                  key={tile.key}
-                  onClick={tile.onToggle}
-                  style={{
-                    background: 'var(--card-muted)',
-                    border: '1px solid var(--border-light)',
-                    borderRadius: '11px',
-                    padding: '6px 7px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '5px',
-                    cursor: 'pointer',
-                    boxSizing: 'border-box',
-                    transition: 'border-color 0.18s ease, background 0.18s ease'
-                  }}
-                >
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                      fontSize: '10px',
-                      fontWeight: 700,
-                      color: 'var(--text-dark)',
-                      lineHeight: 1.2
-                    }}>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', flexShrink: 0 }}>
-                        {tile.icon}
-                      </span>
-                      <span style={{
-                        minWidth: 0,
-                        whiteSpace: 'nowrap',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis'
-                      }}>
-                        {tile.title}
-                      </span>
-                    </div>
-                    {tile.sub}
+              <QuickModeTile
+                title="Greetings"
+                on={greetingsEnabled}
+                onToggle={() => handleGreetingsToggle(!greetingsEnabled)}
+                accent="#10B981"
+                icon={<Sun size={11} color="var(--text-muted)" />}
+                sub={(
+                  <div style={{
+                    fontSize: '9px',
+                    color: greetingsEnabled ? '#10B981' : 'var(--text-muted)',
+                    fontWeight: greetingsEnabled ? 700 : 500,
+                    marginTop: '1px',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis'
+                  }}>
+                    {greetingsEnabled ? 'Daily active' : 'Off'}
                   </div>
-
-                  <label
-                    className="flux-toggle flux-toggle-sm"
-                    onClick={(e) => e.stopPropagation()}
-                    style={{ gap: 0, flexShrink: 0, '--toggle-accent': tile.accent }}
+                )}
+              />
+              <QuickModeTile
+                title="Wake Word"
+                on={wwEnabled}
+                onToggle={() => handleWakeWordToggle(!wwEnabled)}
+                accent="#0EA5E9"
+                icon={<Radio size={11} color="var(--text-muted)" />}
+                sub={(
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      marginTop: '2px',
+                      maxWidth: '100%'
+                    }}
                   >
-                    <input
-                      type="checkbox"
-                      checked={tile.on}
-                      onChange={tile.onToggle}
-                      aria-label={tile.title}
+                    <span style={{
+                      fontSize: '10.5px',
+                      fontWeight: 600,
+                      color: 'var(--text-muted)',
+                      opacity: wwEnabled ? 1 : 0.55
+                    }}>
+                      {currentWakeWordName}
+                    </span>
+                    <output
+                      title={wwEnabled ? (status?.wakeWord?.listening ? 'Listening Live' : 'Paused') : 'Off'}
+                      style={{
+                        display: 'inline-block',
+                        width: '6px',
+                        height: '6px',
+                        borderRadius: '999px',
+                        flexShrink: 0,
+                        background: wwEnabled ? (status?.wakeWord?.listening ? '#38BDF8' : '#F59E0B') : 'var(--text-muted)'
+                      }}
+                    >
+                      <span className="flux-sr-only">
+                        {wwEnabled ? (status?.wakeWord?.listening ? 'Wake word listening live' : 'Wake word paused') : 'Wake word off'}
+                      </span>
+                    </output>
+                  </div>
+                )}
+              />
+              <QuickModeTile
+                title="Idle Chatter"
+                on={boredomEnabled}
+                onToggle={() => handleBoredomToggle(!boredomEnabled)}
+                accent="#A855F7"
+                icon={<MessageCircle size={11} color="var(--text-muted)" />}
+                sub={(
+                  <div
+                    role="presentation"
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => e.stopPropagation()}
+                    style={{
+                      display: 'inline-block',
+                      minWidth: '58px',
+                      marginTop: '2px',
+                      opacity: boredomEnabled ? 1 : 0.55,
+                      transition: 'opacity 0.15s ease'
+                    }}
+                  >
+                    <FluxSelect
+                      micro={true}
+                      value={boredomMins}
+                      onChange={(e) => handleBoredomInterval(e.target.value)}
+                      options={MOBILE_BOREDOM_OPTIONS}
                     />
-                    <span className="flux-toggle-slider" />
-                  </label>
-                </div>
-              ))}
+                  </div>
+                )}
+              />
+              <QuickModeTile
+                title="Speaker"
+                on={vol > 0}
+                onToggle={() => handleToggleMute()}
+                accent="#65A30D"
+                icon={vol > 0
+                  ? <Volume2 size={11} color="var(--text-muted)" />
+                  : <VolumeX size={11} color="#F43F5E" />}
+                sub={(
+                  <div style={{
+                    fontSize: '9px',
+                    color: vol > 0 ? '#10B981' : '#F43F5E',
+                    fontWeight: 700,
+                    marginTop: '1px',
+                    fontVariantNumeric: 'tabular-nums'
+                  }}>
+                    {vol > 0 ? `On · ${vol}%` : 'Muted'}
+                  </div>
+                )}
+              />
             </div>
           </div>
         </div>
@@ -2977,6 +2942,7 @@ export default function HomeView({
                   )}
                   <button
                     type="button"
+                    className="flux-hit-btn"
                     onClick={handleMicToggle}
                     aria-label={isListening ? 'Stop listening' : 'Start voice input'}
                     style={{
@@ -3016,19 +2982,20 @@ export default function HomeView({
               >
                 <input
                   type="text"
+                  aria-label="Ask Kiwi anything"
+                  maxLength={500}
                   value={promptText}
                   onChange={(e) => setPromptText(e.target.value)}
                   placeholder={isListening ? 'Listening to you...' : 'Ask Kiwi anything...'}
                   style={{
                     flex: 1,
                     minWidth: 0,
-                    height: '36px',
+                    height: '40px',
                     background: 'transparent',
                     border: 'none',
                     color: 'var(--text-dark)',
                     fontSize: '13px',
-                    fontFamily: 'inherit',
-                    outline: 'none'
+                    fontFamily: 'inherit'
                   }}
                 />
                 <button
@@ -3045,8 +3012,8 @@ export default function HomeView({
                     cursor: canSend ? 'pointer' : 'not-allowed',
                     padding: 0,
                     borderRadius: '50%',
-                    width: '36px',
-                    height: '36px',
+                    width: '44px',
+                    height: '44px',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
@@ -3068,7 +3035,8 @@ export default function HomeView({
                     disabled={sendingPrompt}
                     onClick={() => handleSendPrompt(chip.prompt)}
                     style={{
-                      padding: '5px 10px',
+                      minHeight: '44px',
+                      padding: '6px 12px',
                       borderRadius: '999px',
                       background: 'var(--card-subtle)',
                       border: '1px solid var(--border-light)',
@@ -3086,47 +3054,7 @@ export default function HomeView({
                 ))}
               </div>
 
-              {(status?.question || status?.answer || (status?.history ?? 0) > 0) && (
-                <div style={{
-                  background: 'var(--card-subtle)',
-                  border: '1px solid var(--border-light)',
-                  borderRadius: '12px',
-                  padding: '10px 12px',
-                  fontSize: '12px',
-                  lineHeight: 1.45,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '5px',
-                  wordBreak: 'break-word'
-                }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-                    <span style={{ fontSize: '10px', fontWeight: 800, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                      Last Chat{status?.history ? ` · ${status.history} turns` : ''}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handleClearConversation}
-                      style={{
-                        display: 'inline-flex', alignItems: 'center', gap: '4px',
-                        padding: '2px 8px', borderRadius: '999px',
-                        border: '1px solid var(--border-light)',
-                        background: 'var(--card-white)',
-                        color: 'var(--text-muted)',
-                        fontSize: '10px', fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
-                      }}
-                    >
-                      <RotateCcw size={10} />
-                      <span>New Topic</span>
-                    </button>
-                  </div>
-                  {status?.question && (
-                    <div><strong style={{ color: 'var(--text-muted)' }}>You:</strong> {status.question}</div>
-                  )}
-                  {status?.answer && (
-                    <div><strong style={{ color: 'var(--text-dark)' }}>Kiwi:</strong> {status.answer}</div>
-                  )}
-                </div>
-              )}
+              {renderLastChatCard()}
             </div>
           )
         })()}
@@ -3246,6 +3174,7 @@ export default function HomeView({
 
 
       </div>
+      )}
 
     </div>
 

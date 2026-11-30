@@ -7,16 +7,24 @@ echo =======================================================
 echo.
 if not exist "react_ui\node_modules" (
     echo Installing node dependencies for first time run...
-    cd react_ui
+    pushd react_ui
     call npm install
-    cd ..
+    if errorlevel 1 (
+        popd
+        echo [ERROR] npm install failed!
+        pause
+        exit /b 1
+    )
+    popd
 )
 
-echo Cleaning stale dev server on port 5173 if running...
-for /f "tokens=5" %%a in ('netstat -aon ^| findstr :5173 ^| findstr LISTENING') do taskkill /F /PID %%a >nul 2>&1
-
-echo Starting Vite dev server at http://localhost:5173
-start http://localhost:5173
-cd react_ui
-call npm run dev
+echo Starting Vite dev server at http://localhost:5173 (pass --mock in Python server separately if needed)
+pushd react_ui
+call npm run dev -- --open
+set DEV_ERR=%ERRORLEVEL%
+popd
+if not "%DEV_ERR%"=="0" (
+    echo [ERROR] Vite dev server exited with code %DEV_ERR%.
+)
 pause
+exit /b %DEV_ERR%

@@ -8,6 +8,7 @@
 
 static bool s_prevInWindow = false;
 static bool s_prevInWindowValid = false;
+static time_t s_lastScheduleEpoch = 0;
 
 static int startTotalMinutes() {
   return circadianSleepStart * 60 + circadianSleepStartMin;
@@ -144,6 +145,7 @@ void onCircadianScheduleChanged() {
   circadianSkipTonight = false;
   circadianTempWakeUntil = 0;
   s_prevInWindowValid = false;
+  s_lastScheduleEpoch = 0;
 
   if (!circadianSleepEnabled) {
     if (inCircadianSleep && !manualSleep) {
@@ -166,8 +168,41 @@ void checkCircadianSleep() {
     updateDisplayBrightnessMode();
   }
 
+  // Protect active conversation, TTS, or ringing alarms BEFORE any morning-wake edge.
+  if (busyProcessing || isRobotTimerActive() || isRobotTimerRinging())
+    return;
+
+  // Detect backward NTP clock corrections so crossing bedtime backwards doesn't
+  // trigger a false morning wake or premature bedtime exit.
+  time_t nowEp = time(nullptr);
+  bool ntpJumpedBack = (timeSynced && s_lastScheduleEpoch > 1700000000L &&
+                        nowEp > 1700000000L &&
+                        (nowEp + 30L) < s_lastScheduleEpoch);
+  if (ntpJumpedBack) {
+    s_prevInWindowValid = false;
+    Serial.println("[CIRCADIAN] Backward NTP step detected -> re-baselining schedule window");
+  }
+  if (timeSynced && nowEp > 1700000000L) {
+    s_lastScheduleEpoch = nowEp;
+  }
+
   bool isSleepTime = isCircadianScheduleActiveNow();
-  if (s_prevInWindowValid && s_prevInWindow && !isSleepTime) {
+  // Bedtime hysteresis: if already in circadian sleep and a backward clock shift
+  // put current time <= 15 min before bedtime start, remain asleep until bedtime passes
+  // or morning wake arrives instead of oscillating sleep/wake.
+  if (!isSleepTime && inCircadianSleep && circadianSleepEnabled && timeSynced) {
+    struct tm ti;
+    if (getLocalTime(&ti, 5)) {
+      int curM = ti.tm_hour * 60 + ti.tm_min;
+      int startM = startTotalMinutes();
+      int minsBeforeBed = (startM - curM + 1440) % 1440;
+      if (minsBeforeBed > 0 && minsBeforeBed <= 15) {
+        isSleepTime = true;
+      }
+    }
+  }
+
+  if (!ntpJumpedBack && s_prevInWindowValid && s_prevInWindow && !isSleepTime) {
     // Exited sleep window (Good morning edge): reset tonight-override and also
     // let an overnight manual sleep wake up cleanly on schedule.
     circadianSkipTonight = false;
@@ -184,8 +219,6 @@ void checkCircadianSleep() {
   }
 
   if (manualSleep) {
-    if (busyProcessing || isRobotTimerRinging())
-      return;
     if (currentEmotion != EMOTION_SLEEPING && returnIdleAt == 0 &&
         emotionAutoReturnAt == 0 && !showClockScreen && !showWeatherScreen &&
         !sleepyFallAsleepIsActive() && !sleepyWakeIsActive()) {
@@ -201,9 +234,6 @@ void checkCircadianSleep() {
     }
     return;
   }
-
-  if (busyProcessing || isRobotTimerActive() || isRobotTimerRinging())
-    return;
 
   if (isCircadianTempWakeActive() || circadianSkipTonight) {
     return;

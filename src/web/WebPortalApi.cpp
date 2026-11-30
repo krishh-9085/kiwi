@@ -77,42 +77,130 @@ String escJson(String s) {
 
 static uint32_t lastStatusGen = 0;
 static String cachedStatusJson = "";
+static uint32_t lastConfigGen = 0;
+static String cachedConfigJson = "";
+static uint32_t lastScanAt = 0;
+static String cachedScanJson = "[]";
+static bool scanRequested = false;
 
 void invalidateStatusCache() {
   cachedStatusJson = "";
   lastStatusGen = 0;
+  cachedConfigJson = "";
+  lastConfigGen = 0;
 }
 
-EyeSkin parseEyeSkinArg(const String &raw) {
+bool parseStrictInt(const String &raw, int &outVal) {
   String s = raw;
+  s.trim();
+  if (s.length() == 0)
+    return false;
+  char *endPtr = nullptr;
+  long v = strtol(s.c_str(), &endPtr, 10);
+  if (endPtr == s.c_str() || *endPtr != '\0')
+    return false;
+  outVal = (int)v;
+  return true;
+}
+
+bool parseStrictFloat(const String &raw, float &outVal) {
+  String s = raw;
+  s.trim();
+  if (s.length() == 0)
+    return false;
+  char *endPtr = nullptr;
+  float v = strtof(s.c_str(), &endPtr);
+  if (endPtr == s.c_str() || *endPtr != '\0' || !isfinite(v))
+    return false;
+  outVal = v;
+  return true;
+}
+
+struct PortalRateSlot {
+  uint32_t ip = 0;
+  uint32_t lastAt = 0;
+};
+
+static bool checkPortalRateLimit(PortalRateSlot *slots, size_t count,
+                                 uint32_t minGapMs) {
+  uint32_t now = millis();
+  uint32_t ip = (uint32_t)server.client().remoteIP();
+  size_t oldestIdx = 0;
+  uint32_t oldestAge = 0;
+  for (size_t i = 0; i < count; i++) {
+    if (slots[i].ip == ip && ip != 0) {
+      if ((uint32_t)(now - slots[i].lastAt) < minGapMs) {
+        server.sendHeader("Connection", "close");
+        server.sendHeader("Retry-After", "1");
+        server.send(429, "application/json",
+                    "{\"ok\":false,\"error\":\"Rate limit exceeded\"}");
+        return true;
+      }
+      slots[i].lastAt = now;
+      return false;
+    }
+    uint32_t age = (uint32_t)(now - slots[i].lastAt);
+    if (slots[i].ip == 0 || age >= oldestAge) {
+      oldestIdx = i;
+      oldestAge = age;
+    }
+  }
+  slots[oldestIdx].ip = ip;
+  slots[oldestIdx].lastAt = now;
+  return false;
+}
+
+bool tryParseEyeSkinArg(const String &raw, EyeSkin &outSkin) {
+  String s = raw;
+  s.trim();
   s.toLowerCase();
   if (s == "kiwi" || s == "deskbuddy" || s == "buddy" || s == "cute" ||
       s == "relaxed" || s == "bored" || s == "vector" || s == "anki" ||
-      s == "squircle_solid" || s == "squircle_bold" || s == "squircle")
-    return SKIN_KIWI;
-  if (s == "pixel" || s == "8bit" || s == "retro" || s == "retro8bit")
-    return SKIN_PIXEL;
+      s == "squircle_solid" || s == "squircle_bold" || s == "squircle") {
+    outSkin = SKIN_KIWI;
+    return true;
+  }
+  if (s == "pixel" || s == "8bit" || s == "retro" || s == "retro8bit") {
+    outSkin = SKIN_PIXEL;
+    return true;
+  }
   if (s == "squircle_glint" || s == "lumina_spark" || s == "spark" ||
-      s == "glint")
-    return SKIN_LUMINA_SPARK;
-  if (s == "mecha" || s == "circtangle" || s == "circrect")
-    return SKIN_MECHA;
-  if (s == "emo" || s == "emo_style" || s == "emo-style" || s == "emostyle")
-    return SKIN_EMO;
+      s == "glint") {
+    outSkin = SKIN_LUMINA_SPARK;
+    return true;
+  }
+  if (s == "mecha" || s == "circtangle" || s == "circrect") {
+    outSkin = SKIN_MECHA;
+    return true;
+  }
+  if (s == "emo" || s == "emo_style" || s == "emo-style" || s == "emostyle") {
+    outSkin = SKIN_EMO;
+    return true;
+  }
   if (s == "kiwi_plus" || s == "kiwi+" || s == "kiwi plus" || s == "kiwiplus" ||
       s == "kiwi_pro" || s == "plus" || s == "pro" || s == "glow" ||
-      s == "nova")
-    return SKIN_KIWI_PLUS;
-  return SKIN_KIWI;
+      s == "nova") {
+    outSkin = SKIN_KIWI_PLUS;
+    return true;
+  }
+  return false;
+}
+
+EyeSkin parseEyeSkinArg(const String &raw) {
+  EyeSkin sk = SKIN_KIWI;
+  tryParseEyeSkinArg(raw, sk);
+  return sk;
 }
 
 void handleStatus() {
+  if (!verifyPortalSameOrigin()) {
+    sendPortalRejectOrigin();
+    return;
+  }
   uint32_t now = millis();
-  // Fast throttle cache: if multiple devices (laptop + phone) poll
-  // simultaneously, return cached JSON immediately to eliminate redundant
-  // string formatting & CPU load.
+  // Fast throttle cache: if multiple tabs/clients poll simultaneously,
+  // return cached JSON immediately to eliminate redundant allocations.
   if (now - lastStatusGen < 350 && cachedStatusJson.length() > 0) {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
     server.sendHeader("Connection", "close");
     server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     server.send(200, "application/json", cachedStatusJson);
@@ -129,10 +217,20 @@ void handleStatus() {
   int idx = startRecording ? (int)EMOTION_LISTENING : (int)currentEmotion;
   if (idx < 0 || idx > 33)
     idx = 0;
+  const char *emotionName = names[idx];
+  if (idx == (int)EMOTION_PETTED) {
+    static const char *const petNames[] = {
+        "love",   "giggle",  "shy",       "sparkle",   "kiss",
+        "cuddle", "playful", "sleepy",    "proud_pet", "petted"};
+    int pm = (int)petMood.load();
+    if (pm >= 0 && pm < PET_MOOD_COUNT) {
+      emotionName = petNames[pm];
+    }
+  }
   String j;
-  j.reserve(1400);
+  j.reserve(2048);
   j = "{\"host\":\"" + escJson(mdnsHostname + ".local") + "\",\"emotion\":\"" +
-      String(names[idx]) + "\",\"busy\":";
+      String(emotionName) + "\",\"busy\":";
   j += (busyProcessing || startRecording) ? "true," : "false,";
   j += "\"sleeping\":";
   j += (inCircadianSleep || manualSleep) ? "true," : "false,";
@@ -162,7 +260,7 @@ void handleStatus() {
        "}";
   j += ",\"mic\":{\"slot\":" + String(getMicSlot()) +
        ",\"locked\":" + String(isMicSlotLocked() ? "true" : "false") + "}";
-  j += ",\"faceTweenMs\":" + String(faceTweenMs) +
+  j += ",\"faceTweenMs\":" + String(faceTweenMs.load()) +
        ",\"replyLang\":\"" + escJson(replyLang) + "\"" +
        ",\"personality\":\"" + escJson(personalityMode) + "\"";
   bool rgbOvr = rgbLedGetOverride();
@@ -219,7 +317,13 @@ void handleStatus() {
   uint32_t totalHeap = ESP.getHeapSize();
   uint32_t usedHeap = totalHeap > freeHeap ? totalHeap - freeHeap : 0;
   int heapPct = totalHeap > 0 ? (int)((usedHeap * 100) / totalHeap) : 0;
-  float cpuTemp = temperatureRead();
+  static uint32_t s_lastTempReadAt = 0;
+  static float s_cachedCpuTemp = 0.0f;
+  if (s_lastTempReadAt == 0 || (now - s_lastTempReadAt >= 2000UL)) {
+    s_cachedCpuTemp = temperatureRead();
+    s_lastTempReadAt = now;
+  }
+  float cpuTemp = s_cachedCpuTemp;
   j += ",\"heap\":{\"free\":" + String(freeHeap) +
        ",\"total\":" + String(totalHeap) + ",\"used\":" + String(usedHeap) +
        ",\"pct\":" + String(heapPct) + "}";
@@ -270,12 +374,12 @@ void handleStatus() {
   if (owner.length() > 0) {
     j += ",\"owner\":\"" + escJson(owner) + "\"";
   }
+  j += ",\"csrfToken\":\"" + getPortalCsrfToken() + "\"";
   j += "}";
 
   cachedStatusJson = j;
   lastStatusGen = now;
 
-  server.sendHeader("Access-Control-Allow-Origin", "*");
   server.sendHeader("Connection", "close");
   server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   server.sendHeader("Pragma", "no-cache");
@@ -284,16 +388,37 @@ void handleStatus() {
 }
 
 void handleLogs() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
+  notifyWebRequest();
+  if (!verifyPortalSameOrigin()) {
+    sendPortalRejectOrigin();
+    return;
+  }
   server.sendHeader("Connection", "close");
   server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   server.sendHeader("Pragma", "no-cache");
   server.sendHeader("Expires", "0");
-  server.send(200, "application/json", "[]");
+  server.send(200, "application/json", getTerminalJson());
 }
 
 void handleConfigApi() {
   notifyWebRequest();
+  if (!verifyPortalSameOrigin()) {
+    sendPortalRejectOrigin();
+    return;
+  }
+  uint32_t now = millis();
+  if (now - lastConfigGen < 250 && cachedConfigJson.length() > 0) {
+    server.sendHeader("Connection", "close");
+    server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    server.sendHeader("Pragma", "no-cache");
+    server.sendHeader("Expires", "0");
+    server.send(200, "application/json", cachedConfigJson);
+    return;
+  }
+  static PortalRateSlot s_configRate[4];
+  if (checkPortalRateLimit(s_configRate, 4, 250)) {
+    return;
+  }
   String j;
   j.reserve(2048);
   j = "{";
@@ -323,7 +448,7 @@ void handleConfigApi() {
   j += "\"volume\":" + String(speakerVolume) + ",\"replyLang\":\"" +
        escJson(replyLang) + "\",\"personality\":\"" +
        escJson(personalityMode) + "\",\"prompt\":\"" + escJson(systemPrompt) +
-       "\",";
+       "\",\"customPrompt\":\"" + escJson(systemPrompt) + "\",";
   j += "\"brightness\":" + String(displayBrightness) +
        ",\"nightMode\":" + String(nightMode) +
        ",\"nightBrightness\":" + String(nightBrightness) + ",";
@@ -353,7 +478,7 @@ void handleConfigApi() {
        escJson(weatherLat) + "\",\"lon\":\"" + escJson(weatherLon) + "\"},";
   j += "\"hostname\":\"" + escJson(mdnsHostname) + "\",\"host\":\"" +
        escJson(mdnsHostname + ".local") +
-       "\",\"faceTweenMs\":" + String(faceTweenMs) +
+       "\",\"faceTweenMs\":" + String(faceTweenMs.load()) +
        ",\"maxChatHistory\":" + String(maxChatHistory) + ",";
   j += "\"sttVad\":{\"trailingMs\":" + String(sttTrailingMs) +
        ",\"noiseK\":" + String(sttNoiseK, 2) +
@@ -386,8 +511,10 @@ void handleConfigApi() {
       j += ",";
     j += "\"" + escJson(kiwiMemory.memories[i]) + "\"";
   }
-  j += "],\"followUp\":\"" + escJson(kiwiMemory.pendingFollowUp) + "\"}}";
-  server.sendHeader("Access-Control-Allow-Origin", "*");
+  j += "],\"followUp\":\"" + escJson(kiwiMemory.pendingFollowUp) +
+       "\"},\"csrfToken\":\"" + getPortalCsrfToken() + "\"}";
+  cachedConfigJson = j;
+  lastConfigGen = now;
   server.sendHeader("Connection", "close");
   server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   server.sendHeader("Pragma", "no-cache");
@@ -397,17 +524,47 @@ void handleConfigApi() {
 
 void handleScanNetworks() {
   notifyWebRequest();
+  if (!verifyPortalSameOrigin()) {
+    sendPortalRejectOrigin();
+    return;
+  }
   lastUserInteractionAt = millis();
-  WiFi.scanDelete();
-  int n = WiFi.scanNetworks(true, false);
+  static PortalRateSlot s_scanRate[4];
+  if (checkPortalRateLimit(s_scanRate, 4, 250)) {
+    return;
+  }
+  uint32_t now = millis();
+
+  int n = WiFi.scanComplete();
   if (n == WIFI_SCAN_RUNNING) {
-    uint32_t scanStart = millis();
-    while ((n = WiFi.scanComplete()) == WIFI_SCAN_RUNNING &&
-           (millis() - scanStart < 8000)) {
-      pumpUiWithoutWeb();
-      delay(15);
+    server.sendHeader("Connection", "close");
+    server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    server.send(202, "application/json", "{\"scanning\":true}");
+    return;
+  }
+
+  if (n < 0) {
+    // No completed scan ready: rate-limit new async scans to once per 3s
+    if (!scanRequested && (now - lastScanAt >= 3000 || cachedScanJson == "[]")) {
+      WiFi.scanDelete();
+      int started = WiFi.scanNetworks(true, false);
+      if (started == WIFI_SCAN_RUNNING) {
+        scanRequested = true;
+        server.sendHeader("Connection", "close");
+        server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+        server.send(202, "application/json", "{\"scanning\":true}");
+        return;
+      }
+      n = started;
+    } else if (now - lastScanAt < 3000) {
+      server.sendHeader("Connection", "close");
+      server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+      server.send(200, "application/json", cachedScanJson);
+      return;
     }
   }
+
+  scanRequested = false;
   if (n < 0)
     n = 0;
   String json = "[";
@@ -464,16 +621,24 @@ void handleScanNetworks() {
   }
   json += "]";
   WiFi.scanDelete();
+  cachedScanJson = json;
+  lastScanAt = now;
+  server.sendHeader("Connection", "close");
+  server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   server.send(200, "application/json", json);
 }
 
 void processPendingSound() {
   if (pendingSound < 0)
     return;
+  if (!txHandle) {
+    pendingSound = -1;
+    return;
+  }
+  if (busyProcessing)
+    return;
   int8_t s = pendingSound;
   pendingSound = -1;
-  if (!txHandle || busyProcessing)
-    return;
   switch (s) {
   case 0:
     soundPetLove();
@@ -504,6 +669,9 @@ void processPendingSound() {
     break;
   case 9:
     soundPetSurprised();
+    break;
+  case 10:
+    executeShinchanDanceAction();
     break;
   }
 }

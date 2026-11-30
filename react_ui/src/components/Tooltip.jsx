@@ -15,10 +15,10 @@ export const Tooltip = ({
   className = ''
 }) => {
   const [isOpen, setIsOpen] = useState(false)
+  const [isHovering, setIsHovering] = useState(false)
   const [coords, setCoords] = useState({ top: 0, left: 0 })
   const [triggerEl, setTriggerEl] = useState(null)
   const tooltipRef = useRef(null)
-  const timeoutRef = useRef(null)
 
   const updatePosition = useCallback(() => {
     if (!triggerEl) return
@@ -66,18 +66,13 @@ export const Tooltip = ({
     )
   }
 
-  const handleMouseEnter = () => {
-    if (isTouchDevice()) return
-    clearTimeout(timeoutRef.current)
-    timeoutRef.current = setTimeout(() => {
+  useEffect(() => {
+    if (!isHovering) return
+    const timer = setTimeout(() => {
       setIsOpen(true)
     }, delay)
-  }
-
-  const handleMouseLeave = () => {
-    clearTimeout(timeoutRef.current)
-    setIsOpen(false)
-  }
+    return () => clearTimeout(timer)
+  }, [isHovering, delay])
 
   useEffect(() => {
     if (isOpen) {
@@ -94,42 +89,45 @@ export const Tooltip = ({
     }
   }, [isOpen, updatePosition])
 
-  useEffect(() => {
-    return () => clearTimeout(timeoutRef.current)
-  }, [])
-
   if (!React.isValidElement(children)) {
     return <>{children}</>
   }
 
   const trigger = cloneElement(children, {
     onMouseEnter: (e) => {
-      setTriggerEl(e.currentTarget)
-      handleMouseEnter()
+      if (!isTouchDevice()) {
+        setTriggerEl(e.currentTarget)
+        setIsHovering(true)
+      }
       if (children.props && children.props.onMouseEnter) children.props.onMouseEnter(e)
     },
     onMouseOver: (e) => {
-      setTriggerEl(e.currentTarget)
-      handleMouseEnter()
+      if (!isTouchDevice()) {
+        setTriggerEl(e.currentTarget)
+        setIsHovering(true)
+      }
       if (children.props && children.props.onMouseOver) children.props.onMouseOver(e)
     },
     onMouseLeave: (e) => {
-      handleMouseLeave()
+      setIsHovering(false)
+      setIsOpen(false)
       if (children.props && children.props.onMouseLeave) children.props.onMouseLeave(e)
     },
     onFocus: (e) => {
-      if (isTouchDevice()) return
-      setTriggerEl(e.currentTarget)
-      handleMouseEnter()
+      if (!isTouchDevice()) {
+        setTriggerEl(e.currentTarget)
+        setIsHovering(true)
+      }
       if (children.props && children.props.onFocus) children.props.onFocus(e)
     },
     onTouchStart: (e) => {
-      clearTimeout(timeoutRef.current)
+      setIsHovering(false)
       setIsOpen(false)
       if (children.props && children.props.onTouchStart) children.props.onTouchStart(e)
     },
     onBlur: (e) => {
-      handleMouseLeave()
+      setIsHovering(false)
+      setIsOpen(false)
       if (children.props && children.props.onBlur) children.props.onBlur(e)
     }
   })
@@ -160,5 +158,3 @@ export const Tooltip = ({
     </>
   )
 }
-
-export const TooltipTrigger = ({ children }) => <>{children}</>

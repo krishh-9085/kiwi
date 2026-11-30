@@ -27,13 +27,8 @@
   /* Core Accents from Reference */
   --accent-lime: #D2FA4B;
   /* Vibrant Acid Lime */
-  --accent-lime-dim: #EAF9AF;
   --accent-lavender: #B8B2F6;
   /* Soft Periwinkle / Lilac */
-  --accent-lavender-dim: #EBE9FD;
-  --accent-charcoal: #16181D;
-  --accent-coral: #F43F5E;
-  --accent-amber: #F59E0B;
   --accent-cyan: #38BDF8;
 
   /* Text */
@@ -51,39 +46,15 @@
   --shadow-window: 0 24px 70px rgba(0, 0, 0, 0.6);
 
   /* Form & Sliders */
-  --input-bg: #FFFFFF;
-  --input-border: #E5E7EB;
-  --input-text: #16181D;
-  --input-muted-bg: #F4F5F8;
   --slider-track: #ECEEF2;
   --slider-fill: #16181D;
-  --banner-error-bg: #FEE2E2;
-  --banner-error-border: #FCA5A5;
-  --banner-error-text: #991B1B;
 
   /* Typography */
   --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: 'JetBrains Mono', monospace;
 
   /* Sizing */
-  --radius-window: 28px;
+  --radius-window: 24px;
   --radius-card: 20px;
-
-  /* HeroUI Theme Variables */
-  --spacing: 4px;
-  --radius: 10px;
-  --overlay: #FFFFFF;
-  --overlay-shadow: 0 16px 36px rgba(0, 0, 0, 0.18);
-  --ease-smooth: cubic-bezier(0.4, 0, 0.2, 1);
-  --ease-out: cubic-bezier(0, 0, 0.2, 1);
-  --cursor-interactive: pointer;
-  --cursor-disabled: not-allowed;
-  --disabled-opacity: 0.5;
-  --text-sm: 13px;
-  --font-weight-medium: 500;
-  --focus: #38BDF8;
-  --ring-offset-width: 2px;
-  --background: #FFFFFF;
   --radius-pill: 999px;
 }
 
@@ -103,7 +74,6 @@
   /* Cards */
   --card-white: #161922;
   --card-dark: #0F1116;
-  --card-dark-subtle: #191C24;
   --card-subtle: #1C202B;
   --card-muted: #222735;
   --active-card-bg: rgba(210, 250, 75, 0.15);
@@ -111,12 +81,7 @@
 
   /* Core Accents */
   --accent-lime: #D2FA4B;
-  --accent-lime-dim: rgba(210, 250, 75, 0.18);
   --accent-lavender: #C4BFF8;
-  --accent-lavender-dim: rgba(196, 191, 248, 0.18);
-  --accent-charcoal: #0F1116;
-  --accent-coral: #FB7185;
-  --accent-amber: #FBBF24;
   --accent-cyan: #38BDF8;
 
   /* Text - High-contrast readable off-white & cool slate */
@@ -134,20 +99,8 @@
   --shadow-window: 0 24px 70px rgba(0, 0, 0, 0.85);
 
   /* Form & Sliders */
-  --input-bg: #13151D;
-  --input-border: rgba(255, 255, 255, 0.12);
-  --input-text: #F3F4F6;
-  --input-muted-bg: #181C26;
   --slider-track: #262B38;
   --slider-fill: #D2FA4B;
-  --banner-error-bg: rgba(239, 68, 68, 0.14);
-  --banner-error-border: rgba(239, 68, 68, 0.32);
-  --banner-error-text: #FCA5A5;
-
-  /* HeroUI & Component Overlays */
-  --overlay: #161922;
-  --overlay-shadow: 0 16px 36px rgba(0, 0, 0, 0.5);
-  --background: #161922;
 }
 
 * {
@@ -161,12 +114,43 @@ button {
   user-select: none;
   -webkit-user-select: none;
   -webkit-tap-highlight-color: transparent;
+}
+
+button:focus:not(:focus-visible),
+[role="button"]:focus:not(:focus-visible),
+a:focus:not(:focus-visible) {
   outline: none;
 }
 
-button:focus,
-button:active {
-  outline: none;
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role="button"]:focus-visible {
+  outline: 2px solid var(--accent-cyan, #38BDF8);
+  outline-offset: 2px;
+}
+
+.flux-hit-btn {
+  position: relative;
+}
+
+.flux-hit-btn::after {
+  content: "";
+  position: absolute;
+  inset: -12px;
+}
+
+.flux-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 html {
@@ -752,7 +736,7 @@ select:focus {
   outline: none;
 }
 
-.flux-btn:focus,
+.flux-btn:focus:not(:focus-visible),
 .flux-btn:active {
   outline: none;
 }
@@ -806,15 +790,30 @@ input[type="range"]::-webkit-slider-thumb:hover {
    FLUX MODERN TOGGLE SWITCHES
    ============================================================ */
 .flux-toggle {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 10px;
   cursor: pointer;
   user-select: none;
+  min-height: 36px;
 }
 
 .flux-toggle input[type="checkbox"] {
-  display: none;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.flux-toggle input[type="checkbox"]:focus-visible + .flux-toggle-slider {
+  outline: 2px solid var(--accent-cyan, #38BDF8);
+  outline-offset: 2px;
 }
 
 .flux-toggle-slider {
@@ -903,7 +902,6 @@ input[type="range"]::-webkit-slider-thumb:hover {
   cursor: pointer;
   transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
   flex-shrink: 0;
-  outline: none;
 }
 
 .flux-header-btn:hover {
@@ -928,7 +926,6 @@ input[type="range"]::-webkit-slider-thumb:hover {
   justify-content: center;
   cursor: pointer;
   padding: 0;
-  outline: none;
   transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
   flex-shrink: 0;
   box-sizing: border-box;
@@ -1550,7 +1547,6 @@ input[type="range"]::-webkit-slider-thumb:hover {
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.16);
   transition: all 0.22s cubic-bezier(0.16, 1, 0.3, 1);
   user-select: none;
-  outline: none;
 }
 
 .flux-save-btn svg {
@@ -1900,13 +1896,12 @@ input[type="range"]::-webkit-slider-thumb:hover {
   color: var(--text-dark);
   font-size: 13px;
   font-family: inherit;
-  outline: none;
   transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
 }
 
 .flux-field-input:focus {
   border-color: var(--border-dark);
-  box-shadow: 0 0 0 3px rgba(148, 163, 184, 0.16);
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22);
 }
 
 .flux-field-input-card {

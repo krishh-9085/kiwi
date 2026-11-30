@@ -1,0 +1,16 @@
+Import("env")
+
+
+def _workaround_gcc14_pack_ice(env, node):
+    # Work around xtensa-esp-elf GCC 14.2.0 IRA segfault in ESP_TF pack.cc under -O2
+    p = node.srcnode().get_path().replace("\\", "/")
+    if not p.endswith("/tensorflow/lite/micro/kernels/pack.cc"):
+        return node
+    pack_env = env.Clone()
+    ccflags = [f for f in pack_env.get("CCFLAGS", []) if f != "-O2"]
+    ccflags.append("-Os")
+    pack_env.Replace(CCFLAGS=ccflags)
+    return pack_env.Object(target=node.get_abspath() + ".o", source=node)[0]
+
+
+env.AddBuildMiddleware(_workaround_gcc14_pack_ice)

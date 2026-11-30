@@ -11,8 +11,16 @@ extern volatile uint32_t lastWebRequestAt;
 void pumpWeb();
 void notifyWebRequest();
 
+// ---------- Security (Same-Origin & CSRF) ----------
+const String &getPortalCsrfToken();
+bool verifyPortalSameOrigin();
+bool verifyPortalCsrfToken();
+bool verifyPortalWriteRequest();
+void sendPortalRejectOrigin();
+
 // ---------- Web Server & Endpoints ----------
 void startWeb();
+bool isWebServerStarted();
 String maskSecret(const String &s);
 bool isMaskedSecret(const String &s);
 void handleRoot();
@@ -25,4 +33,6 @@ void handleScanNetworks();
 void handleOtaStatus();
 void handleOtaInstall();
 void handleOtaRollback();
+bool isOtaTaskActive();
+void servicePendingOta();
 void processPendingSound();

@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react'
 import { viteSingleFile } from 'vite-plugin-singlefile'
 import path from 'path'
 import dns from 'node:dns/promises'
+import http from 'node:http'
 
 async function resolveKiwiTarget() {
   if (process.env.KIWI_TARGET) return process.env.KIWI_TARGET
@@ -20,13 +21,28 @@ async function resolveKiwiTarget() {
 export default defineConfig(async ({ command }) => {
   const isBuild = command === 'build'
   const kiwiTarget = isBuild ? 'http://kiwi.local' : await resolveKiwiTarget()
+  const proxyAgent = new http.Agent({ keepAlive: false })
+  const kiwiProxy = () => ({
+    target: kiwiTarget,
+    changeOrigin: true,
+    agent: proxyAgent,
+    timeout: 120000,
+    proxyTimeout: 120000,
+    configure: (proxy) => {
+      proxy.on('proxyReq', (proxyReq) => {
+        proxyReq.setHeader('Origin', kiwiTarget)
+        proxyReq.removeHeader('Referer')
+        proxyReq.setHeader('Connection', 'close')
+      })
+    },
+  })
 
   return {
     plugins: isBuild ? [react(), viteSingleFile()] : [react()],
     resolve: isBuild
       ? {
           alias: [
-            { find: '@', replacement: path.resolve(__dirname, './src') },
+            { find: '@', replacement: path.resolve(import.meta.dirname, './src') },
             { find: /^react-dom\/client$/, replacement: 'preact/compat/client' },
             { find: /^react-dom\/test-utils$/, replacement: 'preact/test-utils' },
             { find: /^react-dom$/, replacement: 'preact/compat' },
@@ -36,23 +52,25 @@ export default defineConfig(async ({ command }) => {
           ],
         }
       : {
-          alias: [{ find: '@', replacement: path.resolve(__dirname, './src') }],
+          alias: [{ find: '@', replacement: path.resolve(import.meta.dirname, './src') }],
         },
     server: {
       host: true,
       port: 5173,
       proxy: {
-        '/status': { target: kiwiTarget, changeOrigin: true },
-        '/logs': { target: kiwiTarget, changeOrigin: true },
-        '/config': { target: kiwiTarget, changeOrigin: true },
-        '/do': { target: kiwiTarget, changeOrigin: true },
-        '/save': { target: kiwiTarget, changeOrigin: true },
-        '/animations': { target: kiwiTarget, changeOrigin: true },
-        '/scan': { target: kiwiTarget, changeOrigin: true },
-        '/ota': { target: kiwiTarget, changeOrigin: true },
-        '/api': { target: kiwiTarget, changeOrigin: true },
-        '/apple-touch-icon.png': { target: kiwiTarget, changeOrigin: true },
-        '/manifest.json': { target: kiwiTarget, changeOrigin: true },
+        '/status': kiwiProxy(),
+        '/logs': kiwiProxy(),
+        '/config': kiwiProxy(),
+        '/csrf': kiwiProxy(),
+        '/do': kiwiProxy(),
+        '/save': kiwiProxy(),
+        '/animations': kiwiProxy(),
+        '/animation-upload': kiwiProxy(),
+        '/scan': kiwiProxy(),
+        '/ota': kiwiProxy(),
+        '/update': kiwiProxy(),
+        '/apple-touch-icon.png': kiwiProxy(),
+        '/manifest.json': kiwiProxy(),
       },
     },
     build: {

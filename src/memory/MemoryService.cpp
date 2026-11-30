@@ -1,15 +1,90 @@
 #include "memory/MemoryService.h"
 #include "config/AppConfig.h"
 #include <Preferences.h>
+#include <esp_rom_crc.h>
 #include <time.h>
 
 static Preferences memPrefs;
 MemoryProfile kiwiMemory = {"", "", {}, 0, "", 0, false};
 
+static uint32_t memCrcStr(uint32_t crc, const String &s) {
+  uint32_t len = (uint32_t)s.length();
+  crc = esp_rom_crc32_le(crc, (const uint8_t *)&len, sizeof(len));
+  if (len > 0)
+    crc = esp_rom_crc32_le(crc, (const uint8_t *)s.c_str(), len);
+  return crc;
+}
+
+static uint32_t calcMemoryCrc() {
+  uint32_t crc = 0;
+  crc = memCrcStr(crc, kiwiMemory.userName);
+  crc = memCrcStr(crc, kiwiMemory.friendsFamily);
+  int32_t cnt = kiwiMemory.memoryCount;
+  crc = esp_rom_crc32_le(crc, (const uint8_t *)&cnt, sizeof(cnt));
+  for (int i = 0; i < kiwiMemory.memoryCount && i < MAX_PERSISTENT_MEMORIES; i++) {
+    crc = memCrcStr(crc, kiwiMemory.memories[i]);
+  }
+  crc = memCrcStr(crc, kiwiMemory.pendingFollowUp);
+  uint8_t fDone = kiwiMemory.followUpTriggered ? 1 : 0;
+  crc = esp_rom_crc32_le(crc, &fDone, 1);
+  return crc;
+}
+
+static bool containsPromptTag(const String &s) {
+  String lower = s;
+  lower.toLowerCase();
+  return lower.indexOf("[mem:") != -1 || lower.indexOf("[followup:") != -1 ||
+         lower.indexOf("[action:") != -1 ||
+         lower.indexOf("[emotion:") != -1 || lower.indexOf("[mood:") != -1;
+}
+
+static String sanitizeMemoryValue(const String &raw, size_t maxBytes) {
+  String clean;
+  clean.reserve(min(raw.length(), maxBytes));
+  for (size_t i = 0; i < raw.length(); i++) {
+    uint8_t c = (uint8_t)raw[i];
+    if (c < 0x20 || c == 0x7F)
+      continue;
+    if (clean.length() >= maxBytes)
+      break;
+    clean += (char)c;
+  }
+  clean.trim();
+  if (containsPromptTag(clean)) {
+    return "";
+  }
+  return clean;
+}
+
+static bool hasWholeWord(const String &haystackLower, const char *word) {
+  size_t wlen = strlen(word);
+  int start = 0;
+  while (start <= (int)haystackLower.length() - (int)wlen) {
+    int idx = haystackLower.indexOf(word, start);
+    if (idx < 0)
+      return false;
+    bool leftOk = (idx == 0) || !isalnum((unsigned char)haystackLower[idx - 1]);
+    size_t after = (size_t)idx + wlen;
+    bool rightOk = (after >= haystackLower.length()) ||
+                   !isalnum((unsigned char)haystackLower[after]);
+    if (leftOk && rightOk)
+      return true;
+    start = idx + 1;
+  }
+  return false;
+}
+
 void initMemory() {
-  memPrefs.begin("kiwimem", true);
-  kiwiMemory.userName = memPrefs.getString("name", "");
-  kiwiMemory.friendsFamily = memPrefs.getString("friends", "");
+  if (!memPrefs.begin("kiwimem", true)) {
+    Serial.println("[MEMORY] NVS namespace uninitialized yet (using defaults)");
+    return;
+  }
+  int memVer = memPrefs.getInt("mem_ver", 1);
+  (void)memVer;
+  kiwiMemory.userName =
+      sanitizeMemoryValue(memPrefs.getString("name", ""), 40);
+  kiwiMemory.friendsFamily =
+      sanitizeMemoryValue(memPrefs.getString("friends", ""), 300);
   kiwiMemory.memoryCount = memPrefs.getInt("count", 0);
   if (kiwiMemory.memoryCount < 0)
     kiwiMemory.memoryCount = 0;
@@ -18,10 +93,21 @@ void initMemory() {
 
   for (int i = 0; i < kiwiMemory.memoryCount; i++) {
     String key = "m" + String(i);
-    kiwiMemory.memories[i] = memPrefs.getString(key.c_str(), "");
+    kiwiMemory.memories[i] =
+        sanitizeMemoryValue(memPrefs.getString(key.c_str(), ""), 160);
   }
-  kiwiMemory.pendingFollowUp = memPrefs.getString("followup", "");
+  kiwiMemory.pendingFollowUp =
+      sanitizeMemoryValue(memPrefs.getString("followup", ""), 160);
   kiwiMemory.followUpTriggered = memPrefs.getBool("f_done", false);
+  if (memPrefs.isKey("mem_crc")) {
+    uint32_t storedCrc = memPrefs.getUInt("mem_crc", 0);
+    uint32_t actualCrc = calcMemoryCrc();
+    if (storedCrc != actualCrc) {
+      Serial.printf(
+          "[MEMORY] Warning: NVS CRC mismatch (stored=0x%08lX actual=0x%08lX)\n",
+          (unsigned long)storedCrc, (unsigned long)actualCrc);
+    }
+  }
   memPrefs.end();
 
   Serial.printf("[MEMORY] Loaded: Owner='%s', Friends='%s', %d facts stored, pending followup='%s'\n",
@@ -29,23 +115,69 @@ void initMemory() {
                 kiwiMemory.memoryCount, kiwiMemory.pendingFollowUp.c_str());
 }
 
-void saveMemory() {
-  memPrefs.begin("kiwimem", false);
-  memPrefs.putString("name", kiwiMemory.userName);
-  memPrefs.putString("friends", kiwiMemory.friendsFamily);
-  memPrefs.putInt("count", kiwiMemory.memoryCount);
+bool saveMemory() {
+  if (!memPrefs.begin("kiwimem", false)) {
+    Serial.println("[MEMORY] ERROR: Failed to open NVS namespace for write!");
+    return false;
+  }
+  bool ok = true;
+  bool wroteAny = false;
+
+  auto syncStrKey = [&](const char *k, const String &val) {
+    if (!memPrefs.isKey(k) || memPrefs.getString(k, "") != val) {
+      if (memPrefs.putString(k, val) != val.length()) {
+        ok = false;
+      }
+      wroteAny = true;
+    }
+  };
+  auto syncIntKey = [&](const char *k, int32_t val) {
+    if (!memPrefs.isKey(k) || memPrefs.getInt(k, INT32_MIN) != val) {
+      if (memPrefs.putInt(k, val) != 4) {
+        ok = false;
+      }
+      wroteAny = true;
+    }
+  };
+  auto syncBoolKey = [&](const char *k, bool val) {
+    if (!memPrefs.isKey(k) || memPrefs.getBool(k, !val) != val) {
+      if (memPrefs.putBool(k, val) != 1) {
+        ok = false;
+      }
+      wroteAny = true;
+    }
+  };
+
+  syncIntKey("mem_ver", 1);
+  syncStrKey("name", kiwiMemory.userName);
+  syncStrKey("friends", kiwiMemory.friendsFamily);
+  syncIntKey("count", kiwiMemory.memoryCount);
   for (int i = 0; i < MAX_PERSISTENT_MEMORIES; i++) {
     String key = "m" + String(i);
     if (i < kiwiMemory.memoryCount) {
-      memPrefs.putString(key.c_str(), kiwiMemory.memories[i]);
+      syncStrKey(key.c_str(), kiwiMemory.memories[i]);
     } else if (memPrefs.isKey(key.c_str())) {
       memPrefs.remove(key.c_str());
+      wroteAny = true;
     }
   }
-  memPrefs.putString("followup", kiwiMemory.pendingFollowUp);
-  memPrefs.putBool("f_done", kiwiMemory.followUpTriggered);
+  syncStrKey("followup", kiwiMemory.pendingFollowUp);
+  syncBoolKey("f_done", kiwiMemory.followUpTriggered);
+  uint32_t crc = calcMemoryCrc();
+  if (!memPrefs.isKey("mem_crc") || memPrefs.getUInt("mem_crc", 0) != crc) {
+    if (memPrefs.putUInt("mem_crc", crc) != sizeof(uint32_t)) {
+      ok = false;
+    }
+    wroteAny = true;
+  }
   memPrefs.end();
-  Serial.println("[MEMORY] Saved to Flash NVS");
+
+  if (!ok) {
+    Serial.println("[MEMORY] ERROR: Failed writing to Flash NVS!");
+  } else if (wroteAny) {
+    Serial.println("[MEMORY] Saved changes to Flash NVS");
+  }
+  return ok;
 }
 
 static bool isAsciiOnlyText(const String &s) {
@@ -73,15 +205,14 @@ static bool isValidAsciiOwnerName(const String &s) {
 }
 
 void setOwnerNameNoSave(const String &name) {
-  String n = name;
-  n.trim();
+  String n = sanitizeMemoryValue(name, 40);
   kiwiMemory.userName = n;
   Serial.printf("[MEMORY] Owner name set to: %s\n", n.c_str());
 }
 
-void setOwnerName(const String &name) {
+bool setOwnerName(const String &name) {
   setOwnerNameNoSave(name);
-  saveMemory();
+  return saveMemory();
 }
 
 String getOwnerName() {
@@ -89,15 +220,14 @@ String getOwnerName() {
 }
 
 void setFriendsFamilyNoSave(const String &ff) {
-  String f = ff;
-  f.trim();
+  String f = sanitizeMemoryValue(ff, 300);
   kiwiMemory.friendsFamily = f;
   Serial.printf("[MEMORY] Friends & family set to: %s\n", f.c_str());
 }
 
-void setFriendsFamily(const String &ff) {
+bool setFriendsFamily(const String &ff) {
   setFriendsFamilyNoSave(ff);
-  saveMemory();
+  return saveMemory();
 }
 
 static bool isRelationWord(const String &w) {
@@ -216,11 +346,12 @@ void addFriendOrFamilyNoSave(const String &entryIn) {
 
   String rebuilt;
   for (int i = 0; i < count; i++) {
-    if (i > 0)
-      rebuilt += ", ";
-    rebuilt += items[i];
+    String sep = (i > 0) ? ", " : "";
+    if (rebuilt.length() + sep.length() + items[i].length() > 300)
+      break;
+    rebuilt += sep + items[i];
   }
-  kiwiMemory.friendsFamily = rebuilt;
+  kiwiMemory.friendsFamily = sanitizeMemoryValue(rebuilt, 300);
   Serial.printf("[MEMORY] Added to Friends & Family: %s (Now: '%s')\n",
                 entry.c_str(), kiwiMemory.friendsFamily.c_str());
 }
@@ -235,8 +366,7 @@ String getFriendsFamily() {
 }
 
 bool addMemoryFactNoSave(const String &factIn, bool stampDate) {
-  String fact = factIn;
-  fact.trim();
+  String fact = sanitizeMemoryValue(factIn, 160);
   if (!fact.length())
     return false;
 
@@ -252,7 +382,7 @@ bool addMemoryFactNoSave(const String &factIn, bool stampDate) {
     if (getLocalTime(&ti, 5)) {
       char dateBuf[16];
       strftime(dateBuf, sizeof(dateBuf), "[%d %b] ", &ti);
-      fact = String(dateBuf) + fact;
+      fact = sanitizeMemoryValue(String(dateBuf) + fact, 160);
     }
   }
 
@@ -271,24 +401,23 @@ bool addMemoryFactNoSave(const String &factIn, bool stampDate) {
 
 bool addMemoryFact(const String &factIn) {
   if (addMemoryFactNoSave(factIn, true)) {
-    saveMemory();
-    return true;
+    return saveMemory();
   }
   return false;
 }
 
-void removeMemoryFact(int index) {
+bool removeMemoryFact(int index) {
   if (index < 0 || index >= kiwiMemory.memoryCount)
-    return;
+    return false;
   for (int i = index; i < kiwiMemory.memoryCount - 1; i++) {
     kiwiMemory.memories[i] = kiwiMemory.memories[i + 1];
   }
   kiwiMemory.memories[kiwiMemory.memoryCount - 1] = "";
   kiwiMemory.memoryCount--;
-  saveMemory();
+  return saveMemory();
 }
 
-void syncMemoryFacts(const String *facts, int count) {
+bool syncMemoryFacts(const String *facts, int count) {
   kiwiMemory.memoryCount = 0;
   for (int i = 0; i < MAX_PERSISTENT_MEMORIES; i++) {
     kiwiMemory.memories[i] = "";
@@ -298,19 +427,29 @@ void syncMemoryFacts(const String *facts, int count) {
       addMemoryFactNoSave(facts[i], false);
     }
   }
-  saveMemory();
+  return saveMemory();
 }
 
 void clearAllMemory() {
-  memPrefs.begin("kiwimem", false);
-  memPrefs.clear();
-  memPrefs.end();
+  if (memPrefs.begin("kiwimem", false)) {
+    memPrefs.clear();
+    memPrefs.putInt("mem_ver", 1);
+    memPrefs.end();
+  }
 
   kiwiMemory.userName = "";
   kiwiMemory.friendsFamily = "";
+  for (int i = 0; i < MAX_PERSISTENT_MEMORIES; i++) {
+    kiwiMemory.memories[i] = "";
+  }
   kiwiMemory.memoryCount = 0;
   kiwiMemory.pendingFollowUp = "";
+  kiwiMemory.followUpSetTime = 0;
   kiwiMemory.followUpTriggered = false;
+  if (memPrefs.begin("kiwimem", false)) {
+    memPrefs.putUInt("mem_crc", calcMemoryCrc());
+    memPrefs.end();
+  }
   Serial.println("[MEMORY] All personal memories cleared!");
 }
 
@@ -327,7 +466,7 @@ String getFormattedMemoryPrompt() {
          "]. IMPORTANT RULES FOR FRIENDS & FAMILY: "
          "(A) You personally know each person in this list, their relationship to the user, AND any parent/spouse/family links noted inside '(relation - detail)' or in Known facts. Combine them to know who is whose parent, child, spouse, or sibling. "
          "(B) Whenever user mentions, asks about, or jokes about anyone in this list (e.g. 'Yunay kiska beta hai?', 'Rohan kaisa hai?'), ALWAYS answer using that person's exact family/friend connections! "
-         "(C) NEVER confuse a family member's name with yourself (Kiwi). The user is talking about that person, NOT calling you that name or accusing you. Reply warmly, playfully, and affectionately like a close companion who knows their family. ";
+         "(C) NEVER confuse a family member's name with yourself (Kiwi). The user is talking about that person, NOT calling you that name or accusing you. Reply naturally in your active personality while showing familiarity with their family. ";
   }
   if (kiwiMemory.memoryCount > 0) {
     p += "Known facts about user: ";
@@ -367,8 +506,7 @@ void clearPendingFollowUp() {
 }
 
 void setPendingFollowUpNoSave(const String &q) {
-  String query = q;
-  query.trim();
+  String query = sanitizeMemoryValue(q, 160);
   if (!query.length())
     return;
   kiwiMemory.pendingFollowUp = query;
@@ -516,11 +654,21 @@ void parseAndSaveMemoriesFromLlm(String &resp) {
         String lowerF = fact;
         lowerF.toLowerCase();
 
-        // Guardrail: Skip temporary transient requests/commands (e.g. story, joke, weather, etc.)
-        if (lowerF.indexOf("requested") >= 0 || lowerF.indexOf("request") >= 0 ||
-            lowerF.indexOf("story") >= 0 || lowerF.indexOf("joke") >= 0 ||
-            lowerF.indexOf("kahani") >= 0 || lowerF.indexOf("weather") >= 0 ||
-            lowerF.indexOf("time") >= 0 || lowerF.indexOf("alarm") >= 0) {
+        // Guardrail: Skip transient requests/commands using whole-word & phrase checks
+        bool isTransientTime =
+            lowerF.indexOf("what time") >= 0 ||
+            lowerF.indexOf("current time") >= 0 ||
+            lowerF.indexOf("tell time") >= 0 ||
+            lowerF.indexOf("tell the time") >= 0 ||
+            lowerF.indexOf("asked the time") >= 0 ||
+            lowerF.indexOf("kya time") >= 0 ||
+            lowerF.indexOf("kitne baje") >= 0;
+        if (hasWholeWord(lowerF, "requested") ||
+            hasWholeWord(lowerF, "request") ||
+            hasWholeWord(lowerF, "story") || hasWholeWord(lowerF, "joke") ||
+            hasWholeWord(lowerF, "kahani") ||
+            hasWholeWord(lowerF, "weather") ||
+            hasWholeWord(lowerF, "alarm") || isTransientTime) {
           // Ignore transient command or request
           resp.remove(start, (end - start) + 1);
           continue;

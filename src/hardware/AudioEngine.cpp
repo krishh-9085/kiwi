@@ -1,14 +1,16 @@
 #include "hardware/AudioEngine.h"
 #include "config/AppConfig.h"
+#include "core/Timing.h"
 #include "hardware/WakeWordEngine.h"
+#include "hardware/shinchan_dance_audio.h"
 #include "power/PowerManager.h"
 #include <Preferences.h>
+#include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
-
-void pumpUI();
 
 // ---- Tunables (override in AppConfig.h or build flags) ----------------------
 
@@ -47,15 +49,19 @@ i2s_chan_handle_t txHandle = nullptr;
 // are never interleaved, which would produce garbled audio.
 
 enum SpkOwner : uint8_t { SPK_NONE, SPK_TONE, SPK_SPEECH };
-static volatile SpkOwner spkOwner = SPK_NONE;
+static std::atomic<SpkOwner> spkOwner{SPK_NONE};
+static std::atomic<bool> s_adpcmActive{false};
+static std::atomic<uint32_t> s_lastSpeechPushAt{0};
 
 // ---- Sample helpers ---------------------------------------------------------
 
 // Soft-clip a sample given in int16 units and return a left-justified 32-bit
-// I2S frame value. Under SPEAKER_COIN_8OHM_1W, a C1-continuous knee above 0.72f
+// I2S frame value. Under SPEAKER_COIN_8OHM_1W, a C1-continuous knee above 0.76f
 // prevents coil buzz/square clipping on 1W coin speakers while staying linear
 // below.
 static inline int32_t toFrame32(float x) {
+  if (isnan(x))
+    return 0;
   float n = x * (1.0f / 32768.0f);
 #if SPEAKER_COIN_8OHM_1W
   constexpr float kKnee = 0.76f;
@@ -69,12 +75,14 @@ static inline int32_t toFrame32(float x) {
     n = -(kKnee + kSpan * (diff / (kSpan + diff)));
   }
 #else
-  if (n > 0.80f) {
-    float diff = n - 0.80f;
-    n = 0.80f + 0.20f * (diff / (1.0f + diff));
-  } else if (n < -0.80f) {
-    float diff = -n - 0.80f;
-    n = -(0.80f + 0.20f * (diff / (1.0f + diff)));
+  constexpr float kKnee = 0.80f;
+  constexpr float kSpan = 0.20f;
+  if (n > kKnee) {
+    float diff = n - kKnee;
+    n = kKnee + kSpan * (diff / (kSpan + diff));
+  } else if (n < -kKnee) {
+    float diff = -n - kKnee;
+    n = -(kKnee + kSpan * (diff / (kSpan + diff)));
   }
 #endif
   if (n > 1.0f)
@@ -161,7 +169,6 @@ static inline void resetSpeechDsp() {
 }
 
 static inline float processSpeechDsp(float x) {
-  initSpeechDsp();
   return s_coinPresence.process(s_coinDeMud.process(s_coinHpf.process(x)));
 }
 
@@ -233,6 +240,14 @@ static inline float volumeGain() {
 #endif
 }
 
+// ----------
+// TONE & SPEECH TX BUFFERING
+// ----------
+static_assert(TX_FRAMES >= TONE_BLOCK_FRAMES,
+              "TX_FRAMES must be >= TONE_BLOCK_FRAMES");
+static int32_t txBuf[TX_FRAMES * 2];
+static int txPos = 0;
+
 // ============================================================
 // CUTE ROBOT VOCAL & TONE SYNTHESIZER (Wall-E / EMO Engine)
 // ============================================================
@@ -244,12 +259,12 @@ static uint32_t toneNoteSamplesWritten = 0;
 static uint32_t toneNoteTotalSamples = 0;
 static uint32_t toneTotalSamplesSent = 0;
 static uint32_t toneTailUntilMs = 0;
-static volatile bool tonePlaying = false;
-static volatile bool s_toneMoveMouth = true;
-static volatile float s_speechAmplitude = 0.0f;
-static volatile float s_speechBrightness = 0.3f;
-static volatile float s_toneMouthAmplitude = 0.0f;
-static volatile float s_tonePitchNorm = 0.5f;
+static std::atomic<bool> tonePlaying{false};
+static bool s_toneMoveMouth = false;
+static std::atomic<float> s_speechAmplitude{0.0f};
+static std::atomic<float> s_speechBrightness{0.3f};
+static std::atomic<float> s_toneMouthAmplitude{0.0f};
+static std::atomic<float> s_tonePitchNorm{0.5f};
 static float tonePhase = 0.0f;
 static float vibPhase = 0.0f;
 static float tremPhase = 0.0f;
@@ -262,10 +277,12 @@ static inline uint32_t toneMsToSamples(int ms) {
 
 void playToneQueue(Tone *tones, int count, bool lipSync) {
   powerNotifyActivity();
-  if (spkOwner == SPK_SPEECH) {
-    if (!busyProcessing) {
-      // Auto-recover if speech finished but speaker lock was left held
-      spkOwner = SPK_NONE;
+  if (spkOwner.load() == SPK_SPEECH) {
+    bool speechRecentlyActive = busyProcessing || s_adpcmActive.load() ||
+                                (millis() - s_lastSpeechPushAt.load() < 1000UL);
+    if (!speechRecentlyActive) {
+      // Auto-recover only if speech finished and lock was genuinely orphaned
+      spkOwner.store(SPK_NONE);
     } else {
       return;
     }
@@ -286,22 +303,23 @@ void playToneQueue(Tone *tones, int count, bool lipSync) {
   tonePhase = 0.0f;
   vibPhase = 0.0f;
   tremPhase = 0.0f;
+  txPos = 0;
   s_toneMoveMouth = lipSync;
   if (!lipSync) {
-    s_toneMouthAmplitude = 0.0f;
+    s_toneMouthAmplitude.store(0.0f);
   }
-  tonePlaying = true;
-  spkOwner = SPK_TONE;
+  tonePlaying.store(true);
+  spkOwner.store(SPK_TONE);
 }
 
-bool isTonePlaying() { return tonePlaying; }
+bool isTonePlaying() { return tonePlaying.load(); }
 
-bool isSpeechPlaying() { return spkOwner == SPK_SPEECH; }
+bool isSpeechPlaying() { return spkOwner.load() == SPK_SPEECH; }
 
 bool kiwiIsOutputting() {
-  if (spkOwner == SPK_SPEECH)
+  if (spkOwner.load() == SPK_SPEECH)
     return true;
-  if (tonePlaying || isTonePlaying())
+  if (tonePlaying.load())
     return true;
   if (startRecording || (busyProcessing && !cancelRequest))
     return true;
@@ -341,21 +359,21 @@ static void resetLipSyncState() {
 }
 
 void updateTonePlayer() {
-  if (!tonePlaying) {
-    s_toneMouthAmplitude = 0.0f;
+  if (!tonePlaying.load()) {
+    s_toneMouthAmplitude.store(0.0f);
     return;
   }
 
   // Auto-recover if speaker owner changed or hardware was detached
-  if (!txHandle || spkOwner != SPK_TONE) {
-    tonePlaying = false;
+  if (!txHandle || spkOwner.load() != SPK_TONE) {
+    tonePlaying.store(false);
     toneCount = 0;
     toneIndex = 0;
     toneNoteSamplesWritten = 0;
     toneNoteTotalSamples = 0;
     toneTotalSamplesSent = 0;
     toneTailUntilMs = 0;
-    s_toneMouthAmplitude = 0.0f;
+    s_toneMouthAmplitude.store(0.0f);
     return;
   }
 
@@ -364,31 +382,55 @@ void updateTonePlayer() {
   // Wait cleanly for buffered DMA tail after final note samples were queued
   if (toneTailUntilMs != 0) {
     if ((int32_t)(now - toneTailUntilMs) >= 0) {
-      tonePlaying = false;
+      tonePlaying.store(false);
       toneTailUntilMs = 0;
-      spkOwner = SPK_NONE;
-      s_toneMouthAmplitude = 0.0f;
+      spkOwner.store(SPK_NONE);
+      s_toneMouthAmplitude.store(0.0f);
+      if (!busyProcessing && !startRecording) {
+        wakeWordSuppressUntil(now + 180UL);
+      }
     }
     return;
   }
 
-  // Pace synthesis to at most ~48ms ahead of wall-clock audio consumption so
-  // short chimes never dump all 256ms of DMA in 1ms or repeat t=0 envelopes.
+  // Pace synthesis well ahead of OLED frame delays (33-45 ms) while fitting
+  // inside the TX DMA ring (256 ms with PSRAM, 96 ms without).
+  const uint32_t lookaheadMs = psramFound() ? 96UL : 64UL;
+  const int maxBlocks = psramFound() ? 5 : 4;
   uint32_t elapsedMs = now - toneStartTime;
   uint32_t sentMs = (uint32_t)(((uint64_t)toneTotalSamplesSent * 1000ULL) /
                                (uint64_t)SAMPLE_RATE);
-  if (sentMs > elapsedMs + 48) {
+  if (sentMs > elapsedMs + lookaheadMs) {
     return;
   }
 
-  static int32_t buf[TONE_BLOCK_FRAMES * 2];
+  constexpr float kInvSampleRate = 1.0f / (float)SAMPLE_RATE;
+  constexpr float kTwoPiOverSr = (2.0f * (float)M_PI) * kInvSampleRate;
+  int32_t *const buf = txBuf;
+  const size_t blockBytes = (size_t)TONE_BLOCK_FRAMES * 2 * sizeof(int32_t);
   const float amp = 32767.0f * TONE_PEAK_FRACTION * volumeGain();
 
-  for (int blk = 0; blk < 2; blk++) {
+  int cachedNoteIdx = -1;
+  float noteDuration = 0.0f;
+  float noteAttack = 0.0f;
+  float noteRelease = 0.0f;
+  float noteInvAttack = 0.0f;
+  float noteInvRelease = 0.0f;
+  float noteInvDuration = 0.0f;
+  float noteBellAttack = 0.0f;
+  float noteInvBellAttack = 0.0f;
+  float noteInvDecayDur = 0.0f;
+  float noteFreqSpan = 0.0f;
+  float noteVibStep = 0.0f;
+  bool noteHasSlide = false;
+  bool noteHasVib = false;
+  bool noteIsVocal = false;
+
+  for (int blk = 0; blk < maxBlocks; blk++) {
     elapsedMs = millis() - toneStartTime;
     sentMs = (uint32_t)(((uint64_t)toneTotalSamplesSent * 1000ULL) /
                         (uint64_t)SAMPLE_RATE);
-    if (sentMs > elapsedMs + 48) {
+    if (sentMs > elapsedMs + lookaheadMs) {
       break;
     }
 
@@ -402,9 +444,12 @@ void updateTonePlayer() {
     if (toneIndex >= toneCount) {
       uint32_t remainMs = (sentMs > elapsedMs) ? (sentMs - elapsedMs) : 0;
       if (remainMs == 0) {
-        tonePlaying = false;
-        spkOwner = SPK_NONE;
-        s_toneMouthAmplitude = 0.0f;
+        tonePlaying.store(false);
+        spkOwner.store(SPK_NONE);
+        s_toneMouthAmplitude.store(0.0f);
+        if (!busyProcessing && !startRecording) {
+          wakeWordSuppressUntil(millis() + 180UL);
+        }
       } else {
         toneTailUntilMs = millis() + remainMs;
       }
@@ -434,6 +479,30 @@ void updateTonePlayer() {
       }
 
       const Tone &cur = toneQueue[toneIndex];
+      if (cachedNoteIdx != toneIndex) {
+        cachedNoteIdx = toneIndex;
+        noteDuration = (float)toneNoteTotalSamples * kInvSampleRate;
+        noteAttack = fminf(0.015f, noteDuration * 0.25f);
+        noteRelease = fminf(0.025f, noteDuration * 0.35f);
+        noteInvAttack = (noteAttack > 0.001f) ? (1.0f / noteAttack) : 0.0f;
+        noteInvRelease = (noteRelease > 0.001f) ? (1.0f / noteRelease) : 0.0f;
+        noteInvDuration =
+            (noteDuration > 0.0001f) ? (1.0f / noteDuration) : 0.0f;
+        noteBellAttack = fminf(0.004f, noteDuration * 0.25f);
+        noteInvBellAttack =
+            (noteBellAttack > 0.0001f) ? (1.0f / noteBellAttack) : 0.0f;
+        float decayDur = noteDuration - noteBellAttack;
+        noteInvDecayDur = (decayDur > 0.0001f) ? (1.0f / decayDur) : 0.0f;
+        noteHasSlide = (cur.endFreq > 1.0f);
+        noteFreqSpan = noteHasSlide ? (cur.endFreq - cur.freq) : 0.0f;
+        noteHasVib = (cur.vibDepth > 0.1f && cur.vibRate > 0.1f);
+        noteVibStep = noteHasVib ? (kTwoPiOverSr * cur.vibRate) : 0.0f;
+        noteIsVocal =
+            s_toneMoveMouth &&
+            (cur.shape == SHAPE_WARM_VOCAL || cur.shape == SHAPE_WARBLE ||
+             cur.shape == SHAPE_CHIRP || cur.shape == SHAPE_PURR);
+      }
+
       uint32_t sampleIdx = toneNoteSamplesWritten++;
       activeFrames++;
 
@@ -444,22 +513,18 @@ void updateTonePlayer() {
         continue;
       }
 
-      const float duration = (float)toneNoteTotalSamples / (float)SAMPLE_RATE;
-      const float attack = fminf(0.015f, duration * 0.25f);
-      const float release = fminf(0.025f, duration * 0.35f);
-      const float t = (float)sampleIdx / (float)SAMPLE_RATE;
+      const float t = (float)sampleIdx * kInvSampleRate;
 
       // Smooth Hann-tapered envelope eliminates sharp digital click transients
       float env = 1.0f;
       if (cur.shape == SHAPE_BELL) {
         // Natural acoustic bell/chime percussive envelope
-        const float bellAttack = fminf(0.004f, duration * 0.25f);
-        if (bellAttack > 0.0001f && t < bellAttack) {
-          env = 0.5f * (1.0f - cosf((float)M_PI * (t / bellAttack)));
+        if (noteInvBellAttack > 0.0f && t < noteBellAttack) {
+          env = 0.5f * (1.0f - cosf((float)M_PI * (t * noteInvBellAttack)));
         } else {
-          float decayDur = duration - bellAttack;
-          float decayProgress =
-              (decayDur > 0.0001f) ? ((t - bellAttack) / decayDur) : 1.0f;
+          float decayProgress = (noteInvDecayDur > 0.0f)
+                                    ? ((t - noteBellAttack) * noteInvDecayDur)
+                                    : 1.0f;
           if (decayProgress < 0.0f)
             decayProgress = 0.0f;
           if (decayProgress > 1.0f)
@@ -468,10 +533,10 @@ void updateTonePlayer() {
           env = d * d * (0.85f * d + 0.15f);
         }
       } else {
-        if (attack > 0.001f && t < attack) {
-          env = 0.5f * (1.0f - cosf((float)M_PI * (t / attack)));
-        } else if (release > 0.001f && t > duration - release) {
-          float rProg = (t - (duration - release)) / release;
+        if (noteInvAttack > 0.0f && t < noteAttack) {
+          env = 0.5f * (1.0f - cosf((float)M_PI * (t * noteInvAttack)));
+        } else if (noteInvRelease > 0.0f && t > noteDuration - noteRelease) {
+          float rProg = (t - (noteDuration - noteRelease)) * noteInvRelease;
           if (rProg > 1.0f)
             rProg = 1.0f;
           env = 0.5f * (1.0f + cosf((float)M_PI * rProg));
@@ -483,81 +548,82 @@ void updateTonePlayer() {
         env = 1.0f;
 
       // Smooth pitch interpolation (glissando / slide)
-      float progress = (duration > 0.0001f) ? (t / duration) : 1.0f;
-      if (progress < 0.0f)
-        progress = 0.0f;
-      else if (progress > 1.0f)
-        progress = 1.0f;
-
       float instFreq = cur.freq;
-      if (cur.endFreq > 1.0f) {
-        instFreq = cur.freq + (cur.endFreq - cur.freq) * progress;
+      if (noteHasSlide) {
+        float progress =
+            (noteInvDuration > 0.0f) ? (t * noteInvDuration) : 1.0f;
+        if (progress < 0.0f)
+          progress = 0.0f;
+        else if (progress > 1.0f)
+          progress = 1.0f;
+        instFreq += noteFreqSpan * progress;
       }
 
       // Vibrato / FM modulation
-      if (cur.vibDepth > 0.1f && cur.vibRate > 0.1f) {
+      if (noteHasVib) {
         instFreq += sinf(vibPhase) * cur.vibDepth;
-        vibPhase += 2.0f * (float)M_PI * cur.vibRate / (float)SAMPLE_RATE;
+        vibPhase += noteVibStep;
         if (vibPhase >= 2.0f * (float)M_PI)
           vibPhase -= 2.0f * (float)M_PI;
       }
 
       // Phase step accumulator
-      float phaseStep = 2.0f * (float)M_PI * instFreq / (float)SAMPLE_RATE;
-      tonePhase += phaseStep;
+      tonePhase += kTwoPiOverSr * instFreq;
       if (tonePhase >= 2.0f * (float)M_PI)
         tonePhase -= 2.0f * (float)M_PI;
+
+      const float s1 = sinf(tonePhase);
+      bool needSubHarm = false;
+#if SPEAKER_COIN_8OHM_1W
+      needSubHarm = (instFreq < 220.0f);
+#endif
+      const bool needS2 =
+          needSubHarm ||
+          (cur.shape == SHAPE_WARM_VOCAL || cur.shape == SHAPE_PURR ||
+           cur.shape == SHAPE_CHIRP || cur.shape == SHAPE_BELL);
+      const float s2 = needS2 ? (2.0f * s1 * cosf(tonePhase)) : 0.0f;
+      const bool needS3 = needSubHarm || (cur.shape == SHAPE_WARM_VOCAL);
+      const float s3 = needS3 ? (s1 * (3.0f - 4.0f * s1 * s1)) : 0.0f;
 
       // Harmonic & timbre shaping
       float raw = 0.0f;
       switch (cur.shape) {
-      case SHAPE_WARM_VOCAL: {
-        raw = sinf(tonePhase) * 0.70f + sinf(2.0f * tonePhase) * 0.22f +
-              sinf(3.0f * tonePhase) * 0.08f;
+      case SHAPE_WARM_VOCAL:
+        raw = s1 * 0.70f + s2 * 0.22f + s3 * 0.08f;
         break;
-      }
       case SHAPE_PURR: {
-        tremPhase += 2.0f * (float)M_PI * 25.0f / (float)SAMPLE_RATE;
+        tremPhase += kTwoPiOverSr * 25.0f;
         if (tremPhase >= 2.0f * (float)M_PI)
           tremPhase -= 2.0f * (float)M_PI;
         float tremolo = 0.55f + 0.45f * sinf(tremPhase);
-        raw = (sinf(tonePhase) * 0.75f + sinf(2.0f * tonePhase) * 0.25f) *
-              tremolo;
+        raw = (s1 * 0.75f + s2 * 0.25f) * tremolo;
         break;
       }
-      case SHAPE_CHIRP: {
-        raw = sinf(tonePhase) * 0.82f + sinf(2.0f * tonePhase) * 0.18f;
+      case SHAPE_CHIRP:
+        raw = s1 * 0.82f + s2 * 0.18f;
         break;
-      }
       case SHAPE_WARBLE: {
         float fmMod = sinf(tonePhase * 1.5f) * 1.6f;
         raw = sinf(tonePhase + fmMod) * 0.85f;
         break;
       }
-      case SHAPE_BELL: {
-        raw = sinf(tonePhase) * 0.74f + sinf(2.0f * tonePhase) * 0.16f +
-              sinf(2.756f * tonePhase) * 0.10f;
+      case SHAPE_BELL:
+        raw = s1 * 0.74f + s2 * 0.16f + sinf(2.756f * tonePhase) * 0.10f;
         break;
-      }
       default: // SHAPE_SINE
-        raw = sinf(tonePhase);
+        raw = s1;
         break;
       }
 
 #if SPEAKER_COIN_8OHM_1W
       // Low notes (< 220 Hz) rely on 2nd/3rd harmonics to stay audible on small
       // coin speakers
-      if (instFreq < 220.0f) {
-        raw = raw * 0.72f + sinf(2.0f * tonePhase) * 0.28f +
-              sinf(3.0f * tonePhase) * 0.12f;
+      if (needSubHarm) {
+        raw = raw * 0.72f + s2 * 0.28f + s3 * 0.12f;
       }
 #endif
 
-      bool isVocalTone =
-          s_toneMoveMouth &&
-          (cur.shape == SHAPE_WARM_VOCAL || cur.shape == SHAPE_WARBLE ||
-           cur.shape == SHAPE_CHIRP || cur.shape == SHAPE_PURR);
-      if (isVocalTone) {
+      if (noteIsVocal) {
         blockHasVocal = true;
         blockEnvSum += env;
         if (i == TONE_BLOCK_FRAMES / 2) {
@@ -578,17 +644,17 @@ void updateTonePlayer() {
         pNorm = 0.0f;
       if (pNorm > 1.0f)
         pNorm = 1.0f;
-      s_toneMouthAmplitude = fminf(1.0f, meanEnv * 0.85f);
-      s_tonePitchNorm = pNorm;
+      s_toneMouthAmplitude.store(fminf(1.0f, meanEnv * 0.85f));
+      s_tonePitchNorm.store(pNorm);
     } else {
-      s_toneMouthAmplitude = 0.0f;
+      s_toneMouthAmplitude.store(0.0f);
     }
 
-    if (!spkWriteAll(buf, sizeof(buf))) {
-      tonePlaying = false;
+    if (!spkWriteAll(buf, blockBytes)) {
+      tonePlaying.store(false);
       toneTailUntilMs = 0;
-      spkOwner = SPK_NONE;
-      s_toneMouthAmplitude = 0.0f;
+      spkOwner.store(SPK_NONE);
+      s_toneMouthAmplitude.store(0.0f);
       return;
     }
     toneTotalSamplesSent += TONE_BLOCK_FRAMES;
@@ -877,16 +943,16 @@ void soundLaughing() {
 // ============================================================
 // I2S DRIVER INITIALIZATION & RX OWNERSHIP MUTEX
 // ============================================================
-static SemaphoreHandle_t s_rxMutex = nullptr;
+static std::atomic<SemaphoreHandle_t> s_rxMutex{nullptr};
 static portMUX_TYPE s_rxInitMux = portMUX_INITIALIZER_UNLOCKED;
 
 static void ensureRxMutex() {
-  if (s_rxMutex)
+  if (s_rxMutex.load(std::memory_order_acquire))
     return;
   SemaphoreHandle_t created = xSemaphoreCreateRecursiveMutex();
   portENTER_CRITICAL(&s_rxInitMux);
-  if (!s_rxMutex) {
-    s_rxMutex = created;
+  if (!s_rxMutex.load(std::memory_order_relaxed)) {
+    s_rxMutex.store(created, std::memory_order_release);
     created = nullptr;
   }
   portEXIT_CRITICAL(&s_rxInitMux);
@@ -896,26 +962,37 @@ static void ensureRxMutex() {
 
 bool audioRxLock(uint32_t waitMs) {
   ensureRxMutex();
-  if (!s_rxMutex)
-    return true;
-  return xSemaphoreTakeRecursive(s_rxMutex, pdMS_TO_TICKS(waitMs)) == pdTRUE;
+  SemaphoreHandle_t m = s_rxMutex.load(std::memory_order_acquire);
+  if (!m)
+    return false;
+  return xSemaphoreTakeRecursive(m, pdMS_TO_TICKS(waitMs)) == pdTRUE;
 }
 
 void audioRxUnlock() {
-  if (s_rxMutex)
-    xSemaphoreGiveRecursive(s_rxMutex);
+  SemaphoreHandle_t m = s_rxMutex.load(std::memory_order_acquire);
+  if (m)
+    xSemaphoreGiveRecursive(m);
 }
 
 void audioDrainRxDmaOnly() {
   if (!rxHandle || !audioRxLock(40))
     return;
-  int32_t tmp[64];
+  constexpr size_t DRAIN_FRAMES = 512;
+  int32_t *heapBuf = (int32_t *)malloc(DRAIN_FRAMES * 2 * sizeof(int32_t));
+  int32_t stackTmp[64 * 2];
+  int32_t *buf = heapBuf ? heapBuf : stackTmp;
+  size_t bufBytes =
+      heapBuf ? (DRAIN_FRAMES * 2 * sizeof(int32_t)) : sizeof(stackTmp);
+  int maxPasses = heapBuf ? 10 : 64;
+
   size_t br = 0;
-  int guard = 0;
-  while (guard++ < 24 &&
-         i2s_channel_read(rxHandle, tmp, sizeof(tmp), &br, 0) == ESP_OK &&
-         br > 0) {
+  for (int pass = 0; pass < maxPasses; pass++) {
+    esp_err_t e = i2s_channel_read(rxHandle, buf, bufBytes, &br, 0);
+    if ((e != ESP_OK && e != ESP_ERR_TIMEOUT) || br == 0)
+      break;
   }
+  if (heapBuf)
+    free(heapBuf);
   audioRxUnlock();
 }
 
@@ -979,7 +1056,7 @@ bool startAudio() {
 void drainMic() {
   if (!rxHandle)
     return;
-  static int32_t tmp[64];
+  int32_t tmp[64];
   size_t br = 0;
   int guard = 0;
   while (guard < 300) {
@@ -1044,16 +1121,21 @@ int getMicSlot() {
   return slot;
 }
 
-bool isMicSlotLocked() { return micSlotLocked; }
+bool isMicSlotLocked() {
+  portENTER_CRITICAL(&s_micMux);
+  bool locked = micSlotLocked.load(std::memory_order_relaxed);
+  portEXIT_CRITICAL(&s_micMux);
+  return locked;
+}
 
 void setMicSlotLocked(bool locked) {
   portENTER_CRITICAL(&s_micMux);
-  micSlotLocked = locked;
+  micSlotLocked.store(locked, std::memory_order_relaxed);
   portEXIT_CRITICAL(&s_micMux);
 }
 
 void detectMicSlot() {
-  if (micSlotLocked || !rxHandle)
+  if (isMicSlotLocked() || !rxHandle)
     return;
 
   const size_t tmpSamples = AUDIO_FRAMES * 2;
@@ -1123,9 +1205,6 @@ void detectMicSlot() {
 // ============================================================
 // SPEAKER WRITE & SPEECH PATH
 // ============================================================
-static int32_t txBuf[TX_FRAMES * 2];
-static int txPos = 0;
-
 // Gentle TTS amplitude envelope & zero-ramp state (prevents pops on
 // start/abort)
 constexpr uint16_t SPEECH_FADE_IN_SAMPLES = 240;   // 15 ms @ 16 kHz
@@ -1133,6 +1212,12 @@ constexpr uint16_t SPEECH_FADE_OUT_SAMPLES = 192;  // 12 ms @ 16 kHz
 constexpr uint16_t SPEECH_TAIL_ZERO_SAMPLES = 128; // 8 ms silence tail @ 16 kHz
 static uint16_t s_speechFadeInIdx = 0;
 static float s_lastSpeechOut = 0.0f;
+// Compress only excessive leading/runaway silence while keeping natural comma/sentence pauses intact
+constexpr int32_t TTS_SILENCE_THRESH = 64;          // ~ -54 dBFS
+constexpr uint32_t TTS_LEADING_KEEP_SAMPLES = 640;  // 40 ms @ 16 kHz
+constexpr uint32_t TTS_PAUSE_KEEP_SAMPLES = 8000;   // 500 ms @ 16 kHz
+static bool s_ttsSpeechStarted = false;
+static uint32_t s_ttsSilentRun = 0;
 
 static void spkWriteRampToZero() {
   float startVal = s_lastSpeechOut;
@@ -1191,134 +1276,187 @@ bool spkWriteAll(const void *data, size_t bytes) {
   return true;
 }
 
-void spkFlush() {
+bool spkFlush() {
   if (txPos > 0) {
-    spkWriteAll(txBuf, (size_t)txPos * 2 * sizeof(int32_t));
+    size_t bytes = (size_t)txPos * 2 * sizeof(int32_t);
     txPos = 0;
+    return spkWriteAll(txBuf, bytes);
   }
+  return true;
 }
 
 // Call once before a speech stream starts. Speech takes priority over tones.
 void spkBeginSpeech() {
   powerNotifyActivity();
-  if (spkOwner != SPK_SPEECH) {
-    tonePlaying = false;
-    s_toneMouthAmplitude = 0.0f;
+  if (spkOwner.load() != SPK_SPEECH) {
+    tonePlaying.store(false);
+    s_toneMouthAmplitude.store(0.0f);
     resetLipSyncState();
     resetSpeechDsp();
     s_speechFadeInIdx = 0;
     s_lastSpeechOut = 0.0f;
-    spkOwner = SPK_SPEECH;
+    s_ttsSpeechStarted = false;
+    s_ttsSilentRun = 0;
+    txPos = 0;
+    s_lastSpeechPushAt.store(millis());
+    spkOwner.store(SPK_SPEECH);
   }
 }
 
 void toneStop() {
-  tonePlaying = false;
+  tonePlaying.store(false);
   toneCount = 0;
   toneIndex = 0;
   toneNoteSamplesWritten = 0;
   toneNoteTotalSamples = 0;
   toneTotalSamplesSent = 0;
   toneTailUntilMs = 0;
-  s_toneMouthAmplitude = 0.0f;
-  if (spkOwner == SPK_TONE) {
-    spkOwner = SPK_NONE;
+  s_toneMouthAmplitude.store(0.0f);
+  if (spkOwner.load() == SPK_TONE) {
+    spkOwner.store(SPK_NONE);
   }
 }
 
-float getSpeechAmplitude() { return s_speechAmplitude; }
+float getSpeechAmplitude() { return s_speechAmplitude.load(); }
 
-float getSpeechBrightness() { return s_speechBrightness; }
+float getSpeechBrightness() { return s_speechBrightness.load(); }
 
-float getToneMouthAmplitude() { return s_toneMouthAmplitude; }
+float getToneMouthAmplitude() { return s_toneMouthAmplitude.load(); }
 
-float getTonePitchNorm() { return s_tonePitchNorm; }
+float getTonePitchNorm() { return s_tonePitchNorm.load(); }
 
 // Call when a speech stream ends. Flushes remaining samples (when not
 // cancelled), smoothly ramps to zero, and releases the speaker so tones can
 // play again.
 void spkEndSpeech() {
-  if (!cancelRequest && spkOwner == SPK_SPEECH) {
+  bool hadSpeech =
+      (spkOwner.load() == SPK_SPEECH || fabsf(s_lastSpeechOut) > 1.0f);
+  if (!cancelRequest && spkOwner.load() == SPK_SPEECH) {
     spkFlush();
   } else {
     txPos = 0;
   }
-  if (spkOwner == SPK_SPEECH || fabsf(s_lastSpeechOut) > 1.0f) {
+  if (hadSpeech) {
     spkWriteRampToZero();
   }
   resetLipSyncState();
   s_speechFadeInIdx = 0;
   s_lastSpeechOut = 0.0f;
-  if (spkOwner == SPK_SPEECH) {
-    spkOwner = SPK_NONE;
+  if (spkOwner.load() == SPK_SPEECH) {
+    spkOwner.store(SPK_NONE);
+  }
+  if (hadSpeech) {
+    wakeWordSuppressUntil(millis() + 600UL);
   }
 }
 
 // Cuts off speech with a short pop-free fade-out without flushing leftover
 // buffer
 void spkAbortSpeech() {
+  bool hadSpeech =
+      (spkOwner.load() == SPK_SPEECH || fabsf(s_lastSpeechOut) > 1.0f);
   txPos = 0;
-  tonePlaying = false;
+  tonePlaying.store(false);
   toneCount = 0;
   toneIndex = 0;
   toneNoteSamplesWritten = 0;
   toneNoteTotalSamples = 0;
   toneTotalSamplesSent = 0;
   toneTailUntilMs = 0;
-  s_toneMouthAmplitude = 0.0f;
-  if (spkOwner == SPK_SPEECH || fabsf(s_lastSpeechOut) > 1.0f) {
+  s_toneMouthAmplitude.store(0.0f);
+  if (hadSpeech) {
     spkWriteRampToZero();
   }
   resetLipSyncState();
   s_speechFadeInIdx = 0;
   s_lastSpeechOut = 0.0f;
-  spkOwner = SPK_NONE;
+  spkOwner.store(SPK_NONE);
+  if (hadSpeech) {
+    wakeWordSuppressUntil(millis() + 600UL);
+  }
 }
 
 // Prepares audio hardware for light or deep sleep: stops speech/tones,
 // clears queues and disables I2S TX and RX DMA channels.
 void audioSleepPrepare() {
   spkEndSpeech();
-  tonePlaying = false;
+  tonePlaying.store(false);
   toneCount = 0;
   toneIndex = 0;
   toneNoteSamplesWritten = 0;
   toneNoteTotalSamples = 0;
   toneTotalSamplesSent = 0;
   toneTailUntilMs = 0;
-  s_toneMouthAmplitude = 0.0f;
+  s_toneMouthAmplitude.store(0.0f);
   resetLipSyncState();
-  spkOwner = SPK_NONE;
+  spkOwner.store(SPK_NONE);
   cancelRequest = false;
   if (txHandle) {
-    i2s_channel_disable(txHandle);
+    esp_err_t txErr = i2s_channel_disable(txHandle);
+    if (txErr != ESP_OK) {
+      Serial.printf("[AUDIO] i2s_channel_disable(tx) err=0x%x\n", txErr);
+    }
   }
   if (rxHandle) {
     bool yielded = wakeWordAcquireMic(150);
+    if (!yielded) {
+      Serial.println("[AUDIO] wakeWordAcquireMic timeout in audioSleepPrepare");
+    }
     bool locked = audioRxLock(150);
-    i2s_channel_disable(rxHandle);
-    if (locked)
+    if (locked) {
+      esp_err_t rxErr = i2s_channel_disable(rxHandle);
+      if (rxErr != ESP_OK) {
+        Serial.printf("[AUDIO] i2s_channel_disable(rx) err=0x%x\n", rxErr);
+      }
       audioRxUnlock();
-    if (yielded)
-      wakeWordReleaseMic();
+    } else {
+      Serial.println("[AUDIO] audioRxLock timeout in audioSleepPrepare");
+    }
+    wakeWordReleaseMic();
   }
 }
 
 // Re-enables I2S TX and RX channels after waking from light sleep.
 void audioSleepWake() {
   if (txHandle) {
-    i2s_channel_enable(txHandle);
+    esp_err_t txErr = i2s_channel_enable(txHandle);
+    if (txErr != ESP_OK) {
+      Serial.printf("[AUDIO] i2s_channel_enable(tx) err=0x%x\n", txErr);
+    }
   }
   if (rxHandle) {
-    i2s_channel_enable(rxHandle);
+    esp_err_t rxErr = i2s_channel_enable(rxHandle);
+    if (rxErr != ESP_OK) {
+      Serial.printf("[AUDIO] i2s_channel_enable(rx) err=0x%x\n", rxErr);
+    }
   }
+  wakeWordReleaseMic();
 }
 
 void spkPushSample(int16_t s) {
   if (cancelRequest)
     return;
-  if (spkOwner != SPK_SPEECH)
+  s_lastSpeechPushAt.store(millis());
+  if (spkOwner.load() != SPK_SPEECH)
     spkBeginSpeech();
+
+  if (!s_adpcmActive.load()) {
+    int32_t absRaw = (s < 0) ? -(int32_t)s : (int32_t)s;
+    if (!s_ttsSpeechStarted) {
+      if (absRaw > TTS_SILENCE_THRESH) {
+        s_ttsSpeechStarted = true;
+        s_ttsSilentRun = 0;
+      } else if (++s_ttsSilentRun > TTS_LEADING_KEEP_SAMPLES) {
+        return;
+      }
+    } else if (absRaw <= TTS_SILENCE_THRESH) {
+      if (++s_ttsSilentRun > TTS_PAUSE_KEEP_SAMPLES) {
+        return;
+      }
+    } else {
+      s_ttsSilentRun = 0;
+    }
+  }
 
   // Delayed 2-band envelope tracking for DMA-aligned viseme lip sync
   float fs = (float)s * (1.0f / 32768.0f);
@@ -1423,4 +1561,133 @@ void makeWavHeader(uint8_t *h, uint32_t dataSize) {
   h[41] = dataSize >> 8;
   h[42] = dataSize >> 16;
   h[43] = dataSize >> 24;
+}
+
+// ============================================================
+// STREAMING IMA-ADPCM CLIP PLAYER (WITH LINEAR RESAMPLING)
+// ============================================================
+static const int8_t IMA_INDEX_TABLE[16] = {-1, -1, -1, -1, 2, 4, 6, 8,
+                                           -1, -1, -1, -1, 2, 4, 6, 8};
+
+static const uint16_t IMA_STEP_TABLE[89] = {
+    7,     8,     9,     10,    11,    12,    13,    14,    16,    17,
+    19,    21,    23,    25,    28,    31,    34,    37,    41,    45,
+    50,    55,    60,    66,    73,    80,    88,    97,    107,   118,
+    130,   143,   157,   173,   190,   209,   230,   253,   279,   307,
+    337,   371,   408,   449,   494,   544,   598,   658,   724,   796,
+    876,   963,   1060,  1166,  1282,  1411,  1552,  1707,  1878,  2066,
+    2272,  2499,  2749,  3024,  3327,  3660,  4026,  4428,  4871,  5358,
+    5894,  6484,  7132,  7845,  8630,  9493,  10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767};
+
+static inline int16_t decodeImaNibble(uint8_t nib, int32_t &pred,
+                                      int32_t &idx) {
+  int32_t step = (int32_t)IMA_STEP_TABLE[idx];
+  int32_t diffq = step >> 3;
+  if (nib & 4)
+    diffq += step;
+  if (nib & 2)
+    diffq += (step >> 1);
+  if (nib & 1)
+    diffq += (step >> 2);
+  if (nib & 8)
+    pred -= diffq;
+  else
+    pred += diffq;
+  if (pred > 32767)
+    pred = 32767;
+  else if (pred < -32768)
+    pred = -32768;
+  idx += IMA_INDEX_TABLE[nib & 0x0F];
+  if (idx < 0)
+    idx = 0;
+  else if (idx > 88)
+    idx = 88;
+  return (int16_t)pred;
+}
+
+bool playAdpcmClip(const uint8_t *data, size_t byteLen, uint32_t sampleRate,
+                   uint32_t totalSamples,
+                   bool (*onTick)(uint32_t elapsedMs, void *ctx), void *ctx) {
+  if (!data || byteLen == 0 || sampleRate == 0 || !txHandle)
+    return false;
+
+  uint32_t maxSamples = (uint32_t)byteLen * 2U;
+  if (totalSamples == 0 || totalSamples > maxSamples)
+    totalSamples = maxSamples;
+  if (totalSamples == 0)
+    return false;
+
+  toneStop();
+  s_adpcmActive.store(true);
+  spkBeginSpeech();
+
+  uint32_t phaseStep = (uint32_t)(((uint64_t)sampleRate << 16) / SAMPLE_RATE);
+  if (phaseStep == 0)
+    phaseStep = 1U << 16;
+
+  uint32_t phase = 0;
+  int32_t pred = 0;
+  int32_t idx = 0;
+  int32_t prevSample = decodeImaNibble(pgm_read_byte(data) & 0x0F, pred, idx);
+  uint32_t outCount = 0;
+  uint32_t startMs = millis();
+  uint32_t lastTickMs = startMs;
+  bool aborted = false;
+
+  if (onTick && !onTick(0, ctx)) {
+    aborted = true;
+  }
+
+  for (uint32_t sIdx = 1; sIdx < totalSamples && !aborted; ++sIdx) {
+    uint8_t packed = pgm_read_byte(data + (sIdx >> 1));
+    uint8_t nib = (sIdx & 1U) ? (packed >> 4) : (packed & 0x0FU);
+    int32_t curSample = decodeImaNibble(nib, pred, idx);
+
+    while (phase < 65536UL) {
+      int64_t diff = (int64_t)curSample - (int64_t)prevSample;
+      int32_t interp = prevSample + (int32_t)((diff * (int64_t)phase) >> 16);
+      if (interp > 32767)
+        interp = 32767;
+      else if (interp < -32768)
+        interp = -32768;
+      spkPushSample((int16_t)interp);
+      outCount++;
+      if ((outCount & 255U) == 0) {
+        serviceUi();
+        if (cancelRequest || startRecording) {
+          aborted = true;
+          break;
+        }
+        uint32_t now = millis();
+        if (onTick && (now - lastTickMs >= 30UL)) {
+          lastTickMs = now;
+          if (!onTick(now - startMs, ctx)) {
+            aborted = true;
+            break;
+          }
+        }
+        yield();
+      }
+      phase += phaseStep;
+    }
+    phase -= 65536UL;
+    prevSample = curSample;
+  }
+
+  if (aborted || cancelRequest || startRecording) {
+    spkAbortSpeech();
+  } else {
+    spkEndSpeech();
+  }
+  s_adpcmActive.store(false);
+  audioDrainRxDmaOnly();
+  wakeWordSuppressUntil(millis() + 250UL);
+  return !aborted && !cancelRequest && !startRecording;
+}
+
+bool playShinchanDanceAudio(bool (*onTick)(uint32_t elapsedMs, void *ctx),
+                            void *ctx) {
+  return playAdpcmClip(SHINCHAN_DANCE_ADPCM, sizeof(SHINCHAN_DANCE_ADPCM),
+                       SHINCHAN_DANCE_SR, SHINCHAN_DANCE_SAMPLES, onTick, ctx);
 }

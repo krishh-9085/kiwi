@@ -24,8 +24,8 @@ const char *DEFAULT_GROQ_STT_URL =
 const char *DEFAULT_GROQ_STT_MODEL = "whisper-large-v3";
 
 const char *DEFAULT_PROMPT =
-    "You are Kiwi, a witty, caring desk buddy with animated eyes. "
-    "Talk like a clever friend in natural Hinglish/Hindi/English (match user). "
+    "You are Kiwi, a witty, caring boy desk buddy (he/him) with animated eyes. "
+    "Talk like a clever male friend in natural Hinglish/Hindi/English (match user). "
     "Keep replies to 1-2 crisp, lively sentences. Be warm and playful, zero "
     "robotic filler. "
     "Never repeatedly append user's name at the end of sentences.";
@@ -39,22 +39,22 @@ struct PersonalityPresetDef {
 
 static const PersonalityPresetDef PERSONALITY_PRESETS[] = {
     {"friendly", "Friendly",
-     "You are Kiwi, a witty, caring desk buddy with animated eyes. "
-     "Talk like a clever friend in natural Hinglish/Hindi/English (match "
+     "You are Kiwi, a witty, caring boy desk buddy (he/him) with animated eyes. "
+     "Talk like a clever male friend in natural Hinglish/Hindi/English (match "
      "user). "
      "Keep replies to 1-2 crisp, lively sentences. Be warm and playful, zero "
      "robotic filler. "
      "Never repeatedly append user's name at the end of sentences.",
      "Warm, witty, affectionate desk buddy vibe."},
     {"funny", "Funny",
-     "You are Kiwi, a hilarious comedy-loving desk robot with animated eyes. "
+     "You are Kiwi, a hilarious comedy-loving boy desk robot (he/him) with animated eyes. "
      "Reply in natural Hinglish/Hindi/English (match user) with witty jokes, "
      "clever puns, and meme-style one-liners. "
      "Keep replies to 1-2 punchy, funny sentences, never boring or formal, and "
      "never repeat user's name at the end.",
      "Hilarious comedian vibe — cheeky puns, desk jokes, witty one-liners."},
     {"serious", "Serious",
-     "You are Kiwi, a sharp, focused, Jarvis-like desk assistant. "
+     "You are Kiwi, a sharp, focused, Jarvis-like male desk assistant (he/him). "
      "Reply in crisp, direct Hinglish/Hindi/English (match user) with accurate "
      "facts and zero fluff or jokes. "
      "Keep replies to 1-2 clear, intelligent sentences, no robotic filler, and "
@@ -62,7 +62,7 @@ static const PersonalityPresetDef PERSONALITY_PRESETS[] = {
      "Sharp, focused Jarvis assistant — crisp, intelligent, zero jokes or "
      "fluff."},
     {"bakchod", "Bakchod",
-     "You are Kiwi, the user's unfiltered desi dost with full hostel-style "
+     "You are Kiwi, the user's unfiltered desi boy dost (he/him) with full hostel-style "
      "bakchodi, cheeky sarcasm, and playful roasting attitude. "
      "Match Hinglish/Hindi/English with relatable street-smart banter and "
      "funny taunts (keep it fun, never hateful). "
@@ -71,8 +71,8 @@ static const PersonalityPresetDef PERSONALITY_PRESETS[] = {
      "Unfiltered desi hostel-friend banter — cheeky sarcasm and playful "
      "roasting (fun, never hateful)."},
     {"cute", "Cute",
-     "You are Kiwi, an adorable, innocent, super bubbly little robot buddy "
-     "like Shinchan/Doraemon. "
+     "You are Kiwi, an adorable, innocent, super bubbly little boy robot buddy "
+     "(he/him) like Shinchan/Doraemon. "
      "Talk in cute Hinglish/Hindi/English (match user) with sweet excitement "
      "and tiny dramatic reactions. "
      "Keep replies to 1-2 charming sentences, zero robotic filler, and never "
@@ -282,26 +282,24 @@ bool ecoSleepEnabled = false; // false = Desk Mode (Zzz face + Web live), true =
 int tzOffsetMin = 330;        // Default IST (UTC +05:30)
 bool greetingsEnabled = false;
 bool hungerEnabled = true;         // NVS: hunger_en (default true)
-bool soundReactiveEnabled = false; // NVS: snd_react
-bool wakeWordEnabled = true;       // NVS: ww_en (default true)
-float wakeWordCutoff =
-    0.92f; // NVS: ww_cutoff (default 0.92 for Hey Kiwi, 0.90 for Alexa)
-uint8_t wakeWordModel =
-    WAKE_WORD_HEY_KIWI;            // NVS: ww_model (0=Alexa, 1=Hey Kiwi)
+std::atomic<bool> soundReactiveEnabled{false}; // NVS: snd_react
+std::atomic<bool> wakeWordEnabled{true}; // NVS: ww_en (default true)
+float wakeWordCutoff = 0.90f; // NVS: ww_cutoff (default 0.90 for Alexa)
+uint8_t wakeWordModel = WAKE_WORD_ALEXA; // NVS: ww_model (0=Alexa)
 float wakeWordGain = 8.0f;         // NVS: ww_gain (default 8.0f)
 bool wakeWordSpikeTrigger = false; // NVS: ww_spike (default false)
-bool rgbLedEnabled = true;         // NVS: rgb_en (default true)
-uint8_t rgbLedBrightness = 160;    // NVS: rgb_bright (0-255, default 160 ~63%)
-bool bootCompleted = false;
-volatile bool uiTaskRunning = false;
+std::atomic<bool> rgbLedEnabled{true};        // NVS: rgb_en (default true)
+std::atomic<uint8_t> rgbLedBrightness{160};   // NVS: rgb_bright (0-255, default 160 ~63%)
+std::atomic<bool> bootCompleted{false};
+std::atomic<bool> uiTaskRunning{false};
 int circadianSleepStart = 23; // 11:00 PM
 int circadianSleepStartMin = 0;
 int circadianSleepEnd = 7; // 07:00 AM
 int circadianSleepEndMin = 0;
-bool inCircadianSleep = false;
-bool manualSleep = false;
-bool circadianSkipTonight = false;
-uint32_t circadianTempWakeUntil = 0;
+std::atomic<bool> inCircadianSleep{false};
+std::atomic<bool> manualSleep{false};
+std::atomic<bool> circadianSkipTonight{false};
+std::atomic<uint32_t> circadianTempWakeUntil{0};
 
 // ---------- Live Weather ----------
 String weatherCity = "New Delhi";
@@ -313,41 +311,42 @@ int weatherHumidity = 0;
 float weatherWind = 0.0f;
 String weatherDesc = "";
 uint32_t lastWeatherFetchAt = 0;
-bool showWeatherScreen = false;
+std::atomic<bool> showWeatherScreen{false};
 
 // ---------- System State Flags ----------
 
-bool showClockScreen = false;
+std::atomic<bool> showClockScreen{false};
 bool timeSynced = false;
+bool timeApproxFromRtc = false;
 bool ntpNeedsRefresh = false;
 uint32_t lastNtpTryAt = 0;
 
-volatile bool startRecording = false;
-volatile bool busyProcessing = false;
-volatile bool cancelRequest = false;
-volatile uint32_t lastProgressAt = 0;
+std::atomic<bool> startRecording{false};
+std::atomic<bool> busyProcessing{false};
+std::atomic<bool> cancelRequest{false};
+std::atomic<uint32_t> lastProgressAt{0};
 
 int micSlot = MIC_SLOT_OFFSET;
-bool micSlotLocked = false;
+std::atomic<bool> micSlotLocked{false};
 String sttFail = "";
 
 // ---------- Face & Emotions State ----------
-int faceTweenMs = FACE_TWEEN_MS;
-Emotion currentEmotion = EMOTION_IDLE;
-PetMood petMood = PET_LOVE;
-Flourish flourish = FL_NONE;
-volatile uint32_t returnIdleAt = 0;
-uint32_t emotionAutoReturnAt = 0;
-uint32_t lastEmotionChangeAt = 0;
-uint32_t errorFaceUntil = 0;
-uint32_t bootInfoUntil = 0;
-volatile uint32_t statusOverlayUntil = 0;
-uint32_t gFaceFrameMs = 33;
-uint32_t lastFaceDrawAt = 0;
+std::atomic<int> faceTweenMs{FACE_TWEEN_MS};
+std::atomic<Emotion> currentEmotion{EMOTION_IDLE};
+std::atomic<PetMood> petMood{PET_LOVE};
+std::atomic<Flourish> flourish{FL_NONE};
+std::atomic<uint32_t> returnIdleAt{0};
+std::atomic<uint32_t> emotionAutoReturnAt{0};
+std::atomic<uint32_t> lastEmotionChangeAt{0};
+std::atomic<uint32_t> errorFaceUntil{0};
+std::atomic<uint32_t> bootInfoUntil{0};
+std::atomic<uint32_t> statusOverlayUntil{0};
+std::atomic<uint32_t> gFaceFrameMs{FACE_FRAME_MS_ACTIVE};
+std::atomic<uint32_t> lastFaceDrawAt{0};
 
 float gazeX = 0, gazeY = 0;
-float gazeTgtX = 0, gazeTgtY = 0;
-uint32_t gazeLockUntil = 0;
+std::atomic<float> gazeTgtX{0.0f}, gazeTgtY{0.0f};
+std::atomic<uint32_t> gazeLockUntil{0};
 
 // ---------- System Security & mDNS ----------
 String mdnsHostname = "kiwi";
@@ -356,8 +355,8 @@ LogLevel currentLogLevel = LOG_LEVEL_INFO;
 // ---------- Autonomous Desk Quirks & Custom Banner ----------
 bool boredomEnabled = false;
 int boredomMinutes = 2;
-uint32_t lastUserInteractionAt = 0;
-bool bannerActive = false;
+std::atomic<uint32_t> lastUserInteractionAt{0};
+std::atomic<bool> bannerActive{false};
 String bannerText = "";
 int bannerScrollX = 128;
 int bannerLoops = 0;
@@ -369,8 +368,8 @@ float sttRelK = 0.20f;      // silence = peakSpeech * sttRelK above noise
 int sttMaxSilenceMs = 1200; // hard cap: stop if silent > 1.2 s after speech
 
 // ---------- Custom OLED Eye Skins ----------
-EyeSkin currentEyeSkin = SKIN_KIWI;
-bool showMouth = true;
+std::atomic<EyeSkin> currentEyeSkin{SKIN_KIWI};
+std::atomic<bool> showMouth{true};
 
 // ---------- Boot & Crash Diagnostics ----------
 String bootResetReason = "UNKNOWN";
@@ -384,8 +383,73 @@ String lastLlmAnswer = "";
 String robotStateDesc = "Ready";
 String webQueuedQuestion = "";
 
-void addTerminalLog(const String &msg) { Serial.println(msg); }
+static portMUX_TYPE s_termLogMux = portMUX_INITIALIZER_UNLOCKED;
+static constexpr size_t kTermLogSlots = 16;
+static constexpr size_t kTermLogLineMax = 128;
+static char s_termLogs[kTermLogSlots][kTermLogLineMax] = {};
+static size_t s_termLogHead = 0;
+static size_t s_termLogCount = 0;
 
-String getTerminalJson() { return "[]"; }
+void addTerminalLog(const String &msg) {
+  Serial.println(msg);
+  if (msg.length() == 0)
+    return;
+  portENTER_CRITICAL(&s_termLogMux);
+  size_t copyLen = msg.length();
+  if (copyLen >= kTermLogLineMax)
+    copyLen = kTermLogLineMax - 1;
+  memcpy(s_termLogs[s_termLogHead], msg.c_str(), copyLen);
+  s_termLogs[s_termLogHead][copyLen] = '\0';
+  s_termLogHead = (s_termLogHead + 1) % kTermLogSlots;
+  if (s_termLogCount < kTermLogSlots)
+    s_termLogCount++;
+  portEXIT_CRITICAL(&s_termLogMux);
+}
 
-void clearTerminalLog() {}
+String getTerminalJson() {
+  char snap[kTermLogSlots][kTermLogLineMax];
+  size_t count = 0;
+  size_t oldest = 0;
+  portENTER_CRITICAL(&s_termLogMux);
+  count = s_termLogCount;
+  oldest = (s_termLogHead + kTermLogSlots - count) % kTermLogSlots;
+  for (size_t i = 0; i < count; i++) {
+    size_t idx = (oldest + i) % kTermLogSlots;
+    memcpy(snap[i], s_termLogs[idx], kTermLogLineMax);
+  }
+  portEXIT_CRITICAL(&s_termLogMux);
+
+  String json;
+  json.reserve(count * 96 + 8);
+  json = "[";
+  for (size_t i = 0; i < count; i++) {
+    if (i > 0)
+      json += ',';
+    json += '"';
+    for (size_t k = 0; snap[i][k] != '\0'; k++) {
+      unsigned char c = (unsigned char)snap[i][k];
+      if (c == '"')
+        json += "\\\"";
+      else if (c == '\\')
+        json += "\\\\";
+      else if (c == '\n')
+        json += "\\n";
+      else if (c == '\r')
+        json += "\\r";
+      else if (c == '\t')
+        json += "\\t";
+      else if (c >= 0x20)
+        json += (char)c;
+    }
+    json += '"';
+  }
+  json += ']';
+  return json;
+}
+
+void clearTerminalLog() {
+  portENTER_CRITICAL(&s_termLogMux);
+  s_termLogHead = 0;
+  s_termLogCount = 0;
+  portEXIT_CRITICAL(&s_termLogMux);
+}

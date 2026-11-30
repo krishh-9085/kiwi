@@ -21,17 +21,47 @@
 #include <WiFi.h>
 #include <esp_core_dump.h>
 
-void handleDoAction() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
-  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  server.sendHeader("Access-Control-Allow-Headers", "*");
+static bool isValidSafeMemoryText(const String &s, size_t maxBytes, bool allowEmpty) {
+  if (s.length() > maxBytes)
+    return false;
+  if (!allowEmpty && s.length() == 0)
+    return false;
+  for (size_t i = 0; i < s.length(); i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c < 0x20 || c >= 0x7F)
+      return false;
+  }
+  String low = s;
+  low.toLowerCase();
+  if (low.indexOf("[mem:") >= 0 || low.indexOf("[followup:") >= 0 ||
+      low.indexOf("[action:") >= 0) {
+    return false;
+  }
+  return true;
+}
 
-  if (server.method() == HTTP_OPTIONS) {
-    server.send(204);
+void handleDoAction() {
+  if (server.method() == HTTP_GET && server.hasArg("animations") &&
+      server.args() == 1) {
+    notifyWebRequest();
+    if (!verifyPortalSameOrigin()) {
+      sendPortalRejectOrigin();
+      return;
+    }
+    server.send(200, "application/json", animationListJson());
     return;
   }
 
-  notifyWebRequest();
+  if (!verifyPortalWriteRequest()) {
+    return;
+  }
+  if (server.hasHeader("Content-Length") &&
+      server.header("Content-Length").toInt() > 4096) {
+    server.send(413, "application/json",
+                "{\"ok\":false,\"error\":\"Request body too large\"}");
+    return;
+  }
+
   lastUserInteractionAt = millis();
   extendTempWakeIfActive(CIRCADIAN_TEMP_WAKE_MS);
   if (!server.hasArg("animations")) {
@@ -90,9 +120,9 @@ void handleDoAction() {
     }
     String q = server.arg("ask");
     q.trim();
-    if (q.length() == 0) {
-      server.send(200, "application/json",
-                  "{\"ok\":false,\"reason\":\"empty\"}");
+    if (q.length() == 0 || q.length() > 500) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"reason\":\"invalid_length\",\"error\":\"Prompt must be 1..500 characters\"}");
       return;
     }
     webQueuedQuestion = q;
@@ -157,6 +187,7 @@ void handleDoAction() {
   // Timer Control (cancel or start)
   if (server.hasArg("timer")) {
     String tCmd = server.arg("timer");
+    tCmd.trim();
     if (tCmd == "cancel" || tCmd == "stop") {
       if (isRobotTimerRinging()) {
         stopRobotTimerAlarm();
@@ -166,13 +197,16 @@ void handleDoAction() {
       server.send(200, "application/json", "{\"ok\":true,\"timer\":false}");
       return;
     }
-    int sec = tCmd.toInt();
-    if (sec > 0) {
-      startRobotTimer(sec, "Portal Timer");
-      server.send(200, "application/json",
-                  "{\"ok\":true,\"timer\":true,\"sec\":" + String(sec) + "}");
+    int sec = 0;
+    if (!parseStrictInt(tCmd, sec) || sec < 1 || sec > 86400) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Timer must be between 1 and 86400 seconds\"}");
       return;
     }
+    startRobotTimer(sec, "Portal Timer");
+    server.send(200, "application/json",
+                "{\"ok\":true,\"timer\":true,\"sec\":" + String(sec) + "}");
+    return;
   }
 
   // Soundboard FX
@@ -200,18 +234,15 @@ void handleDoAction() {
       soundSadViolin();
     } else if (s == "sparkle") {
       setEmotion(EMOTION_HAPPY);
-      flourish = FL_SPARKLE;
-      flourishT0 = millis();
+      setFlourish(FL_SPARKLE);
       soundPetSparkle();
     } else if (s == "love") {
       setEmotion(EMOTION_HEARTS);
-      flourish = FL_HEART;
-      flourishT0 = millis();
+      setFlourish(FL_HEART);
       soundPetLove();
     } else if (s == "kiss") {
       setEmotion(EMOTION_WINK);
-      flourish = FL_HEART;
-      flourishT0 = millis();
+      setFlourish(FL_HEART);
       soundPetKiss();
     } else if (s == "surprised") {
       setEmotion(EMOTION_SURPRISED);
@@ -221,17 +252,21 @@ void handleDoAction() {
       soundPetSleepy();
     } else if (s == "laugh") {
       setEmotion(EMOTION_LAUGHING);
-      flourish = FL_NOTE;
-      flourishT0 = millis();
+      setFlourish(FL_NOTE);
       soundLaughing();
     } else if (s == "cry") {
       setEmotion(EMOTION_CRYING);
       soundCrying();
     } else if (s == "chime") {
       setEmotion(EMOTION_EXCITED);
-      flourish = FL_STAR;
-      flourishT0 = millis();
+      setFlourish(FL_STAR);
       playBootChime();
+    } else if (s == "dance" || s == "shinchan" || s == "balle" || s == "shava") {
+      pendingSound = 10;
+      addTerminalLog("[WEB] Shinchan Balle Balle Dance queued!");
+      server.send(200, "application/json",
+                  "{\"ok\":true,\"sound\":\"" + escJson(s) + "\"}");
+      return;
     }
     returnIdleAt = millis() + 3000;
     server.send(200, "application/json",
@@ -239,10 +274,24 @@ void handleDoAction() {
     return;
   }
 
+  if (server.hasArg("dance")) {
+    pendingSound = 10;
+    addTerminalLog("[WEB] Shinchan Balle Balle Dance queued!");
+    server.send(200, "application/json", "{\"ok\":true,\"sound\":\"dance\"}");
+    return;
+  }
+
   // Custom OLED Marquee Banner & Animations
   if (server.hasArg("animation")) {
+    int slot = -1;
+    if (!parseStrictInt(server.arg("animation"), slot) || slot < 0 || slot > 2 ||
+        !hasCustomAnimationSlot((uint8_t)slot)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Invalid or empty animation slot\"}");
+      return;
+    }
     bannerActive = false;
-    playAnimation((uint8_t)server.arg("animation").toInt());
+    playAnimation((uint8_t)slot);
     server.send(200, "application/json", "{\"ok\":true}");
     return;
   }
@@ -257,10 +306,21 @@ void handleDoAction() {
     return;
   }
   if (server.hasArg("banner")) {
+    String bTxt = server.arg("banner");
+    bTxt.trim();
+    if (bTxt.length() == 0 || bTxt.length() > 120) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Banner must be 1..120 characters\"}");
+      return;
+    }
     stopAnimation();
     {
-      DisplayLockGuard lock(80);
-      bannerText = server.arg("banner");
+      DisplayLockGuard lock(150);
+      if (!lock.locked()) {
+        server.send(503, "application/json", "{\"ok\":false,\"error\":\"display busy\"}");
+        return;
+      }
+      bannerText = bTxt;
       bannerActive = true;
       bannerScrollX = SCREEN_WIDTH + 10;
       bannerLoops = 0;
@@ -291,14 +351,17 @@ void handleDoAction() {
 
   // Autonomous Boredom Interval Live Action
   if (server.hasArg("boredom_mins")) {
-    int m = server.arg("boredom_mins").toInt();
-    if (m >= 1 && m <= 60) {
-      boredomMinutes = m;
-      saveConfig();
-      resetBoredomInterval();
-      Serial.printf("[PORTAL] Boredom interval live set to: %d minutes\n",
-                    boredomMinutes);
+    int m = 0;
+    if (!parseStrictInt(server.arg("boredom_mins"), m) || m < 1 || m > 60) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"boredom_mins must be 1..60\"}");
+      return;
     }
+    boredomMinutes = m;
+    saveConfig();
+    resetBoredomInterval();
+    Serial.printf("[PORTAL] Boredom interval live set to: %d minutes\n",
+                  boredomMinutes);
     server.send(200, "application/json",
                 "{\"ok\":true,\"boredom_mins\":" + String(boredomMinutes) +
                     "}");
@@ -308,17 +371,21 @@ void handleDoAction() {
   // Custom OLED Eye Skin Action
   if (server.hasArg("skin")) {
     String s = server.arg("skin");
-    EyeSkin nextSkin = parseEyeSkinArg(s);
-    {
-      DisplayLockGuard lock(80);
-      currentEyeSkin = nextSkin;
+    EyeSkin nextSkin = SKIN_KIWI;
+    if (!tryParseEyeSkinArg(s, nextSkin)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Unknown eye skin\"}");
+      return;
     }
+    currentEyeSkin = nextSkin;
+    s.trim();
     s.toLowerCase();
 
     saveConfig();
 
     soundPetSparkle();
-    Serial.printf("[PORTAL] Eye skin switched to: %d\n", (int)currentEyeSkin);
+    Serial.printf("[PORTAL] Eye skin switched to: %d\n",
+                  (int)currentEyeSkin.load());
     server.send(200, "application/json",
                 "{\"ok\":true,\"skin\":\"" + escJson(s) + "\"}");
     return;
@@ -336,7 +403,7 @@ void handleDoAction() {
     }
     bool sleepingNow = (manualSleep || inCircadianSleep);
     Serial.printf("[PORTAL] Sleep mode set to: %d (skipTonight=%d)\n",
-                  sleepingNow, circadianSkipTonight);
+                  (int)sleepingNow, (int)circadianSkipTonight.load());
     server.send(200, "application/json",
                 "{\"ok\":true,\"sleeping\":" +
                     String(sleepingNow ? "true" : "false") +
@@ -347,11 +414,12 @@ void handleDoAction() {
 
   // Live Snooze (temporary wake from scheduled sleep without disabling it)
   if (server.hasArg("snooze")) {
-    int mins = server.arg("snooze").toInt();
-    if (mins < 1)
-      mins = 15;
-    if (mins > 180)
-      mins = 180;
+    int mins = 0;
+    if (!parseStrictInt(server.arg("snooze"), mins) || mins < 1 || mins > 180) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Snooze must be 1..180 minutes\"}");
+      return;
+    }
     wakeKiwiFromSleep(false, (uint32_t)mins * 60000UL, true);
     Serial.printf("[PORTAL] Snooze wake set for %d min\n", mins);
     server.send(200, "application/json",
@@ -374,15 +442,18 @@ void handleDoAction() {
 
   // Live Timezone Offset (minutes from UTC, e.g. 330 for IST +5:30)
   if (server.hasArg("tz_min")) {
-    int tz = server.arg("tz_min").toInt();
-    if (tz >= -720 && tz <= 840) {
-      tzOffsetMin = tz;
-      saveConfig();
-      startNtpAsync();
-      ntpNeedsRefresh = true;
-      onCircadianScheduleChanged();
-      Serial.printf("[PORTAL] Timezone offset set to: %d min\n", tzOffsetMin);
+    int tz = 0;
+    if (!parseStrictInt(server.arg("tz_min"), tz) || tz < -720 || tz > 840) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"tz_min must be between -720 and 840\"}");
+      return;
     }
+    tzOffsetMin = tz;
+    saveConfig();
+    startNtpAsync();
+    ntpNeedsRefresh = true;
+    onCircadianScheduleChanged();
+    Serial.printf("[PORTAL] Timezone offset set to: %d min\n", tzOffsetMin);
     char localStr[8] = "";
     struct tm ti;
     if (timeSynced && getLocalTime(&ti, 10)) {
@@ -492,7 +563,7 @@ void handleDoAction() {
     soundReactiveEnabled = parsePortalBool(server.arg("snd_react"));
     saveConfig();
     Serial.printf("[PORTAL] Sound reactive face live set to: %d\n",
-                  soundReactiveEnabled);
+                  (int)soundReactiveEnabled.load());
     server.send(200, "application/json",
                 "{\"ok\":true,\"snd_react\":" +
                     String(soundReactiveEnabled ? "true" : "false") + "}");
@@ -504,7 +575,7 @@ void handleDoAction() {
     wakeWordEnabled = parsePortalBool(server.arg("ww_en"));
     wakeWordSetEnabled(wakeWordEnabled);
     saveConfig();
-    Serial.printf("[PORTAL] Wake-word live set to: %d\n", wakeWordEnabled);
+    Serial.printf("[PORTAL] Wake-word live set to: %d\n", (int)(bool)wakeWordEnabled);
     server.send(200, "application/json",
                 "{\"ok\":true,\"ww_en\":" +
                     String(wakeWordEnabled ? "true" : "false") + "}");
@@ -512,7 +583,13 @@ void handleDoAction() {
   }
 
   if (server.hasArg("ww_cutoff")) {
-    wakeWordCutoff = server.arg("ww_cutoff").toFloat();
+    float c = 0.0f;
+    if (!parseStrictFloat(server.arg("ww_cutoff"), c) || c < 0.10f || c > 0.98f) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"ww_cutoff must be between 0.10 and 0.98\"}");
+      return;
+    }
+    wakeWordCutoff = c;
     wakeWordSetSensitivity(wakeWordCutoff);
     saveConfig();
     invalidateStatusCache();
@@ -523,9 +600,9 @@ void handleDoAction() {
     return;
   }
 
-  // Live Wake-Word Model Switch (0=Alexa, 1=Hey Kiwi)
+  // Live Wake-Word Model Switch (0=Alexa)
   if (server.hasArg("ww_model")) {
-    uint8_t mIdx = WAKE_WORD_HEY_KIWI;
+    uint8_t mIdx = WAKE_WORD_ALEXA;
     if (!wakeWordParseModelIndex(server.arg("ww_model"), mIdx)) {
       server.send(400, "application/json",
                   "{\"ok\":false,\"error\":\"Invalid wake-word model\"}");
@@ -551,7 +628,12 @@ void handleDoAction() {
 
   // Live Wake-Word Gain Tuning (0.5 to 20.0, default 8.0)
   if (server.hasArg("ww_gain")) {
-    float g = server.arg("ww_gain").toFloat();
+    float g = 0.0f;
+    if (!parseStrictFloat(server.arg("ww_gain"), g) || g < 0.5f || g > 20.0f) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"ww_gain must be between 0.5 and 20.0\"}");
+      return;
+    }
     wakeWordSetGain(g);
     saveConfig();
     invalidateStatusCache();
@@ -636,7 +718,8 @@ void handleDoAction() {
     rgbLedEnabled = parsePortalBool(server.arg("rgb_en"));
     rgbLedSetEnabled(rgbLedEnabled);
     saveConfig();
-    Serial.printf("[PORTAL] Pin 48 RGB LED live set to: %d\n", rgbLedEnabled);
+    Serial.printf("[PORTAL] Pin 48 RGB LED live set to: %d\n",
+                  (int)rgbLedEnabled.load());
     server.send(200, "application/json",
                 "{\"ok\":true,\"rgb_en\":" +
                     String(rgbLedEnabled ? "true" : "false") + "}");
@@ -654,7 +737,7 @@ void handleDoAction() {
     rgbLedSetBrightness(rgbLedBrightness);
     saveConfig();
     Serial.printf("[PORTAL] Pin 48 RGB LED brightness set to: %d%% (%d/255)\n",
-                  bPct, rgbLedBrightness);
+                  bPct, (int)rgbLedBrightness.load());
     server.send(200, "application/json",
                 "{\"ok\":true,\"rgb_bright\":" + String(bPct) + "}");
     return;
@@ -669,7 +752,18 @@ void handleDoAction() {
       c = c.substring(3);
     else if (c.startsWith("#"))
       c = c.substring(1);
-    long hexVal = strtol(c.c_str(), NULL, 16);
+    bool validHex = (c.length() == 6);
+    for (size_t i = 0; validHex && i < 6; i++) {
+      if (!isxdigit((unsigned char)c[i]))
+        validHex = false;
+    }
+    if (!validHex) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Invalid rgb_color (expected 6 hex digits)\"}");
+      return;
+    }
+    c.toUpperCase();
+    unsigned long hexVal = strtoul(c.c_str(), NULL, 16);
     uint8_t r = (hexVal >> 16) & 0xFF;
     uint8_t g = (hexVal >> 8) & 0xFF;
     uint8_t b = hexVal & 0xFF;
@@ -760,8 +854,14 @@ void handleDoAction() {
     if (v > 100)
       v = 100;
     speakerVolume = v;
-    saveConfig();
-    Serial.printf("[PORTAL] Speaker volume live set to: %d%%\n", speakerVolume);
+    bool isDrag = server.hasArg("drag") && server.arg("drag") == "1";
+    if (isDrag) {
+      saveConfig();
+    } else {
+      saveVolumeNvsOnly();
+    }
+    Serial.printf("[PORTAL] Speaker volume live set to: %d%% (%s)\n",
+                  speakerVolume, isDrag ? "drag-debounced" : "saved");
     server.send(200, "application/json",
                 "{\"ok\":true,\"volume\":" + String(speakerVolume) + "}");
     return;
@@ -774,7 +874,7 @@ void handleDoAction() {
     saveConfig();
     invalidateStatusCache();
     server.send(200, "application/json",
-                "{\"ok\":true,\"face_tween\":" + String(faceTweenMs) + "}");
+                "{\"ok\":true,\"face_tween\":" + String(faceTweenMs.load()) + "}");
     return;
   }
 
@@ -808,6 +908,7 @@ void handleDoAction() {
                     "\",\"historyCleared\":" +
                     String(changed ? "true" : "false") +
                     ",\"prompt\":\"" + escJson(getEffectiveSystemPrompt()) +
+                    "\",\"customPrompt\":\"" + escJson(systemPrompt) +
                     "\"}");
     return;
   }
@@ -835,28 +936,78 @@ void handleDoAction() {
     return;
   }
   if (server.hasArg("delmem")) {
-    int idx = server.arg("delmem").toInt();
-    removeMemoryFact(idx);
+    int idx = -1;
+    if (!parseStrictInt(server.arg("delmem"), idx) || idx < 0 ||
+        idx >= kiwiMemory.memoryCount) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Invalid memory index\"}");
+      return;
+    }
+    bool ok = removeMemoryFact(idx);
     invalidateStatusCache();
+    if (!ok) {
+      server.send(507, "application/json",
+                  "{\"ok\":false,\"error\":\"NVS write failed\"}");
+      return;
+    }
     server.send(200, "application/json", "{\"ok\":true,\"deleted\":true}");
     return;
   }
   if (server.hasArg("addmem")) {
-    bool added = addMemoryFact(server.arg("addmem"));
+    String fact = server.arg("addmem");
+    fact.trim();
+    if (!isValidSafeMemoryText(fact, 160, false)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Fact must be 1..160 printable ASCII characters without control tags\"}");
+      return;
+    }
+    if (!addMemoryFactNoSave(fact, true)) {
+      server.send(200, "application/json", "{\"ok\":false,\"duplicate\":true}");
+      return;
+    }
+    bool saved = saveMemory();
     invalidateStatusCache();
-    server.send(200, "application/json",
-                added ? "{\"ok\":true}" : "{\"ok\":false,\"duplicate\":true}");
+    if (!saved) {
+      server.send(507, "application/json",
+                  "{\"ok\":false,\"error\":\"NVS write failed\"}");
+      return;
+    }
+    server.send(200, "application/json", "{\"ok\":true}");
     return;
   }
   if (server.hasArg("setname")) {
-    setOwnerName(server.arg("setname"));
+    String nm = server.arg("setname");
+    nm.trim();
+    if (!isValidSafeMemoryText(nm, 40, true)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Owner name must be <=40 printable ASCII characters\"}");
+      return;
+    }
+    bool saved = setOwnerName(nm);
     invalidateStatusCache();
+    if (!saved) {
+      server.send(507, "application/json",
+                  "{\"ok\":false,\"error\":\"NVS write failed\"}");
+      return;
+    }
     server.send(200, "application/json", "{\"ok\":true}");
     return;
   }
   if (server.hasArg("setfriends")) {
-    setFriendsFamily(server.arg("setfriends"));
+    String fr = server.arg("setfriends");
+    fr.trim();
+    if (!isValidSafeMemoryText(fr, 300, true)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Friends list must be <=300 printable ASCII characters\"}");
+      return;
+    }
+    bool saved = setFriendsFamily(fr);
     invalidateStatusCache();
+    if (!saved) {
+      server.send(507, "application/json",
+                  "{\"ok\":false,\"error\":\"NVS write failed\"}");
+      return;
+    }
     server.send(200, "application/json", "{\"ok\":true}");
     return;
   }
@@ -896,7 +1047,7 @@ void handleDoAction() {
     if (snd)
       soundClock();
     if (!timeSynced && WiFi.status() == WL_CONNECTED)
-      syncTimeFromNTP();
+      startNtpAsync();
     server.send(200, "application/json", "{\"ok\":true}");
     return;
   }
@@ -910,8 +1061,7 @@ void handleDoAction() {
     showClockScreen = false;
     if (snd)
       soundWeather();
-    if (lastWeatherFetchAt == 0 ||
-        millis() - lastWeatherFetchAt > 10 * 60 * 1000 || weatherCode < 0) {
+    if (shouldRefreshWeather(10UL * 60UL * 1000UL)) {
       fetchWeatherAsync();
     }
     server.send(200, "application/json", "{\"ok\":true}");

@@ -6,6 +6,7 @@
 #include "core/Timing.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceEngine.h"
+#include "face/FaceExpressions.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/WakeWordEngine.h"
 #include "ai/AiService.h"
@@ -16,9 +17,14 @@
 // COMMAND: EMOTIONS
 // ============================================================
 bool handleEmotionCommand(const String &qIn) {
-  String q = qIn;
-  q.toLowerCase();
-  q.trim();
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
+
+  // Never hijack explicit personality/mode switch requests (e.g. "cute mode", "funny vibe")
+  if (hasWord(q, {"mode", "personality", "persona", "vibe", "style",
+                  "avatar", "avtar"}) ||
+      hasAny(q, {"मोड", "मूड", "पर्सनैलिटी"})) {
+    return false;
+  }
 
   // ============================================================
   // SPECIAL HIGH-PRIORITY ACTION COMMANDS: CRY & LAUGH
@@ -35,7 +41,7 @@ bool handleEmotionCommand(const String &qIn) {
     uint32_t t0 = millis();
     const uint32_t CRY_TARGET_MS = 4800UL;
     returnIdleAt = t0 + CRY_TARGET_MS;
-    emotionAutoReturnAt = returnIdleAt;
+    emotionAutoReturnAt = returnIdleAt.load();
     soundCrying();
 
     while (millis() - t0 < CRY_TARGET_MS) {
@@ -82,7 +88,7 @@ bool handleEmotionCommand(const String &qIn) {
     setEmotion(EMOTION_LAUGHING);
     uint32_t t0 = millis();
     returnIdleAt = t0 + LAUGH_TARGET_MS + 3000UL;
-    emotionAutoReturnAt = returnIdleAt;
+    emotionAutoReturnAt = returnIdleAt.load();
 
     bool spoke = false;
     // Generate vocal laugh via Fish Audio whenever a Fish API key & Wi-Fi exist
@@ -102,7 +108,7 @@ bool handleEmotionCommand(const String &qIn) {
       setEmotion(EMOTION_LAUGHING);
       t0 = millis();
       returnIdleAt = t0 + LAUGH_TARGET_MS;
-      emotionAutoReturnAt = returnIdleAt;
+      emotionAutoReturnAt = returnIdleAt.load();
       soundLaughing();
 
       bool secondGigglePlayed = false;
@@ -226,6 +232,29 @@ bool handleEmotionCommand(const String &qIn) {
     return executeLaughAction();
   }
 
+  bool isDanceInfoQuestion =
+      hasAny(q, {"what is dance", "how to dance", "why dance", "who dances",
+                 "definition of dance", "history of dance", "recipe",
+                 "explain dance"});
+  bool isDanceReq =
+      !isDanceInfoQuestion &&
+      (hasAny(q, {"balle balle", "balle-balle", "shava shava", "shava-shava",
+                  "shaba shaba", "dance karke", "dance kar ke", "dance dikha",
+                  "dance karo", "dance kr", "naach ke", "naach kar",
+                  "nach ke", "nach kar", "naach dikha", "naach lo", "nach lo",
+                  "naach do", "nach do", "naacho na", "nacho na",
+                  "thoda dance", "thoda naach", "thoda nach",
+                  "zara dance", "zara naach", "shinchan dance",
+                  "डांस कर", "डांस दिखा", "नाच के", "नाच कर", "नाच दिखा",
+                  "नाचो", "बल्ले बल्ले", "शावा शावा"}) ||
+       (hasWord(q, {"dance", "naach", "nach", "naacho", "nacho", "dancing",
+                    "bhangra", "balle", "shava", "डांस", "नाच"}) &&
+        !hasWord(q, {"why", "what", "who", "history", "meaning", "explain"})));
+
+  if (isDanceReq) {
+    return executeShinchanDanceAction();
+  }
+
   // Negative filter: Reject questions, stories, recipes, informational requests
   // for other emotions
   if (hasAny(q, {"why", "how", "who", "what", "explain", "tell me", "recipe",
@@ -347,9 +376,7 @@ bool handleEmotionCommand(const String &qIn) {
 // COMMAND: SKINS / THEMES
 // ============================================================
 bool handleSkinCommand(const String &qIn) {
-  String q = qIn;
-  q.toLowerCase();
-  q.trim();
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 
   // Negative filter: Reject stories, general questions, movie/animal
   // discussions
@@ -420,8 +447,8 @@ bool handleSkinCommand(const String &qIn) {
 
   // If user asked to cycle or change eyes without specifying a theme name:
   if (name.length() == 0 && isCycleCommand) {
-    DisplayLockGuard lock(80);
-    targetSkin = (EyeSkin)(((uint8_t)currentEyeSkin + 1) % SKIN_COUNT);
+    FaceStateGuard guard;
+    targetSkin = (EyeSkin)(((uint8_t)currentEyeSkin.load() + 1) % SKIN_COUNT);
     const char *skinNames[SKIN_COUNT] = {"Kiwi", "Pixel 8-Bit", "Lumina Spark",
                                          "Mecha", "EMO Style", "Kiwi+"};
     name = skinNames[targetSkin];
@@ -432,10 +459,7 @@ bool handleSkinCommand(const String &qIn) {
 
   // Apply new skin immediately (<10ms!)
   Serial.printf("[CMD] Fast-path: eye skin -> %s\n", name.c_str());
-  {
-    DisplayLockGuard lock(80);
-    currentEyeSkin = targetSkin;
-  }
+  currentEyeSkin = targetSkin;
   saveConfig();
   soundPetSparkle();
   if (sttLang == "hi" || containsDevanagari(qIn) ||

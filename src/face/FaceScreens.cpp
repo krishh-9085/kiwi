@@ -1,13 +1,14 @@
 #include "face/FaceScreens.h"
 #include "behavior/CircadianEngine.h"
-#include "core/Timing.h"
-#include "face/AnimationEngine.h"
 #include "behavior/InteractionManager.h"
 #include "config/AppConfig.h"
+#include "core/Timing.h"
+#include "face/AnimationEngine.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceExpressions.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/TouchController.h"
+#include "integrations/WeatherService.h"
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <WiFi.h>
@@ -68,8 +69,10 @@ void drawClockScreen() {
     return;
   }
 
-  // Check if current time falls in Night Schedule (skip screen-off during temp wake so clock stays readable)
-  bool isNightTime = isCircadianScheduleActiveNow() && !isCircadianTempWakeActive();
+  // Check if current time falls in Night Schedule (skip screen-off during temp
+  // wake so clock stays readable)
+  bool isNightTime =
+      isCircadianScheduleActiveNow() && !isCircadianTempWakeActive();
 
   // Apply night mode to clock screen (keep display ON when clock was requested)
   if (isNightTime) {
@@ -118,7 +121,7 @@ void drawClockScreen() {
            months[timeinfo.tm_mon % 12], timeinfo.tm_year + 1900);
   printCentered(String(dateStr), 50 + shiftY, shiftX);
 
-// Seconds bar removed as requested
+  // Seconds bar removed as requested
 
   presentDisplay();
 }
@@ -133,11 +136,17 @@ void drawWeatherScreen() {
   display.setTextColor(SSD1306_WHITE);
 
   // If weather hasn't loaded yet
-  if (lastWeatherFetchAt == 0 || weatherCode < 0 || weatherDesc.length() == 0) {
+  if (!hasValidWeatherData()) {
     display.setTextSize(1);
     printCentered(fitText(weatherCity, 124), 8);
     display.drawFastHLine(14, 20, SCREEN_WIDTH - 28, SSD1306_WHITE);
-    printCentered("Fetching live weather...", 32);
+    const char *statusMsg = "Fetching live weather...";
+    if (WiFi.status() != WL_CONNECTED) {
+      statusMsg = "Waiting for Wi-Fi...";
+    } else if (!isWeatherFetchRunning() && hasWeatherFetchError()) {
+      statusMsg = "Retrying weather...";
+    }
+    printCentered(statusMsg, 32);
 
     // Smooth eased ping-pong loading bar
     display.drawRoundRect(20, 48, 88, 8, 3, SSD1306_WHITE);
@@ -402,12 +411,10 @@ void drawConnectedNotice(const char *title, uint32_t holdMs) {
 }
 
 void showStatus(const char *l1, const char *l2, uint32_t ms) {
-  if (displayLock(100)) {
+  if (displayLock(150)) {
     statusOverlayUntil = millis() + ms;
     drawMessage(l1, l2);
     displayUnlock();
-  } else {
-    statusOverlayUntil = millis() + ms;
   }
   soundError();
   uint32_t t0 = millis();

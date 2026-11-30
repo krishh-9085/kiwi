@@ -15,7 +15,7 @@ export default function Toast({ toast, onClose }) {
   const isInfo = message.toLowerCase().includes('listen') || message.toLowerCase().includes('connecting') || message.toLowerCase().includes('target')
 
   return (
-    <div className="flux-toast-wrapper" role="status" aria-live="polite">
+    <output className="flux-toast-wrapper" aria-live="polite">
       <div
         className={`flux-toast-card flux-toast-enter ${isError ? 'is-error' : isInfo ? 'is-info' : 'is-success'}`}
       >
@@ -35,13 +35,13 @@ export default function Toast({ toast, onClose }) {
           <button
             type="button"
             onClick={onClose}
-            className="flux-toast-close"
+            className="flux-toast-close flux-hit-btn"
             aria-label="Close notification"
           >
             <X size={12} />
           </button>
         )}
       </div>
-    </div>
+    </output>
   )
 }

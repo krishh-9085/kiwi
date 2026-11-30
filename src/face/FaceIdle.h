@@ -1,16 +1,17 @@
 #pragma once
 #include "core/CoreTypes.h"
 #include <Arduino.h>
+#include <atomic>
 
 
-extern uint32_t nextIdleLookAt;
-extern uint32_t petMoodT0;
-extern uint32_t flourishT0;
+extern std::atomic<uint32_t> nextIdleLookAt;
+extern std::atomic<uint32_t> petMoodT0;
+extern std::atomic<uint32_t> flourishT0;
 extern int eyeOpenPct;   // 0..100 (kept for compatibility)
 extern float eyeOpenAmt; // 0.0..1.0 smooth eyelid openness
 extern bool eyeBlinking;
-extern uint32_t activeWinkEnd;
-extern bool activeWinkLeft;
+extern std::atomic<uint32_t> activeWinkEnd;
+extern std::atomic<bool> activeWinkLeft;
 extern float gazeMicroX; // tiny involuntary eye drift (micro-saccades)
 extern float gazeMicroY;
 extern float idleSighY;   // Organic desk sigh vertical offset

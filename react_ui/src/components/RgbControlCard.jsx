@@ -10,6 +10,15 @@ const MOOD_COLOR_MAP = {
   excited: '#F59E0B',     // Warm Sunny Gold
   party: '#F59E0B',       // Warm Sunny Gold
   petted: '#EC4899',      // Sweet Rose Pink
+  love: '#EC4899',        // Pet Mood Love
+  giggle: '#EC4899',      // Pet Mood Giggle
+  shy: '#EC4899',         // Pet Mood Shy
+  sparkle: '#EC4899',     // Pet Mood Sparkle
+  kiss: '#EC4899',        // Pet Mood Kiss
+  cuddle: '#EC4899',      // Pet Mood Cuddle
+  playful: '#EC4899',     // Pet Mood Playful
+  sleepy: '#EC4899',      // Pet Mood Sleepy
+  proud_pet: '#EC4899',   // Pet Mood Proud
   hearts: '#EC4899',      // Sweet Rose Pink
   lovestruck: '#EC4899',  // Sweet Rose Pink
   cute: '#EC4899',        // Sweet Rose Pink
@@ -113,7 +122,11 @@ export default function RgbControlCard({
 }) {
   const [hsv, setHsv] = useState(() => hexToHsv(initialColor))
   const [isOpen, setIsOpen] = useState(false)
-  const [isOverride, setIsOverride] = useState(() => Boolean(rgbOverride))
+  const serverOverride = Boolean(rgbOverride)
+  const [overrideDraft, setOverrideDraft] = useState({ value: null, base: serverOverride })
+  const isOverride = (overrideDraft.base === serverOverride && overrideDraft.value !== null)
+    ? overrideDraft.value
+    : serverOverride
 
   const containerRef = useRef(null)
   const popoverRef = useRef(null)
@@ -124,14 +137,8 @@ export default function RgbControlCard({
   const pendingTimerRef = useRef(null)
   const lastHexRef = useRef('')
 
-  useEffect(() => {
-    setIsOverride(Boolean(rgbOverride))
-    if (rgbOverride && initialColor && !isOpen) {
-      setHsv(hexToHsv(initialColor))
-    }
-  }, [rgbOverride, initialColor, isOpen])
-
-  const curRgb = hsvToRgb(hsv.h, hsv.s, hsv.v)
+  const activeHsv = (!isOpen && serverOverride && initialColor) ? hexToHsv(initialColor) : hsv
+  const curRgb = hsvToRgb(activeHsv.h, activeHsv.s, activeHsv.v)
   const hexString = rgbToHex(curRgb.r, curRgb.g, curRgb.b)
 
   const emitColorChange = useCallback((hex) => {
@@ -139,9 +146,9 @@ export default function RgbControlCard({
     const cleanHex = hex.trim().toUpperCase()
     if (cleanHex === lastHexRef.current) return
     lastHexRef.current = cleanHex
-    setIsOverride(true)
+    setOverrideDraft({ value: true, base: serverOverride })
     onColorChange(cleanHex)
-  }, [onColorChange])
+  }, [onColorChange, serverOverride])
 
   // Throttled live update (fires at most every 70ms during continuous drag, with trailing flush)
   const scheduleColorChange = useCallback((hex) => {
@@ -288,7 +295,7 @@ export default function RgbControlCard({
       clearTimeout(pendingTimerRef.current)
       pendingTimerRef.current = null
     }
-    setIsOverride(false)
+    setOverrideDraft({ value: false, base: serverOverride })
     lastHexRef.current = ''
     if (onClearOverride) {
       onClearOverride()
@@ -435,6 +442,9 @@ export default function RgbControlCard({
             if (!rgbEnabled) {
               onToggleRgb?.(true)
               return
+            }
+            if (!isOpen && serverOverride && initialColor) {
+              setHsv(hexToHsv(initialColor))
             }
             setIsOpen(!isOpen)
           }}
@@ -611,6 +621,7 @@ export default function RgbControlCard({
                     <button
                       key={p.hex}
                       type="button"
+                      className="flux-hit-btn"
                       aria-label={p.name}
                       title={p.name}
                       onClick={() => handleSelectPreset(p.hex)}
@@ -623,7 +634,6 @@ export default function RgbControlCard({
                         boxShadow: isActive ? '0 0 0 2px var(--accent-lime, #D2FA4B)' : '0 1px 3px rgba(0,0,0,0.08)',
                         cursor: 'pointer',
                         padding: 0,
-                        outline: 'none',
                         transition: 'transform 0.1s ease',
                         transform: isActive ? 'scale(1.15)' : 'scale(1)'
                       }}
@@ -671,6 +681,7 @@ export default function RgbControlCard({
               <button
                 key={p.hex}
                 type="button"
+                className="flux-hit-btn"
                 aria-label={p.name}
                 title={p.name}
                 onClick={() => handleSelectPreset(p.hex)}
@@ -738,6 +749,7 @@ export default function RgbControlCard({
             {(rgbEnabled && isOverride) ? (
               <button
                 type="button"
+                className="flux-hit-btn"
                 onClick={handleResetAuto}
                 style={{
                   background: 'var(--card-muted)',

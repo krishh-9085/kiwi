@@ -2,5 +2,9 @@
 #include <Arduino.h>
 
 String getWeatherCodeDescription(int code);
+bool hasValidWeatherData();
+bool shouldRefreshWeather(uint32_t maxAgeMs = 600000UL);
 bool fetchWeather();
 bool fetchWeatherAsync();
+bool isWeatherFetchRunning();
+bool hasWeatherFetchError();

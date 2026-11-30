@@ -2,24 +2,25 @@
 #include "config/AppConfig.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/WakeWordEngine.h"
+#include <atomic>
 #include <driver/i2s_std.h>
 #include <math.h>
 
-static float s_smoothedLevel = 0.0f;
+static std::atomic<float> s_smoothedLevel{0.0f};
 static float s_prevIn = 0.0f;
 static float s_prevOut = 0.0f;
-static uint32_t s_lastOutputAt = 0;
+static std::atomic<uint32_t> s_lastOutputAt{0};
 
-static volatile float s_listenLevel = 0.0f;
-static volatile bool s_listenSpeechLocked = false;
+static std::atomic<float> s_listenLevel{0.0f};
+static std::atomic<bool> s_listenSpeechLocked{false};
 
 void soundLevelResetListening() {
-  s_listenLevel = 0.0f;
-  s_listenSpeechLocked = false;
+  s_listenLevel.store(0.0f, std::memory_order_relaxed);
+  s_listenSpeechLocked.store(false, std::memory_order_relaxed);
 }
 
 void soundLevelUpdateListening(float batchMeanAbs, bool speechLocked) {
-  s_listenSpeechLocked = speechLocked;
+  s_listenSpeechLocked.store(speechLocked, std::memory_order_relaxed);
   float net = batchMeanAbs - 140.0f;
   if (net < 0.0f)
     net = 0.0f;
@@ -27,7 +28,7 @@ void soundLevelUpdateListening(float batchMeanAbs, bool speechLocked) {
   if (raw > 1.0f)
     raw = 1.0f;
 
-  float cur = s_listenLevel;
+  float cur = s_listenLevel.load(std::memory_order_relaxed);
   if (raw > cur) {
     cur += 0.55f * (raw - cur);
   } else {
@@ -35,49 +36,55 @@ void soundLevelUpdateListening(float batchMeanAbs, bool speechLocked) {
   }
   if (cur < 0.005f)
     cur = 0.0f;
-  s_listenLevel = cur;
+  s_listenLevel.store(cur, std::memory_order_relaxed);
 }
 
-float soundLevelGetListening() { return s_listenLevel; }
+float soundLevelGetListening() {
+  return s_listenLevel.load(std::memory_order_relaxed);
+}
 
-bool soundLevelIsSpeechLocked() { return s_listenSpeechLocked; }
+bool soundLevelIsSpeechLocked() {
+  return s_listenSpeechLocked.load(std::memory_order_relaxed);
+}
 
-float soundLevelGet() { return s_smoothedLevel; }
+float soundLevelGet() { return s_smoothedLevel.load(std::memory_order_relaxed); }
 
 void soundLevelTick() {
   uint32_t now = millis();
   bool outputting = kiwiIsOutputting();
   if (outputting) {
-    s_lastOutputAt = now;
+    s_lastOutputAt.store(now, std::memory_order_relaxed);
   }
-  bool gateClosed = outputting || (now - s_lastOutputAt < 400);
+  bool gateClosed =
+      outputting || (now - s_lastOutputAt.load(std::memory_order_relaxed) < 400);
 
-  if (!soundReactiveEnabled || gateClosed || !rxHandle || !micSlotLocked) {
-    s_smoothedLevel = 0.0f;
+  if (!soundReactiveEnabled || gateClosed || !rxHandle || !isMicSlotLocked()) {
+    s_smoothedLevel.store(0.0f, std::memory_order_relaxed);
     s_prevIn = 0.0f;
     s_prevOut = 0.0f;
     return;
   }
 
-  // If wake-word engine, STT recording, or pre-wake bridge owns I2S RX, don't
-  // compete for rxHandle
-  if (wakeWordIsListening() || preWakeIsBridgeActive() || busyProcessing ||
-      startRecording) {
+  // Never compete with the wake-word engine, STT recording, or pre-wake bridge
+  // for I2S RX ownership. When wake word is enabled, Core 0 feeds SoundLevel.
+  if (wakeWordIsEnabled() || wakeWordIsListening() || preWakeIsBridgeActive() ||
+      busyProcessing || startRecording) {
     return;
   }
 
-  static int32_t buf[64 * 2];
+  int32_t buf[64 * 2];
   size_t br = 0;
   if (!audioRxLock(0)) {
     return;
   }
   esp_err_t err = ESP_FAIL;
-  if (!wakeWordIsListening() && !preWakeIsBridgeActive() && !busyProcessing &&
-      !startRecording && rxHandle) {
+  if (!wakeWordIsEnabled() && !wakeWordIsListening() &&
+      !preWakeIsBridgeActive() && !busyProcessing && !startRecording &&
+      rxHandle) {
     err = i2s_channel_read(rxHandle, buf, sizeof(buf), &br, 0);
   }
   audioRxUnlock();
-  if (err != ESP_OK || br == 0) {
+  if ((err != ESP_OK && err != ESP_ERR_TIMEOUT) || br == 0) {
     return;
   }
 
@@ -116,15 +123,17 @@ void soundLevelTick() {
 
   // Smooth with attack and release: rise quickly (alpha 0.5) and fall slowly
   // (alpha 0.08)
-  if (rawLevel > s_smoothedLevel) {
-    s_smoothedLevel += 0.5f * (rawLevel - s_smoothedLevel);
+  float smoothed = s_smoothedLevel.load(std::memory_order_relaxed);
+  if (rawLevel > smoothed) {
+    smoothed += 0.5f * (rawLevel - smoothed);
   } else {
-    s_smoothedLevel += 0.08f * (rawLevel - s_smoothedLevel);
+    smoothed += 0.08f * (rawLevel - smoothed);
   }
 
-  if (s_smoothedLevel < 0.001f) {
-    s_smoothedLevel = 0.0f;
+  if (smoothed < 0.001f) {
+    smoothed = 0.0f;
   }
+  s_smoothedLevel.store(smoothed, std::memory_order_relaxed);
 }
 
 void soundLevelFeedSamples(const int16_t *pcm, int count) {
@@ -134,10 +143,11 @@ void soundLevelFeedSamples(const int16_t *pcm, int count) {
   uint32_t now = millis();
   bool outputting = kiwiIsOutputting();
   if (outputting) {
-    s_lastOutputAt = now;
+    s_lastOutputAt.store(now, std::memory_order_relaxed);
   }
-  if (outputting || (now - s_lastOutputAt < 400)) {
-    s_smoothedLevel = 0.0f;
+  if (outputting ||
+      (now - s_lastOutputAt.load(std::memory_order_relaxed) < 400)) {
+    s_smoothedLevel.store(0.0f, std::memory_order_relaxed);
     return;
   }
 
@@ -156,12 +166,14 @@ void soundLevelFeedSamples(const int16_t *pcm, int count) {
   else if (rawLevel > 1.0f)
     rawLevel = 1.0f;
 
-  if (rawLevel > s_smoothedLevel) {
-    s_smoothedLevel += 0.5f * (rawLevel - s_smoothedLevel);
+  float smoothed = s_smoothedLevel.load(std::memory_order_relaxed);
+  if (rawLevel > smoothed) {
+    smoothed += 0.5f * (rawLevel - smoothed);
   } else {
-    s_smoothedLevel += 0.08f * (rawLevel - s_smoothedLevel);
+    smoothed += 0.08f * (rawLevel - smoothed);
   }
-  if (s_smoothedLevel < 0.001f) {
-    s_smoothedLevel = 0.0f;
+  if (smoothed < 0.001f) {
+    smoothed = 0.0f;
   }
+  s_smoothedLevel.store(smoothed, std::memory_order_relaxed);
 }

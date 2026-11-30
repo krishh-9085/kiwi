@@ -4,6 +4,7 @@
 
 void initAnimations();
 bool animationIsActive();
+bool hasCustomAnimationSlot(uint8_t slot);
 void playAnimation(uint8_t slot);
 void stopAnimation();
 void tickAnimation(uint32_t now);

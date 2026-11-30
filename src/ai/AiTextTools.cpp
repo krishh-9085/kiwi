@@ -58,46 +58,109 @@ String utf8Truncate(const String &s, int maxChars) {
       break;
     }
   }
+  // Avoid chopping inside a bracketed [tag] such as Fish Audio cues.
+  int openBr = -1;
+  int closeBr = -1;
+  for (size_t k = 0; k < cut; k++) {
+    if (s[k] == '[')
+      openBr = (int)k;
+    else if (s[k] == ']')
+      closeBr = (int)k;
+  }
+  if (openBr > closeBr && openBr > 0) {
+    cut = (size_t)openBr;
+  }
   String r = s.substring(0, cut);
   r.trim();
   return r;
 }
 
+/**
+ * Extracts a top-level or nested JSON string value for exact key while tracking
+ * string quotes and escapes so keys inside string literals are ignored.
+ */
 String jsonTextField(const String &json, const char *key) {
-  String needle = "\"" + String(key) + "\"";
-  int searchPos = 0;
-  int p = -1;
-  while (true) {
-    p = json.indexOf(needle, searchPos);
-    if (p < 0)
-      return "";
-    int colon = json.indexOf(':', p + needle.length());
-    if (colon < 0)
-      return "";
-    int qPos = colon + 1;
-    while (qPos < (int)json.length()) {
-      char ws = json[qPos];
-      if (ws == ' ' || ws == '\t' || ws == '\r' || ws == '\n') {
-        qPos++;
+  if (!key || !key[0])
+    return "";
+  const size_t keyLen = strlen(key);
+  const size_t n = json.length();
+  size_t i = 0;
+  int valueStart = -1;
+
+  while (i < n) {
+    char c = json[i];
+    if (c != '"') {
+      i++;
+      continue;
+    }
+
+    size_t strStart = i + 1;
+    i++;
+    bool matchedKey = false;
+    size_t j = 0;
+    bool escaped = false;
+    bool matchPossible = true;
+    while (i < n) {
+      char ch = json[i++];
+      if (escaped) {
+        escaped = false;
+        matchPossible = false;
         continue;
       }
-      break;
+      if (ch == '\\') {
+        escaped = true;
+        matchPossible = false;
+        continue;
+      }
+      if (ch == '"') {
+        if (matchPossible && j == keyLen) {
+          matchedKey = true;
+        }
+        break;
+      }
+      if (matchPossible) {
+        if (j < keyLen && ch == key[j]) {
+          j++;
+        } else {
+          matchPossible = false;
+        }
+      }
     }
-    if (qPos < (int)json.length() && json[qPos] == '"') {
-      p = qPos;
-      break;
+    (void)strStart;
+    if (!matchedKey)
+      continue;
+
+    size_t k = i;
+    while (k < n && (json[k] == ' ' || json[k] == '\t' || json[k] == '\r' ||
+                     json[k] == '\n')) {
+      k++;
     }
-    searchPos = p + needle.length();
+    if (k < n && json[k] == ':') {
+      k++;
+      while (k < n && (json[k] == ' ' || json[k] == '\t' || json[k] == '\r' ||
+                       json[k] == '\n')) {
+        k++;
+      }
+      if (k < n && json[k] == '"') {
+        valueStart = (int)k;
+        break;
+      }
+    }
   }
+
+  if (valueStart < 0)
+    return "";
+
   String out;
-  int e = p + 1;
-  while (e < (int)json.length()) {
+  out.reserve(128);
+  int e = valueStart + 1;
+  while (e < (int)n) {
     char c = json[e];
-    if (c == '\\' && e + 1 < (int)json.length()) {
-      char n = json[e + 1];
-      if (n == 'u' && e + 5 < (int)json.length()) {
+    if (c == '\\' && e + 1 < (int)n) {
+      char esc = json[e + 1];
+      if (esc == 'u' && e + 5 < (int)n) {
         long cp = strtol(json.substring(e + 2, e + 6).c_str(), NULL, 16);
-        if (cp >= 0xD800 && cp <= 0xDBFF && e + 11 < (int)json.length() &&
+        if (cp >= 0xD800 && cp <= 0xDBFF && e + 11 < (int)n &&
             json[e + 6] == '\\' && json[e + 7] == 'u') {
           long lo = strtol(json.substring(e + 8, e + 12).c_str(), NULL, 16);
           if (lo >= 0xDC00 && lo <= 0xDFFF) {
@@ -123,10 +186,10 @@ String jsonTextField(const String &json, const char *key) {
         e += 6;
         continue;
       }
-      if (n == 'n' || n == 't')
+      if (esc == 'n' || esc == 't' || esc == 'r')
         out += ' ';
       else
-        out += n;
+        out += esc;
       e += 2;
       continue;
     }
@@ -162,15 +225,18 @@ String stripAudioCues(const String &text) {
   int i = 0;
   while (i < (int)s.length()) {
     int b1 = s.indexOf('[', i);
-    if (b1 < 0) break;
+    if (b1 < 0)
+      break;
     int b2 = s.indexOf(']', b1);
-    if (b2 < 0) break;
+    if (b2 < 0)
+      break;
     String tag = s.substring(b1 + 1, b2);
     tag.trim();
     String tagUpper = tag;
     tagUpper.toUpperCase();
     // Preserve action and memory tags for robot command parser
-    if (tagUpper.startsWith("ACTION:") || tagUpper.startsWith("MEM:") || tagUpper.startsWith("FOLLOWUP:")) {
+    if (tagUpper.startsWith("ACTION:") || tagUpper.startsWith("MEM:") ||
+        tagUpper.startsWith("FOLLOWUP:")) {
       i = b2 + 1;
       continue;
     }
@@ -186,15 +252,16 @@ String stripRobotTags(const String &text) {
   int i = 0;
   while (i < (int)s.length()) {
     int b1 = s.indexOf('[', i);
-    if (b1 < 0) break;
+    if (b1 < 0)
+      break;
     int b2 = s.indexOf(']', b1);
     if (b2 < 0) {
       String tail = s.substring(b1 + 1);
       tail.trim();
       tail.toUpperCase();
       if (tail.startsWith("ACTION:") || tail.startsWith("MEM:") ||
-          tail.startsWith("FOLLOWUP:") || tail == "ACTION" ||
-          tail == "MEM" || tail == "FOLLOWUP") {
+          tail.startsWith("FOLLOWUP:") || tail == "ACTION" || tail == "MEM" ||
+          tail == "FOLLOWUP") {
         s.remove(b1);
       }
       break;
@@ -203,7 +270,8 @@ String stripRobotTags(const String &text) {
     tag.trim();
     String tagUpper = tag;
     tagUpper.toUpperCase();
-    if (tagUpper.startsWith("ACTION:") || tagUpper.startsWith("MEM:") || tagUpper.startsWith("FOLLOWUP:")) {
+    if (tagUpper.startsWith("ACTION:") || tagUpper.startsWith("MEM:") ||
+        tagUpper.startsWith("FOLLOWUP:")) {
       s.remove(b1, (b2 - b1) + 1);
     } else {
       i = b2 + 1;
@@ -213,30 +281,85 @@ String stripRobotTags(const String &text) {
   return s;
 }
 
-String normalizeFishAudioTags(const String &text) {
-  String s = text;
-  static const char *knownTags[] = {
-      "happy", "sad", "angry", "excited", "calm", "nervous", "confident",
-      "surprised", "scared", "worried", "proud", "delighted", "satisfied",
-      "laugh", "laughs", "laughing", "chuckle", "chuckles", "chuckling",
-      "giggle", "giggles", "giggling", "whisper", "whispers", "whispering",
-      "sigh", "sighs", "sighing", "gasp", "gasps", "pant", "panting",
-      "sob", "sobbing", "groan", "groaning", "pause", "emphasis", "soft",
-      "breathy", nullptr};
+static const char *mapSupportedFishTag(const String &rawLower) {
+  if (rawLower == "laugh" || rawLower == "laughs" ||
+      rawLower == "laughter" || rawLower == "laughing")
+    return "laughing";
+  if (rawLower == "crying" || rawLower == "sob" || rawLower == "sobbing")
+    return "sobbing";
+  if (rawLower == "chuckle" || rawLower == "chuckles" ||
+      rawLower == "chuckling")
+    return "chuckle";
+  if (rawLower == "giggle" || rawLower == "giggles" || rawLower == "giggling")
+    return "giggle";
+  if (rawLower == "whisper" || rawLower == "whispers" ||
+      rawLower == "whispering")
+    return "whisper";
+  if (rawLower == "sigh" || rawLower == "sighs" || rawLower == "sighing")
+    return "sigh";
+  if (rawLower == "gasp" || rawLower == "gasps")
+    return "gasp";
+  if (rawLower == "pant" || rawLower == "panting")
+    return "panting";
+  if (rawLower == "groan" || rawLower == "groaning")
+    return "groaning";
 
-  for (int k = 0; knownTags[k] != nullptr; k++) {
-    String legacyTag = "(" + String(knownTags[k]) + ")";
-    String modernTag = "[" + String(knownTags[k]) + "]";
-    s.replace(legacyTag, modernTag);
+  static const char *const directTags[] = {
+      "sad",       "angry",     "excited",   "calm",     "nervous",
+      "confident", "surprised", "scared",    "worried",  "proud",
+      "delighted", "satisfied", "emphasis",  "soft",
+      "breathy",   nullptr};
+  for (int i = 0; directTags[i] != nullptr; i++) {
+    if (rawLower == directTags[i])
+      return directTags[i];
   }
-  // Normalize variations to official Fish Audio [laughing]
-  s.replace("[laugh]", "[laughing]");
-  s.replace("[laughs]", "[laughing]");
-  s.replace("[laughter]", "[laughing]");
-  return s;
+  return nullptr;
 }
 
-String cleanForSpeech(const String &in, bool keepAudioCues) {
+String normalizeFishAudioTags(const String &text) {
+  if (text.indexOf('[') < 0 && text.indexOf('(') < 0)
+    return text;
+
+  String out;
+  out.reserve(text.length() + 8);
+  const int n = (int)text.length();
+  for (int i = 0; i < n; i++) {
+    char ch = text[i];
+    if (ch == '[' || ch == '(') {
+      char closeCh = (ch == '[') ? ']' : ')';
+      int closePos = text.indexOf(closeCh, i + 1);
+      if (closePos > i && (closePos - i) <= 32) {
+        String inner = text.substring(i + 1, closePos);
+        inner.trim();
+        String lower = inner;
+        lower.toLowerCase();
+        const char *mapped = mapSupportedFishTag(lower);
+        if (mapped) {
+          out += '[';
+          out += mapped;
+          out += ']';
+          i = closePos;
+          continue;
+        }
+        if (ch == '[') {
+          // Strip unrecognized bracketed tags (e.g. [curious], [shy], [cute])
+          // so Fish Audio never reads them aloud.
+          i = closePos;
+          continue;
+        }
+      } else if (ch == '[') {
+        // Drop dangling unclosed '[' cue fragments safely
+        break;
+      }
+    }
+    out += ch;
+  }
+  out.trim();
+  return out;
+}
+
+String cleanForSpeechForProvider(const String &in, bool keepAudioCues,
+                                 bool forFishAudio) {
   String s = in;
   int t1 = s.indexOf("<think>");
   while (t1 >= 0) {
@@ -255,14 +378,7 @@ String cleanForSpeech(const String &in, bool keepAudioCues) {
   s = stripRobotTags(s);
 
   if (!keepAudioCues) {
-    if (ttsProvider == "fish" || ttsProvider == "fishaudio") {
-      // Keep Fish vocal tags, remove unsupported happiness tags & normalize aliases
-      static const char *unwantedTags[] = {
-          "[happy]", "(happy)", "[joy]", "(joy)",
-          nullptr};
-      for (int k = 0; unwantedTags[k] != nullptr; k++) {
-        s.replace(String(unwantedTags[k]), "");
-      }
+    if (forFishAudio) {
       s = normalizeFishAudioTags(s);
     } else {
       // For Sarvam / other TTS: strip all vocal emotion cues
@@ -273,12 +389,39 @@ String cleanForSpeech(const String &in, bool keepAudioCues) {
   String o;
   o.reserve(s.length() + 8);
   bool lastSpace = true;
+  auto lastNonSpaceChar = [&]() -> char {
+    int k = (int)o.length() - 1;
+    while (k >= 0 && o[k] == ' ')
+      k--;
+    return k >= 0 ? o[k] : '\0';
+  };
+  auto trimTrailingSpaces = [&]() {
+    while (o.length() > 0 && o[o.length() - 1] == ' ')
+      o.remove(o.length() - 1);
+    lastSpace = (o.length() == 0);
+  };
   for (size_t i = 0; i < s.length(); i++) {
     unsigned char c = (unsigned char)s[i];
     // Skip 4-byte UTF-8 emojis (0xF0..0xF4)
     if ((c & 0xF8) == 0xF0 && i + 3 < s.length()) {
       i += 3; // Advances past emoji
       continue;
+    }
+    // Collapse UTF-8 ellipsis (…), em-dash (—), and en-dash (–) to brief comma
+    // so TTS does not inject a dramatic 500ms+ pause mid-sentence.
+    if (c == 0xE2 && i + 2 < s.length() && (unsigned char)s[i + 1] == 0x80) {
+      unsigned char b2 = (unsigned char)s[i + 2];
+      if (b2 == 0xA6 || b2 == 0x94 || b2 == 0x93) {
+        i += 2;
+        trimTrailingSpaces();
+        char prev = lastNonSpaceChar();
+        if (prev != '\0' && prev != ',' && prev != '.' && prev != '!' &&
+            prev != '?') {
+          o += ',';
+        }
+        lastSpace = false;
+        continue;
+      }
     }
     if (c >= 0x80) {
       o += (char)c;
@@ -287,18 +430,52 @@ String cleanForSpeech(const String &in, bool keepAudioCues) {
     }
     if (c == '*' || c == '#' || c == '`' || c == '_' || c == '~')
       continue;
+    // Collapse ASCII ellipses (".." / "...") and double-hyphens ("--")
+    if (c == '.' && i + 1 < s.length() && s[i + 1] == '.') {
+      while (i + 1 < s.length() && s[i + 1] == '.')
+        i++;
+      trimTrailingSpaces();
+      char prev = lastNonSpaceChar();
+      if (prev != '\0' && prev != ',' && prev != '.' && prev != '!' &&
+          prev != '?') {
+        o += (i + 1 >= s.length()) ? '.' : ',';
+      }
+      lastSpace = false;
+      continue;
+    }
+    if (c == '-' && i + 1 < s.length() && s[i + 1] == '-') {
+      while (i + 1 < s.length() && s[i + 1] == '-')
+        i++;
+      c = ',';
+    }
+    if (c == ';')
+      c = ',';
     if (c < 32)
       c = ' ';
     if (c == ' ') {
       if (lastSpace)
         continue;
       lastSpace = true;
-    } else
+    } else {
+      if (c == ',' || c == '.' || c == '!' || c == '?') {
+        trimTrailingSpaces();
+        char prev = lastNonSpaceChar();
+        if (c == ',' && (prev == '\0' || prev == ',' || prev == '.' ||
+                         prev == '!' || prev == '?')) {
+          continue;
+        }
+      }
       lastSpace = false;
+    }
     o += (char)c;
   }
   o.trim();
   return utf8Truncate(o, TTS_MAX_CHARS);
+}
+
+String cleanForSpeech(const String &in, bool keepAudioCues) {
+  bool isFish = (ttsProvider == "fish" || ttsProvider == "fishaudio");
+  return cleanForSpeechForProvider(in, keepAudioCues, isFish);
 }
 
 bool parseUrl(const String &url, String &host, String &path) {
@@ -313,7 +490,6 @@ bool parseUrl(const String &url, String &host, String &path) {
   host = (colon < 0) ? hostPort : hostPort.substring(0, colon);
   return host.length() > 0;
 }
-
 
 bool containsDevanagari(const String &s) {
   for (size_t i = 0; i + 1 < s.length(); i++) {
@@ -338,7 +514,8 @@ String whisperSttLangCode() {
     return "en";
   if (sttLang == "hi")
     return "hi";
-  // Default to Hindi so Whisper never hallucinates Welsh/Spanish/Indonesian on short clips
+  // Default to Hindi so Whisper never hallucinates Welsh/Spanish/Indonesian on
+  // short clips
   return "hi";
 }
 
@@ -346,15 +523,77 @@ String whisperSttLangCode() {
 // ============================================================
 // CLEAN & NORMALIZE TRANSCRIBED USER QUESTION
 // ============================================================
+static void trimOuterPunct(String &q) {
+  static const char *const punct[] = {"\"",
+                                      "'",
+                                      "\xE2\x80\x9C",
+                                      "\xE2\x80\x9D",
+                                      "\xE2\x80\x98",
+                                      "\xE2\x80\x99",
+                                      "`",
+                                      ",",
+                                      ".",
+                                      "!",
+                                      "?",
+                                      "-",
+                                      ":",
+                                      ";",
+                                      "\xE0\xA5\xA4",
+                                      "\xE0\xA5\xA5",
+                                      " ",
+                                      "\t",
+                                      "\r",
+                                      "\n",
+                                      nullptr};
+  q.trim();
+  bool changed = true;
+  while (changed && q.length() > 0) {
+    changed = false;
+    for (int i = 0; punct[i] != nullptr; i++) {
+      size_t pLen = strlen(punct[i]);
+      if (q.startsWith(punct[i])) {
+        q.remove(0, pLen);
+        q.trim();
+        changed = true;
+        break;
+      }
+      if (q.endsWith(punct[i])) {
+        q.remove(q.length() - pLen, pLen);
+        q.trim();
+        changed = true;
+        break;
+      }
+    }
+  }
+}
+
+static bool isWakeBoundaryChar(const String &s, int idx) {
+  if (idx < 0 || idx >= (int)s.length())
+    return true;
+  char c = s[idx];
+  if (c == ' ' || c == '\t' || c == ',' || c == '.' || c == '!' || c == '?' ||
+      c == '-' || c == ':' || c == ';')
+    return true;
+  // Devanagari danda (\xE0\xA5\xA4 / \xE0\xA5\xA5)
+  if (idx + 2 < (int)s.length() && (uint8_t)s[idx] == 0xE0 &&
+      (uint8_t)s[idx + 1] == 0xA5 &&
+      ((uint8_t)s[idx + 2] == 0xA4 || (uint8_t)s[idx + 2] == 0xA5))
+    return true;
+  return false;
+}
+
 String cleanTranscribedQuestion(const String &rawQ) {
   String q = rawQ;
   q.trim();
   if (!q.length())
     return q;
 
-  // Strip leading dialogue quotes (handles multi-byte UTF-8 smart quotes properly)
-  static const char *const leadQuotes[] = {"\"", "'", "\xE2\x80\x9C", "\xE2\x80\x98", "`", ",", " ", nullptr};
-  static const char *const trailQuotes[] = {"\"", "'", "\xE2\x80\x9D", "\xE2\x80\x99", "`", " ", nullptr};
+  // Strip leading dialogue quotes/spaces without eating internal sentence marks
+  // yet
+  static const char *const leadQuotes[] = {
+      "\"", "'", "\xE2\x80\x9C", "\xE2\x80\x98", "`", ",", " ", nullptr};
+  static const char *const trailQuotes[] = {
+      "\"", "'", "\xE2\x80\x9D", "\xE2\x80\x99", "`", " ", nullptr};
   bool trimmed = true;
   while (trimmed && q.length() > 0) {
     trimmed = false;
@@ -381,74 +620,99 @@ String cleanTranscribedQuestion(const String &rawQ) {
     }
   }
 
-  // 1. Guard: If query is asking about the robot's identity or wake word (e.g. "Who is Alexa", "Kiwi kaun hai", "who are you"), do NOT strip!
+  // 1. Guard: If query asks about the robot's identity or Alexa/Kiwi, keep
+  // intact!
   String lowerQ = q;
   lowerQ.toLowerCase();
-  bool isAskingAboutRobot = lowerQ.startsWith("who is ") || lowerQ.startsWith("what is ") ||
-                            lowerQ.indexOf("kaun hai") >= 0 || lowerQ.indexOf("kya hai") >= 0 ||
-                            lowerQ.indexOf("कौन है") >= 0 || lowerQ.indexOf("क्या है") >= 0;
+  bool isAskingAboutRobot =
+      lowerQ.startsWith("who is ") || lowerQ.startsWith("what is ") ||
+      lowerQ.indexOf("kaun hai") >= 0 || lowerQ.indexOf("kya hai") >= 0 ||
+      lowerQ.indexOf("naam kya") >= 0 || lowerQ.indexOf("कौन है") >= 0 ||
+      lowerQ.indexOf("क्या है") >= 0 || lowerQ.indexOf("नाम क्या") >= 0;
 
   if (!isAskingAboutRobot) {
-    // Common wake word / vocative prefixes in Hindi & English (ordered longest to shortest)
-    static const char *const wakePrefixes[] = {
-        // English prefixes
-        "hey alexa,", "hey alexa", "hello alexa,", "hello alexa",
-        "suno alexa,", "suno alexa", "ok alexa,", "ok alexa",
-        "alexa,", "alexa",
-        "hey kiwi,", "hey kiwi", "hello kiwi,", "hello kiwi",
-        "suno kiwi,", "suno kiwi", "ok kiwi,", "ok kiwi",
-        "kiwi,", "kiwi",
-        // Devanagari (Hindi) prefixes
-        "सुनो अलेक्सा,", "सुनो अलेक्सा", "सुनो अलैक्सा,", "सुनो अलैक्सा",
-        "सुनो एलेक्सा,", "सुनो एलेक्सा", "सुनो ऐलेक्सा,", "सुनो ऐलेक्सा",
-        "हे अलेक्सा,", "हे अलेक्सा", "हे अलैक्सा,", "हे अलैक्सा",
-        "हे एलेक्सा,", "हे एलेक्सा", "हे ऐलेक्सा,", "हे ऐलेक्सा",
-        "हेलो अलेक्सा,", "हेलो अलेक्सा", "नमस्ते अलेक्सा,", "नमस्ते अलेक्सा",
-        "अलेक्सा,", "अलेक्सा", "अलैक्सा,", "अलैक्सा",
-        "एलेक्सा,", "एलेक्सा", "ऐलेक्सा,", "ऐलेक्सा",
-        "सुनो कीवी,", "सुनो कीवी", "हे कीवी,", "हे कीवी",
-        "हेलो कीवी,", "हेलो कीवी", "नमस्ते कीवी,", "नमस्ते कीवी",
-        "कीवी,", "कीवी",
-        nullptr
-    };
+    // Common wake word / vocative phrases (longest first)
+    static const char *const wakeTokens[] = {
+        "hey alexa",  "hello alexa", "ok alexa",   "hi alexa",  "suno alexa",
+        "arey alexa", "arre alexa",  "haan alexa", "alexa",     "hey kiwi",
+        "hello kiwi", "ok kiwi",     "hi kiwi",    "suno kiwi", "arey kiwi",
+        "arre kiwi",  "haan kiwi",   "kiwi",       "kiwee",     "सुनो अलेक्सा",
+        "सुनो अलैक्सा",  "सुनो एलेक्सा",   "सुनो ऐलेक्सा",  "सुनो इलेक्सा", "हे अलेक्सा",
+        "हे अलैक्सा",    "हे एलेक्सा",     "हे ऐलेक्सा",    "हे इलेक्सा",   "हेलो अलेक्सा",
+        "हेलो एलेक्सा",  "नमस्ते अलेक्सा",  "नमस्ते एलेक्सा", "ओके अलेक्सा",  "ओके एलेक्सा",
+        "अरे अलेक्सा",   "अरे एलेक्सा",    "हाँ अलेक्सा",   "हाँ एलेक्सा",  "अलेक्सा",
+        "अलैक्सा",      "एलेक्सा",       "ऐलेक्सा",      "इलेक्सा",     "एलिक्सा",
+        "लेक्सा",       "सुनो कीवी",    "सुनो किवी",   "सुनो किवि",  "हे कीवी",
+        "हे किवी",     "हे किवि",      "हेलो कीवी",   "हेलो किवी",  "नमस्ते कीवी",
+        "ओके कीवी",    "अरे कीवी",     "हाँ कीवी",    "कीवी",      "किवी",
+        "किवि",       nullptr};
 
-    for (int i = 0; wakePrefixes[i] != nullptr; i++) {
-      String pfx = wakePrefixes[i];
-      int pLen = pfx.length();
-      if ((int)q.length() >= pLen) {
-        String head = q.substring(0, pLen);
-        bool match = (head == pfx);
-        if (!match) {
-          // Fallback case-insensitive check for ASCII prefixes (e.g. "alexa", "kiwi")
-          match = head.equalsIgnoreCase(pfx);
-        }
-        if (match) {
-          if ((int)q.length() == pLen) {
-            // Entire query was just the wake word
-            q = "";
-            break;
-          }
-          char nextC = q[pLen];
-          if (nextC == ' ' || nextC == ',' || nextC == '-' || nextC == ':' || (unsigned char)nextC >= 0x80) {
-            String rem = q.substring(pLen);
-            rem.trim();
-            while (rem.length() > 0 && (rem[0] == ',' || rem[0] == ' ' || rem[0] == '-' || rem[0] == ':')) {
-              rem.remove(0, 1);
-              rem.trim();
-            }
-            if (rem.length() >= 2) {
-              q = rem;
-              break;
-            }
-          }
+    auto eqRangeIgnoreCase = [](const String &a, int start, int len, const char *lit) -> bool {
+      for (int j = 0; j < len; j++) {
+        unsigned char ca = (unsigned char)a[start + j];
+        unsigned char cb = (unsigned char)lit[j];
+        if (ca < 0x80 && cb < 0x80) {
+          if (tolower(ca) != tolower(cb))
+            return false;
+        } else if (ca != cb) {
+          return false;
         }
       }
+      return true;
+    };
+
+    // Strip matching wake words repeatedly from start and end (handles
+    // "एलेक्सा।", "कौनसी? एलेक्सा।", etc.)
+    bool stripped = true;
+    while (stripped && q.length() > 0) {
+      stripped = false;
+      trimOuterPunct(q);
+      if (!q.length())
+        break;
+      int qLen = (int)q.length();
+      for (int i = 0; wakeTokens[i] != nullptr; i++) {
+        const char *tok = wakeTokens[i];
+        int tLen = (int)strlen(tok);
+        if (qLen < tLen)
+          continue;
+
+        // Exact standalone wake word (possibly with outer punctuation)
+        if (qLen == tLen && eqRangeIgnoreCase(q, 0, tLen, tok)) {
+          q = "";
+          stripped = true;
+          break;
+        }
+        // Prefix wake word at a word/punctuation boundary
+        if (eqRangeIgnoreCase(q, 0, tLen, tok) && isWakeBoundaryChar(q, tLen)) {
+          q.remove(0, tLen);
+          trimOuterPunct(q);
+          stripped = true;
+          break;
+        }
+        // Suffix wake word after whitespace/punctuation
+        int tailIdx = qLen - tLen;
+        if (tailIdx > 0 && eqRangeIgnoreCase(q, tailIdx, tLen, tok) &&
+            isWakeBoundaryChar(q, tailIdx - 1)) {
+          q.remove(tailIdx, tLen);
+          trimOuterPunct(q);
+          stripped = true;
+          break;
+        }
+      }
+    }
+
+    // Check if nothing substantive remains (only punctuation/spaces left)
+    String subst = q;
+    trimOuterPunct(subst);
+    if (!subst.length()) {
+      return String("");
     }
   }
 
   // 2. Family & Friends phonetic auto-correction
-  // Whisper Hindi often mis-transcribes the name "Yunay" into "यू न" ("you na"), "यून", "युने", "युनै"
-  // Automatically correct these phonetic splits so the LLM and memory system properly identify Yunay
+  // Whisper Hindi often mis-transcribes the name "Yunay" into "यू न" ("you na"),
+  // "यून", "युने", "युनै" Automatically correct these phonetic splits so the LLM and
+  // memory system properly identify Yunay
   q.replace("यू न ", "युनय ");
   q.replace("यू न,", "युनय,");
   q.replace("यू न?", "युनय?");

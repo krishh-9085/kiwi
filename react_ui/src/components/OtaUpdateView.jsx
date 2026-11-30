@@ -38,10 +38,18 @@ function formatReleaseNotes(raw) {
     .slice(0, 8)
 }
 
-export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTriggered }) {
+export default function OtaUpdateView({
+  status,
+  getBaseUrl,
+  ensureCsrfToken,
+  onToast,
+  onUploadActiveChange,
+  onRebootTriggered
+}) {
   const [file, setFile] = useState(null)
   const [dragOver, setDragOver] = useState(false)
   const [uploading, setUploading] = useState(false)
+  const [uploadFailed, setUploadFailed] = useState(false)
   const [progress, setProgress] = useState(0)
   const [uploadStatusText, setUploadStatusText] = useState('')
   const [cloudRelease, setCloudRelease] = useState(() => cachedCloudRelease)
@@ -56,13 +64,74 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
   const [otaProgressText, setOtaProgressText] = useState('')
   const fileInputRef = useRef(null)
   const xhrRef = useRef(null)
+  const csrfAbortRef = useRef(null)
+  const uploadCancelledRef = useRef(false)
   const pollTimerRef = useRef(null)
   const reloadTimerRef = useRef(null)
   const manualConfirmTimerRef = useRef(null)
   const rollbackConfirmTimerRef = useRef(null)
+  const installConfirmTimerRef = useRef(null)
+  const unmountedRef = useRef(false)
+  const onUploadActiveChangeRef = useRef(onUploadActiveChange)
+
+  useEffect(() => {
+    onUploadActiveChangeRef.current = onUploadActiveChange
+  }, [onUploadActiveChange])
 
   const currentVer = (status?.version || '2.0').replace(/^[vV]/, '')
   const displayVersion = `v${currentVer}`
+
+  const resolveCsrf = useCallback(async (forceRefresh = false, externalSignal = null) => {
+    if (ensureCsrfToken) return ensureCsrfToken(forceRefresh, externalSignal)
+    if (externalSignal?.aborted) return ''
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), 2500)
+    const onExternalAbort = () => controller.abort()
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+    try {
+      const res = await fetch(`${getBaseUrl()}/csrf`, { signal: controller.signal })
+      const data = res.ok ? await res.json().catch(() => null) : null
+      return data?.csrf || data?.csrfToken || ''
+    } catch {
+      return ''
+    } finally {
+      clearTimeout(timeoutId)
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort)
+      }
+    }
+  }, [ensureCsrfToken, getBaseUrl])
+
+  const fetchLatestReleaseData = useCallback(async () => {
+    const res = await fetch('https://api.github.com/repos/krishh-9085/kiwi/releases/latest', {
+      headers: { Accept: 'application/vnd.github.v3+json' },
+      signal: AbortSignal.timeout(8000)
+    })
+    if (!res.ok) {
+      throw new Error(`GitHub API returned status ${res.status}`)
+    }
+    const data = await res.json()
+    const rawTag = data.tag_name || data.name || ''
+    const cleanVer = rawTag.replace(/^[vV]/, '')
+    const binAsset = data.assets?.find((a) => a.name?.toLowerCase().endsWith('.bin'))
+    const isNewer = compareVersions(cleanVer, currentVer) > 0
+
+    const parsedRelease = {
+      tag: rawTag,
+      version: cleanVer,
+      name: data.name || rawTag,
+      downloadUrl: binAsset?.browser_download_url || '',
+      binName: binAsset?.name || '',
+      binSize: binAsset?.size || 0,
+      noteLines: formatReleaseNotes(data.body),
+      updateAvailable: isNewer,
+      hasBin: Boolean(binAsset)
+    }
+    cachedCloudRelease = parsedRelease
+    return parsedRelease
+  }, [currentVer])
 
   const checkGithubReleases = useCallback(async (forceOrEvent = false) => {
     const force = forceOrEvent === true || (typeof forceOrEvent === 'object' && forceOrEvent !== null)
@@ -73,30 +142,7 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
     setCheckingCloud(true)
     setCloudError(null)
     try {
-      const res = await fetch('https://api.github.com/repos/krishh-9085/kiwi/releases/latest', {
-        headers: { Accept: 'application/vnd.github.v3+json' }
-      })
-      if (!res.ok) {
-        throw new Error(`GitHub API returned status ${res.status}`)
-      }
-      const data = await res.json()
-      const rawTag = data.tag_name || data.name || ''
-      const cleanVer = rawTag.replace(/^[vV]/, '')
-      const binAsset = data.assets?.find((a) => a.name?.toLowerCase().endsWith('.bin'))
-      const isNewer = compareVersions(cleanVer, currentVer) > 0
-
-      const parsedRelease = {
-        tag: rawTag,
-        version: cleanVer,
-        name: data.name || rawTag,
-        downloadUrl: binAsset?.browser_download_url || '',
-        binName: binAsset?.name || '',
-        binSize: binAsset?.size || 0,
-        noteLines: formatReleaseNotes(data.body),
-        updateAvailable: isNewer,
-        hasBin: Boolean(binAsset)
-      }
-      cachedCloudRelease = parsedRelease
+      const parsedRelease = await fetchLatestReleaseData()
       setCloudRelease(parsedRelease)
     } catch (err) {
       console.warn('Failed to check GitHub releases:', err)
@@ -104,7 +150,7 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
     } finally {
       setCheckingCloud(false)
     }
-  }, [currentVer])
+  }, [fetchLatestReleaseData])
 
   const startOtaPoll = useCallback((initialSeen = false) => {
     if (pollTimerRef.current) clearInterval(pollTimerRef.current)
@@ -112,13 +158,18 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
     let sawActive = initialSeen
     let disconnectCount = 0
     let idleAfterStartCount = 0
+    let inFlight = false
+    const MAX_DISCONNECT_POLLS = 45
 
     pollTimerRef.current = setInterval(async () => {
+      if (document.hidden || inFlight) return
+      inFlight = true
       try {
         const sRes = await fetch(`${getBaseUrl()}/ota/status`, {
           signal: AbortSignal.timeout(2500)
         })
         if (sRes.ok) {
+          disconnectCount = 0
           const sData = await sRes.json()
           setOtaProgress(sData)
           if (sData.state === 'starting') {
@@ -154,9 +205,14 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
             if (sawActive || disconnectCount >= 2) {
               clearInterval(pollTimerRef.current)
               pollTimerRef.current = null
-              setOtaProgressText('Kiwi rebooted with updated firmware! Reloading...')
-              onToast('OTA update complete! Reloading console...')
-              reloadTimerRef.current = setTimeout(() => window.location.reload(), 1200)
+              setInstallingGithub(false)
+              setOtaProgressText('Kiwi rebooted with updated firmware!')
+              onToast('OTA update complete! Reconnecting console...')
+              if (onRebootTriggered) {
+                onRebootTriggered('OTA complete! Reconnecting to Kiwi...')
+              } else {
+                reloadTimerRef.current = setTimeout(() => window.location.reload(), 1200)
+              }
             } else {
               idleAfterStartCount += 1
               if (idleAfterStartCount >= 5) {
@@ -171,16 +227,75 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
         }
       } catch {
         disconnectCount += 1
-        if (sawActive) {
+        if (disconnectCount > MAX_DISCONNECT_POLLS) {
+          clearInterval(pollTimerRef.current)
+          pollTimerRef.current = null
+          setInstallingGithub(false)
+          if (sawActive) {
+            setOtaProgressText('Reboot taking longer than expected — waiting on reconnect...')
+            if (onRebootTriggered) {
+              onRebootTriggered('Kiwi rebooting after OTA... Checking status...')
+            } else {
+              onToast('Connection lost while updating — please refresh once Kiwi reconnects.')
+            }
+          } else {
+            setOtaProgressText('Lost connection to Kiwi during OTA check.')
+            onToast('Lost connection to Kiwi while polling OTA status.')
+          }
+        } else if (sawActive) {
           setOtaProgressText('Kiwi is rebooting... Waiting for reconnect...')
         }
+      } finally {
+        inFlight = false
       }
     }, 800)
   }, [getBaseUrl, onToast, onRebootTriggered])
 
   useEffect(() => {
-    checkGithubReleases()
+    unmountedRef.current = false
+    uploadCancelledRef.current = false
+    const pollTimer = pollTimerRef
+    const reloadTimer = reloadTimerRef
+    const manualTimer = manualConfirmTimerRef
+    const rollbackTimer = rollbackConfirmTimerRef
+    const installTimer = installConfirmTimerRef
+    return () => {
+      unmountedRef.current = true
+      uploadCancelledRef.current = true
+      if (csrfAbortRef.current) {
+        try { csrfAbortRef.current.abort() } catch { }
+        csrfAbortRef.current = null
+      }
+      if (pollTimer.current) clearInterval(pollTimer.current)
+      if (reloadTimer.current) clearTimeout(reloadTimer.current)
+      if (manualTimer.current) clearTimeout(manualTimer.current)
+      if (rollbackTimer.current) clearTimeout(rollbackTimer.current)
+      if (installTimer.current) clearTimeout(installTimer.current)
+      if (xhrRef.current) {
+        try { xhrRef.current.abort() } catch { }
+        xhrRef.current = null
+      }
+      if (onUploadActiveChangeRef.current) onUploadActiveChangeRef.current(false)
+    }
+  }, [])
+
+  useEffect(() => {
     let cancelled = false
+    if (!cachedCloudRelease) {
+      fetchLatestReleaseData()
+        .then((parsed) => {
+          if (!cancelled) {
+            setCloudRelease(parsed)
+            setCloudError(null)
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            console.warn('Failed to check GitHub releases:', err)
+            setCloudError('Unable to check GitHub repository directly.')
+          }
+        })
+    }
     fetch(`${getBaseUrl()}/ota/status`, { signal: AbortSignal.timeout(2000) })
       .then((res) => (res.ok ? res.json() : null))
       .then((sData) => {
@@ -194,20 +309,36 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
       .catch(() => {})
     return () => {
       cancelled = true
-      if (pollTimerRef.current) clearInterval(pollTimerRef.current)
-      if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current)
-      if (manualConfirmTimerRef.current) clearTimeout(manualConfirmTimerRef.current)
-      if (rollbackConfirmTimerRef.current) clearTimeout(rollbackConfirmTimerRef.current)
     }
-  }, [checkGithubReleases, getBaseUrl, startOtaPoll])
+  }, [fetchLatestReleaseData, getBaseUrl, startOtaPoll])
 
-  const selectFirmwareFile = (selected) => {
+  const selectFirmwareFile = async (selected) => {
     if (!selected) return
     if (!selected.name.toLowerCase().endsWith('.bin')) {
       onToast('Please select a compiled firmware .bin file!')
+      if (fileInputRef.current) fileInputRef.current.value = ''
+      return
+    }
+    if (selected.size < 4096) {
+      onToast('Invalid firmware: .bin file is smaller than 4 KB!')
+      if (fileInputRef.current) fileInputRef.current.value = ''
+      return
+    }
+    try {
+      const header = new Uint8Array(await selected.slice(0, 1).arrayBuffer())
+      if (header[0] !== 0xE9) {
+        onToast('Invalid ESP32 firmware binary (missing 0xE9 magic header)')
+        if (fileInputRef.current) fileInputRef.current.value = ''
+        return
+      }
+    } catch {
+      onToast('Unable to inspect selected firmware file')
       return
     }
     setConfirmManual(false)
+    setUploadFailed(false)
+    setUploadStatusText('')
+    setProgress(0)
     setFile(selected)
     onToast(`Selected: ${selected.name} (${(selected.size / 1024 / 1024).toFixed(2)} MB)`)
   }
@@ -229,27 +360,52 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
   const handleClearFile = (e) => {
     e.stopPropagation()
     setConfirmManual(false)
+    setUploadFailed(false)
+    setUploadStatusText('')
+    setProgress(0)
     setFile(null)
     if (fileInputRef.current) fileInputRef.current.value = ''
   }
 
   const handleAbortUpload = () => {
-    if (xhrRef.current) {
-      xhrRef.current.abort()
+    uploadCancelledRef.current = true
+    if (csrfAbortRef.current) {
+      try { csrfAbortRef.current.abort() } catch { }
+      csrfAbortRef.current = null
     }
+    if (xhrRef.current) {
+      const activeXhr = xhrRef.current
+      xhrRef.current = null
+      try { activeXhr.abort() } catch { }
+    }
+    if (onUploadActiveChange) onUploadActiveChange(false)
+    setUploadFailed(false)
+    setUploadStatusText('Upload cancelled.')
+    setProgress(0)
+    setUploading(false)
+    onToast('Manual firmware upload cancelled')
   }
 
-  const handleUploadFirmware = (e) => {
+  const partitionLimitBytes = (status?.flash?.total > 0) ? status.flash.total : APP_PARTITION_LIMIT_BYTES
+  const partitionLimitMb = (partitionLimitBytes / 1024 / 1024).toFixed(2)
+
+  const handleUploadFirmware = async (e) => {
     e.preventDefault()
     if (!file || uploading) return
 
-    if (file.size > APP_PARTITION_LIMIT_BYTES) {
-      onToast('Error: Firmware exceeds 1.94 MB app partition limit!')
+    if (file.size > partitionLimitBytes) {
+      const msg = `Firmware (${(file.size / 1024 / 1024).toFixed(2)} MB) exceeds ${partitionLimitMb} MB OTA partition limit!`
+      setUploadFailed(true)
+      setUploadStatusText(msg)
+      onToast(`Error: ${msg}`)
       return
     }
 
     if (status?.busy || installingGithub || otaProgress?.running) {
-      onToast('Kiwi is busy right now — wait or cancel active operation first.')
+      const msg = 'Kiwi is busy right now — wait or cancel active operation first.'
+      setUploadFailed(true)
+      setUploadStatusText(msg)
+      onToast(msg)
       return
     }
 
@@ -262,61 +418,176 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
 
     if (manualConfirmTimerRef.current) clearTimeout(manualConfirmTimerRef.current)
     setConfirmManual(false)
+    uploadCancelledRef.current = false
+    setUploadFailed(false)
     setUploading(true)
     setProgress(0)
-    setUploadStatusText('Uploading firmware binary to ESP32-S3...')
+    setUploadStatusText('Preparing OTA upload...')
+    if (onUploadActiveChange) onUploadActiveChange(true)
 
-    const xhr = new XMLHttpRequest()
-    xhrRef.current = xhr
     const url = `${getBaseUrl()}/update`
-
-    xhr.upload.addEventListener('progress', (event) => {
-      if (event.lengthComputable) {
-        const pct = Math.round((event.loaded / event.total) * 100)
-        setProgress(pct)
-        setUploadStatusText(`Flashing OTA partition... ${pct}% (${(event.loaded / 1024).toFixed(0)} KB / ${(event.total / 1024).toFixed(0)} KB)`)
-      }
-    })
-
-    xhr.addEventListener('load', () => {
-      xhrRef.current = null
-      if (xhr.status === 200) {
-        setProgress(100)
-        setUploadStatusText('Firmware flash successful! Kiwi is restarting...')
-        onToast('Firmware update complete! Rebooting...')
-        if (onRebootTriggered) {
-          onRebootTriggered('Firmware flashed! Kiwi is restarting...')
-        } else {
-          setTimeout(() => {
-            window.location.reload()
-          }, 5000)
-        }
-      } else {
-        setUploadStatusText(`Flash failed: ${xhr.responseText || 'Error ' + xhr.status}`)
-        onToast('Firmware flash failed!')
+    try {
+      const targetUrl = new URL(url, window.location.href)
+      if (targetUrl.origin !== window.location.origin) {
+        const msg = `Cross-origin upload blocked (${window.location.origin} -> ${targetUrl.origin}). Open Kiwi's IP/kiwi.local directly to upload.`
+        setUploadFailed(true)
+        setUploadStatusText(msg)
         setUploading(false)
+        if (onUploadActiveChange) onUploadActiveChange(false)
+        onToast('Open Kiwi web dashboard directly for manual .bin flash')
+        return
       }
-    })
+    } catch { }
 
-    xhr.addEventListener('error', () => {
-      xhrRef.current = null
-      setUploadStatusText('Network error during firmware flash.')
-      onToast('Upload network error')
+    const finishStopped = (failed, text, toastMsg) => {
+      if (onUploadActiveChange) onUploadActiveChange(false)
+      setUploadFailed(failed)
+      setUploadStatusText(text)
       setUploading(false)
-    })
+      if (toastMsg) onToast(toastMsg)
+    }
 
-    xhr.addEventListener('abort', () => {
-      xhrRef.current = null
-      setUploadStatusText('Upload cancelled.')
-      setProgress(0)
-      setUploading(false)
-      onToast('Manual firmware upload cancelled')
-    })
+    const fetchUploadCsrf = async (forceRefresh) => {
+      const ctrl = new AbortController()
+      csrfAbortRef.current = ctrl
+      try {
+        return await resolveCsrf(forceRefresh, ctrl.signal)
+      } catch {
+        return ''
+      } finally {
+        if (csrfAbortRef.current === ctrl) {
+          csrfAbortRef.current = null
+        }
+      }
+    }
 
-    const formData = new FormData()
-    formData.append('update', file)
-    xhr.open('POST', url)
-    xhr.send(formData)
+    const startXhrUpload = (tok, attempt) => {
+      if (uploadCancelledRef.current || unmountedRef.current) return
+      const xhr = new XMLHttpRequest()
+      xhrRef.current = xhr
+      xhr.timeout = 120000
+      let lastUploadedPct = 0
+
+      setUploadStatusText('Uploading firmware binary to Kiwi...')
+
+      xhr.upload.addEventListener('progress', (event) => {
+        if (uploadCancelledRef.current || unmountedRef.current) return
+        if (event.lengthComputable) {
+          const pct = Math.round((event.loaded / event.total) * 100)
+          lastUploadedPct = pct
+          setProgress(pct)
+          setUploadStatusText(`Flashing OTA partition... ${pct}% (${(event.loaded / 1024).toFixed(0)} KB / ${(event.total / 1024).toFixed(0)} KB)`)
+        }
+      })
+
+      xhr.addEventListener('load', async () => {
+        if (xhrRef.current === xhr) xhrRef.current = null
+        if (uploadCancelledRef.current || unmountedRef.current) return
+        if (xhr.status === 403 && attempt === 0) {
+          setUploadStatusText('Refreshing security token and retrying upload...')
+          const refreshed = await fetchUploadCsrf(true)
+          if (uploadCancelledRef.current || unmountedRef.current) return
+          if (refreshed && refreshed !== tok) {
+            startXhrUpload(refreshed, 1)
+            return
+          }
+        }
+        if (xhr.status === 200) {
+          if (onUploadActiveChange) onUploadActiveChange(false)
+          setUploadFailed(false)
+          setProgress(100)
+          setUploadStatusText('Firmware flash successful! Kiwi is restarting...')
+          onToast('Firmware update complete! Rebooting...')
+          if (onRebootTriggered) {
+            onRebootTriggered('Firmware flashed! Kiwi is restarting...')
+          } else {
+            if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current)
+            reloadTimerRef.current = setTimeout(() => {
+              window.location.reload()
+            }, 5000)
+          }
+        } else {
+          const detail = (xhr.responseText || '').trim() || `HTTP ${xhr.status}`
+          finishStopped(true, `Flash failed: ${detail}`, `Flash failed: ${detail}`)
+        }
+      })
+
+      xhr.addEventListener('timeout', () => {
+        if (xhrRef.current === xhr) xhrRef.current = null
+        if (uploadCancelledRef.current || unmountedRef.current) return
+        finishStopped(
+          true,
+          'Upload timed out after 120s — check Wi-Fi connection and retry.',
+          'Firmware upload timed out'
+        )
+      })
+
+      xhr.addEventListener('error', async () => {
+        if (xhrRef.current === xhr) xhrRef.current = null
+        if (uploadCancelledRef.current || unmountedRef.current) return
+        if (lastUploadedPct >= 98) {
+          try {
+            const probe = await fetch(`${getBaseUrl()}/status`, { signal: AbortSignal.timeout(1500) })
+            if (probe.ok) {
+              finishStopped(
+                true,
+                'Device dropped connection before acknowledging flash.',
+                'Upload failed before flash completed'
+              )
+              return
+            }
+          } catch {
+            // Probe failed/timed out right after 100% upload -> device is rebooting
+          }
+          if (onUploadActiveChange) onUploadActiveChange(false)
+          setUploadFailed(false)
+          setProgress(100)
+          setUploadStatusText('Firmware sent! Kiwi is restarting...')
+          onToast('Firmware uploaded! Waiting for Kiwi to reboot...')
+          if (onRebootTriggered) {
+            onRebootTriggered('Firmware uploaded! Kiwi is restarting...')
+          } else {
+            if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current)
+            reloadTimerRef.current = setTimeout(() => {
+              window.location.reload()
+            }, 5000)
+          }
+          return
+        }
+        finishStopped(
+          true,
+          'Network error during firmware flash — check connection to Kiwi.',
+          'Upload network error'
+        )
+      })
+
+      xhr.addEventListener('abort', () => {
+        if (xhrRef.current === xhr) xhrRef.current = null
+        if (unmountedRef.current) return
+        setUploadFailed(false)
+        setUploadStatusText('Upload cancelled.')
+        setProgress(0)
+        setUploading(false)
+        if (onUploadActiveChange) onUploadActiveChange(false)
+      })
+
+      const formData = new FormData()
+      if (tok) formData.append('_csrf', tok)
+      formData.append('update', file)
+      xhr.open('POST', url)
+      if (tok) xhr.setRequestHeader('X-CSRF-Token', tok)
+      xhr.send(formData)
+    }
+
+    try {
+      const csrfToken = await fetchUploadCsrf(false)
+      if (uploadCancelledRef.current || unmountedRef.current) return
+      startXhrUpload(csrfToken, 0)
+    } catch {
+      if (!uploadCancelledRef.current && !unmountedRef.current) {
+        finishStopped(true, 'Failed to prepare OTA upload.', 'Upload initialization failed')
+      }
+    }
   }
 
   const handleRollback = async () => {
@@ -335,10 +606,17 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
     setConfirmRollback(false)
     setRollingBack(true)
     try {
-      const res = await fetch(`${getBaseUrl()}/ota/rollback`, {
+      const postRollback = async (tok) => fetch(`${getBaseUrl()}/ota/rollback`, {
         method: 'POST',
+        headers: tok ? { 'X-CSRF-Token': tok } : {},
         signal: AbortSignal.timeout(4000)
       })
+      let tok = await resolveCsrf()
+      let res = await postRollback(tok)
+      if (res.status === 403) {
+        const refreshed = await resolveCsrf(true)
+        if (refreshed && refreshed !== tok) res = await postRollback(refreshed)
+      }
       const data = await res.json().catch(() => ({}))
       if (!res.ok || data.ok === false) {
         onToast(data.error || 'Rollback failed')
@@ -364,10 +642,12 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
 
     if (!confirmInstall) {
       setConfirmInstall(true)
-      setTimeout(() => setConfirmInstall(false), 5000)
+      if (installConfirmTimerRef.current) clearTimeout(installConfirmTimerRef.current)
+      installConfirmTimerRef.current = setTimeout(() => setConfirmInstall(false), 5000)
       return
     }
 
+    if (installConfirmTimerRef.current) clearTimeout(installConfirmTimerRef.current)
     setConfirmInstall(false)
     const targetTag = cloudRelease?.tag || 'Latest Release'
     setInstallingGithub(true)
@@ -378,14 +658,26 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
       const formData = new URLSearchParams()
       formData.append('url', targetUrl)
 
-      const res = await fetch(`${getBaseUrl()}/ota/install`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: formData.toString()
-      })
+      const postInstall = async (tok) => {
+        const headers = { 'Content-Type': 'application/x-www-form-urlencoded' }
+        if (tok) headers['X-CSRF-Token'] = tok
+        return fetch(`${getBaseUrl()}/ota/install`, {
+          method: 'POST',
+          headers,
+          body: formData.toString(),
+          signal: AbortSignal.timeout(8000)
+        })
+      }
+
+      let tok = await resolveCsrf()
+      let res = await postInstall(tok)
+      if (res.status === 403) {
+        const refreshed = await resolveCsrf(true)
+        if (refreshed && refreshed !== tok) res = await postInstall(refreshed)
+      }
       const data = await res.json().catch(() => ({}))
-      if (!data.ok) {
-        onToast(`Install error: ${data.error || 'Failed to start OTA'}`)
+      if (!res.ok || !data.ok) {
+        onToast(`Install error: ${data.error || `HTTP ${res.status}`}`)
         setInstallingGithub(false)
         setOtaProgressText(`Install error: ${data.error || 'Failed'}`)
         return
@@ -406,8 +698,8 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
     : (cloudError || 'Unavailable')
 
   const fileSizeMb = file ? (file.size / 1024 / 1024).toFixed(2) : null
-  const fileOverLimit = file ? file.size > APP_PARTITION_LIMIT_BYTES : false
-  const partitionPct = file ? Math.min(100, Math.round((file.size / APP_PARTITION_LIMIT_BYTES) * 100)) : 0
+  const fileOverLimit = file ? file.size > partitionLimitBytes : false
+  const partitionPct = file ? Math.min(100, Math.round((file.size / partitionLimitBytes) * 100)) : 0
 
   const activeSlot = status?.flash?.slot || null
   const summaryStats = [
@@ -417,7 +709,7 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
       value: checkingCloud ? '...' : (cloudRelease?.tag || '—'),
       color: cloudRelease?.updateAvailable ? '#38BDF8' : 'var(--text-dark)'
     },
-    { label: 'OTA LIMIT', value: '1.94 MB', color: 'var(--text-dark)' }
+    { label: 'OTA LIMIT', value: `${partitionLimitMb} MB`, color: 'var(--text-dark)' }
   ]
 
   return (
@@ -550,8 +842,24 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
                   type="button"
                   onClick={async () => {
                     try {
-                      const res = await fetch(`${getBaseUrl()}/do?clearcoredump=1`, { method: 'POST' })
+                      let tok = await resolveCsrf()
+                      let res = await fetch(`${getBaseUrl()}/do?clearcoredump=1`, {
+                        method: 'POST',
+                        headers: tok ? { 'X-CSRF-Token': tok } : {},
+                        signal: AbortSignal.timeout(5000)
+                      })
+                      if (res.status === 403) {
+                        const refreshed = await resolveCsrf(true)
+                        if (refreshed && refreshed !== tok) {
+                          res = await fetch(`${getBaseUrl()}/do?clearcoredump=1`, {
+                            method: 'POST',
+                            headers: { 'X-CSRF-Token': refreshed },
+                            signal: AbortSignal.timeout(5000)
+                          })
+                        }
+                      }
                       if (res.ok) onToast('Crash dump cleared from flash')
+                      else onToast('Failed to clear crash dump')
                     } catch {
                       onToast('Failed to clear crash dump')
                     }
@@ -615,7 +923,16 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
 
           {/* Drag & Drop Selector */}
           <div
+            role="button"
+            tabIndex={0}
+            aria-label="Select or drop compiled firmware binary"
             onClick={() => fileInputRef.current && fileInputRef.current.click()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                fileInputRef.current?.click()
+              }
+            }}
             onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
             onDragLeave={() => setDragOver(false)}
             onDrop={handleDrop}
@@ -647,6 +964,7 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
             {file && !uploading && (
               <button
                 type="button"
+                className="flux-hit-btn"
                 onClick={handleClearFile}
                 aria-label="Clear selected binary"
                 style={{
@@ -696,26 +1014,28 @@ export default function OtaUpdateView({ status, getBaseUrl, onToast, onRebootTri
               </p>
               <p style={{ fontSize: '11.5px', color: fileOverLimit ? '#F43F5E' : 'var(--text-muted)', margin: '4px 0 0' }}>
                 {file
-                  ? `${fileSizeMb} MB (${partitionPct}% of 1.94 MB partition)${fileOverLimit ? ' — too large' : ''}`
-                  : 'ESP32-S3 OTA partition max: 1.94 MB'}
+                  ? `${fileSizeMb} MB (${partitionPct}% of ${partitionLimitMb} MB partition)${fileOverLimit ? ' — too large' : ''}`
+                  : `ESP32-S3 OTA partition max: ${partitionLimitMb} MB`}
               </p>
             </div>
           </div>
 
-          {uploading && (
+          {(uploading || uploadStatusText) && (
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11.5px', marginBottom: '6px', gap: '8px' }}>
-                <span style={{ fontWeight: 600, color: 'var(--text-dark)' }}>{uploadStatusText}</span>
-                <strong>{progress}%</strong>
+                <span style={{ fontWeight: 600, color: uploadFailed ? '#F43F5E' : 'var(--text-dark)' }}>{uploadStatusText}</span>
+                {uploading && <strong>{progress}%</strong>}
               </div>
-              <div style={{ height: '7px', background: 'var(--slider-track)', borderRadius: '999px', overflow: 'hidden' }}>
-                <div style={{
-                  height: '100%',
-                  width: `${progress}%`,
-                  background: '#0EA5E9',
-                  transition: 'width 0.15s ease'
-                }} />
-              </div>
+              {uploading && (
+                <div style={{ height: '7px', background: 'var(--slider-track)', borderRadius: '999px', overflow: 'hidden' }}>
+                  <div style={{
+                    height: '100%',
+                    width: `${progress}%`,
+                    background: '#0EA5E9',
+                    transition: 'width 0.15s ease'
+                  }} />
+                </div>
+              )}
             </div>
           )}
 

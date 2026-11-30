@@ -6,8 +6,10 @@
 #include "face/FaceSkins.h"
 #include "face/FaceEngine.h"
 #include "hardware/AudioEngine.h"
+#include <freertos/FreeRTOS.h>
 #include <math.h>
 
+static portMUX_TYPE s_sleepyMux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_sleepyWakeActive = false;
 static uint32_t s_sleepyWakeStartAt = 0;
 
@@ -22,25 +24,43 @@ static const float PI_F = 3.1415927f;
 // ---------------------------------------------------------------------------
 
 void sleepyWakeStart() {
+  // Clear EMOTION_SLEEPING before activating wake animation so RGB LED
+  // leaves night ember state cleanly across the 7.2s wake sequence.
+  if (currentEmotion.load() == EMOTION_SLEEPING) {
+    setEmotion(EMOTION_IDLE);
+  }
+  uint32_t now = millis();
+  portENTER_CRITICAL(&s_sleepyMux);
   s_sleepyFallAsleepActive = false;
+  s_dimmedThisTransition = false;
   s_sleepyWakeActive = true;
-  s_sleepyWakeStartAt = millis();
+  s_sleepyWakeStartAt = now;
+  portEXIT_CRITICAL(&s_sleepyMux);
   soundPetSleepy();
 }
 
 bool sleepyWakeIsActive() {
-  return s_sleepyWakeActive;
+  portENTER_CRITICAL(&s_sleepyMux);
+  bool active = s_sleepyWakeActive;
+  portEXIT_CRITICAL(&s_sleepyMux);
+  return active;
 }
 
 void sleepyWakeCancel() {
+  portENTER_CRITICAL(&s_sleepyMux);
   s_sleepyWakeActive = false;
+  portEXIT_CRITICAL(&s_sleepyMux);
 }
 
 void sleepyWakeDraw(Adafruit_SSD1306 &d, uint32_t now) {
-  if (!oledOK || !s_sleepyWakeActive)
+  portENTER_CRITICAL(&s_sleepyMux);
+  bool active = s_sleepyWakeActive;
+  uint32_t startAt = s_sleepyWakeStartAt;
+  portEXIT_CRITICAL(&s_sleepyMux);
+  if (!oledOK || !active || !displayPowerState.load())
     return;
 
-  uint32_t t = now - s_sleepyWakeStartAt;
+  uint32_t t = now - startAt;
 
   // Timeline:
   // 0 .. 300 ms: Asleep stirring (o = 0.0, h = 3, w = 30)
@@ -51,7 +71,7 @@ void sleepyWakeDraw(Adafruit_SSD1306 &d, uint32_t now) {
   // >= 7200 ms: Done! Hand off to EMOTION_IDLE.
 
   if (t >= 7200UL) {
-    s_sleepyWakeActive = false;
+    sleepyWakeCancel();
     setEmotion(EMOTION_IDLE);
     return;
   }
@@ -166,27 +186,40 @@ void sleepyWakeDraw(Adafruit_SSD1306 &d, uint32_t now) {
 // ---------------------------------------------------------------------------
 
 void sleepyFallAsleepStart() {
+  uint32_t now = millis();
+  portENTER_CRITICAL(&s_sleepyMux);
   s_sleepyWakeActive = false;
   s_sleepyFallAsleepActive = true;
-  s_sleepyFallAsleepStartAt = millis();
+  s_sleepyFallAsleepStartAt = now;
   s_dimmedThisTransition = false;
+  portEXIT_CRITICAL(&s_sleepyMux);
   soundPetSleepy();
 }
 
 bool sleepyFallAsleepIsActive() {
-  return s_sleepyFallAsleepActive;
+  portENTER_CRITICAL(&s_sleepyMux);
+  bool active = s_sleepyFallAsleepActive;
+  portEXIT_CRITICAL(&s_sleepyMux);
+  return active;
 }
 
 void sleepyFallAsleepCancel() {
+  portENTER_CRITICAL(&s_sleepyMux);
   s_sleepyFallAsleepActive = false;
   s_dimmedThisTransition = false;
+  portEXIT_CRITICAL(&s_sleepyMux);
 }
 
 void sleepyFallAsleepDraw(Adafruit_SSD1306 &d, uint32_t now) {
-  if (!oledOK || !s_sleepyFallAsleepActive)
+  portENTER_CRITICAL(&s_sleepyMux);
+  bool active = s_sleepyFallAsleepActive;
+  uint32_t startAt = s_sleepyFallAsleepStartAt;
+  bool dimmedAlready = s_dimmedThisTransition;
+  portEXIT_CRITICAL(&s_sleepyMux);
+  if (!oledOK || !active)
     return;
 
-  uint32_t t = now - s_sleepyFallAsleepStartAt;
+  uint32_t t = now - startAt;
 
   // Timeline:
   // 0 .. 1400 ms: Drowsiness sets in (o = 1.0 -> 0.48, heavy lids droop, mouth relaxes)
@@ -197,11 +230,19 @@ void sleepyFallAsleepDraw(Adafruit_SSD1306 &d, uint32_t now) {
   // >= 5800 ms: Seamless handoff to EMOTION_SLEEPING (drawSleepingFace).
 
   if (t >= 5800UL) {
-    s_sleepyFallAsleepActive = false;
+    sleepyFallAsleepCancel();
     setEmotion(EMOTION_SLEEPING);
     updateDisplayBrightnessMode();
     return;
   }
+  if (t >= 5000UL && !dimmedAlready) {
+    portENTER_CRITICAL(&s_sleepyMux);
+    s_dimmedThisTransition = true;
+    portEXIT_CRITICAL(&s_sleepyMux);
+    updateDisplayBrightnessMode();
+  }
+  if (!displayPowerState.load())
+    return;
 
   float o = 1.0f;
   float lidInF = 0.0f;
@@ -284,11 +325,7 @@ void sleepyFallAsleepDraw(Adafruit_SSD1306 &d, uint32_t now) {
     int by = (int)lroundf(sinf(bp * PI_F) * 1.5f);
     cy += by;
 
-    // Dim display at 5000ms if night dimming is active
-    if (!s_dimmedThisTransition && t >= 5000UL) {
-      s_dimmedThisTransition = true;
-      updateDisplayBrightnessMode();
-    }
+    // Display dimming at 5000ms already handled near top of sleepyFallAsleepDraw()
   }
 
   const int baseR = 6;

@@ -5,35 +5,43 @@
   Tools -> USB CDC On Boot = Enabled
 
   Architecture & Modules:
-  - config/AppConfig.h / .cpp        : Hardware pinouts, constants, shared globals
+  - config/AppConfig.h / .cpp        : Hardware pinouts, constants, shared
+ globals
   - core/CoreTypes.h                 : Data structures, emotion & mood enums
   - config/ConfigManager.h / .cpp    : NVS Preferences persistent storage
-  - hardware/AudioEngine.h / .cpp    : I2S driver, Tone player, DSP & soft-clipping
-  - face/FaceEngine.h / .cpp         : OLED procedural vector face, animations & screens
+  - hardware/AudioEngine.h / .cpp    : I2S driver, Tone player, DSP &
+ soft-clipping
+  - face/FaceEngine.h / .cpp         : OLED procedural vector face, animations &
+ screens
   - integrations/WeatherService.h/.cp: Open-Meteo REST API live weather client
   - integrations/Wled & HyperHdr     : WLED & HyperHDR ambilight control
   - memory/MemoryService.h / .cpp    : Persistent personal diary & family graph
-  - behavior/                        : Circadian, Greeting, Hunger, Boredom, OfflineBrain
-  - commands/                        : Voice command handlers & [ACTION:] executor
+  - behavior/                        : Circadian, Greeting, Hunger, Boredom,
+ OfflineBrain
+  - commands/                        : Voice command handlers & [ACTION:]
+ executor
   - ai/                              : STT, LLM (Gemini/Groq), streaming TTS
-  - net/WifiManager.h / .cpp         : STA/SoftAP Wi-Fi, mDNS, captive DNS & NTP sync
-  - web/WebPortal.h / .cpp           : Embedded Preact UI server, REST API & Web OTA
+  - net/WifiManager.h / .cpp         : STA/SoftAP Wi-Fi, mDNS, captive DNS & NTP
+ sync
+  - web/WebPortal.h / .cpp           : Embedded Preact UI server, REST API & Web
+ OTA
  ==============================================================================
 */
 
-#include "face/AnimationEngine.h"
-#include "commands/ActionExecutor.h"
+#include "ai/AiService.h"
 #include "behavior/BoredomBehavior.h"
 #include "behavior/CircadianEngine.h"
-#include "commands/CommandHandler.h"
 #include "behavior/GreetingEngine.h"
 #include "behavior/HungerEngine.h"
 #include "behavior/InteractionManager.h"
 #include "behavior/OfflineBrain.h"
+#include "commands/ActionExecutor.h"
+#include "commands/CommandHandler.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
 #include "core/CoreTypes.h"
 #include "core/Timing.h"
+#include "face/AnimationEngine.h"
 #include "face/BootWakeAnim.h"
 #include "face/FaceEngine.h"
 #include "face/SleepyWakeAnim.h"
@@ -42,22 +50,22 @@
 #include "hardware/SoundLevel.h"
 #include "hardware/TouchController.h"
 #include "hardware/WakeWordEngine.h"
-#include <ESP_TF.h>
-#include "power/PowerManager.h"
-#include "ai/AiService.h"
 #include "integrations/HyperHdrService.h"
-#include "memory/MemoryService.h"
 #include "integrations/WeatherService.h"
 #include "integrations/WledService.h"
+#include "memory/MemoryService.h"
 #include "net/WifiManager.h"
+#include "power/PowerManager.h"
 #include "web/WebPortal.h"
 #include <Arduino.h>
+#include <ESP_TF.h>
 #include <ESPmDNS.h>
 #include <WiFi.h>
 #include <esp_core_dump.h>
 #include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
+
 
 extern "C" bool verifyRollbackLater() { return true; }
 
@@ -117,26 +125,55 @@ static void initBootDiagnostics() {
   }
 }
 
+static bool isCrashResetReason(esp_reset_reason_t r) {
+  return r == ESP_RST_PANIC || r == ESP_RST_INT_WDT ||
+         r == ESP_RST_TASK_WDT || r == ESP_RST_WDT;
+}
+
 static void confirmOtaRollbackIfReady() {
-  if (s_otaRollbackConfirmed || !bootCompleted || otaInProgress)
+  if (s_otaRollbackConfirmed || !bootCompleted || otaInProgress ||
+      isOtaTaskActive()) {
     return;
-  s_otaRollbackConfirmed = true;
+  }
+
   const esp_partition_t *running = esp_ota_get_running_partition();
   esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
-  if (running && esp_ota_get_state_partition(running, &state) == ESP_OK &&
-      state == ESP_OTA_IMG_PENDING_VERIFY) {
-    if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
-      Serial.printf("[OTA] App confirmed valid on slot %s (rollback cancelled)\n",
-                    running->label);
+  if (!running || esp_ota_get_state_partition(running, &state) != ESP_OK ||
+      state != ESP_OTA_IMG_PENDING_VERIFY) {
+    s_otaRollbackConfirmed = true;
+    return;
+  }
+
+  if (isCrashResetReason(esp_reset_reason())) {
+    Serial.printf("[OTA] Crash reset (%s) during pending verify on %s; rolling back\n",
+                  resetReasonName(esp_reset_reason()), running->label);
+    s_otaRollbackConfirmed = true;
+    if (esp_ota_check_rollback_is_possible()) {
+      esp_ota_mark_app_invalid_rollback_and_reboot();
     }
+    return;
+  }
+
+  if (millis() < 30000UL || !isWebServerStarted())
+    return;
+
+  // Also ensure Wi-Fi STA or SoftAP portal is healthy before committing OTA
+  bool netHealthy = (WiFi.status() == WL_CONNECTED) || apMode ||
+                    (wifiSSID.length() == 0);
+  if (!netHealthy && millis() < 60000UL)
+    return;
+
+  s_otaRollbackConfirmed = true;
+  if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+    Serial.printf(
+        "[OTA] App confirmed valid on slot %s after %lus healthy soak (net=%d web=1)\n",
+        running->label, (unsigned long)(millis() / 1000UL), netHealthy ? 1 : 0);
   }
 }
 
 static void initCore1Watchdog() {
   esp_task_wdt_config_t wdtCfg = {
-      .timeout_ms = 20000,
-      .idle_core_mask = (1U << 0),
-      .trigger_panic = true};
+      .timeout_ms = 20000, .idle_core_mask = (1U << 0), .trigger_panic = true};
   if (esp_task_wdt_reconfigure(&wdtCfg) == ESP_ERR_INVALID_STATE) {
     esp_task_wdt_init(&wdtCfg);
   }
@@ -144,7 +181,6 @@ static void initCore1Watchdog() {
   feedLoopWDT();
   Serial.println("[WDT] Core 1 Task Watchdog armed (20s timeout)");
 }
-
 
 // ============================================================
 // BOOT WAKE & CONNECTION FLOW STATE
@@ -181,9 +217,10 @@ void setup() {
   Serial.println("==========================================");
   initBootDiagnostics();
   if (psramFound()) {
-    Serial.printf("[PSRAM] Hardware 2MB PSRAM Initialized! Total: %u KB, Free: %u KB\n",
-                  (unsigned)(ESP.getPsramSize() / 1024),
-                  (unsigned)(ESP.getFreePsram() / 1024));
+    Serial.printf(
+        "[PSRAM] Hardware 2MB PSRAM Initialized! Total: %u KB, Free: %u KB\n",
+        (unsigned)(ESP.getPsramSize() / 1024),
+        (unsigned)(ESP.getFreePsram() / 1024));
     initMbedTlsPsram();
     initTtsBuffers();
   } else {
@@ -252,7 +289,8 @@ void setup() {
       playBootChime();
     }
     Serial.printf("[I2S] Audio OK, heap=%u\n", (unsigned)ESP.getFreeHeap());
-    // P2: Always initialize wake word engine at boot so it can be enabled/disabled at runtime
+    // P2: Always initialize wake word engine at boot so it can be
+    // enabled/disabled at runtime
     if (!wakeWordInit()) {
       Serial.println("[WAKEWORD] Engine initialization FAILED at boot!");
     }
@@ -278,6 +316,19 @@ static void updateBootFlow() {
     return;
 
   uint32_t now = millis();
+  if (skipBootWakeAnim) {
+    if (WiFi.status() == WL_CONNECTED && !bootWifiFinalizedEarly) {
+      bootWifiFinalizedEarly = true;
+      finalizeWifiConnected();
+    }
+    bootCompleted = true;
+    bootWakeForceDone();
+    eyesInit(now);
+    setEmotion(EMOTION_IDLE);
+    markDisplayDirty();
+    return;
+  }
+
   uint32_t elapsed = now - bootStartAt;
 
   // Watchdog guard: reach normal face within 5000 ms of wake start
@@ -461,6 +512,7 @@ void loop() {
     rgbLedUpdate();
   }
   serviceConfigManager();
+  servicePendingOta();
   pumpWeb();
   maintainWiFi();
 
@@ -472,7 +524,8 @@ void loop() {
     return;
   }
 
-  // Once boot is complete, confirm any pending OTA image & offload Display/LED to Core 0
+  // Once boot is complete, confirm any pending OTA image & offload Display/LED
+  // to Core 0
   confirmOtaRollbackIfReady();
   if (!uiTaskRunning) {
     startUiDisplayTask();
@@ -488,7 +541,9 @@ void loop() {
   updateOfflineBrain();
   checkAutonomousBoredom();
   checkHungerBehavior();
-  updateIdleVariety();
+  if (!uiTaskRunning) {
+    updateIdleVariety();
+  }
   soundLevelTick();
   if (!uiTaskRunning) {
     tickFace();
@@ -506,40 +561,47 @@ void loop() {
     extendTempWakeIfActive(CIRCADIAN_TEMP_WAKE_MS);
     String q = cleanTranscribedQuestion(webQueuedQuestion);
     webQueuedQuestion = "";
-    busyProcessing = true;
-    lastProgressAt = millis();
-    cancelRequest = false;
-    lastTranscribedQuestion = q;
-    addTerminalLog("[WEB] Prompt received: \"" + q + "\"");
-    setEmotion(EMOTION_THINKING);
-    handleQuestion(q);
-    bool wasCancelled = cancelRequest;
-    bool bargeInListen = startRecording;
-    cancelRequest = false;
-    if (wasCancelled) {
-      pendingSleepAction = false;
-      returnIdleAt = 0;
-      if (bargeInListen) {
-        toneStop();
-        setEmotion(EMOTION_LISTENING);
-        robotStateDesc = "Listening...";
-        Serial.println("[ROBOT] Web TTS barge-in -> Immediate listening");
-      } else {
-        setEmotion(EMOTION_IDLE);
-        robotStateDesc = "Ready";
-        Serial.println("[ROBOT] Web request cancelled");
-      }
-    } else if (pendingSleepAction) {
-      triggerPendingSleepAction();
-    } else if (returnIdleAt == 0 && emotionAutoReturnAt == 0 && !manualSleep && !inCircadianSleep &&
-               !sleepyFallAsleepIsActive() && !isKiwiHungry() && !isKiwiAngry()) {
+    if (q.length() == 0) {
       setEmotion(EMOTION_IDLE);
+      robotStateDesc = "Ready";
+    } else {
+      busyProcessing = true;
+      lastProgressAt = millis();
+      cancelRequest = false;
+      lastTranscribedQuestion = q;
+      addTerminalLog("[WEB] Prompt received: \"" + q + "\"");
+      setEmotion(EMOTION_THINKING);
+      handleQuestion(q);
+      bool wasCancelled = cancelRequest;
+      bool bargeInListen = startRecording;
+      cancelRequest = false;
+      if (wasCancelled) {
+        pendingSleepAction = false;
+        returnIdleAt = 0;
+        if (bargeInListen) {
+          toneStop();
+          setEmotion(EMOTION_LISTENING);
+          robotStateDesc = "Listening...";
+          Serial.println("[ROBOT] Web TTS barge-in -> Immediate listening");
+        } else {
+          setEmotion(EMOTION_IDLE);
+          robotStateDesc = "Ready";
+          Serial.println("[ROBOT] Web request cancelled");
+        }
+      } else if (pendingSleepAction) {
+        triggerPendingSleepAction();
+      } else if (returnIdleAt == 0 && emotionAutoReturnAt == 0 &&
+                 !manualSleep && !inCircadianSleep &&
+                 !sleepyFallAsleepIsActive() && !isKiwiHungry() &&
+                 !isKiwiAngry()) {
+        setEmotion(EMOTION_IDLE);
+      }
+      resyncTouch();
+      if (!bargeInListen) {
+        spkEndSpeech();
+      }
+      busyProcessing = false;
     }
-    resyncTouch();
-    if (!bargeInListen) {
-      spkEndSpeech();
-    }
-    busyProcessing = false;
   }
 
   if (startRecording && !busyProcessing) {
@@ -585,20 +647,31 @@ void loop() {
         busyProcessing = false;
       } else {
         robotStateDesc = "Listening...";
-        addTerminalLog("[STT] Listening with " + sttProvider +
-                       " (" + cfg.model + ")...");
+        addTerminalLog("[STT] Listening with " + sttProvider + " (" +
+                       cfg.model + ")...");
         String question = recordAndTranscribe(RECORD_SECONDS);
         if (!cancelRequest && question.length()) {
+          String rawTranscript = question;
           question = cleanTranscribedQuestion(question);
-          lastTranscribedQuestion = question;
-          addTerminalLog("[STT] User: \"" + question + "\"");
-          handleQuestion(question);
+          if (question.length() == 0) {
+            Serial.printf("[STT] Ignored wake-word/empty transcript: '%s'\n",
+                          rawTranscript.c_str());
+            addTerminalLog("[STT] Ignored wake-word only: \"" + rawTranscript +
+                           "\"");
+            setEmotion(EMOTION_IDLE);
+            robotStateDesc = "Ready";
+          } else {
+            lastTranscribedQuestion = question;
+            addTerminalLog("[STT] User: \"" + question + "\"");
+            handleQuestion(question);
+          }
         } else if (!cancelRequest) {
           robotStateDesc = "STT: " + sttFail;
           addTerminalLog("[STT] Speech not recognized: " + sttFail);
           Serial.printf("[ROBOT] STT failed: %s\n", sttFail.c_str());
           if (sttFail == "quiet") {
-            // Siri / Alexa style: user didn't speak within timeout window, smoothly return to idle
+            // Siri / Alexa style: user didn't speak within timeout window,
+            // smoothly return to idle
             setEmotion(EMOTION_IDLE);
             robotStateDesc = "Ready";
           } else if (sttFail == "empty") {
@@ -622,7 +695,8 @@ void loop() {
             toneStop();
             setEmotion(EMOTION_LISTENING);
             robotStateDesc = "Listening...";
-            Serial.println("[ROBOT] Barge-in during speech -> Immediate listening");
+            Serial.println(
+                "[ROBOT] Barge-in during speech -> Immediate listening");
           } else {
             setEmotion(EMOTION_IDLE);
             robotStateDesc = "Ready";
@@ -632,8 +706,10 @@ void loop() {
           }
         } else if (pendingSleepAction) {
           triggerPendingSleepAction();
-        } else if (returnIdleAt == 0 && emotionAutoReturnAt == 0 && !manualSleep && !inCircadianSleep &&
-                   !sleepyFallAsleepIsActive() && !isKiwiHungry() && !isKiwiAngry()) {
+        } else if (returnIdleAt == 0 && emotionAutoReturnAt == 0 &&
+                   !manualSleep && !inCircadianSleep &&
+                   !sleepyFallAsleepIsActive() && !isKiwiHungry() &&
+                   !isKiwiAngry()) {
           setEmotion(EMOTION_IDLE);
         }
         resyncTouch();
@@ -663,7 +739,8 @@ void loop() {
     }
   }
 
-  if (returnIdleAt != 0 && (int32_t)(millis() - returnIdleAt) >= 0 && !busyProcessing) {
+  if (returnIdleAt != 0 && (int32_t)(millis() - returnIdleAt) >= 0 &&
+      !busyProcessing) {
     returnIdleAt = 0;
     robotStateDesc = "Ready";
     if (!showClockScreen && !showWeatherScreen)

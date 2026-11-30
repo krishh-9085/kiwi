@@ -2,6 +2,7 @@
 #include "ai/AiTransport.h"
 #include "ai/AiTextTools.h"
 #include "config/AppConfig.h"
+#include "config/RootCaBundle.h"
 #include "core/Timing.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/WakeWordEngine.h"
@@ -22,12 +23,12 @@ void initTtsBuffers() {
     return;
   if (psramFound()) {
     if (!ttsPrebuf) {
-      // 9600 samples = 600ms jitter cushion @ 16kHz in PSRAM
-      int16_t *p = (int16_t *)heap_caps_malloc(9600 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      // 4000 samples = 250ms jitter cushion @ 16kHz in PSRAM
+      int16_t *p = (int16_t *)heap_caps_malloc(4000 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
       if (p) {
         ttsPrebuf = p;
-        ttsPrebufMax = 9600;
-        Serial.println("[TTS] Allocated 600ms jitter buffer in PSRAM");
+        ttsPrebufMax = 4000;
+        Serial.println("[TTS] Allocated 250ms jitter buffer in PSRAM");
       }
     }
     if (!ttsRbuf) {
@@ -53,10 +54,11 @@ void initTtsBuffers() {
 }
 
 // ============================================================
-bool speakText(const String &text) {
+bool speakText(const String &text, bool alreadyCleaned) {
   initTtsBuffers();
-  String toSpeak = (ttsProvider == "fish" || ttsProvider == "fishaudio") ? normalizeFishAudioTags(stripRobotTags(text)) : stripAudioCues(stripRobotTags(text));
-  toSpeak.trim();
+  bool isFish = (ttsProvider == "fish" || ttsProvider == "fishaudio");
+  String toSpeak =
+      alreadyCleaned ? text : cleanForSpeechForProvider(text, false, isFish);
   Serial.printf("[TTS] speakText() prov='%s' len=%d heap=%u txHandle=%s\n",
                 ttsProvider.c_str(), (int)toSpeak.length(), (unsigned)ESP.getFreeHeap(),
                 txHandle ? "OK" : "NULL");
@@ -72,15 +74,32 @@ bool speakText(const String &text) {
   }
 
   int res = 0;
-  if (ttsProvider == "fish" || ttsProvider == "fishaudio")
+  if (isFish) {
     res = ttsFishAudio(toSpeak);
-  else
+    if (res != 1 && !cancelRequest && ttsKey.length() > 0) {
+      String fallbackTxt = cleanForSpeechForProvider(text, false, false);
+      if (fallbackTxt.length() > 0) {
+        Serial.println("[TTS] Fish Audio failed -> falling back to Sarvam TTS");
+        addTerminalLog("[TTS] Fish failed -> falling back to Sarvam");
+        res = ttsSarvam(fallbackTxt);
+      }
+    }
+  } else {
     res = ttsSarvam(toSpeak);
+    if (res != 1 && !cancelRequest && fishKey.length() > 0) {
+      String fallbackTxt = cleanForSpeechForProvider(text, false, true);
+      if (fallbackTxt.length() > 0) {
+        Serial.println("[TTS] Sarvam TTS failed -> falling back to Fish Audio");
+        addTerminalLog("[TTS] Sarvam failed -> falling back to Fish Audio");
+        res = ttsFishAudio(fallbackTxt);
+      }
+    }
+  }
 
   spkEndSpeech();
   if (!cancelRequest) {
     audioDrainRxDmaOnly();
-    wakeWordSuppressUntil(millis() + 120UL);
+    wakeWordSuppressUntil(millis() + 600UL);
   }
   if (currentEmotion == EMOTION_SPEAKING) {
     setEmotion(EMOTION_IDLE);
@@ -206,7 +225,7 @@ static bool prepareTtsConnection(const char *tag, const String &url,
     return false;
   }
 
-  client.setInsecure();
+  client.setCACert(kKiwiTrustedRootCas);
   client.setTimeout(timeoutMs);
   client.setHandshakeTimeout(handshakeSec);
   if (!tlsConnect(client, host, tag)) {
@@ -268,7 +287,7 @@ static bool readTtsHttpResponse(const char *tag, WiFiClientSecure &client,
 }
 
 int ttsSarvam(const String &text) {
-  String key = ttsKey.length() ? ttsKey : (sttKey.length() ? sttKey : llmKey);
+  String key = ttsKey;
   String host, path;
   TtsNetGuard net;
   WiFiClientSecure client;
@@ -318,16 +337,22 @@ int ttsSarvam(const String &text) {
   body += "\"loudness\":1.15,";
   body += "\"speech_sample_rate\":16000,\"enable_preprocessing\":false}";
 
-  client.printf("POST %s HTTP/1.1\r\n", path.c_str());
-  client.printf("Host: %s\r\n", host.c_str());
-  client.printf("api-subscription-key: %s\r\n", key.c_str());
-  client.print("Content-Type: application/json\r\n");
-  client.printf("Content-Length: %u\r\n", (unsigned)body.length());
-  client.print("Connection: close\r\n\r\n");
-  client.print(body);
+  String reqHdr;
+  reqHdr.reserve(256);
+  reqHdr = "POST " + path + " HTTP/1.1\r\n" +
+           "Host: " + host + "\r\n" +
+           "api-subscription-key: " + key + "\r\n" +
+           "Content-Type: application/json\r\n" +
+           "Content-Length: " + String((unsigned)body.length()) + "\r\n" +
+           "Connection: close\r\n\r\n";
+  if (!clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) ||
+      !clientWriteAll(client, (const uint8_t *)body.c_str(), body.length())) {
+    client.stop();
+    return 0;
+  }
 
   HttpStream hs;
-  if (!readTtsHttpResponse("TTS/Sarvam", client, hs, true, false)) {
+  if (!readTtsHttpResponse("TTS/Sarvam", client, hs, true, true)) {
     return 0;
   }
 
@@ -352,20 +377,9 @@ int ttsSarvam(const String &text) {
   bool haveLo = false;
   uint8_t lo = 0;
 
+  uint32_t prevFaceMs = gFaceFrameMs.load();
   // Jitter Pre-Buffer (dynamic 160ms - 600ms): Prevents Wi-Fi packet latency from causing audio gaps
   TtsPrebuf prebuf;
-
-  const size_t CHUNK = 512;
-  static int16_t pcmChunk[CHUNK];
-  size_t chunkFill = 0;
-
-  auto flushChunk = [&]() {
-    if (chunkFill > 0) {
-      for (size_t i = 0; i < chunkFill; i++)
-        prebuf.push(pcmChunk[i]);
-      chunkFill = 0;
-    }
-  };
 
   auto emitSample = [&](int16_t s) {
     if (chIdx == 0)
@@ -374,16 +388,12 @@ int ttsSarvam(const String &text) {
       chIdx = 0;
       // Fast path: Native 16kHz rate requires ZERO float resampling math
       if (srcRate == SAMPLE_RATE) {
-        pcmChunk[chunkFill++] = firstCh;
-        if (chunkFill >= CHUNK)
-          flushChunk();
+        prebuf.push(firstCh);
       } else {
         float cur = (float)firstCh;
         while (fpos < 1.0f) {
           int16_t out = (int16_t)(prev + (cur - prev) * fpos);
-          pcmChunk[chunkFill++] = out;
-          if (chunkFill >= CHUNK)
-            flushChunk();
+          prebuf.push(out);
           fpos += step;
         }
         fpos -= 1.0f;
@@ -440,6 +450,9 @@ int ttsSarvam(const String &text) {
         } else {
           if (chunkSize == 0) {
             wp = WP_CH_HDR;
+          } else if (chunkSize >= 0xFFFFFFFEUL) {
+            aborted = true;
+            return;
           } else {
             wp = WP_SKIP;
             wpChunkLeft = chunkSize + (chunkSize & 1U);
@@ -556,15 +569,12 @@ int ttsSarvam(const String &text) {
   client.stop();
   bool audioPlayed = false;
   if (!cancelRequest && playing) {
-    flushChunk();
     prebuf.flushRemaining();
     spkFlush();
     audioPlayed = true;
-    for (int i = 0; i < SAMPLE_RATE / 10; i++)
-      spkPushSample(0);
   }
   spkEndSpeech();
-  gFaceFrameMs = 33;
+  gFaceFrameMs = prevFaceMs;
   net.leave();
   return audioPlayed ? 1 : 0;
 }
@@ -585,16 +595,22 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
   }
   body += "}";
 
-  client.printf("POST %s HTTP/1.1\r\n", path.c_str());
-  client.printf("Host: %s\r\n", host.c_str());
-  client.printf("Authorization: Bearer %s\r\n", fishKey.c_str());
+  String reqHdr;
+  reqHdr.reserve(256);
+  reqHdr = "POST " + path + " HTTP/1.1\r\n" +
+           "Host: " + host + "\r\n" +
+           "Authorization: Bearer " + fishKey + "\r\n";
   if (fishModel.length() > 0) {
-    client.printf("model: %s\r\n", fishModel.c_str());
+    reqHdr += "model: " + fishModel + "\r\n";
   }
-  client.print("Content-Type: application/json\r\n");
-  client.printf("Content-Length: %u\r\n", (unsigned)body.length());
-  client.print("Connection: close\r\n\r\n");
-  client.print(body);
+  reqHdr += "Content-Type: application/json\r\n";
+  reqHdr += "Content-Length: " + String((unsigned)body.length()) + "\r\n";
+  reqHdr += "Connection: close\r\n\r\n";
+  if (!clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) ||
+      !clientWriteAll(client, (const uint8_t *)body.c_str(), body.length())) {
+    client.stop();
+    return 0;
+  }
 
   HttpStream hs;
   if (!readTtsHttpResponse("TTS/FishAudio", client, hs, false, true)) {
@@ -603,6 +619,7 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
   if (currentEmotion == EMOTION_IDLE || currentEmotion == EMOTION_THINKING) {
     setEmotion(EMOTION_SPEAKING);
   }
+  uint32_t prevFaceMs = gFaceFrameMs.load();
   gFaceFrameMs = FACE_FRAME_MS_ACTIVE;
   bool playing = false, haveLo = false;
   uint8_t lo = 0;
@@ -633,10 +650,6 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
       continue;
     }
     readStart = millis();
-    if (!playing) {
-      playing = true;
-      playStartedAt = readStart;
-    }
     for (int i = 0; i < n; i++) {
       if (!haveLo) {
         lo = rbuf[i];
@@ -645,6 +658,10 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
         int16_t s = (int16_t)(lo | (rbuf[i] << 8));
         haveLo = false;
         prebuf.push(s);
+        if (!playing) {
+          playing = true;
+          playStartedAt = readStart;
+        }
       }
     }
     if (millis() - lastUiPump >= 25) {
@@ -662,21 +679,16 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
       audioPlayed = true;
     }
     spkFlush();
-    if (!hitMaxPlay) {
-      for (int i = 0; i < SAMPLE_RATE / 10; i++)
-        spkPushSample(0);
-    }
   }
   spkEndSpeech();
-  gFaceFrameMs = 33;
+  gFaceFrameMs = prevFaceMs;
   net.leave();
   return audioPlayed ? 1 : 0;
 }
 
 bool speakFishAudio(const String &text, uint32_t maxPlayMs) {
   initTtsBuffers();
-  String toSpeak = normalizeFishAudioTags(stripRobotTags(text));
-  toSpeak.trim();
+  String toSpeak = cleanForSpeechForProvider(text, false, true);
   Serial.printf("[TTS] speakFishAudio() model='%s' len=%d keyLen=%d heap=%u txHandle=%s\n",
                 fishModel.c_str(), (int)toSpeak.length(), (int)fishKey.length(),
                 (unsigned)ESP.getFreeHeap(), txHandle ? "OK" : "NULL");
@@ -690,7 +702,7 @@ bool speakFishAudio(const String &text, uint32_t maxPlayMs) {
   spkEndSpeech();
   if (!cancelRequest) {
     audioDrainRxDmaOnly();
-    wakeWordSuppressUntil(millis() + 120UL);
+    wakeWordSuppressUntil(millis() + 600UL);
   }
   if (currentEmotion == EMOTION_SPEAKING) {
     setEmotion(EMOTION_IDLE);

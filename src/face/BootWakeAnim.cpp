@@ -104,24 +104,17 @@ void bootWakeDraw(Adafruit_SSD1306 &d) {
 
   d.clearDisplay();
 
-  // Temporarily set currentEyeSkin to wakeSkin so all draw paths strictly use
-  // the skin captured at animation start. Any user skin changes mid-boot are
-  // preserved and applied when animation completes.
-  DisplayLockGuard lock(80);
-  EyeSkin userSkin = currentEyeSkin;
-  currentEyeSkin = wakeSkin;
-
-  // Call active skin's eye drawer directly
-  drawEye(cxL, cy, w, h, r, 0, 0, 0, true, false);
-  drawEye(cxR, cy, w, h, r, 0, 0, 0, false, false);
+  // Draw strictly with wakeSkin captured at animation start without mutating global currentEyeSkin.
+  drawEyeWithSkin(wakeSkin, EMOTION_IDLE, PET_LOVE, cxL, cy, w, h, r, 0, 0, 0,
+                  true, false);
+  drawEyeWithSkin(wakeSkin, EMOTION_IDLE, PET_LOVE, cxR, cy, w, h, r, 0, 0, 0,
+                  false, false);
 
   // Accents / decorations (ears, horns, HUD brackets, etc.) appear near end (o
   // >= 0.85)
   if (o >= 0.85f) {
     drawSkinAccents(now, cxL, cxR, cy, w, h, 0, 0);
   }
-
-  currentEyeSkin = userSkin;
 }
 
 void bootAnimPump() {

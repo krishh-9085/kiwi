@@ -13,17 +13,17 @@ static uint32_t eyeBlinkT0 = 0;
 static uint32_t eyeNextBlink = 0;
 static uint32_t eyeNextGaze = 0;
 static bool eyeDoubleBlinkPending = false;
-uint32_t petMoodT0 = 0;
-uint32_t flourishT0 = 0;
-uint32_t nextIdleLookAt = 0;
+std::atomic<uint32_t> petMoodT0{0};
+std::atomic<uint32_t> flourishT0{0};
+std::atomic<uint32_t> nextIdleLookAt{0};
 
 float gazeMicroX = 0.0f;
 float gazeMicroY = 0.0f;
 static uint32_t nextMicroAt = 0;
 
 static uint32_t activeNextWink = 0;
-uint32_t activeWinkEnd = 0;
-bool activeWinkLeft = false;
+std::atomic<uint32_t> activeWinkEnd{0};
+std::atomic<bool> activeWinkLeft{false};
 
 // Asymmetric biological snap-blink timings (ms)
 // Rapid downward eyelid snap (~45ms), hold at closure (~20ms), smooth organic ease-out (~160ms)
@@ -85,7 +85,7 @@ void eyesUpdateAnim(uint32_t now) {
     eyeOpenAmt = 1.0f;
     eyeOpenPct = 100;
   } else {
-    if (!eyeBlinking && now >= eyeNextBlink) {
+    if (!eyeBlinking && (int32_t)(now - eyeNextBlink) >= 0) {
       eyeBlinking = true;
       eyeBlinkT0 = now;
     }
@@ -123,7 +123,7 @@ void eyesUpdateAnim(uint32_t now) {
   }
 
   // Micro-saccades: tiny involuntary drifts that make the eyes feel alive
-  if (now >= nextMicroAt) {
+  if ((int32_t)(now - nextMicroAt) >= 0) {
     gazeMicroX = (float)random(-10, 11) * 0.07f;
     gazeMicroY = (float)random(-10, 11) * 0.04f;
     nextMicroAt = now + 250 + random(0, 500);
@@ -134,47 +134,55 @@ void eyesUpdateAnim(uint32_t now) {
       !busyProcessing) {
     if (activeNextWink == 0)
       activeNextWink = now + 5000 + random(0, 4000);
-    if (now >= activeNextWink) {
+    if ((int32_t)(now - activeNextWink) >= 0) {
       activeWinkLeft = (random(0, 2) == 0);
-      activeWinkEnd = now + 260;
+      uint32_t nextEnd = now + 260;
+      if (nextEnd == 0)
+        nextEnd = 1;
+      activeWinkEnd = nextEnd;
       activeNextWink = now + 6500 + random(0, 5000);
+      if (activeNextWink == 0)
+        activeNextWink = 1;
     }
   } else {
     activeNextWink = 0;
     activeWinkEnd = 0;
   }
 
-  if (now >= eyeNextGaze) {
+  if ((int32_t)(now - eyeNextGaze) >= 0) {
     if (currentEmotion != EMOTION_IDLE && currentEmotion != EMOTION_SLEEPING) {
-      if (gazeLockUntil > now) {
+      uint32_t lockUntil = gazeLockUntil.load();
+      if (lockUntil != 0 && (int32_t)(lockUntil - now) > 0) {
+        FaceStateGuard guard;
         gazeTgtX = (gazeTgtX > 0) ? 8.0f : -8.0f;
         gazeTgtY = 0;
         eyeNextGaze = now + 200;
       } else {
         eyeNextGaze = now + 1800 + random(0, 2500);
         float oldX = gazeTgtX;
+        float newX = 0.0f;
+        float newY = 0.0f;
         int gMode = random(0, 6);
-        if (gMode == 0) {
-          gazeTgtX = 0;
-          gazeTgtY = 0;
-        } else if (gMode == 1) {
-          gazeTgtX = -6.0f;
-          gazeTgtY = 0;
+        if (gMode == 1) {
+          newX = -6.0f;
         } else if (gMode == 2) {
-          gazeTgtX = 6.0f;
-          gazeTgtY = 0;
+          newX = 6.0f;
         } else if (gMode == 3) {
-          gazeTgtX = 0;
-          gazeTgtY = -3.0f;
+          newY = -3.0f;
         } else if (gMode == 4) {
-          gazeTgtX = -4.0f;
-          gazeTgtY = 2.0f;
-        } else {
-          gazeTgtX = 4.0f;
-          gazeTgtY = 2.0f;
+          newX = -4.0f;
+          newY = 2.0f;
+        } else if (gMode == 5) {
+          newX = 4.0f;
+          newY = 2.0f;
+        }
+        {
+          FaceStateGuard guard;
+          gazeTgtX = newX;
+          gazeTgtY = newY;
         }
         // Big gaze shifts are often accompanied by a blink
-        if (!eyeBlinking && fabsf(gazeTgtX - oldX) >= 8.0f &&
+        if (!eyeBlinking && fabsf(newX - oldX) >= 8.0f &&
             random(0, 100) < 30)
           triggerTouchBlink(now);
       }
@@ -228,7 +236,8 @@ void updateIdleVariety() {
     return;
   if (showClockScreen)
     return;
-  if (bootInfoUntil && millis() < bootInfoUntil)
+  uint32_t infoUntil = bootInfoUntil.load();
+  if (infoUntil != 0 && (int32_t)(millis() - infoUntil) < 0)
     return;
 
   uint32_t now = millis();
@@ -248,25 +257,28 @@ void updateIdleVariety() {
 
   // 1. Natural eye squeeze / squint (soft organic eyelid contraction, NO mouth
   // or face mutation)
-  if (idleSqueezeEnd > 0 && now >= idleSqueezeEnd) {
-    if (displayLock(15)) {
+  if (idleSqueezeEnd > 0 && (int32_t)(now - idleSqueezeEnd) >= 0) {
+    {
+      FaceStateGuard g;
       faceTgt.lidIn = 0;
       faceTgt.lidOut = 0;
       faceTgt.lidInR = 0;
       faceTgt.lidOutR = 0;
       faceTgt.hR = 1.0f;
       faceTgt.headTilt = 0.0f;
-      displayUnlock();
-      idleSqueezeEnd = 0;
-      nextIdleSqueezeAt = now + 4500 + random(0, 5000);
     }
+    idleSqueezeEnd = 0;
+    nextIdleSqueezeAt = now + 4500 + random(0, 5000);
   }
 
   if (nextIdleSqueezeAt == 0) {
     nextIdleSqueezeAt = now + 3000 + random(0, 4000);
-  } else if (now >= nextIdleSqueezeAt && idleSqueezeEnd == 0 && idleYawnStartAt == 0) {
-    if (displayLock(15)) {
-      int sqType = random(0, 4);
+  } else if ((int32_t)(now - nextIdleSqueezeAt) >= 0 && idleSqueezeEnd == 0 &&
+             idleYawnStartAt == 0) {
+    int sqType = random(0, 4);
+    float tiltRand = (random(0, 2) == 0) ? -2.0f : 2.0f;
+    {
+      FaceStateGuard g;
       if (sqType == 0) {
         faceTgt.lidIn = 5.0f;
         faceTgt.lidOut = 5.0f;
@@ -286,13 +298,16 @@ void updateIdleVariety() {
         faceTgt.lidOutR = 1.0f;
         faceTgt.headTilt = 1.5f;
       } else {
-        faceTgt.headTilt = (random(0, 2) == 0) ? -2.0f : 2.0f;
+        faceTgt.headTilt = tiltRand;
       }
-      displayUnlock();
-      uint32_t dur = 450 + random(0, 450);
-      idleSqueezeEnd = now + dur;
-      nextIdleSqueezeAt = idleSqueezeEnd + 5000 + random(0, 6000);
     }
+    uint32_t dur = 450 + random(0, 450);
+    idleSqueezeEnd = now + dur;
+    if (idleSqueezeEnd == 0)
+      idleSqueezeEnd = 1;
+    nextIdleSqueezeAt = idleSqueezeEnd + 5000 + random(0, 6000);
+    if (nextIdleSqueezeAt == 0)
+      nextIdleSqueezeAt = 1;
   }
 
   // 2. Periodic idle mood rotation (full emotion presets via emotionAutoReturnAt)
@@ -321,37 +336,44 @@ void updateIdleVariety() {
   }
 
   // 3. Natural eye gaze shifts: Center (look at user), Left, Right, Up, Down
-  if (now >= nextIdleLookAt) {
+  if ((int32_t)(now - nextIdleLookAt) >= 0) {
     float oldX = gazeTgtX;
+    float newX = 0.0f;
+    float newY = 0.0f;
     int gRoll = random(0, 100);
     if (gRoll < 42) {
       // Direct forward engagement / eye contact with user
-      gazeTgtX = 0.0f;
-      gazeTgtY = 0.0f;
+      newX = 0.0f;
+      newY = 0.0f;
       nextIdleLookAt = now + 1800 + random(0, 2400);
     } else if (gRoll < 62) {
       // Look Left
-      gazeTgtX = -7.0f;
-      gazeTgtY = (random(0, 3) == 0) ? -2.0f : 0.0f;
+      newX = -7.0f;
+      newY = (random(0, 3) == 0) ? -2.0f : 0.0f;
       nextIdleLookAt = now + 1400 + random(0, 1800);
     } else if (gRoll < 82) {
       // Look Right
-      gazeTgtX = 7.0f;
-      gazeTgtY = (random(0, 3) == 0) ? -2.0f : 0.0f;
+      newX = 7.0f;
+      newY = (random(0, 3) == 0) ? -2.0f : 0.0f;
       nextIdleLookAt = now + 1400 + random(0, 1800);
     } else if (gRoll < 91) {
       // Glance Up (pondering / curious glance)
-      gazeTgtX = (float)random(-4, 5);
-      gazeTgtY = -4.5f;
+      newX = (float)random(-4, 5);
+      newY = -4.5f;
       nextIdleLookAt = now + 1200 + random(0, 1500);
     } else {
       // Glance Down (soft gentle glance down)
-      gazeTgtX = (float)random(-2, 3);
-      gazeTgtY = 3.5f;
+      newX = (float)random(-2, 3);
+      newY = 3.5f;
       nextIdleLookAt = now + 1200 + random(0, 1500);
     }
+    {
+      FaceStateGuard g;
+      gazeTgtX = newX;
+      gazeTgtY = newY;
+    }
     // Large gaze jumps are often masked by a quick blink (like a real eye)
-    if (!eyeBlinking && fabsf(gazeTgtX - oldX) >= 9.0f && random(0, 100) < 35)
+    if (!eyeBlinking && fabsf(newX - oldX) >= 9.0f && random(0, 100) < 35)
       triggerTouchBlink(now);
   }
 
@@ -360,9 +382,12 @@ void updateIdleVariety() {
     nextDeskSighAt = now + 15000 + random(0, 10000);
   }
 
-  if (deskSighStartAt == 0 && now >= nextDeskSighAt && !eyeBlinking && idleSqueezeEnd == 0) {
-    deskSighStartAt = now;
+  if (deskSighStartAt == 0 && (int32_t)(now - nextDeskSighAt) >= 0 &&
+      !eyeBlinking && idleSqueezeEnd == 0) {
+    deskSighStartAt = now ? now : 1;
     nextDeskSighAt = now + 22000 + random(0, 10000);
+    if (nextDeskSighAt == 0)
+      nextDeskSighAt = 1;
   }
 
   if (deskSighStartAt > 0) {
@@ -400,11 +425,16 @@ void updateIdleVariety() {
   // 5. Cute Idle Yawn Cycle (every 48 - 75 seconds)
   if (nextIdleYawnAt == 0) {
     nextIdleYawnAt = now + 35000UL + (uint32_t)random(0, 25000);
+    if (nextIdleYawnAt == 0)
+      nextIdleYawnAt = 1;
   }
-  if (idleYawnStartAt == 0 && now >= nextIdleYawnAt && !eyeBlinking &&
-      idleSqueezeEnd == 0 && deskSighStartAt == 0) {
-    idleYawnStartAt = now;
+  if (idleYawnStartAt == 0 && (int32_t)(now - nextIdleYawnAt) >= 0 &&
+      !eyeBlinking && idleSqueezeEnd == 0 && deskSighStartAt == 0) {
+    idleYawnStartAt = now ? now : 1;
     nextIdleYawnAt = now + 48000UL + (uint32_t)random(0, 27000);
+    if (nextIdleYawnAt == 0)
+      nextIdleYawnAt = 1;
+    FaceStateGuard g;
     gazeTgtX = 0.0f;
     gazeTgtY = -1.5f;
   }

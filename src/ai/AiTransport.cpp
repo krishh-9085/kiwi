@@ -3,6 +3,7 @@
 #include "core/Timing.h"
 #include "behavior/InteractionManager.h"
 #include <esp_heap_caps.h>
+#include <esp_netif.h>
 #include <mbedtls/platform.h>
 
 // ============================================================
@@ -106,9 +107,6 @@ int httpReadBlock(HttpStream &s, uint8_t *buf, size_t maxLen) {
 }
 
 bool ensureDns(const String &host) {
-  if (!host.length() || WiFi.status() != WL_CONNECTED)
-    return false;
-
   struct DnsCacheSlot {
     String host;
     IPAddress ip;
@@ -116,8 +114,23 @@ bool ensureDns(const String &host) {
     bool valid;
   };
   static DnsCacheSlot cache[4];
-  uint32_t now = millis();
+  static IPAddress s_lastLocalIp(0, 0, 0, 0);
 
+  if (!host.length() || WiFi.status() != WL_CONNECTED) {
+    for (int i = 0; i < 4; i++)
+      cache[i].valid = false;
+    s_lastLocalIp = IPAddress(0, 0, 0, 0);
+    return false;
+  }
+
+  IPAddress curIp = WiFi.localIP();
+  if (curIp != s_lastLocalIp) {
+    for (int i = 0; i < 4; i++)
+      cache[i].valid = false;
+    s_lastLocalIp = curIp;
+  }
+
+  uint32_t now = millis();
   for (int i = 0; i < 4; i++) {
     if (cache[i].valid && cache[i].host == host &&
         (now - cache[i].cachedAt) < 300000UL) {
@@ -144,10 +157,25 @@ bool ensureDns(const String &host) {
     cache[slot] = {host, ip, now, true};
     return true;
   }
-  Serial.println("[DNS] Failed, trying 8.8.8.8 / 1.1.1.1");
-  WiFi.config(WiFi.localIP(), WiFi.gatewayIP(), WiFi.subnetMask(),
-              IPAddress(8, 8, 8, 8), IPAddress(1, 1, 1, 1));
-  waitMs(300);
+
+  Serial.println("[DNS] Lookup failed; adding fallback DNS 8.8.8.8 / 1.1.1.1 without overriding DHCP");
+  esp_netif_t *staNetif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+  if (staNetif) {
+    esp_netif_dns_info_t dnsInfo = {};
+    dnsInfo.ip.type = ESP_IPADDR_TYPE_V4;
+    if (WiFi.dnsIP(0) == IPAddress(0, 0, 0, 0)) {
+      dnsInfo.ip.u_addr.ip4.addr = (uint32_t)IPAddress(8, 8, 8, 8);
+      esp_netif_set_dns_info(staNetif, ESP_NETIF_DNS_MAIN, &dnsInfo);
+    }
+    dnsInfo.ip.u_addr.ip4.addr = (uint32_t)IPAddress(8, 8, 8, 8);
+    esp_netif_set_dns_info(staNetif, ESP_NETIF_DNS_BACKUP, &dnsInfo);
+    dnsInfo.ip.u_addr.ip4.addr = (uint32_t)IPAddress(1, 1, 1, 1);
+    esp_netif_set_dns_info(staNetif, ESP_NETIF_DNS_FALLBACK, &dnsInfo);
+  }
+  waitMs(250, []() -> bool { return (bool)cancelRequest; });
+  if (cancelRequest)
+    return false;
+
   if (WiFi.hostByName(host.c_str(), ip) == 1) {
     Serial.printf("[DNS] %s -> %s (fallback)\n", host.c_str(),
                   ip.toString().c_str());
@@ -160,14 +188,17 @@ bool ensureDns(const String &host) {
 
 bool tlsConnect(WiFiClientSecure &c, const String &host, const char *tag) {
   for (int attempt = 1; attempt <= 2; attempt++) {
+    if (cancelRequest)
+      return false;
     c.stop();
-    serviceUi();  // Keep face animating during TLS setup
+    serviceUi();
     Serial.printf("[%s] TLS connect %s try %d heap=%u maxblk=%u\n", tag,
                   host.c_str(), attempt, (unsigned)ESP.getFreeHeap(),
                   (unsigned)ESP.getMaxAllocHeap());
     uint32_t t0 = millis();
-    bool ok = c.connect(host.c_str(), 443, 6000);
-    serviceUi();  // Refresh face right after blocking connect returns
+    uint32_t connectTimeoutMs = (attempt == 1) ? 3000 : 2500;
+    bool ok = c.connect(host.c_str(), 443, connectTimeoutMs);
+    serviceUi();
     Serial.printf("[%s] connect()=%d after %lu ms\n", tag, ok ? 1 : 0,
                   (unsigned long)(millis() - t0));
     if (ok)
@@ -178,7 +209,7 @@ bool tlsConnect(WiFiClientSecure &c, const String &host, const char *tag) {
     Serial.printf("[%s] TLS error %d: %s\n", tag, code, err);
     if (cancelRequest)
       return false;
-    waitMs(400);
+    waitMs(250, []() -> bool { return (bool)cancelRequest; });
   }
   return false;
 }
@@ -190,11 +221,15 @@ bool clientWriteAll(WiFiClient &c, const uint8_t *p, size_t n) {
     if (cancelRequest || !c.connected())
       return false;
     int w = c.write(p + off, n - off);
-    if (w <= 0) {
+    if (w < 0) {
+      Serial.printf("[NET] Socket write error (%d); aborting upload\n", w);
+      return false;
+    }
+    if (w == 0) {
       if (millis() - t0 > 8000)
         return false;
       serviceUi();
-      yield();
+      vTaskDelay(2 / portTICK_PERIOD_MS);
       continue;
     }
     off += w;

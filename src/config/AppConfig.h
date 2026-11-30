@@ -1,6 +1,7 @@
 #pragma once
 #include "core/CoreTypes.h"
 #include <Arduino.h>
+#include <atomic>
 
 // ============================================================
 // FIRMWARE VERSION CONFIGURATION
@@ -65,11 +66,11 @@ extern uint32_t bootSetupEnterAt;
 #define OLED_ADDR 0x3C
 
 #ifndef FACE_I2C_CLK_DURING
-#define FACE_I2C_CLK_DURING 400000UL
+#define FACE_I2C_CLK_DURING 800000UL
 #endif
 
 #define FACE_TWEEN_MS 220
-extern int faceTweenMs;
+extern std::atomic<int> faceTweenMs;
 
 #define TZ_OFFSET_SEC (5 * 3600 + 30 * 60) // IST (UTC +5:30)
 #define TZ_DST_SEC 0
@@ -102,7 +103,7 @@ extern const char *NTP_SERVER_2;
 // ============================================================
 constexpr uint32_t TOUCH_DEBOUNCE = 30;
 constexpr uint32_t TOUCH_HOLD_MS = 1500;
-constexpr uint32_t TOUCH_TAP_MAX_MS = 1200;
+constexpr uint32_t TOUCH_TAP_MAX_MS = TOUCH_HOLD_MS;
 constexpr uint32_t TOUCH_CLOCK_MS = 1500;
 constexpr uint32_t TOUCH_HOLD_TOP_MS = 1500;
 constexpr uint32_t TICKLE_CHEEK_WINDOW_MS = 1000;
@@ -111,8 +112,8 @@ constexpr uint32_t DUAL_CHEEK_HOLD_MS = 600;
 constexpr uint32_t CIRCADIAN_TEMP_WAKE_MS = 45000;
 constexpr uint32_t SLEEP_HOLD_MS = 7000;
 constexpr uint32_t MANUAL_LIGHT_SLEEP_MAX_MIN = 15;
-constexpr uint32_t FACE_FRAME_MS_ACTIVE = 33;
-constexpr uint32_t FACE_FRAME_MS_IDLE = 45;
+constexpr uint32_t FACE_FRAME_MS_ACTIVE = 25;
+constexpr uint32_t FACE_FRAME_MS_IDLE = 50;
 
 // ============================================================
 // DEFAULT AI SERVICE ENDPOINTS & MODELS
@@ -215,28 +216,27 @@ extern bool ecoSleepEnabled;       // NVS: eco_slp (false = Desk Mode, true = Ha
 extern int tzOffsetMin;            // NVS: tz_min (minutes from UTC, default 330 = IST +05:30)
 extern bool greetingsEnabled;
 extern bool hungerEnabled;         // NVS: hunger_en (default true)
-extern bool soundReactiveEnabled; // NVS: snd_react
+extern std::atomic<bool> soundReactiveEnabled; // NVS: snd_react
 enum WakeWordModelType : uint8_t {
-    WAKE_WORD_ALEXA    = 0,
-    WAKE_WORD_HEY_KIWI = 1
+    WAKE_WORD_ALEXA = 0
 };
-extern bool wakeWordEnabled;      // NVS: ww_en (default true)
-extern float wakeWordCutoff;      // NVS: ww_cutoff (default 0.92 for Hey Kiwi, 0.90 for Alexa)
-extern uint8_t wakeWordModel;     // NVS: ww_model (0=Alexa, 1=Hey Kiwi)
+extern std::atomic<bool> wakeWordEnabled; // NVS: ww_en (default true)
+extern float wakeWordCutoff;      // NVS: ww_cutoff (default 0.90 for Alexa)
+extern uint8_t wakeWordModel;     // NVS: ww_model (0=Alexa)
 extern float wakeWordGain;        // NVS: ww_gain (default 8.0f)
 extern bool wakeWordSpikeTrigger; // NVS: ww_spike (default false)
-extern bool rgbLedEnabled;        // NVS: rgb_en (default true)
-extern uint8_t rgbLedBrightness;  // NVS: rgb_bright (0-255, default 160)
-extern bool bootCompleted;
-extern volatile bool uiTaskRunning; // True when display & LED are offloaded to dedicated Core 0 task
+extern std::atomic<bool> rgbLedEnabled;        // NVS: rgb_en (default true)
+extern std::atomic<uint8_t> rgbLedBrightness;  // NVS: rgb_bright (0-255, default 160)
+extern std::atomic<bool> bootCompleted;
+extern std::atomic<bool> uiTaskRunning; // True when display & LED are offloaded to dedicated Core 0 task
 extern int circadianSleepStart;
 extern int circadianSleepStartMin; // 0-59 (NVS: circ_smin, default 0)
 extern int circadianSleepEnd;
 extern int circadianSleepEndMin;   // 0-59 (NVS: circ_emin, default 0)
-extern bool inCircadianSleep;
-extern bool manualSleep;
-extern bool circadianSkipTonight;
-extern uint32_t circadianTempWakeUntil;
+extern std::atomic<bool> inCircadianSleep;
+extern std::atomic<bool> manualSleep;
+extern std::atomic<bool> circadianSkipTonight;
+extern std::atomic<uint32_t> circadianTempWakeUntil;
 
 // ---------- Live Weather ----------
 extern String weatherCity;
@@ -248,42 +248,41 @@ extern int weatherHumidity;
 extern float weatherWind;
 extern String weatherDesc;
 extern uint32_t lastWeatherFetchAt;
-extern bool showWeatherScreen;
+extern std::atomic<bool> showWeatherScreen;
 
 // ---------- System State Flags ----------
 
-extern bool showClockScreen;
+extern std::atomic<bool> showClockScreen;
 extern bool timeSynced;
+extern bool timeApproxFromRtc;
 extern bool ntpNeedsRefresh;
 extern uint32_t lastNtpTryAt;
 
-// ESP32-S3 safe; upgrade to std::atomic<bool> if dispatched across
-// FreeRTOS tasks
-extern volatile bool startRecording;
-extern volatile bool busyProcessing;
-extern volatile bool cancelRequest;
-extern volatile uint32_t lastProgressAt;
+extern std::atomic<bool> startRecording;
+extern std::atomic<bool> busyProcessing;
+extern std::atomic<bool> cancelRequest;
+extern std::atomic<uint32_t> lastProgressAt;
 
 extern int micSlot;
-extern bool micSlotLocked;
+extern std::atomic<bool> micSlotLocked;
 extern String sttFail;
 
 // ---------- Face & Emotions State ----------
-extern Emotion currentEmotion;
-extern PetMood petMood;
-extern Flourish flourish;
-extern volatile uint32_t returnIdleAt;
-extern uint32_t emotionAutoReturnAt;
-extern uint32_t lastEmotionChangeAt;
-extern uint32_t errorFaceUntil;
-extern uint32_t bootInfoUntil;
-extern volatile uint32_t statusOverlayUntil;
-extern uint32_t gFaceFrameMs;
-extern uint32_t lastFaceDrawAt;
+extern std::atomic<Emotion> currentEmotion;
+extern std::atomic<PetMood> petMood;
+extern std::atomic<Flourish> flourish;
+extern std::atomic<uint32_t> returnIdleAt;
+extern std::atomic<uint32_t> emotionAutoReturnAt;
+extern std::atomic<uint32_t> lastEmotionChangeAt;
+extern std::atomic<uint32_t> errorFaceUntil;
+extern std::atomic<uint32_t> bootInfoUntil;
+extern std::atomic<uint32_t> statusOverlayUntil;
+extern std::atomic<uint32_t> gFaceFrameMs;
+extern std::atomic<uint32_t> lastFaceDrawAt;
 
 extern float gazeX, gazeY;
-extern float gazeTgtX, gazeTgtY;
-extern uint32_t gazeLockUntil;
+extern std::atomic<float> gazeTgtX, gazeTgtY;
+extern std::atomic<uint32_t> gazeLockUntil;
 
 // ---------- System Security & mDNS ----------
 extern String mdnsHostname;
@@ -300,8 +299,8 @@ extern LogLevel currentLogLevel;
 extern bool boredomEnabled;
 extern int boredomMinutes;
 void resetBoredomInterval();
-extern uint32_t lastUserInteractionAt;
-extern bool bannerActive;
+extern std::atomic<uint32_t> lastUserInteractionAt;
+extern std::atomic<bool> bannerActive;
 extern String bannerText;
 extern int bannerScrollX;
 extern int bannerLoops;
@@ -314,8 +313,8 @@ extern float sttRelK;          // NVS: stt_rel_k     – speech-peak fraction fo
 extern int   sttMaxSilenceMs;  // NVS: stt_max_sil   – hard silence cap after speech (ms, default 1200)
 
 // ---------- Custom OLED Eye Skins ----------
-extern EyeSkin currentEyeSkin;
-extern bool showMouth;
+extern std::atomic<EyeSkin> currentEyeSkin;
+extern std::atomic<bool> showMouth;
 
 // ---------- Boot & Crash Diagnostics ----------
 extern String bootResetReason;

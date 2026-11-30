@@ -4,16 +4,16 @@
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
 #include "hardware/alexa_model.h"
-#include "hardware/hey_kiwi_model.h"
 #include "power/PowerManager.h"
 #include "web/WebPortal.h"
 
-
 #include <Preferences.h>
+#include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
-
+#include <math.h>
+#include <new>
 
 #include <frontend.h>
 #include <frontend_util.h>
@@ -24,7 +24,6 @@
 #include <tensorflow/lite/micro/micro_mutable_op_resolver.h>
 #include <tensorflow/lite/micro/micro_resource_variable.h>
 #include <tensorflow/lite/schema/schema_generated.h>
-
 
 // ============================================================
 // CONSTANTS & BUFFERS
@@ -37,7 +36,8 @@ static const size_t STEP_SAMPLES =
     (FEATURE_STEP_SIZE_MS * AUDIO_SAMPLE_FREQUENCY) /
     1000; // 160 samples (10ms)
 static const size_t MAX_SLIDING_WINDOW_SIZE = 8;
-static const uint8_t MIN_PRIME_SLICES_10MS = 9; // ~90ms frontend settle after reset (stride-compensated)
+static const uint8_t MIN_PRIME_SLICES_10MS =
+    9; // ~90ms frontend settle after reset (stride-compensated)
 static const size_t TENSOR_ARENA_SIZE = 20000;
 static const size_t VARIABLE_ARENA_SIZE = 1024;
 
@@ -55,21 +55,19 @@ struct WakeWordModelEntry {
 };
 
 static const WakeWordModelEntry WAKE_WORD_MODELS[] = {
-    {"alexa", "Alexa", alexa_model, sizeof(alexa_model), 0.90f, 0.60f, 0.98f, 5,
-     true},
-    {"hey_kiwi", "Hey Kiwi", hey_kiwi_model, sizeof(hey_kiwi_model), 0.92f,
-     0.60f, 0.98f, 5, true}};
+    {"alexa", "Alexa", alexa_model, sizeof(alexa_model), 0.90f, 0.10f, 0.98f, 5,
+     true}};
 static const size_t NUM_WAKE_WORD_MODELS =
     sizeof(WAKE_WORD_MODELS) / sizeof(WAKE_WORD_MODELS[0]);
 
 // Mutex protecting frontend state, interpreter and window buffers across cores
 static SemaphoreHandle_t s_wwMutex = nullptr;
 
-static uint8_t s_activeModelIndex = WAKE_WORD_HEY_KIWI;
+static std::atomic<uint8_t> s_activeModelIndex{WAKE_WORD_ALEXA};
 static size_t s_sliding_window_size = 5;
-static float s_probability_cutoff = 0.92f;
-static float s_gain = 8.0f;
-static bool s_enable_spike_trigger = false;
+static std::atomic<float> s_probability_cutoff{0.90f};
+static std::atomic<float> s_gain{8.0f};
+static std::atomic<bool> s_enable_spike_trigger{false};
 
 // Frontend State
 static FrontendConfig s_frontend_config;
@@ -88,15 +86,72 @@ static int16_t *s_preWakeRingBuf = nullptr;
 static size_t s_preWakeCap = 0;
 static size_t s_preWakeHead = 0;
 static size_t s_preWakeTotalCount = 0;
-static portMUX_TYPE s_preWakeMux = portMUX_INITIALIZER_UNLOCKED;
-static volatile bool s_preWakeBridgeActive = false;
-static volatile bool s_bridgeInRead = false;
-static volatile bool s_sttMicYield = false;
-static volatile bool s_wwInRxRead = false;
-static uint32_t s_bridgeStartAt = 0;
-static volatile bool s_wakeWordDetectedTrigger = false;
+static std::atomic<SemaphoreHandle_t> s_preWakeMutex{nullptr};
+static portMUX_TYPE s_preWakeInitMux = portMUX_INITIALIZER_UNLOCKED;
+static std::atomic<bool> s_preWakeBridgeActive{false};
+static std::atomic<bool> s_bridgeInRead{false};
+static std::atomic<bool> s_sttMicYield{false};
+static std::atomic<bool> s_wwInRxRead{false};
+static std::atomic<uint32_t> s_bridgeStartAt{0};
+static std::atomic<bool> s_wakeWordDetectedTrigger{false};
+
+static bool ensurePreWakeMutex() {
+  if (s_preWakeMutex.load(std::memory_order_acquire))
+    return true;
+  SemaphoreHandle_t created = xSemaphoreCreateMutex();
+  portENTER_CRITICAL(&s_preWakeInitMux);
+  if (!s_preWakeMutex.load(std::memory_order_relaxed)) {
+    s_preWakeMutex.store(created, std::memory_order_release);
+    created = nullptr;
+  }
+  portEXIT_CRITICAL(&s_preWakeInitMux);
+  if (created)
+    vSemaphoreDelete(created);
+  return s_preWakeMutex.load(std::memory_order_acquire) != nullptr;
+}
+
+static inline bool preWakeLock(uint32_t waitMs = 100) {
+  if (!ensurePreWakeMutex())
+    return false;
+  return xSemaphoreTake(s_preWakeMutex.load(std::memory_order_acquire),
+                        pdMS_TO_TICKS(waitMs)) == pdTRUE;
+}
+
+static inline void preWakeUnlock() {
+  SemaphoreHandle_t m = s_preWakeMutex.load(std::memory_order_acquire);
+  if (m)
+    xSemaphoreGive(m);
+}
+
+static void preWakePushLocked(const int16_t *samples, size_t count) {
+  if (!s_preWakeRingBuf || s_preWakeCap == 0 || !samples || count == 0)
+    return;
+  size_t cap = s_preWakeCap;
+  if (count >= cap) {
+    samples += (count - cap);
+    memcpy(s_preWakeRingBuf, samples, cap * sizeof(int16_t));
+    s_preWakeHead = 0;
+    s_preWakeTotalCount = cap;
+    return;
+  }
+  size_t first = cap - s_preWakeHead;
+  if (first > count)
+    first = count;
+  memcpy(&s_preWakeRingBuf[s_preWakeHead], samples, first * sizeof(int16_t));
+  size_t second = count - first;
+  if (second > 0) {
+    memcpy(&s_preWakeRingBuf[0], samples + first, second * sizeof(int16_t));
+  }
+  s_preWakeHead = (s_preWakeHead + count) % cap;
+  s_preWakeTotalCount += count;
+  if (s_preWakeTotalCount > cap) {
+    s_preWakeTotalCount = cap;
+  }
+}
 
 bool preWakeBufferInit() {
+  if (!ensurePreWakeMutex())
+    return false;
   if (s_preWakeRingBuf && s_preWakeCap > 0)
     return true;
   if (psramFound()) {
@@ -124,65 +179,81 @@ bool preWakeBufferInit() {
 }
 
 void preWakePush(const int16_t *samples, size_t count) {
-  if (!s_preWakeRingBuf || s_preWakeCap == 0 || count == 0)
+  if (!s_preWakeRingBuf || s_preWakeCap == 0 || !samples || count == 0)
     return;
-  size_t cap = s_preWakeCap;
-  portENTER_CRITICAL(&s_preWakeMux);
-  for (size_t i = 0; i < count; i++) {
-    s_preWakeRingBuf[s_preWakeHead] = samples[i];
-    s_preWakeHead = (s_preWakeHead + 1) % cap;
-    if (s_preWakeTotalCount < cap) {
-      s_preWakeTotalCount++;
-    }
-  }
-  portEXIT_CRITICAL(&s_preWakeMux);
+  if (!preWakeLock(100))
+    return;
+  preWakePushLocked(samples, count);
+  preWakeUnlock();
 }
 
-bool preWakeIsBridgeActive() { return s_preWakeBridgeActive; }
+bool preWakeIsBridgeActive() { return s_preWakeBridgeActive.load(); }
 
-void preWakeStopBridge() { s_preWakeBridgeActive = false; }
+void preWakeStopBridge() {
+  if (preWakeLock(50)) {
+    s_preWakeBridgeActive.store(false, std::memory_order_seq_cst);
+    preWakeUnlock();
+  } else {
+    s_preWakeBridgeActive.store(false, std::memory_order_seq_cst);
+  }
+}
 
 bool preWakeWaitBridgeStop(uint32_t maxWaitMs) {
-  s_preWakeBridgeActive = false;
+  preWakeStopBridge();
   uint32_t t0 = millis();
-  while (s_bridgeInRead && (millis() - t0 < maxWaitMs)) {
-    vTaskDelay(pdMS_TO_TICKS(5));
+  while (s_bridgeInRead.load(std::memory_order_seq_cst) &&
+         (millis() - t0 < maxWaitMs)) {
+    vTaskDelay(pdMS_TO_TICKS(2));
   }
-  return !s_bridgeInRead;
+  return !s_bridgeInRead.load(std::memory_order_seq_cst);
 }
 
 bool preWakeHasData() {
-  portENTER_CRITICAL(&s_preWakeMux);
-  bool has = s_wakeWordDetectedTrigger && (s_preWakeTotalCount > 0);
-  portEXIT_CRITICAL(&s_preWakeMux);
+  if (!preWakeLock(50))
+    return false;
+  bool has = s_wakeWordDetectedTrigger.load() && (s_preWakeTotalCount > 0);
+  preWakeUnlock();
   return has;
 }
 
 void preWakeReset() {
-  portENTER_CRITICAL(&s_preWakeMux);
+  if (!preWakeLock(100)) {
+    s_preWakeBridgeActive.store(false, std::memory_order_seq_cst);
+    s_wakeWordDetectedTrigger.store(false, std::memory_order_seq_cst);
+    return;
+  }
   s_preWakeHead = 0;
   s_preWakeTotalCount = 0;
-  s_preWakeBridgeActive = false;
-  s_wakeWordDetectedTrigger = false;
-  portEXIT_CRITICAL(&s_preWakeMux);
+  s_preWakeBridgeActive.store(false, std::memory_order_seq_cst);
+  s_wakeWordDetectedTrigger.store(false, std::memory_order_seq_cst);
+  preWakeUnlock();
 }
 
 size_t preWakeDrain(int16_t *dest, size_t maxSamples) {
   if (!s_preWakeRingBuf || s_preWakeCap == 0 || !dest || maxSamples == 0)
     return 0;
+  if (!preWakeLock(150))
+    return 0;
   size_t cap = s_preWakeCap;
-  portENTER_CRITICAL(&s_preWakeMux);
   size_t count = s_preWakeTotalCount;
   if (count > maxSamples)
     count = maxSamples;
-  size_t start = (s_preWakeHead + cap - count) % cap;
-  for (size_t i = 0; i < count; i++) {
-    dest[i] = s_preWakeRingBuf[(start + i) % cap];
+  if (count > 0) {
+    size_t start = (s_preWakeHead + cap - count) % cap;
+    size_t first = cap - start;
+    if (first > count)
+      first = count;
+    memcpy(dest, &s_preWakeRingBuf[start], first * sizeof(int16_t));
+    size_t second = count - first;
+    if (second > 0) {
+      memcpy(dest + first, &s_preWakeRingBuf[0], second * sizeof(int16_t));
+    }
   }
+  s_preWakeHead = 0;
   s_preWakeTotalCount = 0;
-  s_wakeWordDetectedTrigger = false;
-  s_preWakeBridgeActive = false;
-  portEXIT_CRITICAL(&s_preWakeMux);
+  s_wakeWordDetectedTrigger.store(false, std::memory_order_seq_cst);
+  s_preWakeBridgeActive.store(false, std::memory_order_seq_cst);
+  preWakeUnlock();
   return count;
 }
 
@@ -197,9 +268,9 @@ static size_t s_sliding_index = 0;
 static int16_t s_ignore_windows = -6;
 
 static TaskHandle_t s_wakeWordTaskHandle = nullptr;
-static volatile bool s_wakeWordRunning = false;
-static volatile bool s_isListening = false;
-static volatile uint32_t s_suppressWakeWordUntil = 0;
+static std::atomic<bool> s_wakeWordRunning{false};
+static std::atomic<bool> s_isListening{false};
+static std::atomic<uint32_t> s_suppressWakeWordUntil{0};
 
 // High-pass DC offset filter state for audio input
 static float s_prevIn = 0.0f;
@@ -208,8 +279,10 @@ static float s_prevOut = 0.0f;
 // Forward declarations
 static void wakeWordTask(void *params);
 static bool registerOps(tflite::MicroMutableOpResolver<12> &resolver);
-static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff);
+static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff,
+                              bool allowRollback);
 static void wakeWordResetLocked();
+static void wakeWordCleanupResources();
 
 // ============================================================
 // OPERATOR REGISTRATION
@@ -246,13 +319,57 @@ static bool registerOps(tflite::MicroMutableOpResolver<12> &resolver) {
 // ============================================================
 // MODEL LOADER & RUNTIME SWITCHING (WITH ROLLBACK & MUTEX)
 // ============================================================
-static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff) {
+static void wakeWordCleanupResources() {
+  if (s_interpreter) {
+    delete s_interpreter;
+    s_interpreter = nullptr;
+  }
+  s_micro_resource_vars = nullptr;
+  s_micro_allocator = nullptr;
+  memset(s_variable_arena, 0, sizeof(s_variable_arena));
+  memset(s_tensor_arena, 0, sizeof(s_tensor_arena));
+  if (s_op_resolver) {
+    delete s_op_resolver;
+    s_op_resolver = nullptr;
+  }
+  if (s_frontend_initialized) {
+    FrontendFreeStateContents(&s_frontend_state);
+    s_frontend_initialized = false;
+  }
+  if (s_preWakeRingBuf) {
+    free(s_preWakeRingBuf);
+    s_preWakeRingBuf = nullptr;
+    s_preWakeCap = 0;
+  }
+  SemaphoreHandle_t pwm = s_preWakeMutex.exchange(nullptr);
+  if (pwm) {
+    vSemaphoreDelete(pwm);
+  }
+  if (s_wwMutex) {
+    vSemaphoreDelete(s_wwMutex);
+    s_wwMutex = nullptr;
+  }
+}
+
+static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff,
+                              bool allowRollback) {
+  if (!s_op_resolver) {
+    Serial.println("[WAKEWORD] ERROR: OpResolver not initialized!");
+    return false;
+  }
   if (modelIndex >= NUM_WAKE_WORD_MODELS) {
     modelIndex = 0;
   }
-  uint8_t prevIndex = s_activeModelIndex;
-  float prevCutoff = s_probability_cutoff;
+  uint8_t prevIndex = s_activeModelIndex.load();
+  float prevCutoff = s_probability_cutoff.load();
+  bool hadPrevInterpreter = (s_interpreter != nullptr);
   const WakeWordModelEntry &entry = WAKE_WORD_MODELS[modelIndex];
+
+  if (entry.windowSize < 1 || entry.windowSize > MAX_SLIDING_WINDOW_SIZE) {
+    Serial.printf("[WAKEWORD] ERROR: Invalid windowSize %zu for '%s'\n",
+                  entry.windowSize, entry.name);
+    return false;
+  }
 
   Serial.printf("[WAKEWORD] Loading model '%s' (%zu bytes)...\n", entry.name,
                 entry.length);
@@ -264,6 +381,24 @@ static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff) {
         entry.name, model ? model->version() : 0, TFLITE_SCHEMA_VERSION);
     return false;
   }
+
+  auto cleanupAndRollback = [&]() -> bool {
+    if (s_interpreter) {
+      delete s_interpreter;
+      s_interpreter = nullptr;
+    }
+    s_micro_resource_vars = nullptr;
+    s_micro_allocator = nullptr;
+    memset(s_variable_arena, 0, sizeof(s_variable_arena));
+    memset(s_tensor_arena, 0, sizeof(s_tensor_arena));
+    if (allowRollback && hadPrevInterpreter && modelIndex != prevIndex &&
+        prevIndex < NUM_WAKE_WORD_MODELS) {
+      Serial.printf("[WAKEWORD] Rolling back to '%s'...\n",
+                    WAKE_WORD_MODELS[prevIndex].name);
+      (void)loadModelInternal(prevIndex, prevCutoff, false);
+    }
+    return false;
+  };
 
   if (s_interpreter) {
     delete s_interpreter;
@@ -278,72 +413,64 @@ static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff) {
       tflite::MicroAllocator::Create(s_variable_arena, VARIABLE_ARENA_SIZE);
   if (!s_micro_allocator) {
     Serial.println("[WAKEWORD] ERROR: Failed to create MicroAllocator!");
-    if (modelIndex != prevIndex && prevIndex < NUM_WAKE_WORD_MODELS) {
-      Serial.printf("[WAKEWORD] Rolling back to '%s'...\n",
-                    WAKE_WORD_MODELS[prevIndex].name);
-      loadModelInternal(prevIndex, prevCutoff);
-    }
-    return false;
+    return cleanupAndRollback();
   }
   s_micro_resource_vars =
       tflite::MicroResourceVariables::Create(s_micro_allocator, 20);
   if (!s_micro_resource_vars) {
     Serial.println(
         "[WAKEWORD] ERROR: Failed to create MicroResourceVariables!");
-    if (modelIndex != prevIndex && prevIndex < NUM_WAKE_WORD_MODELS) {
-      Serial.printf("[WAKEWORD] Rolling back to '%s'...\n",
-                    WAKE_WORD_MODELS[prevIndex].name);
-      loadModelInternal(prevIndex, prevCutoff);
-    }
-    return false;
+    return cleanupAndRollback();
   }
 
-  s_interpreter =
-      new tflite::MicroInterpreter(model, *s_op_resolver, s_tensor_arena,
-                                   TENSOR_ARENA_SIZE, s_micro_resource_vars);
+  s_interpreter = new (std::nothrow)
+      tflite::MicroInterpreter(model, *s_op_resolver, s_tensor_arena,
+                               TENSOR_ARENA_SIZE, s_micro_resource_vars);
   if (!s_interpreter) {
     Serial.println("[WAKEWORD] ERROR: Failed to create MicroInterpreter!");
-    if (modelIndex != prevIndex && prevIndex < NUM_WAKE_WORD_MODELS) {
-      Serial.printf("[WAKEWORD] Rolling back to '%s'...\n",
-                    WAKE_WORD_MODELS[prevIndex].name);
-      loadModelInternal(prevIndex, prevCutoff);
-    }
-    return false;
+    return cleanupAndRollback();
   }
 
   if (s_interpreter->AllocateTensors() != kTfLiteOk) {
     Serial.println("[WAKEWORD] ERROR: AllocateTensors() failed!");
-    delete s_interpreter;
-    s_interpreter = nullptr;
-    if (modelIndex != prevIndex && prevIndex < NUM_WAKE_WORD_MODELS) {
-      Serial.printf("[WAKEWORD] Rolling back to '%s'...\n",
-                    WAKE_WORD_MODELS[prevIndex].name);
-      loadModelInternal(prevIndex, prevCutoff);
-    }
-    return false;
+    return cleanupAndRollback();
   }
 
-  s_activeModelIndex = modelIndex;
+  TfLiteTensor *input = s_interpreter->input(0);
+  TfLiteTensor *output = s_interpreter->output(0);
+  bool validTensors =
+      (input != nullptr) && (output != nullptr) &&
+      (input->dims != nullptr) && (output->dims != nullptr) &&
+      (input->dims->size == 3) && (input->dims->data[0] == 1) &&
+      (input->dims->data[1] >= 1) &&
+      (input->dims->data[2] == PREPROCESSOR_FEATURE_SIZE) &&
+      (input->type == kTfLiteInt8) && (output->dims->size == 2) &&
+      (output->dims->data[0] == 1) && (output->dims->data[1] >= 1) &&
+      (output->type == kTfLiteUInt8 || output->type == kTfLiteInt8);
+  if (!validTensors) {
+    Serial.println("[WAKEWORD] ERROR: Tensor shape/type validation failed!");
+    return cleanupAndRollback();
+  }
+
+  s_activeModelIndex.store(modelIndex);
   s_sliding_window_size = entry.windowSize;
 
-  // P1: Validate preserved cutoff against target model's range; otherwise fall
-  // back to manifest default
+  // Validate preserved cutoff against target model's range; otherwise fall back
+  // to manifest default
   float targetCutoff = entry.defaultCutoff;
   if (preservedCutoff >= entry.minCutoff &&
       preservedCutoff <= entry.maxCutoff) {
     targetCutoff = preservedCutoff;
   }
-  s_probability_cutoff = targetCutoff;
+  s_probability_cutoff.store(targetCutoff);
   wakeWordCutoff = targetCutoff;
 
-  TfLiteTensor *input = s_interpreter->input(0);
-  TfLiteTensor *output = s_interpreter->output(0);
   Serial.printf(
       "[WAKEWORD] Model '%s' ready! In: [%d,%d,%d] (type %d), Out: [%d,%d] "
       "(type %d), Cutoff: %.2f (range %.2f-%.2f, window %zu)\n",
       entry.name, input->dims->data[0], input->dims->data[1],
       input->dims->data[2], input->type, output->dims->data[0],
-      output->dims->data[1], output->type, s_probability_cutoff,
+      output->dims->data[1], output->type, targetCutoff,
       entry.minCutoff, entry.maxCutoff, s_sliding_window_size);
   Serial.printf("[WAKEWORD] Arena used: %u / %u bytes\n",
                 (unsigned int)s_interpreter->arena_used_bytes(),
@@ -359,9 +486,6 @@ static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff) {
 bool wakeWordInit() {
   Serial.println("[WAKEWORD] Initializing microWakeWord engine...");
 
-  // Initialize Pre-Wake Ring-Buffer in PSRAM
-  preWakeBufferInit();
-
   // Mutex initialization
   if (!s_wwMutex) {
     s_wwMutex = xSemaphoreCreateMutex();
@@ -371,9 +495,19 @@ bool wakeWordInit() {
     }
   }
 
+  // Initialize Pre-Wake Ring-Buffer in PSRAM (warn if bridge unavailable)
+  if (!ensurePreWakeMutex()) {
+    Serial.println("[WAKEWORD] ERROR: Failed to create s_preWakeMutex!");
+    wakeWordCleanupResources();
+    return false;
+  }
+  if (!preWakeBufferInit()) {
+    Serial.println("[PRE-WAKE] WARN: Ring buffer allocation failed (bridge disabled)");
+  }
+
   // Sync runtime settings from AppConfig
-  s_gain = wakeWordGain;
-  s_enable_spike_trigger = wakeWordSpikeTrigger;
+  s_gain.store(wakeWordGain);
+  s_enable_spike_trigger.store(wakeWordSpikeTrigger);
 
   // 1. Setup Mel-filterbank preprocessor frontend
   s_frontend_config.window.size_ms = FEATURE_DURATION_MS;
@@ -395,34 +529,31 @@ bool wakeWordInit() {
   if (!FrontendPopulateState(&s_frontend_config, &s_frontend_state,
                              AUDIO_SAMPLE_FREQUENCY)) {
     Serial.println("[WAKEWORD] ERROR: FrontendPopulateState failed!");
+    wakeWordCleanupResources();
     return false;
   }
   s_frontend_initialized = true;
 
   // 2. Setup TFLite Micro Operation Resolver
   if (!s_op_resolver) {
-    s_op_resolver = new tflite::MicroMutableOpResolver<12>();
-    if (!registerOps(*s_op_resolver)) {
+    s_op_resolver = new (std::nothrow) tflite::MicroMutableOpResolver<12>();
+    if (!s_op_resolver || !registerOps(*s_op_resolver)) {
       Serial.println("[WAKEWORD] ERROR: Failed to register TFLite Micro ops!");
-      delete s_op_resolver;
-      s_op_resolver = nullptr;
-      FrontendFreeStateContents(&s_frontend_state);
-      s_frontend_initialized = false;
+      wakeWordCleanupResources();
       return false;
     }
   }
 
-  // 3. P1 & P2: Always load model with user-saved cutoff preserved
+  // 3. Always load model with user-saved cutoff preserved (no rollback on initial boot)
   float savedCutoff = wakeWordCutoff;
-  if (!loadModelInternal(wakeWordModel, savedCutoff)) {
+  if (!loadModelInternal(wakeWordModel, savedCutoff, false)) {
     Serial.println("[WAKEWORD] ERROR: Initial loadModelInternal failed!");
-    FrontendFreeStateContents(&s_frontend_state);
-    s_frontend_initialized = false;
+    wakeWordCleanupResources();
     return false;
   }
 
-  // P2: Task runs unconditionally; running flag gates listening
-  s_wakeWordRunning = wakeWordEnabled;
+  // Task runs unconditionally; running flag gates listening
+  s_wakeWordRunning.store(wakeWordEnabled.load());
 
   // 4. Launch FreeRTOS background task pinned to Core 0 (leaving Core 1 for UI
   // & Face)
@@ -437,15 +568,16 @@ bool wakeWordInit() {
 
     if (res != pdPASS) {
       Serial.println("[WAKEWORD] ERROR: Failed to create wakeWordTask!");
+      wakeWordCleanupResources();
       return false;
     }
   }
 
   Serial.printf("[WAKEWORD] Active listener '%s' initialized on Core 0 "
                 "(cutoff=%.2f, gain=%.1fx, micSlot=%d%s, running=%s)\n",
-                wakeWordGetModelName(), s_probability_cutoff, s_gain,
+                wakeWordGetModelName(), s_probability_cutoff.load(), s_gain.load(),
                 getMicSlot(), isMicSlotLocked() ? "[locked]" : "",
-                s_wakeWordRunning ? "YES" : "PAUSED");
+                s_wakeWordRunning.load() ? "YES" : "PAUSED");
   return true;
 }
 
@@ -458,11 +590,12 @@ static void wakeWordResetLocked() {
   for (size_t k = 0; k < MAX_SLIDING_WINDOW_SIZE; k++) {
     s_sliding_window[k] = 0;
   }
-  uint8_t stride = (s_interpreter && s_interpreter->input(0) &&
-                    s_interpreter->input(0)->dims &&
-                    s_interpreter->input(0)->dims->size >= 2)
-                       ? (uint8_t)max(1, (int)s_interpreter->input(0)->dims->data[1])
-                       : 3;
+  uint8_t stride =
+      (s_interpreter && s_interpreter->input(0) &&
+       s_interpreter->input(0)->dims &&
+       s_interpreter->input(0)->dims->size >= 2)
+          ? (uint8_t)max(1, (int)s_interpreter->input(0)->dims->data[1])
+          : 3;
   int16_t minInfers = (int16_t)((MIN_PRIME_SLICES_10MS + stride - 1) / stride);
   if (minInfers < 3) {
     minInfers = 3;
@@ -484,57 +617,82 @@ void wakeWordReset() {
 }
 
 void wakeWordStart() {
-  s_wakeWordRunning = true;
+  s_wakeWordRunning.store(true);
   wakeWordReset();
 }
 
 void wakeWordStop() {
-  s_wakeWordRunning = false;
-  s_isListening = false;
+  s_wakeWordRunning.store(false);
+  s_isListening.store(false);
   wakeWordReset();
 }
 
 void wakeWordSuppressUntil(uint32_t untilMs) {
-  s_suppressWakeWordUntil = untilMs;
+  s_suppressWakeWordUntil.store(untilMs);
   wakeWordReset();
   preWakeReset();
 }
 
 bool wakeWordAcquireMic(uint32_t maxWaitMs) {
-  s_sttMicYield = true;
-  s_preWakeBridgeActive = false;
+  s_sttMicYield.store(true, std::memory_order_seq_cst);
+  s_preWakeBridgeActive.store(false, std::memory_order_seq_cst);
   uint32_t t0 = millis();
-  while ((s_wwInRxRead || s_bridgeInRead) && (millis() - t0 < maxWaitMs)) {
+  while ((s_wwInRxRead.load(std::memory_order_seq_cst) ||
+          s_bridgeInRead.load(std::memory_order_seq_cst)) &&
+         (millis() - t0 < maxWaitMs)) {
     vTaskDelay(pdMS_TO_TICKS(2));
   }
-  return !s_wwInRxRead && !s_bridgeInRead;
+  if (s_wwInRxRead.load(std::memory_order_seq_cst) ||
+      s_bridgeInRead.load(std::memory_order_seq_cst)) {
+    return false;
+  }
+  uint32_t elapsed = millis() - t0;
+  uint32_t rem = (elapsed < maxWaitMs) ? (maxWaitMs - elapsed) : 1;
+  if (audioRxLock(rem)) {
+    audioRxUnlock();
+    return true;
+  }
+  return false;
 }
 
 void wakeWordReleaseMic() {
-  s_sttMicYield = false;
+  s_sttMicYield.store(false, std::memory_order_release);
 }
 
 void wakeWordSetSensitivity(float cutoff) {
-  if (cutoff < 0.10f)
-    cutoff = 0.10f;
-  if (cutoff > 0.99f)
-    cutoff = 0.99f;
+  float minC = 0.10f;
+  float maxC = 0.98f;
   if (s_wwMutex)
     xSemaphoreTake(s_wwMutex, portMAX_DELAY);
-  s_probability_cutoff = cutoff;
+  uint8_t idx = s_activeModelIndex.load();
+  if (idx < NUM_WAKE_WORD_MODELS) {
+    minC = WAKE_WORD_MODELS[idx].minCutoff;
+    maxC = WAKE_WORD_MODELS[idx].maxCutoff;
+  }
+  if (cutoff < minC)
+    cutoff = minC;
+  if (cutoff > maxC)
+    cutoff = maxC;
+  s_probability_cutoff.store(cutoff);
   wakeWordCutoff = cutoff;
   if (s_wwMutex)
     xSemaphoreGive(s_wwMutex);
-  Serial.printf("[WAKEWORD] Sensitivity cutoff updated: %.2f\n",
-                s_probability_cutoff);
+  Serial.printf("[WAKEWORD] Sensitivity cutoff updated: %.2f\n", cutoff);
 }
 
-float wakeWordGetSensitivity() { return s_probability_cutoff; }
+float wakeWordGetSensitivity() {
+  float c = s_probability_cutoff.load();
+  if (s_wwMutex && xSemaphoreTake(s_wwMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    c = s_probability_cutoff.load();
+    xSemaphoreGive(s_wwMutex);
+  }
+  return c;
+}
 
-bool wakeWordIsEnabled() { return wakeWordEnabled; }
+bool wakeWordIsEnabled() { return wakeWordEnabled.load(); }
 
 void wakeWordSetEnabled(bool en) {
-  wakeWordEnabled = en;
+  wakeWordEnabled.store(en);
   if (en) {
     wakeWordStart();
   } else {
@@ -550,35 +708,31 @@ bool wakeWordParseModelIndex(const String &arg, uint8_t &outIdx) {
     outIdx = WAKE_WORD_ALEXA;
     return true;
   }
-  if (s == "1" || s == "hey_kiwi" || s == "hey kiwi" || s == "kiwi") {
-    outIdx = WAKE_WORD_HEY_KIWI;
-    return true;
-  }
   return false;
 }
 
 bool wakeWordSetModel(uint8_t modelIndex) {
   if (modelIndex >= NUM_WAKE_WORD_MODELS)
     return false;
-  if (modelIndex == s_activeModelIndex && s_interpreter != nullptr) {
+  if (modelIndex == s_activeModelIndex.load() && s_interpreter != nullptr) {
     return true; // Already loaded
   }
 
   if (s_wwMutex)
     xSemaphoreTake(s_wwMutex, portMAX_DELAY);
 
-  bool wasRunning = s_wakeWordRunning;
-  s_wakeWordRunning = false;
-  s_isListening = false;
+  bool wasRunning = s_wakeWordRunning.load();
+  s_wakeWordRunning.store(false);
+  s_isListening.store(false);
 
   // Apply the target model's calibrated manifest cutoff when switching models
   float targetDefault = WAKE_WORD_MODELS[modelIndex].defaultCutoff;
-  bool ok = loadModelInternal(modelIndex, targetDefault);
+  bool ok = loadModelInternal(modelIndex, targetDefault, true);
   if (ok) {
     wakeWordModel = modelIndex;
   }
 
-  s_wakeWordRunning = wasRunning && wakeWordEnabled;
+  s_wakeWordRunning.store(wasRunning && wakeWordEnabled.load());
 
   if (s_wwMutex)
     xSemaphoreGive(s_wwMutex);
@@ -586,56 +740,85 @@ bool wakeWordSetModel(uint8_t modelIndex) {
   return ok;
 }
 
-uint8_t wakeWordGetModel() { return s_activeModelIndex; }
+uint8_t wakeWordGetModel() { return s_activeModelIndex.load(); }
 
 const char *wakeWordGetModelName() {
-  if (s_activeModelIndex < NUM_WAKE_WORD_MODELS) {
-    return WAKE_WORD_MODELS[s_activeModelIndex].name;
+  uint8_t idx = s_activeModelIndex.load();
+  if (idx < NUM_WAKE_WORD_MODELS) {
+    return WAKE_WORD_MODELS[idx].name;
   }
   return "Unknown";
 }
 
-bool wakeWordIsListening() { return s_isListening; }
+bool wakeWordIsListening() { return s_isListening.load(); }
 
 void wakeWordSetGain(float gain) {
   if (gain < 0.5f)
     gain = 0.5f;
   if (gain > 20.0f)
     gain = 20.0f;
-  s_gain = gain;
+  if (s_wwMutex)
+    xSemaphoreTake(s_wwMutex, portMAX_DELAY);
+  s_gain.store(gain);
   wakeWordGain = gain;
-  Serial.printf("[WAKEWORD] Input gain updated: %.2fx (soft-knee %s)\n", s_gain,
-                (s_gain == 1.0f) ? "BYPASS" : "ACTIVE");
+  if (s_wwMutex)
+    xSemaphoreGive(s_wwMutex);
+  Serial.printf("[WAKEWORD] Input gain updated: %.2fx (soft-knee %s)\n", gain,
+                (gain == 1.0f) ? "BYPASS" : "ACTIVE");
 }
 
-float wakeWordGetGain() { return s_gain; }
+float wakeWordGetGain() { return s_gain.load(); }
 
 void wakeWordSetSpikeTrigger(bool en) {
-  s_enable_spike_trigger = en;
+  if (s_wwMutex)
+    xSemaphoreTake(s_wwMutex, portMAX_DELAY);
+  s_enable_spike_trigger.store(en);
   wakeWordSpikeTrigger = en;
+  if (s_wwMutex)
+    xSemaphoreGive(s_wwMutex);
   Serial.printf("[WAKEWORD] Secondary spike trigger: %s\n",
                 en ? "ENABLED" : "DISABLED (pure avg)");
 }
 
-bool wakeWordGetSpikeTrigger() { return s_enable_spike_trigger; }
+bool wakeWordGetSpikeTrigger() { return s_enable_spike_trigger.load(); }
 
 void wakeWordPrintStatus() {
-  const WakeWordModelEntry &entry = WAKE_WORD_MODELS[s_activeModelIndex];
+  uint8_t idx = s_activeModelIndex.load();
+  bool running = s_wakeWordRunning.load();
+  bool listening = s_isListening.load();
+  float cutoff = s_probability_cutoff.load();
+  float savedCutoff = wakeWordCutoff;
+  size_t winSize = s_sliding_window_size;
+  float gain = s_gain.load();
+  bool spike = s_enable_spike_trigger.load();
+
+  if (s_wwMutex && xSemaphoreTake(s_wwMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    idx = s_activeModelIndex.load();
+    running = s_wakeWordRunning.load();
+    listening = s_isListening.load();
+    cutoff = s_probability_cutoff.load();
+    savedCutoff = wakeWordCutoff;
+    winSize = s_sliding_window_size;
+    gain = s_gain.load();
+    spike = s_enable_spike_trigger.load();
+    xSemaphoreGive(s_wwMutex);
+  }
+  if (idx >= NUM_WAKE_WORD_MODELS)
+    idx = 0;
+  const WakeWordModelEntry &entry = WAKE_WORD_MODELS[idx];
   Serial.println("================= WAKE WORD ENGINE STATUS =================");
-  Serial.printf("  Active Model    : [%u] %s\n", s_activeModelIndex,
-                entry.name);
-  Serial.printf("  Running / Listen: %s / %s\n",
-                s_wakeWordRunning ? "YES" : "NO", s_isListening ? "YES" : "NO");
+  Serial.printf("  Active Model    : [%u] %s\n", idx, entry.name);
+  Serial.printf("  Running / Listen: %s / %s\n", running ? "YES" : "NO",
+                listening ? "YES" : "NO");
   Serial.printf("  Sensitivity     : active=%.2f, saved=%.2f (manifest "
                 "def=%.2f, min=%.2f, max=%.2f)\n",
-                s_probability_cutoff, wakeWordCutoff, entry.defaultCutoff,
-                entry.minCutoff, entry.maxCutoff);
-  Serial.printf("  Window Size     : %zu slices\n", s_sliding_window_size);
-  Serial.printf("  Input Gain      : %.2fx (%s)\n", s_gain,
-                (s_gain == 1.0f) ? "Bypass Soft-Knee" : "Soft-Knee Active");
-  Serial.printf("  Spike Clause    : %s\n", s_enable_spike_trigger
-                                                ? "ON (legacy fallback)"
-                                                : "OFF (pure average trigger)");
+                cutoff, savedCutoff, entry.defaultCutoff, entry.minCutoff,
+                entry.maxCutoff);
+  Serial.printf("  Window Size     : %zu slices\n", winSize);
+  Serial.printf("  Input Gain      : %.2fx (%s)\n", gain,
+                (gain == 1.0f) ? "Bypass Soft-Knee" : "Soft-Knee Active");
+  Serial.printf("  Spike Clause    : %s\n",
+                spike ? "ON (legacy fallback)" : "OFF (pure average trigger)");
   Serial.printf("  Mic Slot        : %d (%s, lock=%s)\n", getMicSlot(),
                 (getMicSlot() == 1) ? "Right" : "Left",
                 isMicSlotLocked() ? "LOCKED" : "auto-detect");
@@ -671,9 +854,10 @@ void wakeWordProcessSerialCommand(const String &cmd) {
   }
 
   if (c.startsWith("ww model ") || c.startsWith("ww_model ")) {
-    uint8_t mIdx = WAKE_WORD_HEY_KIWI;
+    uint8_t mIdx = WAKE_WORD_ALEXA;
     if (!wakeWordParseModelIndex(c.substring(c.indexOf(' ', 3) + 1), mIdx)) {
-      Serial.println("[WAKEWORD] Invalid model! Use 0 (Alexa) or 1 (Hey Kiwi).");
+      Serial.println(
+          "[WAKEWORD] Invalid model! Only 0 (Alexa) is available.");
       return;
     }
     if (wakeWordSetModel(mIdx)) {
@@ -728,8 +912,8 @@ void wakeWordProcessSerialCommand(const String &cmd) {
     Serial.println("[WAKEWORD] Unknown command. Available commands:");
     Serial.println("  ww status");
     Serial.println("  ww gain <float>       (e.g. ww gain 1.0 or ww gain 8.0)");
-    Serial.println("  ww cutoff <float>     (e.g. ww cutoff 0.36)");
-    Serial.println("  ww model <0|1>        (0=Alexa, 1=Hey Kiwi)");
+    Serial.println("  ww cutoff <float>     (e.g. ww cutoff 0.95)");
+    Serial.println("  ww model <0>          (0=Alexa)");
     Serial.println(
         "  ww spike <0|1>        (0=disable spike trigger, 1=enable)");
     Serial.println("  ww mic <0|1>          (0=Left, 1=Right)");
@@ -765,15 +949,18 @@ static void wakeWordTask(void *params) {
   float maxProbDiag = 0.0f;
   int16_t maxPeakDiag = 0;
   uint8_t slotMismatchCount = 0;
+  uint8_t consecI2sErrors = 0;
+  uint32_t lastI2sWarnAt = 0;
 
   for (;;) {
     // -------------------------------------------------------------------
     // Yield RX mic cleanly whenever Core 1 (STT / sleep) owns rxHandle
     // -------------------------------------------------------------------
-    if (s_sttMicYield || powerIsHardwareSleeping()) {
-      s_preWakeBridgeActive = false;
-      if (s_isListening) {
-        s_isListening = false;
+    if (s_sttMicYield.load(std::memory_order_seq_cst) ||
+        powerIsHardwareSleeping()) {
+      preWakeStopBridge();
+      if (s_isListening.load()) {
+        s_isListening.store(false);
         wakeWordReset();
       }
       vTaskDelay(pdMS_TO_TICKS(10));
@@ -784,47 +971,53 @@ static void wakeWordTask(void *params) {
     // PRE-WAKE BRIDGE MODE (Captures live mic into PSRAM while STT TLS
     // connects)
     // -------------------------------------------------------------------
-    if (s_preWakeBridgeActive) {
-      if (millis() - s_bridgeStartAt > 2500) {
-        s_preWakeBridgeActive = false;
+    if (s_preWakeBridgeActive.load(std::memory_order_seq_cst)) {
+      if (millis() - s_bridgeStartAt.load() > 2500) {
+        preWakeStopBridge();
       } else {
-        s_bridgeInRead = true;
+        s_bridgeInRead.store(true, std::memory_order_seq_cst);
         size_t bytesRead = 0;
         esp_err_t err = ESP_FAIL;
-        if (audioRxLock(40)) {
-          if (!s_sttMicYield && !powerIsHardwareSleeping() && rxHandle != nullptr) {
-            err = i2s_channel_read(rxHandle, raw_i2s, sizeof(raw_i2s),
-                                   &bytesRead, pdMS_TO_TICKS(50));
-          }
-          audioRxUnlock();
-        }
-        s_bridgeInRead = false;
-        if (err == ESP_OK && bytesRead > 0) {
-          int frames = bytesRead / (2 * sizeof(int32_t));
-          int currentSlot = getMicSlot();
-          for (int i = 0; i < frames; i++) {
-            int32_t s32 =
-                (currentSlot == 1) ? raw_i2s[i * 2 + 1] : raw_i2s[i * 2];
-            float x = (float)(s32 >> 8) / 256.0f;
-            float y = x - s_prevIn + 0.995f * s_prevOut;
-            s_prevIn = x;
-            s_prevOut = y;
-            pre_samples[i] = shapeSttSample(y);
-            if (s_gain != 1.0f) {
-              y *= s_gain;
-              if (y > 26000.0f)
-                y = 26000.0f + (y - 26000.0f) * 0.22f;
-              else if (y < -26000.0f)
-                y = -26000.0f + (y + 26000.0f) * 0.22f;
+        if (s_preWakeBridgeActive.load(std::memory_order_seq_cst) &&
+            !s_sttMicYield.load(std::memory_order_seq_cst) &&
+            !powerIsHardwareSleeping() && rxHandle != nullptr) {
+          if (audioRxLock(40)) {
+            if (s_preWakeBridgeActive.load(std::memory_order_seq_cst) &&
+                !s_sttMicYield.load(std::memory_order_seq_cst) &&
+                !powerIsHardwareSleeping() && rxHandle != nullptr) {
+              err = i2s_channel_read(rxHandle, raw_i2s, sizeof(raw_i2s),
+                                     &bytesRead, 25);
             }
-            if (y > 32767.0f)
-              y = 32767.0f;
-            else if (y < -32768.0f)
-              y = -32768.0f;
-            pcm_samples[i] = (int16_t)y;
+            audioRxUnlock();
           }
-          preWakePush(pre_samples, frames);
+          if ((err == ESP_OK || (err == ESP_ERR_TIMEOUT && bytesRead > 0)) &&
+              s_preWakeBridgeActive.load(std::memory_order_seq_cst) &&
+              !s_sttMicYield.load(std::memory_order_seq_cst)) {
+            int frames = (int)(bytesRead / (2 * sizeof(int32_t)));
+            if (frames > (int)STEP_SAMPLES)
+              frames = (int)STEP_SAMPLES;
+            if (frames > 0) {
+              int currentSlot = getMicSlot();
+              for (int i = 0; i < frames; i++) {
+                int32_t s32 =
+                    (currentSlot == 1) ? raw_i2s[i * 2 + 1] : raw_i2s[i * 2];
+                float x = (float)(s32 >> 8) / 256.0f;
+                float y = x - s_prevIn + 0.995f * s_prevOut;
+                s_prevIn = x;
+                s_prevOut = y;
+                pre_samples[i] = shapeSttSample(y);
+              }
+              if (preWakeLock(50)) {
+                if (s_preWakeBridgeActive.load(std::memory_order_seq_cst) &&
+                    !s_sttMicYield.load(std::memory_order_seq_cst)) {
+                  preWakePushLocked(pre_samples, (size_t)frames);
+                }
+                preWakeUnlock();
+              }
+            }
+          }
         }
+        s_bridgeInRead.store(false, std::memory_order_release);
         vTaskDelay(pdMS_TO_TICKS(1));
         continue;
       }
@@ -834,64 +1027,98 @@ static void wakeWordTask(void *params) {
                             isTonePlaying() || isSpeechPlaying() ||
                             kiwiIsOutputting() ||
                             currentEmotion == EMOTION_SPEAKING;
-    bool isSuppressed = (s_suppressWakeWordUntil != 0 &&
-                         (int32_t)(millis() - s_suppressWakeWordUntil) < 0);
+    uint32_t suppressUntil = s_suppressWakeWordUntil.load();
+    bool isSuppressed = (suppressUntil != 0 &&
+                         (int32_t)(millis() - suppressUntil) < 0);
 
     // Listen only when robot is idle, awake, and not suppressed/busy
-    bool canListen = s_wakeWordRunning && wakeWordEnabled &&
+    bool canListen = s_wakeWordRunning.load() && wakeWordEnabled.load() &&
                      (s_interpreter != nullptr) && !isSpeakingOrBusy &&
-                     !isSuppressed && !s_sttMicYield &&
+                     !isSuppressed &&
+                     !s_sttMicYield.load(std::memory_order_seq_cst) &&
                      !powerIsHardwareSleeping() && !manualSleep &&
                      !inCircadianSleep && !otaInProgress && rxHandle != nullptr;
 
     if (!canListen) {
-      if (s_isListening) {
-        s_isListening = false;
+      if (s_isListening.load()) {
+        s_isListening.store(false);
         wakeWordReset();
       }
       vTaskDelay(pdMS_TO_TICKS(10));
       continue;
     }
 
-    if (!s_isListening) {
-      s_isListening = true;
+    if (!s_isListening.load()) {
+      s_isListening.store(true);
       wakeWordReset();
       audioDrainRxDmaOnly();
+      consecI2sErrors = 0;
       lastDiagAt = millis();
     }
 
     // Read 10ms of audio (160 samples at 16kHz) from INMP441 microphone
     size_t bytesRead = 0;
     esp_err_t err = ESP_FAIL;
-    s_wwInRxRead = true;
-    if (audioRxLock(40)) {
-      if (!s_sttMicYield && !powerIsHardwareSleeping() && rxHandle != nullptr) {
-        err = i2s_channel_read(rxHandle, raw_i2s, sizeof(raw_i2s),
-                               &bytesRead, pdMS_TO_TICKS(100));
+    s_wwInRxRead.store(true, std::memory_order_seq_cst);
+    if (!s_sttMicYield.load(std::memory_order_seq_cst) &&
+        !powerIsHardwareSleeping() && rxHandle != nullptr) {
+      if (audioRxLock(40)) {
+        if (!s_sttMicYield.load(std::memory_order_seq_cst) &&
+            !powerIsHardwareSleeping() && rxHandle != nullptr) {
+          err = i2s_channel_read(rxHandle, raw_i2s, sizeof(raw_i2s), &bytesRead,
+                                 25);
+        }
+        audioRxUnlock();
       }
-      audioRxUnlock();
     }
-    s_wwInRxRead = false;
+    s_wwInRxRead.store(false, std::memory_order_release);
     if (err != ESP_OK || bytesRead == 0) {
+      if (!s_sttMicYield.load()) {
+        consecI2sErrors++;
+        if (millis() - lastI2sWarnAt >= 5000) {
+          lastI2sWarnAt = millis();
+          Serial.printf("[WAKEWORD] WARN: I2S read failed (err=0x%x, bytes=%u)\n",
+                        err, (unsigned)bytesRead);
+        }
+        if (consecI2sErrors >= 10) {
+          consecI2sErrors = 0;
+          wakeWordReset();
+        }
+      }
       vTaskDelay(pdMS_TO_TICKS(5));
       continue;
     }
 
-    int frames = bytesRead / (2 * sizeof(int32_t));
+    int frames = (int)(bytesRead / (2 * sizeof(int32_t)));
     if (frames != (int)STEP_SAMPLES) {
+      consecI2sErrors++;
+      if (consecI2sErrors >= 10) {
+        consecI2sErrors = 0;
+        wakeWordReset();
+      }
+      vTaskDelay(pdMS_TO_TICKS(2));
       continue;
     }
+    consecI2sErrors = 0;
 
     // Measure energy on both slots and extract mono PCM samples
-    int16_t peakL = 0;
-    int16_t peakR = 0;
+    int32_t peakL = 0;
+    int32_t peakR = 0;
     int currentSlot = getMicSlot();
+    const float gainVal = s_gain.load();
+    const bool feedReactive = soundReactiveEnabled;
 
     for (int i = 0; i < frames; i++) {
       int32_t s32L = raw_i2s[i * 2];
       int32_t s32R = raw_i2s[i * 2 + 1];
-      int16_t sampleL = abs((int16_t)(s32L >> 16));
-      int16_t sampleR = abs((int16_t)(s32R >> 16));
+      int32_t sL = (int32_t)(int16_t)(s32L >> 16);
+      int32_t sR = (int32_t)(int16_t)(s32R >> 16);
+      int32_t sampleL = (sL < 0) ? -sL : sL;
+      int32_t sampleR = (sR < 0) ? -sR : sR;
+      if (sampleL > 32767)
+        sampleL = 32767;
+      if (sampleR > 32767)
+        sampleR = 32767;
       if (sampleL > peakL)
         peakL = sampleL;
       if (sampleR > peakR)
@@ -902,12 +1129,13 @@ static void wakeWordTask(void *params) {
       float y = x - s_prevIn + 0.995f * s_prevOut;
       s_prevIn = x;
       s_prevOut = y;
-      pre_samples[i] = shapeSttSample(y);
+      if (feedReactive) {
+        pre_samples[i] = shapeSttSample(y);
+      }
 
-      // F1: Runtime Gain tuning (default 8.0x) with soft knee compression;
-      // bypass soft-knee when 1.0x
-      if (s_gain != 1.0f) {
-        y *= s_gain;
+      // Runtime Gain tuning with soft knee compression; bypass soft-knee when 1.0x
+      if (gainVal != 1.0f) {
+        y *= gainVal;
         if (y > 26000.0f) {
           y = 26000.0f + (y - 26000.0f) * 0.22f;
         } else if (y < -26000.0f) {
@@ -920,10 +1148,8 @@ static void wakeWordTask(void *params) {
         y = -32768.0f;
       pcm_samples[i] = (int16_t)y;
     }
-    preWakePush(pre_samples, frames);
 
-    // F3: Auto-swap mic slot respects micSlotLocked; routes through
-    // setMicSlot(slot, false)
+    // Auto-swap mic slot respects micSlotLocked; routes through setMicSlot
     if (!isMicSlotLocked()) {
       if (currentSlot == 0 && peakR > 500 && peakL < 80) {
         if (++slotMismatchCount > 30) {
@@ -946,24 +1172,45 @@ static void wakeWordTask(void *params) {
       slotMismatchCount = 0;
     }
 
-    int16_t currentPeak = (getMicSlot() == 1) ? peakR : peakL;
+    int16_t currentPeak = (int16_t)((getMicSlot() == 1) ? peakR : peakL);
     if (currentPeak > maxPeakDiag)
       maxPeakDiag = currentPeak;
 
-    if (soundReactiveEnabled) {
-      soundLevelFeedSamples(pcm_samples, frames);
+    if (feedReactive) {
+      soundLevelFeedSamples(pre_samples, frames);
     }
 
-    // F3.e: Process all `frames` samples by advancing pcm pointer and remaining
-    // count
+    // Process all `frames` samples by advancing pcm pointer and remaining count
     int16_t *pcm_ptr = pcm_samples;
-    size_t samples_remaining = frames;
+    size_t samples_remaining = (size_t)frames;
     uint8_t zeroReadCounter = 0;
 
-    // P3: Acquire mutex around frontend processing and model inference
+    bool warnZeroRead = false;
+    bool logSpike = false;
+    float spikeProbRaw = 0.0f;
+    float spikeAvgProb = 0.0f;
+    float spikeCutoff = 0.0f;
+    float spikeGainVal = gainVal;
+    bool logDetected = false;
+    const char *detModelName = "";
+    float detAvgProb = 0.0f;
+    float detRawProb = 0.0f;
+    float detCutoff = 0.0f;
+    int detSlot = 0;
+
+    // Acquire mutex around frontend processing and model inference
     if (s_wwMutex && xSemaphoreTake(s_wwMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-      const WakeWordModelEntry &activeEntry =
-          WAKE_WORD_MODELS[s_activeModelIndex];
+      uint8_t idx = s_activeModelIndex.load();
+      if (idx >= NUM_WAKE_WORD_MODELS)
+        idx = 0;
+      const WakeWordModelEntry &activeEntry = WAKE_WORD_MODELS[idx];
+      const float cutoffNow = s_probability_cutoff.load();
+      const bool spikeEnabledNow = s_enable_spike_trigger.load();
+      const size_t winSize =
+          (s_sliding_window_size >= 1 &&
+           s_sliding_window_size <= MAX_SLIDING_WINDOW_SIZE)
+              ? s_sliding_window_size
+              : 1;
 
       while (samples_remaining > 0 && s_interpreter != nullptr) {
         size_t num_samples_read = 0;
@@ -973,12 +1220,7 @@ static void wakeWordTask(void *params) {
         if (num_samples_read == 0) {
           zeroReadCounter++;
           if (zeroReadCounter > 5) {
-            static uint32_t lastZeroReadWarn = 0;
-            if (millis() - lastZeroReadWarn > 5000) {
-              lastZeroReadWarn = millis();
-              Serial.println("[WAKEWORD] WARN: FrontendProcessSamples read 0 "
-                             "samples repeatedly");
-            }
+            warnZeroRead = true;
             break; // Avoid infinite loop
           }
         } else {
@@ -993,7 +1235,16 @@ static void wakeWordTask(void *params) {
 
         if (frontend_output.values != nullptr &&
             frontend_output.size == PREPROCESSOR_FEATURE_SIZE) {
-          int8_t features[PREPROCESSOR_FEATURE_SIZE];
+          TfLiteTensor *input = s_interpreter->input(0);
+          if (!input || !input->dims || input->dims->size < 3 ||
+              input->dims->data[1] <= 0 ||
+              s_current_stride_step >= (uint8_t)input->dims->data[1]) {
+            wakeWordResetLocked();
+            break;
+          }
+          uint8_t stride = (uint8_t)input->dims->data[1];
+          int8_t *dst = tflite::GetTensorData<int8_t>(input) +
+                        PREPROCESSOR_FEATURE_SIZE * s_current_stride_step;
           constexpr int32_t value_scale = 256;
           constexpr int32_t value_div = 666; // 25.6 * 26.0 rounded
           for (size_t i = 0; i < frontend_output.size; ++i) {
@@ -1005,76 +1256,86 @@ static void wakeWordTask(void *params) {
               value = -128;
             if (value > 127)
               value = 127;
-            features[i] = (int8_t)value;
+            dst[i] = (int8_t)value;
           }
-
-          // Stream into TFLite model input tensor
-          TfLiteTensor *input = s_interpreter->input(0);
-          uint8_t stride = input->dims->data[1];
-          std::memmove((int8_t *)(tflite::GetTensorData<int8_t>(input)) +
-                           PREPROCESSOR_FEATURE_SIZE * s_current_stride_step,
-                       features, PREPROCESSOR_FEATURE_SIZE);
           s_current_stride_step++;
 
           if (s_current_stride_step >= stride) {
             s_current_stride_step = 0;
             if (s_interpreter->Invoke() == kTfLiteOk) {
               TfLiteTensor *output = s_interpreter->output(0);
-              uint8_t prob_u8 = output->data.uint8[0];
+              uint8_t prob_u8 = 0;
+              if (output && output->data.raw) {
+                prob_u8 = (output->type == kTfLiteInt8)
+                              ? (uint8_t)((int)output->data.int8[0] + 128)
+                              : output->data.uint8[0];
+              }
               float prob_raw = (float)prob_u8 / 255.0f;
 
               s_sliding_window[s_sliding_index] = prob_u8;
-              s_sliding_index = (s_sliding_index + 1) % s_sliding_window_size;
+              s_sliding_index = (s_sliding_index + 1) % winSize;
 
               if (s_ignore_windows < 0) {
                 s_ignore_windows++;
               } else {
                 uint32_t sum = 0;
-                for (size_t k = 0; k < s_sliding_window_size; k++) {
+                for (size_t k = 0; k < winSize; k++) {
                   sum += s_sliding_window[k];
                 }
-                float avg_prob =
-                    (float)sum / (255.0f * (float)s_sliding_window_size);
+                float avg_prob = (float)sum / (255.0f * (float)winSize);
                 if (avg_prob > maxProbDiag)
                   maxProbDiag = avg_prob;
 
-                // Log voice activity spike if either probability is notable
                 if (avg_prob > 0.15f || prob_raw > 0.25f) {
-                  Serial.printf("[WAKEWORD] Voice spike: raw=%.2f, avg=%.2f (cutoff=%.2f, gain=%.1f)\n",
-                                prob_raw, avg_prob, s_probability_cutoff, s_gain);
+                  logSpike = true;
+                  spikeProbRaw = prob_raw;
+                  spikeAvgProb = avg_prob;
+                  spikeCutoff = cutoffNow;
                 }
 
-                // F2: Honor the cutoff in trigger logic (pure average by
-                // default; spike clause behind flag)
                 bool triggered = false;
-                if (s_enable_spike_trigger) {
+                if (spikeEnabledNow) {
                   if (activeEntry.isHighCutoffProfile) {
-                    triggered = (avg_prob >= s_probability_cutoff) ||
-                                (prob_raw >= (s_probability_cutoff + 0.05f) &&
-                                 avg_prob >= (s_probability_cutoff - 0.15f));
+                    float spikeRawThr = fminf(1.0f, cutoffNow + 0.05f);
+                    float spikeAvgThr = fmaxf(0.0f, cutoffNow - 0.15f);
+                    triggered = (avg_prob >= cutoffNow) ||
+                                (prob_raw >= spikeRawThr &&
+                                 avg_prob >= spikeAvgThr);
                   } else {
-                    triggered = (avg_prob >= s_probability_cutoff) ||
+                    triggered = (avg_prob >= cutoffNow) ||
                                 (prob_raw >= 0.45f && avg_prob >= 0.16f);
                   }
                 } else {
-                  triggered = (avg_prob >= s_probability_cutoff);
+                  triggered = (avg_prob >= cutoffNow);
                 }
 
                 if (triggered) {
-                  Serial.printf("\n[WAKEWORD] *** '%s' DETECTED! avg=%.3f, raw=%.3f (cutoff=%.2f, gain=%.1f, slot=%d) ***\n",
-                                activeEntry.name, avg_prob, prob_raw, s_probability_cutoff, s_gain, getMicSlot());
+                  logDetected = true;
+                  detModelName = activeEntry.name;
+                  detAvgProb = avg_prob;
+                  detRawProb = prob_raw;
+                  detCutoff = cutoffNow;
+                  detSlot = getMicSlot();
 
-                  // Reset buffers & ignore future triggers until next conversation finishes
+                  // Reset buffers & ignore future triggers until next
+                  // conversation finishes
                   wakeWordResetLocked();
-                  s_isListening = false;
-                  s_wakeWordDetectedTrigger = true;
-                  s_preWakeBridgeActive = true;
-                  s_bridgeStartAt = millis();
+                  s_isListening.store(false);
+                  if (preWakeLock(50)) {
+                    s_preWakeHead = 0;
+                    s_preWakeTotalCount = 0;
+                    s_wakeWordDetectedTrigger.store(true,
+                                                    std::memory_order_seq_cst);
+                    s_preWakeBridgeActive.store(true,
+                                                std::memory_order_seq_cst);
+                    s_bridgeStartAt.store(millis());
+                    preWakeUnlock();
+                  }
 
-                  // Trigger speech recording on Core 1 loop (handles power & listening face cleanly)
-                  showClockScreen = false;
-                  showWeatherScreen = false;
-                  startRecording = true;
+                  // Trigger speech recording cleanly across cores
+                  showClockScreen.store(false);
+                  showWeatherScreen.store(false);
+                  startRecording.store(true);
                   break; // Exit while loop for this frame block
                 }
               }
@@ -1085,13 +1346,33 @@ static void wakeWordTask(void *params) {
       xSemaphoreGive(s_wwMutex);
     }
 
+    if (warnZeroRead) {
+      static uint32_t lastZeroReadWarn = 0;
+      if (millis() - lastZeroReadWarn > 5000) {
+        lastZeroReadWarn = millis();
+        Serial.println("[WAKEWORD] WARN: FrontendProcessSamples read 0 "
+                       "samples repeatedly");
+      }
+    }
+    if (logSpike) {
+      Serial.printf("[WAKEWORD] Voice spike: raw=%.2f, avg=%.2f "
+                    "(cutoff=%.2f, gain=%.1f)\n",
+                    spikeProbRaw, spikeAvgProb, spikeCutoff, spikeGainVal);
+    }
+    if (logDetected) {
+      Serial.printf(
+          "\n[WAKEWORD] *** '%s' DETECTED! avg=%.3f, raw=%.3f "
+          "(cutoff=%.2f, gain=%.1f, slot=%d) ***\n",
+          detModelName, detAvgProb, detRawProb, detCutoff, gainVal, detSlot);
+    }
+
     // Periodic heartbeat log every 3 seconds
     if (millis() - lastDiagAt >= 3000) {
       lastDiagAt = millis();
       Serial.printf("[WAKEWORD] Listening '%s'... peak=%d, prob_max=%.2f, "
                     "cutoff=%.2f (saved=%.2f), gain=%.1f, slot=%d%s\n",
                     wakeWordGetModelName(), maxPeakDiag, maxProbDiag,
-                    s_probability_cutoff, wakeWordCutoff, s_gain,
+                    s_probability_cutoff.load(), wakeWordCutoff, s_gain.load(),
                     getMicSlot(), isMicSlotLocked() ? " [lock]" : "");
       maxProbDiag = 0.0f;
       maxPeakDiag = 0;

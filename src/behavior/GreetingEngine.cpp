@@ -146,9 +146,9 @@ bool isGreetingMismatchForHour(const String &text, int hour) {
     return hasMorning || hasEvening || hasNight;
   }
   if (hour >= 17 && hour < 21) {
-    return hasMorning || hasAfternoon;
+    return hasMorning || hasAfternoon || hasNight;
   }
-  return hasMorning || hasAfternoon;
+  return hasMorning || hasAfternoon || hasEvening;
 }
 
 String generateLlmGreeting(int hour, int minute, int wday, const String &ownerName) {
@@ -229,21 +229,28 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
   }
   uint32_t seed = random(1000, 9999);
 
-  String greetLangRule = (replyLang == "en")
-                             ? "natural, crisp conversational English."
-                             : "natural, warm, lively conversational Hinglish (Hindi + English) in Roman script.";
-  String prompt = "You are Kiwi, a living desktop AI robot pet.\n"
-                  "You just noticed your owner (" + target + ") at the desk for a greeting.\n"
-                  + getPersonalityStyleHint() + "\n"
-                  "Moment inspiration: " + String(mood) + " (Seed: " + String(seed) + ")\n"
-                  "Verified Current Local Time: " + timeLabel + "\n"
-                  "Strict Rules:\n"
-                  "- Match your Active Personality tone and speak in " + greetLangRule + "\n"
-                  "- Be creative, spontaneous, and fresh every time! NEVER repeat the same greeting phrasing.\n"
-                  + String(forbiddenRule) + "\n"
-                  "- NEVER announce clock digits, numbers, temperature, or weather forecasts! You are a companion robot, NOT an alarm clock or weather bot.\n"
-                  "- Length: STRICTLY 1 single sentence, maximum 10-14 words. Keep it short, punchy, and quick to speak!\n"
-                  "- Output ONLY the spoken words. No quotes, no asterisks, no emojis, no explanations.";
+  const char *greetLangRule = (replyLang == "en")
+      ? "natural, crisp conversational English."
+      : "natural, warm, lively conversational Hinglish (Hindi + English) in Roman script.";
+  String prompt;
+  prompt.reserve(640);
+  prompt += F("You are Kiwi, a living boy desktop AI robot pet (he/him).\nYou just noticed your owner (");
+  prompt += target;
+  prompt += F(") at the desk for a greeting.\n");
+  prompt += getPersonalityStyleHint();
+  prompt += F("\nMoment inspiration: ");
+  prompt += mood;
+  prompt += F(" (Seed: ");
+  prompt += seed;
+  prompt += F(")\nVerified Current Local Time: ");
+  prompt += timeLabel;
+  prompt += F("\nStrict Rules:\n- Match your Active Personality tone and speak in ");
+  prompt += greetLangRule;
+  prompt += F("\n- Be creative, spontaneous, and fresh every time! NEVER repeat the same greeting phrasing.\n");
+  prompt += forbiddenRule;
+  prompt += F("\n- NEVER announce clock digits, numbers, temperature, or weather forecasts! You are a companion robot, NOT an alarm clock or weather bot.\n"
+              "- Length: STRICTLY 1 single sentence, maximum 10-14 words. Keep it short, punchy, and quick to speak!\n"
+              "- Output ONLY the spoken words. No quotes, no asterisks, no emojis, no explanations.");
 
   Serial.println("[GREETING] Requesting dynamic LLM greeting...");
   String res = askLLM(prompt, nullptr, false); // false = do not include or pollute chat history
@@ -298,8 +305,7 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
     cancelRequest = false;
     robotStateDesc = "Greeting...";
     setEmotion(EMOTION_HAPPY);
-    flourish = FL_STAR;
-    flourishT0 = millis();
+    setFlourish(FL_STAR);
 
     if (canLlm) {
       greeting = generateLlmGreeting(hour, minute, wday, ownerName);
@@ -338,7 +344,7 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
     if (spoken) {
       setEmotion(EMOTION_HAPPY);
       returnIdleAt = millis() + 1200;
-      emotionAutoReturnAt = returnIdleAt;
+      emotionAutoReturnAt = returnIdleAt.load();
       return true;
     }
     Serial.printf("%s TTS failed -> falling back to OLED banner\n", logTag);
@@ -352,17 +358,21 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
   }
   Serial.printf("%s Firing banner greeting: %s\n", logTag, visualText.c_str());
   setEmotion(EMOTION_HAPPY);
-  flourish = FL_STAR;
-  flourishT0 = millis();
+  setFlourish(FL_STAR);
   if (visualText.length() > 0) {
-    DisplayLockGuard lock(80);
-    bannerText = visualText;
-    bannerScrollX = SCREEN_WIDTH + 10;
-    bannerLoops = 0;
-    bannerActive = true;
+    DisplayLockGuard lock(150);
+    if (lock.locked()) {
+      bannerText = visualText;
+      bannerScrollX = SCREEN_WIDTH + 10;
+      bannerLoops = 0;
+      bannerActive = true;
+    } else {
+      returnIdleAt = millis() + 1200;
+      emotionAutoReturnAt = returnIdleAt.load();
+    }
   } else {
     returnIdleAt = millis() + 1200;
-    emotionAutoReturnAt = returnIdleAt;
+    emotionAutoReturnAt = returnIdleAt.load();
   }
   if (speakerVolume > 0) {
     soundPetSparkle();
@@ -396,8 +406,10 @@ void checkGreetings() {
   if (curPeriod == lastGreetPeriod && curLogicalDay == lastGreetLogicalDay)
     return;
 
-  // Skip (and retry later) if disabled, busy, sleeping, mid-animation, or displaying a screen
+  // Skip (and retry later) if disabled, in quiet hours, busy, sleeping, mid-animation, or displaying a screen
   if (!greetingsEnabled || otaInProgress)
+    return;
+  if (isNightQuietTime())
     return;
   if (busyProcessing || startRecording || isRobotTimerActive() || isRobotTimerRinging())
     return;

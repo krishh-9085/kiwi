@@ -1,5 +1,6 @@
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
+#include "config/RootCaBundle.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceScreens.h"
 #include "web/WebPortal.h"
@@ -20,14 +21,45 @@ enum OtaState {
   OTA_ERROR
 };
 
+static const char *kDefaultOtaUrl =
+    "https://github.com/krishh-9085/kiwi/releases/latest/download/KIWI_V1.2.bin";
+static constexpr size_t kMinFirmwareBytes = 4096;
+static constexpr size_t kOtaStreamBufSize = 1024;
+static constexpr int kMaxOtaRedirects = 5;
+
+static portMUX_TYPE s_otaStateMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile OtaState s_otaState = OTA_IDLE;
 static volatile int s_otaProgress = 0;
 static volatile size_t s_otaBytesRead = 0;
 static volatile size_t s_otaBytesTotal = 0;
-static String s_otaError = "";
+static char s_otaErrorBuf[160] = {0};
 static String s_otaTargetUrl = "";
 static volatile bool s_otaTaskActive = false;
+static volatile bool s_pendingOtaCommitReboot = false;
 static TaskHandle_t s_otaTaskHandle = NULL;
+
+/**
+ * Thread-safe updater for OTA state, progress, and human-readable error message.
+ */
+static void setOtaStatus(OtaState state, int progress, const char *errMsg) {
+  portENTER_CRITICAL(&s_otaStateMux);
+  s_otaState = state;
+  if (progress >= 0) {
+    s_otaProgress = progress;
+  }
+  if (errMsg) {
+    strlcpy(s_otaErrorBuf, errMsg, sizeof(s_otaErrorBuf));
+  }
+  portEXIT_CRITICAL(&s_otaStateMux);
+}
+
+static void releaseOtaBusyFlags() {
+  portENTER_CRITICAL(&s_otaStateMux);
+  s_otaTaskActive = false;
+  portEXIT_CRITICAL(&s_otaStateMux);
+  busyProcessing = false;
+  otaInProgress = false;
+}
 
 static void otaShowOled(const char *l1, const char *l2) {
   if (displayLock(80)) {
@@ -36,147 +68,439 @@ static void otaShowOled(const char *l1, const char *l2) {
   }
 }
 
-static void otaDownloadTask(void *param) {
-  otaInProgress = true;
-  s_otaTaskActive = true;
-  s_otaState = OTA_STARTING;
-  s_otaProgress = 0;
-  s_otaBytesRead = 0;
-  s_otaBytesTotal = 0;
-  s_otaError = "";
-  busyProcessing = true;
-  lastProgressAt = millis();
+/**
+ * Validates that an OTA URL strictly targets HTTPS on port 443 of an explicit
+ * GitHub release host without credentials, fragments, or control characters.
+ */
+static bool isAllowedGitHubOtaUrl(const String &rawUrl, String *outAuthPrefix = nullptr) {
+  if (rawUrl.length() < 12 || rawUrl.length() > 1024)
+    return false;
 
-  Serial.printf("[OTA-URL] Starting OTA from: %s\n", s_otaTargetUrl.c_str());
+  for (size_t i = 0; i < rawUrl.length(); i++) {
+    uint8_t c = (uint8_t)rawUrl[i];
+    if (c <= 0x20 || c >= 0x7F)
+      return false;
+  }
+
+  String scheme = rawUrl.substring(0, 8);
+  scheme.toLowerCase();
+  if (scheme != "https://")
+    return false;
+
+  size_t authEnd = rawUrl.length();
+  for (size_t i = 8; i < rawUrl.length(); i++) {
+    char c = rawUrl[i];
+    if (c == '/' || c == '?' || c == '#') {
+      authEnd = i;
+      break;
+    }
+  }
+
+  // Require an explicit '/' path delimiter after authority.
+  if (authEnd <= 8 || authEnd >= rawUrl.length() || rawUrl[authEnd] != '/')
+    return false;
+
+  String authority = rawUrl.substring(8, authEnd);
+  if (authority.indexOf('@') != -1 || authority.indexOf('\\') != -1 ||
+      authority.indexOf('[') != -1 || authority.indexOf(']') != -1) {
+    return false;
+  }
+
+  String host = authority;
+  int colonIdx = authority.indexOf(':');
+  if (colonIdx != -1) {
+    if (authority.substring(colonIdx) != ":443")
+      return false;
+    host = authority.substring(0, colonIdx);
+  }
+
+  host.toLowerCase();
+  if (host.length() == 0 || host.endsWith("."))
+    return false;
+
+  static const char *kAllowedHosts[] = {
+      "github.com",
+      "api.github.com",
+      "objects.githubusercontent.com",
+      "release-assets.githubusercontent.com",
+      "github-releases.githubusercontent.com",
+      "codeload.github.com",
+  };
+  bool hostAllowed = false;
+  for (size_t i = 0; i < sizeof(kAllowedHosts) / sizeof(kAllowedHosts[0]); i++) {
+    if (host == kAllowedHosts[i]) {
+      hostAllowed = true;
+      break;
+    }
+  }
+  if (!hostAllowed)
+    return false;
+
+  if (outAuthPrefix) {
+    *outAuthPrefix = "https://" + authority;
+  }
+  return true;
+}
+
+static bool resolveOtaRedirectUrl(const String &currentUrl, String location,
+                                  String &nextUrl) {
+  location.trim();
+  if (location.length() == 0)
+    return false;
+
+  String authPrefix;
+  if (!isAllowedGitHubOtaUrl(currentUrl, &authPrefix))
+    return false;
+
+  if (location.startsWith("//")) {
+    nextUrl = "https:" + location;
+  } else if (location.startsWith("/")) {
+    nextUrl = authPrefix + location;
+  } else {
+    nextUrl = location;
+  }
+
+  return isAllowedGitHubOtaUrl(nextUrl);
+}
+
+static bool isValidEsp32S3Header(const uint8_t *hdr, size_t len) {
+  if (len < 24)
+    return false;
+  uint16_t chipId = (uint16_t)hdr[12] | ((uint16_t)hdr[13] << 8);
+  return hdr[0] == 0xE9 && hdr[1] >= 1 && hdr[1] <= 16 && chipId == 0x0009;
+}
+
+/**
+ * Strictly parses an optional JSON payload for POST /ota/install.
+ * Accepts "{}" (no keys -> default URL) or {"url":"https://..."}.
+ */
+static bool parseOtaInstallJson(const String &body, bool &hasUrlKey,
+                                String &outUrl, String &errMsg) {
+  hasUrlKey = false;
+  outUrl = "";
+  const size_t n = body.length();
+  size_t i = 0;
+  auto skipWs = [&]() {
+    while (i < n && (body[i] == ' ' || body[i] == '\t' || body[i] == '\r' ||
+                     body[i] == '\n')) {
+      i++;
+    }
+  };
+  auto parseJsonStr = [&](String &out) -> bool {
+    if (i >= n || body[i] != '"')
+      return false;
+    i++;
+    out = "";
+    while (i < n) {
+      char c = body[i++];
+      if (c == '"')
+        return true;
+      if (c == '\\') {
+        if (i >= n)
+          return false;
+        char esc = body[i++];
+        if (esc == '"' || esc == '\\' || esc == '/')
+          out += esc;
+        else if (esc == 'n')
+          out += '\n';
+        else if (esc == 'r')
+          out += '\r';
+        else if (esc == 't')
+          out += '\t';
+        else
+          return false;
+      } else if ((uint8_t)c < 0x20) {
+        return false;
+      } else {
+        out += c;
+      }
+    }
+    return false;
+  };
+
+  skipWs();
+  if (i >= n || body[i] != '{') {
+    errMsg = "Expected JSON object";
+    return false;
+  }
+  i++;
+  skipWs();
+  if (i < n && body[i] == '}') {
+    i++;
+    skipWs();
+    if (i != n) {
+      errMsg = "Trailing characters after JSON object";
+      return false;
+    }
+    return true;
+  }
+
+  String key;
+  if (!parseJsonStr(key)) {
+    errMsg = "Malformed JSON key";
+    return false;
+  }
+  skipWs();
+  if (i >= n || body[i] != ':') {
+    errMsg = "Expected ':' after JSON key";
+    return false;
+  }
+  i++;
+  skipWs();
+  if (key != "url") {
+    errMsg = "Unexpected JSON key";
+    return false;
+  }
+  if (!parseJsonStr(outUrl)) {
+    errMsg = "Field 'url' must be a JSON string";
+    return false;
+  }
+  hasUrlKey = true;
+  skipWs();
+  if (i >= n || body[i] != '}') {
+    errMsg = "Malformed JSON object";
+    return false;
+  }
+  i++;
+  skipWs();
+  if (i != n) {
+    errMsg = "Trailing characters after JSON object";
+    return false;
+  }
+  return true;
+}
+
+static void otaDownloadTask(void *param) {
+  (void)param;
+  String currentUrl;
+  portENTER_CRITICAL(&s_otaStateMux);
+  currentUrl = s_otaTargetUrl;
+  portEXIT_CRITICAL(&s_otaStateMux);
+
+  Serial.printf("[OTA-URL] Starting verified HTTPS OTA: %s\n",
+                currentUrl.c_str());
   otaShowOled("OTA UPDATE", "Connecting...");
 
   WiFiClientSecure client;
-  client.setInsecure(); // GitHub & AWS use public TLS; disable strict cert
-                        // validation for memory
-  client.setTimeout(25000);
-
   HTTPClient http;
-  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
-  http.setRedirectLimit(5);
-  http.setTimeout(25000);
-  http.setUserAgent("KiwiRobot-ESP32-OTA");
+  const char *redirectHeaders[] = {"Location"};
 
-  if (!http.begin(client, s_otaTargetUrl)) {
-    s_otaState = OTA_ERROR;
-    s_otaError = "Failed to begin HTTPClient connection";
-    Serial.println("[OTA-URL] http.begin failed");
-    otaShowOled("OTA ERROR", "Connect Failed");
-    busyProcessing = false;
-    s_otaTaskActive = false;
-    otaInProgress = false;
-    vTaskDelete(NULL);
-    return;
-  }
+  int httpCode = -1;
+  bool connectedOk = false;
 
-  int httpCode = http.GET();
-  Serial.printf("[OTA-URL] HTTP GET result code: %d\n", httpCode);
+  for (int hop = 0; hop <= kMaxOtaRedirects; hop++) {
+    if (!isAllowedGitHubOtaUrl(currentUrl)) {
+      setOtaStatus(OTA_ERROR, -1, "Blocked disallowed OTA host or scheme");
+      otaShowOled("OTA ERROR", "Blocked Host");
+      break;
+    }
 
-  if (httpCode != HTTP_CODE_OK) {
-    s_otaState = OTA_ERROR;
-    s_otaError =
+    client.stop();
+    client.setCACert(kKiwiTrustedRootCas);
+    client.setTimeout(25000);
+
+    if (!http.begin(client, currentUrl)) {
+      setOtaStatus(OTA_ERROR, -1, "Failed to begin verified TLS connection");
+      Serial.println("[OTA-URL] http.begin failed");
+      otaShowOled("OTA ERROR", "Connect Failed");
+      break;
+    }
+
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    http.setRedirectLimit(0);
+    http.setConnectTimeout(10000);
+    http.setTimeout(25000);
+    http.setUserAgent("KiwiRobot-ESP32-OTA");
+    http.collectHeaders(redirectHeaders, 1);
+
+    lastProgressAt = millis();
+    httpCode = http.GET();
+    Serial.printf("[OTA-URL] Hop %d HTTP result: %d\n", hop, httpCode);
+
+    if (httpCode == HTTP_CODE_MOVED_PERMANENTLY || httpCode == HTTP_CODE_FOUND ||
+        httpCode == HTTP_CODE_SEE_OTHER ||
+        httpCode == HTTP_CODE_TEMPORARY_REDIRECT ||
+        httpCode == HTTP_CODE_PERMANENT_REDIRECT) {
+      String location = http.header("Location");
+      http.end();
+      client.stop();
+
+      if (hop == kMaxOtaRedirects) {
+        setOtaStatus(OTA_ERROR, -1, "Too many OTA redirects");
+        otaShowOled("OTA ERROR", "Too Many Redir");
+        break;
+      }
+
+      String nextUrl;
+      if (!resolveOtaRedirectUrl(currentUrl, location, nextUrl)) {
+        setOtaStatus(OTA_ERROR, -1,
+                     "Redirect blocked: untrusted host or scheme");
+        Serial.printf("[OTA-URL] Blocked redirect: %s\n", location.c_str());
+        otaShowOled("OTA ERROR", "Blocked Redir");
+        break;
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    if (httpCode == HTTP_CODE_OK) {
+      connectedOk = true;
+      break;
+    }
+
+    String err =
         "HTTP error " + String(httpCode) + ": " + http.errorToString(httpCode);
-    Serial.printf("[OTA-URL] %s\n", s_otaError.c_str());
+    setOtaStatus(OTA_ERROR, -1, err.c_str());
+    Serial.printf("[OTA-URL] %s\n", err.c_str());
     otaShowOled("OTA ERROR", ("HTTP " + String(httpCode)).c_str());
     http.end();
-    busyProcessing = false;
-    s_otaTaskActive = false;
-    otaInProgress = false;
+    client.stop();
+    break;
+  }
+
+  if (!connectedOk) {
+    releaseOtaBusyFlags();
     vTaskDelete(NULL);
     return;
   }
 
+  const esp_partition_t *nextPart = esp_ota_get_next_update_partition(NULL);
+  const size_t maxPartBytes = nextPart ? (size_t)nextPart->size : 0x1F0000UL;
   int totalLen = http.getSize();
-  s_otaBytesTotal = (totalLen > 0) ? (size_t)totalLen : 0;
-  Serial.printf("[OTA-URL] Binary size: %d bytes\n", totalLen);
+  Serial.printf("[OTA-URL] Binary size: %d bytes (slot max %u)\n", totalLen,
+                (unsigned)maxPartBytes);
 
-  if (totalLen > 0x1F0000L) { // Dual OTA app partition limit (1.98MB)
-    s_otaState = OTA_ERROR;
-    s_otaError = "Firmware binary too large (" + String(totalLen / 1024) +
-                 " KB). Partition limit is 1.98MB.";
-    Serial.printf("[OTA-URL] %s\n", s_otaError.c_str());
-    otaShowOled("OTA ERROR", "File Too Large");
+  if (totalLen < (int)kMinFirmwareBytes || (size_t)totalLen > maxPartBytes) {
+    char errBuf[160];
+    snprintf(errBuf, sizeof(errBuf),
+             "Invalid firmware size (%d B; allowed %u..%u B)", totalLen,
+             (unsigned)kMinFirmwareBytes, (unsigned)maxPartBytes);
+    setOtaStatus(OTA_ERROR, -1, errBuf);
+    Serial.printf("[OTA-URL] %s\n", errBuf);
+    otaShowOled("OTA ERROR", totalLen < (int)kMinFirmwareBytes ? "Bad Size"
+                                                              : "File Too Large");
     http.end();
-    busyProcessing = false;
-    s_otaTaskActive = false;
-    otaInProgress = false;
+    client.stop();
+    releaseOtaBusyFlags();
     vTaskDelete(NULL);
     return;
   }
 
-  size_t updateSize = (totalLen > 0) ? (size_t)totalLen : UPDATE_SIZE_UNKNOWN;
-  if (!Update.begin(updateSize, U_FLASH)) {
-    s_otaState = OTA_ERROR;
-    s_otaError = String("Update.begin failed: ") + Update.errorString();
-    Serial.printf("[OTA-URL] %s\n", s_otaError.c_str());
-    otaShowOled("OTA ERROR", Update.errorString());
-    http.end();
-    busyProcessing = false;
-    s_otaTaskActive = false;
-    otaInProgress = false;
-    vTaskDelete(NULL);
-    return;
-  }
-
+  portENTER_CRITICAL(&s_otaStateMux);
+  s_otaBytesTotal = (size_t)totalLen;
   s_otaState = OTA_DOWNLOADING;
-  WiFiClient *stream = http.getStreamPtr();
-  const size_t BUFF_SZ = 1024;
-  uint8_t *buff = (uint8_t *)malloc(BUFF_SZ);
+  portEXIT_CRITICAL(&s_otaStateMux);
+
+  uint8_t *buff = (uint8_t *)malloc(kOtaStreamBufSize);
   if (!buff) {
-    s_otaState = OTA_ERROR;
-    s_otaError = "Out of memory allocating network stream buffer";
-    Update.abort();
+    setOtaStatus(OTA_ERROR, -1,
+                 "Out of memory allocating network stream buffer");
     http.end();
-    busyProcessing = false;
-    s_otaTaskActive = false;
-    otaInProgress = false;
+    client.stop();
+    releaseOtaBusyFlags();
     vTaskDelete(NULL);
     return;
   }
 
+  WiFiClient *stream = http.getStreamPtr();
+  uint8_t hdrBuf[24];
+  size_t hdrLen = 0;
+  bool beganUpdate = false;
+  bool aborted = false;
+  size_t bytesReadTotal = 0;
   uint32_t lastDataTime = millis();
   uint32_t lastDisplayUpdate = 0;
 
   while ((http.connected() || stream->available() > 0) &&
-         (totalLen <= 0 || s_otaBytesRead < (size_t)totalLen)) {
+         bytesReadTotal < (size_t)totalLen) {
     size_t avail = stream->available();
     if (avail > 0) {
-      size_t want = avail > BUFF_SZ ? BUFF_SZ : avail;
-      int bytesRead = stream->read(buff, want);
-      if (bytesRead > 0) {
+      size_t remaining = (size_t)totalLen - bytesReadTotal;
+      size_t want = avail > kOtaStreamBufSize ? kOtaStreamBufSize : avail;
+      if (want > remaining) {
+        want = remaining;
+      }
+      int n = stream->read(buff, want);
+      if (n > 0) {
         lastDataTime = millis();
         lastProgressAt = lastDataTime;
-        size_t written = Update.write(buff, bytesRead);
-        if (written != (size_t)bytesRead) {
-          s_otaState = OTA_ERROR;
-          s_otaError = String("Flash write failed: ") + Update.errorString();
-          Serial.printf("[OTA-URL] %s\n", s_otaError.c_str());
-          Update.abort();
-          break;
+
+        uint8_t *writePtr = buff;
+        size_t writeLen = (size_t)n;
+
+        if (!beganUpdate) {
+          size_t need = sizeof(hdrBuf) - hdrLen;
+          size_t take = writeLen < need ? writeLen : need;
+          memcpy(hdrBuf + hdrLen, writePtr, take);
+          hdrLen += take;
+          writePtr += take;
+          writeLen -= take;
+
+          if (hdrLen == sizeof(hdrBuf)) {
+            if (!isValidEsp32S3Header(hdrBuf, hdrLen)) {
+              setOtaStatus(OTA_ERROR, -1,
+                           "Invalid ESP32-S3 firmware image header");
+              Serial.println("[OTA-URL] Rejected invalid ESP32-S3 binary header");
+              otaShowOled("OTA ERROR", "Bad Firmware");
+              aborted = true;
+              break;
+            }
+            if (!Update.begin((size_t)totalLen, U_FLASH)) {
+              String err = String("Update.begin failed: ") + Update.errorString();
+              setOtaStatus(OTA_ERROR, -1, err.c_str());
+              Serial.printf("[OTA-URL] %s\n", err.c_str());
+              otaShowOled("OTA ERROR", Update.errorString());
+              aborted = true;
+              break;
+            }
+            beganUpdate = true;
+            if (Update.write(hdrBuf, sizeof(hdrBuf)) != sizeof(hdrBuf)) {
+              String err =
+                  String("Flash header write failed: ") + Update.errorString();
+              setOtaStatus(OTA_ERROR, -1, err.c_str());
+              Serial.printf("[OTA-URL] %s\n", err.c_str());
+              Update.abort();
+              aborted = true;
+              break;
+            }
+          }
         }
-        s_otaBytesRead += bytesRead;
-        if (totalLen > 0) {
-          s_otaProgress = (int)((s_otaBytesRead * 100UL) / (size_t)totalLen);
+
+        if (beganUpdate && writeLen > 0) {
+          size_t written = Update.write(writePtr, writeLen);
+          if (written != writeLen) {
+            String err = String("Flash write failed: ") + Update.errorString();
+            setOtaStatus(OTA_ERROR, -1, err.c_str());
+            Serial.printf("[OTA-URL] %s\n", err.c_str());
+            Update.abort();
+            aborted = true;
+            break;
+          }
         }
+
+        bytesReadTotal += (size_t)n;
+        int pct = (int)((bytesReadTotal * 100UL) / (size_t)totalLen);
+        portENTER_CRITICAL(&s_otaStateMux);
+        s_otaBytesRead = bytesReadTotal;
+        s_otaProgress = pct;
+        portEXIT_CRITICAL(&s_otaStateMux);
 
         if (millis() - lastDisplayUpdate >= 250) {
           lastDisplayUpdate = millis();
           char line2[32];
-          snprintf(line2, sizeof(line2), "%d%% (%d KB)", s_otaProgress,
-                   (int)(s_otaBytesRead / 1024));
+          snprintf(line2, sizeof(line2), "%d%% (%d KB)", pct,
+                   (int)(bytesReadTotal / 1024));
           otaShowOled("OTA UPDATING", line2);
         }
       }
     } else {
       if (millis() - lastDataTime > 25000) {
-        s_otaState = OTA_ERROR;
-        s_otaError = "Network stream timeout while downloading firmware";
+        setOtaStatus(OTA_ERROR, -1,
+                     "Network stream timeout while downloading firmware");
         Serial.println("[OTA-URL] Stream timeout");
-        Update.abort();
+        if (beganUpdate)
+          Update.abort();
+        aborted = true;
         break;
       }
       vTaskDelay(10 / portTICK_PERIOD_MS);
@@ -185,51 +509,107 @@ static void otaDownloadTask(void *param) {
 
   free(buff);
   http.end();
+  client.stop();
 
-  if (s_otaState != OTA_ERROR && totalLen > 0 &&
-      s_otaBytesRead != (size_t)totalLen) {
-    s_otaState = OTA_ERROR;
-    s_otaError = "Incomplete download: got " + String((unsigned)s_otaBytesRead) +
-                 " of " + String(totalLen) + " bytes";
-    Serial.printf("[OTA-URL] %s\n", s_otaError.c_str());
-    Update.abort();
+  if (!aborted && bytesReadTotal != (size_t)totalLen) {
+    char errBuf[160];
+    snprintf(errBuf, sizeof(errBuf),
+             "Incomplete download: got %u of %d bytes",
+             (unsigned)bytesReadTotal, totalLen);
+    setOtaStatus(OTA_ERROR, -1, errBuf);
+    Serial.printf("[OTA-URL] %s\n", errBuf);
+    if (beganUpdate)
+      Update.abort();
     otaShowOled("OTA ERROR", "Incomplete File");
+    aborted = true;
   }
 
-  if (s_otaState != OTA_ERROR) {
-    s_otaState = OTA_FLASHING;
+  if (!aborted && !beganUpdate) {
+    setOtaStatus(OTA_ERROR, -1, "Firmware header incomplete");
+    otaShowOled("OTA ERROR", "Bad Firmware");
+    aborted = true;
+  }
+
+  if (!aborted) {
+    setOtaStatus(OTA_FLASHING, -1, nullptr);
     otaShowOled("OTA VERIFYING", "Checking flash...");
 
-    if (Update.end(totalLen <= 0)) {
+    if (Update.end(false)) {
       Serial.printf("[OTA-URL] Flashed %u bytes successfully!\n",
-                    (unsigned)s_otaBytesRead);
-      s_otaProgress = 100;
-      s_otaState = OTA_SUCCESS;
+                    (unsigned)bytesReadTotal);
+      setOtaStatus(OTA_SUCCESS, 100, nullptr);
       otaShowOled("OTA COMPLETE", "Rebooting Kiwi...");
-      saveConfigImmediate();
-      vTaskDelay(2800 / portTICK_PERIOD_MS);
-      ESP.restart();
+      // Give UI /ota/status polling a short window to observe "success"
+      // before handing off NVS flush + ESP.restart() to Core 1 loop().
+      vTaskDelay(1800 / portTICK_PERIOD_MS);
+      portENTER_CRITICAL(&s_otaStateMux);
+      s_pendingOtaCommitReboot = true;
+      s_otaTaskActive = false;
+      portEXIT_CRITICAL(&s_otaStateMux);
+      vTaskDelete(NULL);
+      return;
     } else {
-      s_otaState = OTA_ERROR;
-      s_otaError = String("Update.end failed: ") + Update.errorString();
-      Serial.printf("[OTA-URL] %s\n", s_otaError.c_str());
+      String err = String("Update.end failed: ") + Update.errorString();
+      setOtaStatus(OTA_ERROR, -1, err.c_str());
+      Serial.printf("[OTA-URL] %s\n", err.c_str());
       otaShowOled("OTA FAILED", Update.errorString());
     }
   }
 
-  busyProcessing = false;
-  s_otaTaskActive = false;
-  otaInProgress = false;
+  releaseOtaBusyFlags();
   vTaskDelete(NULL);
+}
+
+bool isOtaTaskActive() {
+  portENTER_CRITICAL(&s_otaStateMux);
+  bool active = s_otaTaskActive || s_pendingOtaCommitReboot;
+  portEXIT_CRITICAL(&s_otaStateMux);
+  return active;
+}
+
+void servicePendingOta() {
+  bool shouldReboot = false;
+  portENTER_CRITICAL(&s_otaStateMux);
+  if (s_pendingOtaCommitReboot) {
+    s_pendingOtaCommitReboot = false;
+    shouldReboot = true;
+  }
+  portEXIT_CRITICAL(&s_otaStateMux);
+
+  if (!shouldReboot)
+    return;
+
+  saveConfigImmediate();
+  delay(200);
+  ESP.restart();
 }
 
 void handleOtaStatus() {
   notifyWebRequest();
-  server.sendHeader("Access-Control-Allow-Origin", "*");
+  if (!verifyPortalSameOrigin()) {
+    sendPortalRejectOrigin();
+    return;
+  }
   server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
 
+  OtaState state;
+  int progress;
+  size_t bytesRead;
+  size_t bytesTotal;
+  bool running;
+  char errCopy[160];
+
+  portENTER_CRITICAL(&s_otaStateMux);
+  state = s_otaState;
+  progress = s_otaProgress;
+  bytesRead = s_otaBytesRead;
+  bytesTotal = s_otaBytesTotal;
+  running = s_otaTaskActive;
+  strlcpy(errCopy, s_otaErrorBuf, sizeof(errCopy));
+  portEXIT_CRITICAL(&s_otaStateMux);
+
   const char *stateStr = "idle";
-  switch (s_otaState) {
+  switch (state) {
   case OTA_STARTING:
     stateStr = "starting";
     break;
@@ -252,13 +632,13 @@ void handleOtaStatus() {
 
   String json = "{";
   json += "\"state\":\"" + String(stateStr) + "\",";
-  json += "\"progress\":" + String(s_otaProgress) + ",";
-  json += "\"bytes_read\":" + String(s_otaBytesRead) + ",";
-  json += "\"bytes_total\":" + String(s_otaBytesTotal) + ",";
-  json += "\"running\":" + String(s_otaTaskActive ? "true" : "false") + ",";
+  json += "\"progress\":" + String(progress) + ",";
+  json += "\"bytes_read\":" + String((unsigned long)bytesRead) + ",";
+  json += "\"bytes_total\":" + String((unsigned long)bytesTotal) + ",";
+  json += "\"running\":" + String(running ? "true" : "false") + ",";
   json += "\"error\":\"";
-  for (size_t i = 0; i < s_otaError.length(); i++) {
-    unsigned char uc = (unsigned char)s_otaError[i];
+  for (size_t i = 0; errCopy[i] != '\0'; i++) {
+    unsigned char uc = (unsigned char)errCopy[i];
     if (uc == '"' || uc == '\\') {
       json += '\\';
       json += (char)uc;
@@ -276,55 +656,98 @@ void handleOtaStatus() {
 }
 
 void handleOtaInstall() {
-  notifyWebRequest();
-  server.sendHeader("Access-Control-Allow-Origin", "*");
-
-  if (busyProcessing || s_otaTaskActive) {
-    server.send(409, "application/json",
-                "{\"ok\":false,\"error\":\"Robot is currently busy or OTA is "
-                "already running.\"}");
+  if (!verifyPortalWriteRequest())
     return;
+
+  if (server.hasHeader("Content-Length")) {
+    long cl = server.header("Content-Length").toInt();
+    if (cl < 0 || cl > 1024) {
+      server.send(413, "application/json",
+                  "{\"ok\":false,\"error\":\"OTA request body too large\"}");
+      return;
+    }
   }
 
   String url = "";
   if (server.hasArg("url")) {
     url = server.arg("url");
+    url.trim();
+    if (url.length() == 0) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Empty OTA URL parameter\"}");
+      return;
+    }
   } else if (server.hasArg("plain")) {
     String plain = server.arg("plain");
-    int urlIdx = plain.indexOf("\"url\"");
-    if (urlIdx != -1) {
-      int colon = plain.indexOf(':', urlIdx);
-      int q1 = plain.indexOf('"', colon);
-      int q2 = plain.indexOf('"', q1 + 1);
-      if (q1 != -1 && q2 != -1) {
-        url = plain.substring(q1 + 1, q2);
+    if (plain.length() > 1024) {
+      server.send(413, "application/json",
+                  "{\"ok\":false,\"error\":\"OTA request body too large\"}");
+      return;
+    }
+    plain.trim();
+    if (plain.length() > 0) {
+      bool hasUrlKey = false;
+      String parsedUrl;
+      String jsonErr;
+      if (!parseOtaInstallJson(plain, hasUrlKey, parsedUrl, jsonErr)) {
+        server.send(400, "application/json",
+                    "{\"ok\":false,\"error\":\"" + jsonErr + "\"}");
+        return;
+      }
+      if (hasUrlKey) {
+        parsedUrl.trim();
+        if (parsedUrl.length() == 0) {
+          server.send(400, "application/json",
+                      "{\"ok\":false,\"error\":\"Field 'url' cannot be empty\"}");
+          return;
+        }
+        url = parsedUrl;
       }
     }
   }
 
-  url.trim();
   if (url.length() == 0) {
-    url = "https://github.com/krishh-9085/kiwi/releases/latest/download/KIWI_V1.2.bin";
+    url = kDefaultOtaUrl;
   }
-  if (!url.startsWith("http://") && !url.startsWith("https://")) {
+
+  if (!isAllowedGitHubOtaUrl(url)) {
     server.send(400, "application/json",
-                "{\"ok\":false,\"error\":\"Invalid URL. Must start with "
-                "http:// or https://\"}");
+                "{\"ok\":false,\"error\":\"Invalid OTA URL. Must use HTTPS on an official GitHub release domain.\"}");
     return;
   }
 
+  portENTER_CRITICAL(&s_otaStateMux);
+  if (busyProcessing || otaInProgress || s_otaTaskActive ||
+      s_pendingOtaCommitReboot) {
+    portEXIT_CRITICAL(&s_otaStateMux);
+    server.send(409, "application/json",
+                "{\"ok\":false,\"error\":\"Robot is currently busy or OTA is already running.\"}");
+    return;
+  }
   s_otaTargetUrl = url;
   s_otaState = OTA_STARTING;
   s_otaProgress = 0;
   s_otaBytesRead = 0;
   s_otaBytesTotal = 0;
-  s_otaError = "";
+  s_otaErrorBuf[0] = '\0';
+  s_pendingOtaCommitReboot = false;
+  s_otaTaskActive = true;
+  otaInProgress = true;
+  busyProcessing = true;
+  lastProgressAt = millis();
+  portEXIT_CRITICAL(&s_otaStateMux);
 
-  BaseType_t res = xTaskCreate(otaDownloadTask, "ota_url_task", 8192, NULL, 1,
+  BaseType_t res = xTaskCreate(otaDownloadTask, "ota_url_task", 10240, NULL, 1,
                                &s_otaTaskHandle);
   if (res != pdPASS) {
+    portENTER_CRITICAL(&s_otaStateMux);
     s_otaState = OTA_ERROR;
-    s_otaError = "Failed to create FreeRTOS OTA background task";
+    strlcpy(s_otaErrorBuf, "Failed to create FreeRTOS OTA background task",
+            sizeof(s_otaErrorBuf));
+    s_otaTaskActive = false;
+    portEXIT_CRITICAL(&s_otaStateMux);
+    otaInProgress = false;
+    busyProcessing = false;
     server.send(500, "application/json",
                 "{\"ok\":false,\"error\":\"Failed to create OTA task\"}");
     return;
@@ -335,10 +758,10 @@ void handleOtaInstall() {
 }
 
 void handleOtaRollback() {
-  notifyWebRequest();
-  server.sendHeader("Access-Control-Allow-Origin", "*");
+  if (!verifyPortalWriteRequest())
+    return;
 
-  if (busyProcessing || otaInProgress || s_otaTaskActive) {
+  if (busyProcessing || otaInProgress || isOtaTaskActive()) {
     server.send(409, "application/json",
                 "{\"ok\":false,\"error\":\"Robot is busy or OTA in progress.\"}");
     return;
@@ -350,10 +773,12 @@ void handleOtaRollback() {
     return;
   }
 
+  saveConfigImmediate();
+  server.sendHeader("Connection", "close");
   server.send(200, "application/json",
               "{\"ok\":true,\"message\":\"Rolling back to previous firmware...\"}");
-  saveConfigImmediate();
-  delay(400);
+  server.client().flush();
+  delay(250);
   if (esp_ota_mark_app_invalid_rollback_and_reboot() != ESP_OK) {
     Serial.println("[OTA] Rollback call failed!");
   }

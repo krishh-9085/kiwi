@@ -11,7 +11,7 @@
 #include "memory/MemoryService.h"
 
 #include "config/AppConfig.h"
-
+#include "config/RootCaBundle.h"
 #include "face/FaceEngine.h"
 
 #include "behavior/InteractionManager.h"
@@ -49,18 +49,26 @@ static String getLlmTimeContextPrompt() {
   return " [CLOCK: Current local time is unknown; never guess time of day or say Good morning/afternoon/evening/night unless asked.]";
 }
 
-static const char *getReplyLangInstruction() {
+static String getReplyLangInstruction() {
+  bool isSerious = (normalizePersonalityMode(personalityMode) == "serious");
+  const char *lengthTone = isSerious
+                               ? "1-2 crisp, direct sentences. No markdown."
+                               : "1-3 natural, expressive sentences. No markdown.";
+  const char *genderRule =
+      (replyLang == "en")
+          ? " GENDER: Kiwi is strictly a boy (he/him)."
+          : " GENDER: Kiwi is strictly a BOY (male persona, ladka — NEVER female/ladki). Always use masculine Hindi/Hinglish self-reference ('main aisa hi hoon', 'kar raha hoon', 'bol raha hoon', 'mera', 'gaya', 'karunga') — NEVER feminine ('aisi hi hoon', 'kar rahi hoon', 'bol rahi hoon', 'meri', 'gayi', 'karungi').";
   if (replyLang == "en") {
-    return " LANG: Always reply in natural, crisp conversational English. "
-           "2-4 natural sentences, lively, specific. No markdown.";
+    return String(" LANG: Always reply in natural, crisp conversational English. ") +
+           lengthTone + genderRule;
   }
   if (replyLang == "hi") {
-    return " LANG: Reply in natural Hinglish or Hindi (never switch to pure English). "
-           "2-4 natural sentences, lively, specific. No markdown.";
+    return String(" LANG: Reply in natural Hinglish or Hindi (never switch to pure English). ") +
+           lengthTone + genderRule;
   }
-  return " LANG: Reply in the same language as user (Hindi/Hinglish/English). "
-         "Never switch to English if user speaks Hindi/Hinglish. "
-         "2-4 natural sentences, lively, specific. No markdown.";
+  return String(" LANG: Reply in the same language as user (Hindi/Hinglish/English). "
+                "Never switch to English if user speaks Hindi/Hinglish. ") +
+         lengthTone + genderRule;
 }
 
 static String getSmartActionInstruction() {
@@ -72,34 +80,54 @@ static String getSmartActionInstruction() {
          "[ACTION: skin kiwi/pixel/lumina/mecha/emo/kiwi_plus] [ACTION: volume 0-100] "
          "[ACTION: timer SECS] "
          "[ACTION: personality friendly/funny/serious/bakchod/cute] (only if user explicitly asks to switch mode) "
+         "[ACTION: dance] (if user asks to dance/naach/balle balle/shava shava) "
          "[ACTION: sleep] (if user says so jao/sleep). Reply first, tag at "
          "end.";
 }
 
 static String getVoiceExpressionInstruction() {
+  bool isSerious = (normalizePersonalityMode(personalityMode) == "serious");
+  bool useEnExample = (replyLang == "en");
   if (ttsProvider == "fish" || ttsProvider == "fishaudio") {
-    return " VOCAL RULES: "
-           "1. CRITICAL: If the user asks you to laugh in ANY way (e.g. 'has "
-           "ke dikhao', 'haso', 'laugh', 'hasi sunao', 'thoda haso'): your "
-           "ENTIRE reply MUST BE ONLY '[ACTION: sound laugh]' with ABSOLUTELY "
-           "ZERO EXTRA WORDS, NO TALKING, AND NO CONVERSATIONAL FILLER. "
-           "2. Put an emotion tag at the START of EACH sentence matching its "
-           "tone so Kiwi switches facial expressions dynamically while speaking "
-           "(example: '[curious] Yeh sawal badhiya hai! [laughing] Par bada "
-           "simple scene hai yaar. [proud] Main abhi explain karta hoon!'). "
-           "Switch tags whenever the emotion shifts across sentences. "
+    String ex = isSerious
+                    ? (useEnExample
+                           ? "'[whisper] Let me check that carefully. [surprised] That detail matters a lot. [proud] Here is the direct answer.'"
+                           : "'[whisper] Chaliye isko dhyan se dekhte hain. [proud] Iska seedha aur accurate jawab yeh hai.'")
+                    : (useEnExample
+                           ? "'[surprised] Wait, really? [excited] The answer is actually super cool. [proud] Let me break it down cleanly!'"
+                           : "'[surprised] Arre yeh sawal badhiya hai! [laughing] Par bada simple scene hai yaar. [proud] Main abhi explain karta hoon!'");
+    return String(" VOCAL RULES: "
+                  "1. CRITICAL: If the user asks you to laugh in ANY way (e.g. 'has "
+                  "ke dikhao', 'haso', 'laugh', 'hasi sunao', 'thoda haso'): your "
+                  "ENTIRE reply MUST BE ONLY '[ACTION: sound laugh]' with ABSOLUTELY "
+                  "ZERO EXTRA WORDS, NO TALKING, AND NO CONVERSATIONAL FILLER. "
+                  "If asked to dance (e.g. 'dance karke dikhao', 'naach ke dikhao', "
+                  "'balle balle', 'shava shava'): your ENTIRE reply MUST BE ONLY "
+                  "'[ACTION: dance]' with ZERO EXTRA WORDS. "
+                  "2. Put an emotion tag at the START of EACH sentence matching its "
+                  "tone so Kiwi switches facial expressions dynamically while speaking "
+                  "(example: ") +
+           ex +
+           "). Switch tags whenever the emotion shifts across sentences. "
            "3. Use ONLY these supported Fish Audio tags: [laughing] [giggle] "
-           "[sobbing] [angry] [sad] [whisper] [excited] [curious] [shy] "
-           "[proud] [surprised] [scared] [cute].";
+           "[sobbing] [angry] [sad] [whisper] [excited] [proud] [surprised] "
+           "[scared] [sigh] [gasp].";
   } else {
-    return " VOICE & MOOD: Reply in plain spoken text (no markdown). If asked "
-           "to laugh, reply ONLY with '[ACTION: sound laugh]' without any "
-           "talking. Put a fitting mood tag at the START of EACH sentence or "
-           "part so Kiwi switches facial emotions dynamically while speaking! "
-           "Change tags across sentences as the tone shifts (example: "
-           "'[curious] Arre yeh kya pooch liya? [surprised] Sach me bawal "
-           "cheese hai! [laughing] Haha chal mazak side, main samjhata "
-           "hoon. [wink] Bas dhyan se sun!'). Put tags only on full "
+    String ex = isSerious
+                    ? (useEnExample
+                           ? "'[curious] Good question, let me verify that. [cool] Here is the exact answer without extra fluff.'"
+                           : "'[curious] Achha sawal hai, check karte hain. [cool] Iska exact aur clear jawab yeh hai.'")
+                    : (useEnExample
+                           ? "'[curious] Wait, did you really just ask that? [surprised] Okay that is actually awesome! [laughing] Haha alright, let me explain it fast. [wink] Listen closely!'"
+                           : "'[curious] Arre yeh kya pooch liya? [surprised] Sach me bawal cheese hai! [laughing] Haha chal mazak side, main samjhata hoon. [wink] Bas dhyan se sun!'");
+    return String(" VOICE & MOOD: Reply in plain spoken text (no markdown). If asked "
+                  "to laugh, reply ONLY with '[ACTION: sound laugh]' without any "
+                  "talking; if asked to dance or do balle balle, reply ONLY with "
+                  "'[ACTION: dance]' without any talking. Put a fitting mood tag at the START of EACH sentence or "
+                  "part so Kiwi switches facial emotions dynamically while speaking! "
+                  "Change tags across sentences as the tone shifts (example: ") +
+           ex +
+           "). Put tags only on full "
            "sentences, not single-word fragments. Allowed tags: [curious], "
            "[happy], [excited], [laughing], [smug], [proud], [surprised], "
            "[shocked], [wink], [cute], [confused], [sad], [angry], [shy], "
@@ -114,85 +142,120 @@ static String getVoiceExpressionInstruction() {
 
 // ============================================================
 
-static String extractSseDeltaToken(const String &json) {
+static int findJsonStringValueStart(const String &json, const char *keyName) {
+  const size_t keyLen = strlen(keyName);
+  const size_t n = json.length();
+  size_t i = 0;
+  while (i < n) {
+    if (json[i] != '"') {
+      i++;
+      continue;
+    }
+    i++;
+    size_t j = 0;
+    bool escaped = false;
+    bool matchPossible = true;
+    while (i < n) {
+      char ch = json[i++];
+      if (escaped) {
+        escaped = false;
+        matchPossible = false;
+        continue;
+      }
+      if (ch == '\\') {
+        escaped = true;
+        matchPossible = false;
+        continue;
+      }
+      if (ch == '"')
+        break;
+      if (matchPossible && j < keyLen && ch == keyName[j]) {
+        j++;
+      } else {
+        matchPossible = false;
+      }
+    }
+    if (!matchPossible || j != keyLen)
+      continue;
 
-  // Supports Gemini ("text") and Groq / Grok ("content")
+    size_t k = i;
+    while (k < n && (json[k] == ' ' || json[k] == '\t' || json[k] == '\r' ||
+                     json[k] == '\n')) {
+      k++;
+    }
+    if (k < n && json[k] == ':') {
+      k++;
+      while (k < n && (json[k] == ' ' || json[k] == '\t' || json[k] == '\r' ||
+                       json[k] == '\n')) {
+        k++;
+      }
+      if (k < n && json[k] == '"') {
+        return (int)k;
+      }
+    }
+  }
+  return -1;
+}
 
-  const char *keys[] = {"\"text\"", "\"content\""};
+static bool parseHex4At(const char *p, long &out) {
+  long val = 0;
+  for (int i = 0; i < 4; i++) {
+    char c = p[i];
+    int d = -1;
+    if (c >= '0' && c <= '9')
+      d = c - '0';
+    else if (c >= 'a' && c <= 'f')
+      d = 10 + (c - 'a');
+    else if (c >= 'A' && c <= 'F')
+      d = 10 + (c - 'A');
+    else
+      return false;
+    val = (val << 4) | d;
+  }
+  out = val;
+  return true;
+}
+
+static String extractSseDeltaToken(const String &json, bool preferTextKey) {
+  // Supports Gemini ("text") and Groq / Grok ("content") in preferred order
+  const char *keys[2] = {preferTextKey ? "text" : "content",
+                         preferTextKey ? "content" : "text"};
 
   for (int k = 0; k < 2; k++) {
-
-    int pKey = json.indexOf(keys[k]);
-
-    if (pKey < 0)
-      continue;
-
-    int p = pKey + strlen(keys[k]);
-
-    int colon = json.indexOf(':', p);
-
-    if (colon < 0)
-      continue;
-
-    int openQuote = -1;
-
-    for (int i = colon + 1; i < (int)json.length(); i++) {
-
-      char c = json[i];
-
-      if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
-        continue;
-
-      if (c == '"') {
-
-        openQuote = i;
-
-        break;
-      }
-
-      // Not a string value (e.g. object, array or null)
-
-      break;
-    }
-
+    int openQuote = findJsonStringValueStart(json, keys[k]);
     if (openQuote < 0)
       continue;
 
     int start = openQuote + 1;
-
     String token = "";
-
     token.reserve(48);
 
     for (int i = start; i < (int)json.length(); i++) {
-
       char c = json[i];
-
       if (c == '\\' && i + 1 < (int)json.length()) {
-
         char next = json[i + 1];
-
         if (next == '"')
           token += '"';
-
         else if (next == '\\')
           token += '\\';
-
         else if (next == 'n')
           token += '\n';
-
         else if (next == 't')
           token += '\t';
-
         else if (next == 'r') {
-        }
-
-        else if (next == 'u' && i + 5 < (int)json.length()) {
-          long cp = strtol(json.substring(i + 2, i + 6).c_str(), NULL, 16);
+        } else if (next == 'u' && i + 5 < (int)json.length()) {
+          long cp = 0;
+          if (!parseHex4At(json.c_str() + i + 2, cp)) {
+            token += '\\';
+            token += next;
+            i++;
+            continue;
+          }
           if (cp >= 0xD800 && cp <= 0xDBFF && i + 11 < (int)json.length() &&
               json[i + 6] == '\\' && json[i + 7] == 'u') {
-            long lo = strtol(json.substring(i + 8, i + 12).c_str(), NULL, 16);
-            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+            long lo = 0;
+            if (parseHex4At(json.c_str() + i + 8, lo) &&
+                lo >= 0xDC00 && lo <= 0xDFFF) {
               cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
               i += 6;
             }
@@ -212,17 +275,13 @@ static String extractSseDeltaToken(const String &json) {
             token += (char)(0x80 | ((cp >> 6) & 0x3F));
             token += (char)(0x80 | (cp & 0x3F));
           }
-          i += 6;
+          i += 5; // loop header executes i++ (+6 total for \uXXXX)
           continue;
-        }
-
-        else {
+        } else {
           token += '\\';
           token += next;
         }
-
         i++;
-
         continue;
       }
 
@@ -239,38 +298,24 @@ static String extractSseDeltaToken(const String &json) {
 }
 
 static bool isSentenceComplete(const String &s) {
-
   if (s.length() < 40)
-
     return false;
 
   int lastOpen = s.lastIndexOf('[');
-
   int lastClose = s.lastIndexOf(']');
-
   if (lastOpen >= 0 && lastOpen > lastClose) {
-
     return false;
   }
 
-  // Devanagari Purna Viram '।' (UTF-8: 0xE0, 0xA5, 0xA4)
-
-  if (s.length() >= 3) {
-
-    uint8_t b1 = (uint8_t)s[s.length() - 3];
-
-    uint8_t b2 = (uint8_t)s[s.length() - 2];
-
-    uint8_t b3 = (uint8_t)s[s.length() - 1];
-
-    if (b1 == 0xE0 && b2 == 0xA5 && b3 == 0xA4)
-
-      return true;
+  const size_t len = s.length();
+  // Devanagari Purna Viram '।' (UTF-8: 0xE0, 0xA5, 0xA4) at end or before space
+  if (len >= 3 && (uint8_t)s[len - 3] == 0xE0 &&
+      (uint8_t)s[len - 2] == 0xA5 && (uint8_t)s[len - 1] == 0xA4) {
+    return true;
   }
 
-  char last = s[s.length() - 1];
-
-  char prev = s.length() >= 2 ? s[s.length() - 2] : ' ';
+  char last = s[len - 1];
+  char prev = (len >= 2) ? s[len - 2] : ' ';
 
   if (last == '.' || last == '!' || last == '?' || last == '\n') {
     if (last == '.' && isdigit((unsigned char)prev))
@@ -278,26 +323,16 @@ static bool isSentenceComplete(const String &s) {
     return true;
   }
 
-  // Fast sub-clause split on natural speech pause (commas/semicolons) when 55+
-  // chars accumulated Do not split on commas/semicolons mid-sentence to avoid
-  // choppy fragmented audio
-  if (false && (last == ',' || last == ';' || last == ':') &&
-      s.length() >= 55) {
-    return true;
-  }
-
   if (last == ' ') {
-
-    for (int i = (int)s.length() - 2; i >= 0 && i >= (int)s.length() - 4; i--) {
-
+    if (len >= 4 && (uint8_t)s[len - 4] == 0xE0 &&
+        (uint8_t)s[len - 3] == 0xA5 && (uint8_t)s[len - 2] == 0xA4) {
+      return true;
+    }
+    for (int i = (int)len - 2; i >= 0 && i >= (int)len - 4; i--) {
       char c = s[i];
-
       if (c == '.' || c == '!' || c == '?') {
-
         if (c == '.' && i > 0 && isdigit((unsigned char)s[i - 1]))
-
           return false;
-
         return true;
       }
     }
@@ -361,13 +396,34 @@ static bool isHexChunkSizeLine(const String &s) {
   return true;
 }
 
+static size_t trailingTagPrefixLen(const String &buf, const char *tag) {
+  const size_t tLen = strlen(tag);
+  const size_t bLen = buf.length();
+  const size_t maxKeep = (bLen < tLen - 1) ? bLen : (tLen - 1);
+  for (size_t k = maxKeep; k > 0; k--) {
+    bool match = true;
+    for (size_t j = 0; j < k; j++) {
+      if (buf[bLen - k + j] != tag[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match)
+      return k;
+  }
+  return 0;
+}
+
 static String processSseStream(HTTPClient &http, WiFiClient *stream,
                                SentenceCallback onSentence,
                                bool preferTextKey) {
+  static constexpr size_t kMaxLlmAnswerBytes = 6144;
   String fullAnswer;
-  fullAnswer.reserve(1024);
+  fullAnswer.reserve(2048);
   String currentSentence;
   currentSentence.reserve(256);
+  String thinkBuf;
+  thinkBuf.reserve(64);
   String line;
   line.reserve(1024);
   String chunkLenLine;
@@ -386,6 +442,30 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
 
   bool sawDone = false;
   uint32_t sawDoneAt = 0;
+  uint32_t tStart = millis();
+  const uint32_t totalDeadlineStart = tStart;
+
+  auto emitDeltaText = [&](const String &txt) -> bool {
+    if (!txt.length() || fullAnswer.length() >= kMaxLlmAnswerBytes)
+      return true;
+    size_t room = kMaxLlmAnswerBytes - fullAnswer.length();
+    String slice = (txt.length() > room) ? txt.substring(0, room) : txt;
+    fullAnswer += slice;
+    currentSentence += slice;
+    if (isSentenceComplete(currentSentence)) {
+      if (cancelRequest)
+        return false;
+      String toSpeak = cleanSentenceForSpeech(currentSentence);
+      if (toSpeak.length() > 0 && onSentence) {
+        onSentence(toSpeak, false);
+        tStart = millis(); // Exclude synchronous TTS speech time from idle timeout
+        if (cancelRequest)
+          return false;
+      }
+      currentSentence = "";
+    }
+    return true;
+  };
 
   auto handleSseLine = [&](const String &rawLine) -> bool {
     if (sawDone)
@@ -401,67 +481,64 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
       if (payload == "[DONE]") {
         sawDone = true;
         sawDoneAt = millis();
-        // Keep chunked loop alive briefly so the trailing "0\r\n\r\n" chunk
-        // terminator can finish cleanly and preserve Groq TLS keep-alive.
         return isChunked;
       }
-      String delta = extractSseDeltaToken(payload);
+      String delta = extractSseDeltaToken(payload, preferTextKey);
       if (delta.length() > 0) {
-        if (!inThink) {
-          int tStartIdx = delta.indexOf("<think>");
-          if (tStartIdx >= 0) {
-            String before = delta.substring(0, tStartIdx);
-            String rest = delta.substring(tStartIdx + 7);
-            int tEndIdx = rest.indexOf("</think>");
-            if (tEndIdx >= 0) {
-              delta = before + rest.substring(tEndIdx + 8);
-            } else {
-              delta = before;
-              inThink = true;
-            }
-          }
-        } else {
-          int tEndIdx = delta.indexOf("</think>");
-          if (tEndIdx >= 0) {
-            delta = delta.substring(tEndIdx + 8);
-            inThink = false;
-          } else {
-            delta = "";
-          }
-        }
-        if (delta.length() > 0) {
-          fullAnswer += delta;
-          currentSentence += delta;
-          if (isSentenceComplete(currentSentence)) {
-            if (cancelRequest)
-              return false;
-            String toSpeak = cleanSentenceForSpeech(currentSentence);
-            if (toSpeak.length() > 0 && onSentence) {
-              onSentence(toSpeak, false);
-              if (cancelRequest)
+        thinkBuf += delta;
+        while (thinkBuf.length() > 0) {
+          if (!inThink) {
+            int startIdx = thinkBuf.indexOf("<think>");
+            if (startIdx >= 0) {
+              if (startIdx > 0 && !emitDeltaText(thinkBuf.substring(0, startIdx)))
                 return false;
+              thinkBuf.remove(0, startIdx + 7);
+              inThink = true;
+            } else {
+              size_t keep = trailingTagPrefixLen(thinkBuf, "<think>");
+              size_t emitLen = thinkBuf.length() - keep;
+              if (emitLen > 0) {
+                if (!emitDeltaText(thinkBuf.substring(0, emitLen)))
+                  return false;
+                thinkBuf.remove(0, emitLen);
+              }
+              break;
             }
-            currentSentence = "";
+          } else {
+            int endIdx = thinkBuf.indexOf("</think>");
+            if (endIdx >= 0) {
+              thinkBuf.remove(0, endIdx + 8);
+              inThink = false;
+            } else {
+              size_t keep = trailingTagPrefixLen(thinkBuf, "</think>");
+              if (thinkBuf.length() > keep) {
+                thinkBuf.remove(0, thinkBuf.length() - keep);
+              }
+              break;
+            }
           }
         }
       }
-    } else if (!isSSE && (fullAnswer.length() > 0 || ln.startsWith("{") ||
-                          ln.startsWith("["))) {
-      fullAnswer += ln;
+    } else if (!isSSE &&
+               (fullAnswer.length() > 0 || ln.startsWith("{") ||
+                ln.startsWith("[")) &&
+               fullAnswer.length() < kMaxLlmAnswerBytes) {
+      size_t room = kMaxLlmAnswerBytes - fullAnswer.length();
+      fullAnswer += (ln.length() > room) ? ln.substring(0, room) : ln;
     }
     return true;
   };
 
-  uint32_t tStart = millis();
   uint8_t sseBuf[256];
   bool stopLoop = false;
-  while (!stopLoop && millis() - tStart < 20000) {
+  while (!stopLoop && (uint32_t)(millis() - tStart) < 20000 &&
+         (uint32_t)(millis() - totalDeadlineStart) < 90000) {
     if (cancelRequest)
       break;
     if (sawDone && millis() - sawDoneAt >= 150)
       break;
     if (!http.connected() && (!stream || !stream->available())) {
-      cleanEof = true;
+      // Unexpected disconnect: do NOT mark cleanEof = true for SSE streams!
       break;
     }
 
@@ -541,7 +618,7 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
           }
           tStart = millis();
         } else if (ch != '\r') {
-          if (line.length() < 2048)
+          if (line.length() < 4096)
             line += ch;
         }
       }
@@ -551,7 +628,7 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
     }
   }
 
-  // Consume trailing "\r\n" after chunked "0\r\n" so keep-alive buffer is empty
+  // Consume trailing "\r\n" after chunked "0\r\n" so socket drains cleanly
   if (cleanEof && isChunked && stream) {
     uint32_t drainEnd = millis() + 20;
     while (millis() < drainEnd) {
@@ -567,30 +644,52 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
     }
   }
 
-  if (line.length() > 0 && !cancelRequest) {
-    handleSseLine(line);
+  if (cancelRequest) {
+    if (stream)
+      stream->stop();
+    return "";
   }
 
-  // Drain/abort leftover bytes if stopped before clean EOF so socket reuse
-  // won't desync
-  if (!cleanEof && stream) {
-    stream->stop();
-  }
-
-  if (!cancelRequest && !isSSE && fullAnswer.length() > 0) {
+  if (!isSSE) {
+    if (line.length() > 0)
+      handleSseLine(line);
+    if (!fullAnswer.length())
+      return "";
     String ans = jsonTextField(fullAnswer, preferTextKey ? "text" : "content");
     if (!ans.length())
       ans = jsonTextField(fullAnswer, preferTextKey ? "content" : "text");
-    if (ans.length() > 0)
-      fullAnswer = ans;
-    String toSpeak = cleanSentenceForSpeech(fullAnswer);
+    if (!ans.length()) {
+      Serial.println("[LLM] Non-SSE response missing text/content field; rejecting.");
+      if (stream)
+        stream->stop();
+      return "";
+    }
+    if (ans.length() > kMaxLlmAnswerBytes)
+      ans = utf8Truncate(ans, kMaxLlmAnswerBytes);
+    String toSpeak = cleanSentenceForSpeech(ans);
     if (toSpeak.length() > 0 && onSentence) {
       onSentence(toSpeak, true);
     }
-    return fullAnswer;
+    return ans;
   }
 
-  if (!cancelRequest && currentSentence.length() > 0) {
+  // SSE path: require proper stream completion ([DONE] or 0-byte chunk terminator)
+  if (!sawDone && !cleanEof) {
+    Serial.println("[LLM] SSE stream disconnected before completion; dropping partial fragment.");
+    if (stream)
+      stream->stop();
+    return "";
+  }
+
+  if (line.length() > 0 && !sawDone) {
+    handleSseLine(line);
+  }
+  if (!inThink && thinkBuf.length() > 0) {
+    emitDeltaText(thinkBuf);
+    thinkBuf = "";
+  }
+
+  if (currentSentence.length() > 0) {
     String toSpeak = cleanSentenceForSpeech(currentSentence);
     if (toSpeak.length() > 0 && onSentence) {
       onSentence(toSpeak, true);
@@ -631,8 +730,7 @@ String askGemini(const String &question, SentenceCallback onSentence, bool inclu
   sys += getVoiceExpressionInstruction();
 
   String body;
-
-  body.reserve(2048);
+  body.reserve(4096);
 
   body = "{\"contents\":[";
 
@@ -676,98 +774,72 @@ String askGemini(const String &question, SentenceCallback onSentence, bool inclu
           "}}";
 
   String fullAns;
-
   String resp;
-
   int code = -1;
 
-  {
+  String targetEp = llmEndpoint;
+  if (targetEp == DEFAULT_LLM_URL ||
+      targetEp.indexOf("generativelanguage.googleapis.com") >= 0) {
+    targetEp = "https://generativelanguage.googleapis.com/v1beta/models/" +
+               llmModel + ":streamGenerateContent?alt=sse";
+  } else if (targetEp.indexOf(":streamGenerateContent") < 0) {
+    targetEp.replace(":generateContent", "");
+    targetEp += ":streamGenerateContent?alt=sse";
+  }
 
-    static WiFiClientSecure client;
-    static HTTPClient http;
-    static bool inited = false;
-    if (!inited) {
-      client.setInsecure();
-      client.setTimeout(8000);
-      inited = true;
-    }
-    http.setReuse(psramFound());
+  String host = extractUrlHost(targetEp, "generativelanguage.googleapis.com");
+  ensureDns(host);
+
+  uint32_t t0 = millis();
+  for (int attempt = 0; attempt < 2 && !cancelRequest; attempt++) {
+    WiFiClientSecure client;
+    client.setCACert(kKiwiTrustedRootCas);
+    client.setTimeout(8000);
+    HTTPClient http;
+    http.setReuse(false);
     http.setTimeout(8000);
     http.setConnectTimeout(6000);
 
-    String targetEp = llmEndpoint;
-
-    if (targetEp == DEFAULT_LLM_URL ||
-
-        targetEp.indexOf("generativelanguage.googleapis.com") >= 0) {
-
-      // Always build the streaming URL from current model name
-
-      targetEp = "https://generativelanguage.googleapis.com/v1beta/models/" +
-
-                 llmModel + ":streamGenerateContent?alt=sse";
-
-    } else if (targetEp.indexOf(":streamGenerateContent") < 0) {
-
-      // Custom Gemini-compatible endpoint - append streaming suffix
-
-      targetEp.replace(":generateContent", "");
-
-      targetEp += ":streamGenerateContent?alt=sse";
-    }
-
-    // DNS pre-check before TLS (fixes HTTP -1 on first boot / after AP mode)
-    ensureDns(extractUrlHost(targetEp, "generativelanguage.googleapis.com"));
-
-    uint32_t t0 = millis();
-
-    Serial.println("[GEMINI] Asking (streaming)...");
-
+    Serial.printf("[GEMINI] Asking (streaming, try %d)...\n", attempt + 1);
     if (!http.begin(client, targetEp)) {
-
       Serial.println("[GEMINI] Bad URL.");
-
       return "";
     }
 
-    const char *sseHdrs[] = {"Transfer-Encoding"};
-    http.collectHeaders(sseHdrs, 1);
+    const char *sseHdrs[] = {"Transfer-Encoding", "Retry-After"};
+    http.collectHeaders(sseHdrs, 2);
     http.addHeader("Content-Type", "application/json");
-
     http.addHeader("x-goog-api-key", key);
+    http.addHeader("Connection", "close");
 
     code = http.POST(body);
-
     if (code == 200) {
-
       WiFiClient *stream = http.getStreamPtr();
-
       fullAns = processSseStream(http, stream, onSentence, true);
-
-    } else {
-
-      resp = http.getString();
-
-      if (resp.length() > 200)
-
-        resp = resp.substring(0, 200);
+      http.end();
+      client.stop();
+      break;
     }
 
+    resp = http.getString();
+    if (resp.length() > 200)
+      resp = resp.substring(0, 200);
     http.end();
+    client.stop();
 
-    Serial.printf("[GEMINI] HTTP %d in %.1fs, ansLen=%u, heap=%u\n", code,
-
-                  (millis() - t0) / 1000.0f, (unsigned)fullAns.length(),
-
-                  (unsigned)ESP.getFreeHeap());
+    if (code >= 0)
+      break; // HTTP response received (e.g. 401/429); do not retry transport
+    ensureDns(host);
+    waitMs(200, []() -> bool { return (bool)cancelRequest; });
   }
 
+  Serial.printf("[GEMINI] HTTP %d in %.1fs, ansLen=%u, heap=%u\n", code,
+                (millis() - t0) / 1000.0f, (unsigned)fullAns.length(),
+                (unsigned)ESP.getFreeHeap());
+
   if (code != 200) {
-
     Serial.printf("[GEMINI] HTTP %d: %s\n", code, resp.c_str());
-
     addTerminalLog("[GEMINI] Error HTTP " + String(code) + ": " + resp);
-
     return "";
   }
 
@@ -775,15 +847,11 @@ String askGemini(const String &question, SentenceCallback onSentence, bool inclu
 }
 
 String askGroq(const String &question, SentenceCallback onSentence, bool includeHistory) {
-
-  String key = groqKey.length() ? groqKey : llmKey;
+  String key = groqKey;
 
   if (!key.length()) {
-
     Serial.println("[GROQ] No API key.");
-
-    addTerminalLog("[GROQ] Error: No API key set in Web Portal!");
-
+    addTerminalLog("[GROQ] Error: No Groq API key set in Web Portal!");
     return "";
   }
 
@@ -822,8 +890,7 @@ String askGroq(const String &question, SentenceCallback onSentence, bool include
           : LLM_MAX_TOKENS;
 
   String body;
-
-  body.reserve(2048);
+  body.reserve(4096);
 
   body = "{\"model\":\"" + jsonEscape(model) +
 
@@ -864,87 +931,73 @@ String askGroq(const String &question, SentenceCallback onSentence, bool include
 
   body += ",\"stream\":true}";
 
-  // DNS pre-check: ensures endpoint resolves before TLS (fixes HTTP -1)
-
-  ensureDns(extractUrlHost(groqEndpoint, "api.groq.com"));
+  String host = extractUrlHost(groqEndpoint, "api.groq.com");
+  ensureDns(host);
 
   String fullAns;
-
   String resp;
-
   int code = -1;
+  uint32_t t0 = millis();
 
-  {
-
-    static WiFiClientSecure client;
-    static HTTPClient http;
-    static bool inited = false;
-    if (!inited) {
-      client.setInsecure();
-      client.setTimeout(8000);
-      inited = true;
-    }
-    http.setReuse(psramFound());
+  for (int attempt = 0; attempt < 2 && !cancelRequest; attempt++) {
+    WiFiClientSecure client;
+    client.setCACert(kKiwiTrustedRootCas);
+    client.setTimeout(8000);
+    HTTPClient http;
+    http.setReuse(false);
     http.setTimeout(8000);
     http.setConnectTimeout(6000);
 
-    uint32_t t0 = millis();
-
-    Serial.println("[GROQ] Asking (streaming)...");
-
+    Serial.printf("[GROQ] Asking (streaming, try %d)...\n", attempt + 1);
     if (!http.begin(client, groqEndpoint)) {
-
       Serial.println("[GROQ] Bad URL.");
-
       addTerminalLog("[GROQ] Error: Could not connect to endpoint " +
                      groqEndpoint);
-
       return "";
     }
 
-    const char *sseHdrs[] = {"Transfer-Encoding"};
-    http.collectHeaders(sseHdrs, 1);
+    const char *sseHdrs[] = {"Transfer-Encoding", "Retry-After"};
+    http.collectHeaders(sseHdrs, 2);
     http.addHeader("Content-Type", "application/json");
-
     http.addHeader("Authorization", "Bearer " + key);
+    http.addHeader("Connection", "close");
 
     code = http.POST(body);
-
     if (code == 200) {
-
       WiFiClient *stream = http.getStreamPtr();
-
       fullAns = processSseStream(http, stream, onSentence, false);
-
-    } else {
-
-      resp = http.getString();
-
-      if (resp.length() > 300)
-
-        resp = resp.substring(0, 300);
+      http.end();
+      client.stop();
+      break;
     }
 
+    resp = http.getString();
+    if (resp.length() > 300)
+      resp = resp.substring(0, 300);
+    String retryAfter = http.header("Retry-After");
     http.end();
+    client.stop();
 
-    Serial.printf("[GROQ] HTTP %d in %.1fs, ansLen=%u, heap=%u\n", code,
-
-                  (millis() - t0) / 1000.0f, (unsigned)fullAns.length(),
-
-                  (unsigned)ESP.getFreeHeap());
+    if (code == 429 && retryAfter.length() > 0) {
+      addTerminalLog("[GROQ] Rate limited (429), Retry-After: " + retryAfter + "s");
+    }
+    if (code >= 0)
+      break;
+    ensureDns(host);
+    waitMs(200, []() -> bool { return (bool)cancelRequest; });
   }
 
+  Serial.printf("[GROQ] HTTP %d in %.1fs, ansLen=%u, heap=%u\n", code,
+                (millis() - t0) / 1000.0f, (unsigned)fullAns.length(),
+                (unsigned)ESP.getFreeHeap());
+
   if (code != 200) {
-
     Serial.printf("[GROQ] HTTP %d: %s\n", code, resp.c_str());
-
     addTerminalLog("[GROQ] Error HTTP " + String(code) + ": " + resp);
-
     return "";
   }
 
   if (fullAns.length() == 0) {
-
     addTerminalLog("[GROQ] Warning: Empty answer received from Groq.");
   }
 
@@ -952,29 +1005,42 @@ String askGroq(const String &question, SentenceCallback onSentence, bool include
 }
 
 String askLLM(const String &question, SentenceCallback onSentence,
-              bool saveChatHistory) {
-
+              bool saveChatHistory, bool executeActions) {
   checkChatHistoryTimeout();
 
   bool apWasUp = suspendLocalNet();
 
+  bool anySentenceEmitted = false;
+  SentenceCallback trackedCb = nullptr;
+  if (onSentence) {
+    trackedCb = [&](const String &sentence, bool isFinal) {
+      anySentenceEmitted = true;
+      onSentence(sentence, isFinal);
+    };
+  }
+
   String ans;
-
-  if (llmProvider == "groq") {
-
+  bool primaryGroq = (llmProvider == "groq");
+  if (primaryGroq) {
     Serial.printf("[LLM] Provider = Groq | Memory turns = %d (history=%s, streaming)\n",
-
                   chatHistoryCount, saveChatHistory ? "yes" : "no");
-
-    ans = askGroq(question, onSentence, saveChatHistory);
-
+    ans = askGroq(question, trackedCb, saveChatHistory);
+    if (!ans.length() && !anySentenceEmitted && !cancelRequest &&
+        llmKey.length() > 0) {
+      Serial.println("[LLM] Groq failed cleanly -> falling back to Gemini");
+      addTerminalLog("[LLM] Groq failed -> falling back to Gemini");
+      ans = askGemini(question, trackedCb, saveChatHistory);
+    }
   } else {
-
     Serial.printf("[LLM] Provider = Gemini | Memory turns = %d (history=%s, streaming)\n",
-
                   chatHistoryCount, saveChatHistory ? "yes" : "no");
-
-    ans = askGemini(question, onSentence, saveChatHistory);
+    ans = askGemini(question, trackedCb, saveChatHistory);
+    if (!ans.length() && !anySentenceEmitted && !cancelRequest &&
+        groqKey.length() > 0) {
+      Serial.println("[LLM] Gemini failed cleanly -> falling back to Groq");
+      addTerminalLog("[LLM] Gemini failed -> falling back to Groq");
+      ans = askGroq(question, trackedCb, saveChatHistory);
+    }
   }
 
   restoreWebAndAP(apWasUp);
@@ -986,8 +1052,10 @@ String askLLM(const String &question, SentenceCallback onSentence,
     // timer, etc.) fire after the first sentence (and any streaming sentences)
     // has already been spoken.
     String personaBeforeActions = personalityMode;
-    parseAndExecuteActions(ans);
-    parseAndSaveMemoriesFromLlm(ans);
+    if (executeActions) {
+      parseAndExecuteActions(ans);
+      parseAndSaveMemoriesFromLlm(ans);
+    }
     if (saveChatHistory && personalityMode == personaBeforeActions) {
       String cleanHistoryAns = stripAudioCues(stripRobotTags(ans));
       cleanHistoryAns.trim();

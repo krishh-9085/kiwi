@@ -11,6 +11,7 @@
 #include <ESPmDNS.h>
 #include <WiFi.h>
 #include <esp_mac.h>
+#include <esp_sntp.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <time.h>
@@ -37,7 +38,7 @@ static void ensureMdnsQueryMutex() {
 bool mdnsQueryLock(uint32_t waitMs) {
   ensureMdnsQueryMutex();
   if (!s_mdnsQueryMutex)
-    return true;
+    return false;
   return xSemaphoreTake(s_mdnsQueryMutex, pdMS_TO_TICKS(waitMs)) == pdTRUE;
 }
 
@@ -51,6 +52,15 @@ static bool wifiConnecting = false;
 static uint32_t wifiConnectStartAt = 0;
 static int netSuspendDepth = 0;
 static bool originalApState = false;
+static bool s_wifiBootFinalized = false;
+static bool s_everConnected = false;
+static bool s_fallbackApStarted = false;
+static uint32_t s_disconnectSinceAt = 0;
+static uint8_t s_reconnectFailures = 0;
+static uint32_t s_lastReconnectTryAt = 0;
+static bool s_apPendingRetry = false;
+static uint8_t s_apRetryCount = 0;
+static uint32_t s_apNextRetryAt = 0;
 
 void pumpDns() {
   if (apMode)
@@ -96,46 +106,49 @@ void createAPName() {
   apSSID = "MyRobot-" + String(s);
 }
 
-void startAP() {
+static bool tryBringUpAp(wifi_mode_t mode, const char *logPrefix) {
   createAPName();
   WiFi.persistent(false);
-  WiFi.disconnect(true, false);
-  waitMs(150);
-  WiFi.mode(WIFI_OFF);
-  waitMs(250);
-  WiFi.mode(WIFI_AP);
-  waitMs(250);
+  WiFi.mode(mode);
   WiFi.setTxPower(WIFI_TX);
-  WiFi.softAPConfig(apIP, apIP, apMask);
-  bool ok = false;
-  for (int i = 0; i < 5 && !ok; i++) {
-    ok = WiFi.softAP(apSSID.c_str(), AP_PASSWORD, AP_CHANNEL, 0, 4);
-    if (!ok) {
-      WiFi.mode(WIFI_OFF);
-      waitMs(300);
-      WiFi.mode(WIFI_AP);
-      waitMs(300);
-      WiFi.setTxPower(WIFI_TX);
-      WiFi.softAPConfig(apIP, apIP, apMask);
-    }
-  }
-  apMode = ok;
-  if (ok) {
-    dnsServer.start(53, "*", apIP);
-    initMdns("AP");
-  }
-}
-
-void startAPParallel() {
-  createAPName();
   WiFi.softAPConfig(apIP, apIP, apMask);
   bool ok = WiFi.softAP(apSSID.c_str(), AP_PASSWORD, AP_CHANNEL, 0, 4);
   apMode = ok;
   if (ok) {
+    s_apPendingRetry = false;
+    s_apRetryCount = 0;
     dnsServer.start(53, "*", apIP);
     initMdns("AP");
-    Serial.printf("[AP] Parallel AP up: %s -> http://192.168.4.1\n",
+    Serial.printf("%s AP up: %s -> http://192.168.4.1\n", logPrefix,
                   apSSID.c_str());
+  }
+  return ok;
+}
+
+static void stopSoftApIfActive() {
+  if (apMode) {
+    dnsServer.stop();
+    WiFi.softAPdisconnect(true);
+    apMode = false;
+  }
+  s_apPendingRetry = false;
+  s_apRetryCount = 0;
+  s_fallbackApStarted = false;
+}
+
+void startAP() {
+  WiFi.persistent(false);
+  WiFi.disconnect(true, false);
+  if (!tryBringUpAp(WIFI_AP, "[AP]")) {
+    s_apPendingRetry = true;
+    s_apRetryCount = 1;
+    s_apNextRetryAt = millis() + 300;
+  }
+}
+
+void startAPParallel() {
+  if (tryBringUpAp(WIFI_AP_STA, "[AP] Fallback")) {
+    s_fallbackApStarted = true;
   }
 }
 
@@ -148,11 +161,13 @@ void startConnectHomeAsync() {
   WiFi.persistent(false);
   WiFi.disconnect(true, false);
   WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
+  WiFi.setAutoReconnect(false);
   WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
   WiFi.setTxPower(WIFI_TX);
   wifiConnecting = true;
   wifiConnectStartAt = millis();
+  s_disconnectSinceAt = 0;
+  s_reconnectFailures = 0;
 }
 
 bool isWifiConnecting() {
@@ -167,17 +182,16 @@ bool isWifiConnecting() {
   return true;
 }
 
-static bool s_wifiBootFinalized = false;
-static bool s_everConnected = false;
-
 void finalizeWifiConnected() {
   wifiConnecting = false;
-  apMode = false;
+  stopSoftApIfActive();
+  WiFi.mode(WIFI_STA);
   s_wifiBootFinalized = true;
   s_everConnected = true;
+  s_disconnectSinceAt = 0;
+  s_reconnectFailures = 0;
   WiFi.setSleep(false);
   initMdns("STA");
-  startAPParallel();
   startNtpAsync();
   lastNtpTryAt = millis();
   lastWeatherFetchAt = 0;
@@ -204,19 +218,39 @@ bool connectHome() {
 }
 
 void maintainWiFi() {
-  static uint32_t lastTry = 0;
   static bool wasConnected = false;
+
+  if (s_apPendingRetry && !apMode && (int32_t)(millis() - s_apNextRetryAt) >= 0) {
+    if (tryBringUpAp(WIFI_AP, "[AP]") || s_apRetryCount >= 5) {
+      s_apPendingRetry = false;
+    } else {
+      s_apRetryCount++;
+      s_apNextRetryAt = millis() + 300;
+    }
+  }
+
   if (!wifiSSID.length())
     return;
+
   if (WiFi.status() == WL_CONNECTED) {
+    s_disconnectSinceAt = 0;
+    s_reconnectFailures = 0;
+    s_lastReconnectTryAt = 0;
+
     if (!s_wifiBootFinalized) {
       wasConnected = true;
       finalizeWifiConnected();
-    } else if (!wasConnected) {
+    } else if (!wasConnected || s_fallbackApStarted) {
       wasConnected = true;
+      if (s_fallbackApStarted) {
+        Serial.println("[WIFI] STA restored; stopping temporary fallback SoftAP");
+        stopSoftApIfActive();
+        WiFi.mode(WIFI_STA);
+      }
       WiFi.setSleep(false);
       initMdns("STA");
     }
+
     if (!timeSynced) {
       if (checkNtpSync()) {
         Serial.println("[NTP] Time Synced (background)");
@@ -237,10 +271,11 @@ void maintainWiFi() {
       }
     }
     static uint32_t lastWeatherAttempt = 0;
-    if (bootCompleted &&
-        (lastWeatherFetchAt == 0 ||
-         millis() - lastWeatherFetchAt > 30UL * 60UL * 1000UL) &&
-        (millis() - lastWeatherAttempt > 60000UL || lastWeatherAttempt == 0)) {
+    uint32_t weatherRetryMs =
+        (showWeatherScreen && !hasValidWeatherData()) ? 10000UL : 60000UL;
+    if (bootCompleted && shouldRefreshWeather(30UL * 60UL * 1000UL) &&
+        (lastWeatherAttempt == 0 ||
+         (uint32_t)(millis() - lastWeatherAttempt) > weatherRetryMs)) {
       if (millis() > 8000) {
         lastWeatherAttempt = millis();
         fetchWeatherAsync();
@@ -248,19 +283,49 @@ void maintainWiFi() {
     }
     return;
   }
+
   wasConnected = false;
   if (!s_wifiBootFinalized && !s_everConnected && !isWifiConnecting() && !apMode) {
     finalizeWifiOffline();
   }
-  if (millis() - lastTry < 15000)
+
+  uint32_t now = millis();
+  if (s_disconnectSinceAt == 0) {
+    s_disconnectSinceAt = now;
+  }
+
+  // Runtime SoftAP fallback if STA remains offline >= 90 s
+  if (s_everConnected && !apMode && (now - s_disconnectSinceAt >= 90000UL)) {
+    Serial.println("[WIFI] STA offline >90s; enabling temporary SoftAP fallback");
+    startAPParallel();
+  }
+
+  uint8_t shift = (s_reconnectFailures > 4) ? 4 : s_reconnectFailures;
+  uint32_t backoffMs = 15000UL << shift;
+  if (backoffMs > 300000UL)
+    backoffMs = 300000UL;
+  if (s_lastReconnectTryAt != 0 && (now - s_lastReconnectTryAt < backoffMs))
     return;
-  lastTry = millis();
+
+  s_lastReconnectTryAt = now;
+  if (s_reconnectFailures < 10)
+    s_reconnectFailures++;
+  Serial.printf("[WIFI] Reconnecting (attempt %u, next backoff=%lus)\n",
+                (unsigned)s_reconnectFailures,
+                (unsigned long)(backoffMs / 1000UL));
   WiFi.reconnect();
 }
 
 // ============================================================
 // NTP TIME SYNC
 // ============================================================
+static void onNtpTimeSynced(struct timeval *tv) {
+  (void)tv;
+  timeSynced = true;
+  timeApproxFromRtc = false;
+  ntpNeedsRefresh = false;
+}
+
 void startNtpAsync() {
   long offsetSec = (long)tzOffsetMin * 60L;
   if (WiFi.status() != WL_CONNECTED) {
@@ -272,18 +337,28 @@ void startNtpAsync() {
     tzset();
     return;
   }
+  sntp_set_time_sync_notification_cb(onNtpTimeSynced);
   Serial.printf("[NTP] Background SNTP configured (UTC%+d:%02d)\n",
                 tzOffsetMin / 60, abs(tzOffsetMin) % 60);
   configTime(offsetSec, TZ_DST_SEC, NTP_SERVER_1, NTP_SERVER_2);
 }
 
 bool checkNtpSync() {
-  if (timeSynced)
-    return true;
   if (WiFi.status() != WL_CONNECTED)
     return false;
   struct tm timeinfo;
-  if (getLocalTime(&timeinfo, 10)) {
+  if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED &&
+      getLocalTime(&timeinfo, 10)) {
+    timeSynced = true;
+    timeApproxFromRtc = false;
+    ntpNeedsRefresh = false;
+    Serial.printf("[NTP] Synced: %02d:%02d:%02d %02d/%02d/%04d\n",
+                  timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec,
+                  timeinfo.tm_mday, timeinfo.tm_mon + 1,
+                  timeinfo.tm_year + 1900);
+    return true;
+  }
+  if (!timeApproxFromRtc && getLocalTime(&timeinfo, 10)) {
     timeSynced = true;
     Serial.printf("[NTP] Synced: %02d:%02d:%02d %02d/%02d/%04d\n",
                   timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec,
@@ -302,8 +377,14 @@ bool syncTimeFromNTP() {
   startNtpAsync();
   struct tm timeinfo;
   for (int tries = 0; tries < 8; tries++) {
-    if (getLocalTime(&timeinfo, 100)) {
+    if ((!timeApproxFromRtc ||
+         sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) &&
+        getLocalTime(&timeinfo, 100)) {
       timeSynced = true;
+      if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
+        timeApproxFromRtc = false;
+        ntpNeedsRefresh = false;
+      }
       Serial.printf("[NTP] %02d:%02d:%02d %02d/%02d/%04d\n", timeinfo.tm_hour,
                     timeinfo.tm_min, timeinfo.tm_sec, timeinfo.tm_mday,
                     timeinfo.tm_mon + 1, timeinfo.tm_year + 1900);
@@ -318,8 +399,6 @@ bool syncTimeFromNTP() {
 // HEAP / SOFT-AP SUSPEND GUARDS FOR AI REQUESTS
 // ============================================================
 bool suspendLocalNet() {
-  // If PSRAM is available, SoftAP, DNS server, and WebPortal run continuously
-  // without pausing or socket starvation during AI calls.
   if (psramFound()) {
     return false;
   }

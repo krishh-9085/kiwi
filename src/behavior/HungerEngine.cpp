@@ -43,19 +43,60 @@ static uint32_t s_angryAt = 0;
 static HungerEvent s_pendingEvent = H_EVENT_NONE;
 static MealType s_pendingMeal = MEAL_GENERIC;
 
-// Daily meal tracking (persisted in NVS to prevent duplicate triggers on boot/upload)
+// Daily meal tracking (year-qualified day = (tm_year + 1900) * 400 + tm_yday)
 static int s_lastBreakfastDay = -1;
 static int s_lastLunchDay = -1;
 static int s_lastDinnerDay = -1;
+static int s_savedBreakfastDay = -2;
+static int s_savedLunchDay = -2;
+static int s_savedDinnerDay = -2;
 static bool s_bootMealsInitialized = false;
 
+// Persisted active hunger state for surviving reboots mid-countdown / mid-tantrum
+static uint8_t s_nvsState = HUNGER_SATISFIED;
+static MealType s_nvsMeal = MEAL_GENERIC;
+static int s_nvsActiveDay = -1;
+static int64_t s_nvsDeadlineEp = 0;
+static int64_t s_nvsAngryEp = 0;
+static bool s_activeRestored = false;
+
+static inline int encodeYearDay(const struct tm &ti) {
+  return (ti.tm_year + 1900) * 400 + ti.tm_yday;
+}
+
+static void saveHungerActiveStateToNvs(uint8_t state, MealType meal, int day,
+                                       int64_t dlEp, int64_t angryEp) {
+  s_nvsState = state;
+  s_nvsMeal = meal;
+  s_nvsActiveDay = day;
+  s_nvsDeadlineEp = dlEp;
+  s_nvsAngryEp = angryEp;
+  Preferences p;
+  if (p.begin("kiwi_hunger", false)) {
+    p.putUChar("h_state", state);
+    p.putUChar("h_meal", (uint8_t)meal);
+    p.putInt("h_day", day);
+    p.putLong64("h_dl_ep", dlEp);
+    p.putLong64("h_an_ep", angryEp);
+    p.end();
+  }
+}
+
 void saveHungerDays() {
+  if (s_lastBreakfastDay == s_savedBreakfastDay &&
+      s_lastLunchDay == s_savedLunchDay &&
+      s_lastDinnerDay == s_savedDinnerDay) {
+    return;
+  }
   Preferences p;
   if (p.begin("kiwi_hunger", false)) {
     p.putInt("bf_day", s_lastBreakfastDay);
     p.putInt("lu_day", s_lastLunchDay);
     p.putInt("di_day", s_lastDinnerDay);
     p.end();
+    s_savedBreakfastDay = s_lastBreakfastDay;
+    s_savedLunchDay = s_lastLunchDay;
+    s_savedDinnerDay = s_lastDinnerDay;
     Serial.printf("[HUNGER] Saved meal days to NVS: BF=%d, LU=%d, DI=%d\n",
                   s_lastBreakfastDay, s_lastLunchDay, s_lastDinnerDay);
   }
@@ -67,13 +108,49 @@ void loadHungerDays() {
     s_lastBreakfastDay = p.getInt("bf_day", -1);
     s_lastLunchDay = p.getInt("lu_day", -1);
     s_lastDinnerDay = p.getInt("di_day", -1);
+    s_savedBreakfastDay = s_lastBreakfastDay;
+    s_savedLunchDay = s_lastLunchDay;
+    s_savedDinnerDay = s_lastDinnerDay;
+    s_nvsState = p.getUChar("h_state", HUNGER_SATISFIED);
+    uint8_t m = p.getUChar("h_meal", MEAL_GENERIC);
+    s_nvsMeal = (m <= MEAL_DINNER) ? (MealType)m : MEAL_GENERIC;
+    s_nvsActiveDay = p.getInt("h_day", -1);
+    s_nvsDeadlineEp = p.getLong64("h_dl_ep", 0);
+    s_nvsAngryEp = p.getLong64("h_an_ep", 0);
     p.end();
-    Serial.printf("[HUNGER] Loaded meal days from NVS: BF=%d, LU=%d, DI=%d\n",
-                  s_lastBreakfastDay, s_lastLunchDay, s_lastDinnerDay);
+    Serial.printf("[HUNGER] Loaded meal days from NVS: BF=%d, LU=%d, DI=%d (activeState=%u)\n",
+                  s_lastBreakfastDay, s_lastLunchDay, s_lastDinnerDay, s_nvsState);
+  }
+}
+
+static void recordMealCompletedToday(MealType meal, int curYearDay, int curHour) {
+  bool changed = false;
+  if (meal == MEAL_BREAKFAST) {
+    if (s_lastBreakfastDay != curYearDay) { s_lastBreakfastDay = curYearDay; changed = true; }
+  } else if (meal == MEAL_LUNCH) {
+    if (s_lastLunchDay != curYearDay) { s_lastLunchDay = curYearDay; changed = true; }
+  } else if (meal == MEAL_DINNER) {
+    if (s_lastDinnerDay != curYearDay) { s_lastDinnerDay = curYearDay; changed = true; }
+  } else if (curHour >= 7 && curHour < 11) {
+    if (s_lastBreakfastDay != curYearDay) { s_lastBreakfastDay = curYearDay; changed = true; }
+  } else if (curHour >= 12 && curHour < 15) {
+    if (s_lastLunchDay != curYearDay) { s_lastLunchDay = curYearDay; changed = true; }
+  } else if (curHour >= 19 && curHour < 22) {
+    if (s_lastDinnerDay != curYearDay) { s_lastDinnerDay = curYearDay; changed = true; }
+  }
+  if (changed) {
+    saveHungerDays();
   }
 }
 
 void clearHungerState(bool resetFace) {
+  MealType prevMeal = s_currentMeal;
+  if (prevMeal != MEAL_GENERIC && timeSynced) {
+    struct tm ti;
+    if (getLocalTime(&ti, 5)) {
+      recordMealCompletedToday(prevMeal, encodeYearDay(ti), ti.tm_hour);
+    }
+  }
   s_hungerState = HUNGER_SATISFIED;
   s_currentMeal = MEAL_GENERIC;
   s_hungerStartedAt = 0;
@@ -81,12 +158,18 @@ void clearHungerState(bool resetFace) {
   s_angryAt = 0;
   s_pendingEvent = H_EVENT_NONE;
   s_pendingMeal = MEAL_GENERIC;
-  if (resetFace) {
+  if (s_nvsState != HUNGER_SATISFIED || s_nvsMeal != MEAL_GENERIC) {
+    saveHungerActiveStateToNvs(HUNGER_SATISFIED, MEAL_GENERIC, -1, 0, 0);
+  }
+  Emotion em = currentEmotion.load();
+  bool resetAwakeHungerFace =
+      !inCircadianSleep.load() && !manualSleep.load() &&
+      (resetFace || em == EMOTION_CUTE || em == EMOTION_ANGRY);
+  if (resetAwakeHungerFace) {
     emotionAutoReturnAt = 0;
     returnIdleAt = 0;
-    if (!busyProcessing && !inCircadianSleep && !manualSleep &&
-        !showClockScreen && !showWeatherScreen && !bannerActive &&
-        !animationIsActive() && !sleepyWakeIsActive() &&
+    if (!busyProcessing && !showClockScreen && !showWeatherScreen &&
+        !bannerActive && !animationIsActive() && !sleepyWakeIsActive() &&
         !sleepyFallAsleepIsActive()) {
       setEmotion(EMOTION_IDLE);
     }
@@ -106,15 +189,8 @@ void markCurrentMealFed() {
   if (timeSynced) {
     struct tm timeinfo;
     if (getLocalTime(&timeinfo, 10)) {
-      int curHour = timeinfo.tm_hour;
-      int curDay = timeinfo.tm_yday;
-      if (curHour >= 7 && curHour < 11)
-        s_lastBreakfastDay = curDay;
-      else if (curHour >= 12 && curHour < 15)
-        s_lastLunchDay = curDay;
-      else if (curHour >= 19 && curHour < 22)
-        s_lastDinnerDay = curDay;
-      saveHungerDays();
+      recordMealCompletedToday(MEAL_GENERIC, encodeYearDay(timeinfo),
+                               timeinfo.tm_hour);
     }
   }
 }
@@ -228,66 +304,80 @@ static String generateHungerSpeechLlm(HungerEvent event, MealType meal,
   String target = ownerName.length() ? ownerName : "friend";
 
   String scenario;
+  scenario.reserve(192);
   switch (event) {
   case H_EVENT_TRIGGER:
-    scenario = "Kiwi is an adorable robot pet feeling hungry for " + mealStr +
-               "! Call your owner " + target +
-               " with dramatic, cute puppy eyes and ask to be fed right now.";
+    scenario = F("Kiwi is an adorable robot pet feeling hungry for ");
+    scenario += mealStr;
+    scenario += F("! Call your owner ");
+    scenario += target;
+    scenario += F(" with dramatic, cute puppy eyes and ask to be fed right now.");
     break;
 
   case H_EVENT_REMINDER:
-    scenario = "Kiwi has been waiting for " + mealStr +
-               " for almost a minute and is getting restless. Remind " +
-               target +
-               " cutely and urgently that Kiwi is starving and the food will get cold.";
+    scenario = F("Kiwi has been waiting for ");
+    scenario += mealStr;
+    scenario += F(" for almost a minute and is getting restless. Remind ");
+    scenario += target;
+    scenario += F(" cutely and urgently that Kiwi is starving and the food will get cold.");
     break;
 
   case H_EVENT_ANGRY:
-    scenario = "Kiwi waited for 2 whole minutes for " + mealStr + " and " +
-               target +
-               " didn't feed Kiwi! Kiwi is now officially angry, betrayed, and throwing a dramatic, sassy, cute tantrum at " +
-               target + ".";
+    scenario = F("Kiwi waited for 2 whole minutes for ");
+    scenario += mealStr;
+    scenario += F(" and ");
+    scenario += target;
+    scenario += F(" didn't feed Kiwi! Kiwi is now officially angry, betrayed, and throwing a dramatic, sassy, cute tantrum at ");
+    scenario += target;
+    scenario += '.';
     break;
 
   case H_EVENT_FED:
-    scenario = target + " just fed Kiwi its " + mealStr +
-               " by giving Kiwi a warm head pat! Kiwi's tummy is full, satisfied, and happy. Express food joy and thank " +
-               target + ".";
+    scenario = target;
+    scenario += F(" just fed Kiwi its ");
+    scenario += mealStr;
+    scenario += F(" by giving Kiwi a warm head pat! Kiwi's tummy is full, satisfied, and happy. Express food joy and thank ");
+    scenario += target;
+    scenario += '.';
     break;
 
   case H_EVENT_ANGRY_FEED:
-    scenario = target +
-               " is trying to feed Kiwi now, but Kiwi is still sulking and angry for being ignored earlier! "
-               "Refuse the food in character ('Ab nahi chahiye! Main naraz hu, pehle mujhe manaao!').";
+    scenario = target;
+    scenario += F(" is trying to feed Kiwi now, but Kiwi is still sulking and angry for being ignored earlier! "
+                  "Refuse the food in character ('Ab nahi chahiye! Main naraz hu, pehle mujhe manaao!').");
     break;
 
   case H_EVENT_ANGRY_REJECT:
-    scenario = target +
-               " is tapping Kiwi trying to talk, but Kiwi is still in an angry mood. "
-               "Give a sassy rejection in character ('Hmph! Mujhse baat mat karo! Main gussa hu!').";
+    scenario = target;
+    scenario += F(" is tapping Kiwi trying to talk, but Kiwi is still in an angry mood. "
+                  "Give a brief stubborn rejection in your active personality.");
     break;
 
   case H_EVENT_RECONCILE:
-    scenario = target +
-               " just gave Kiwi a playful head tickle and apology tap to make up! Kiwi can't stop giggling, forgives " +
-               target + ", and feels great.";
+    scenario = target;
+    scenario += F(" just gave Kiwi an apology head pat to make up! Kiwi forgives ");
+    scenario += target;
+    scenario += F(" and feels happy again.");
     break;
 
   default:
     return "";
   }
 
-  String hungerLang = (replyLang == "en")
-                          ? "natural, expressive conversational English."
-                          : "natural, expressive, modern Hinglish (Hindi + English) in Roman script.";
-  String prompt = "You are Kiwi, a living desktop robot companion.\n"
-                  + getPersonalityStyleHint() + "\n"
-                  "Scenario: " + scenario + "\n"
-                  "Strict Rules:\n"
-                  "- Speak in " + hungerLang + "\n"
-                  "- Match your Active Personality tone and attitude cleanly.\n"
-                  "- Length: STRICTLY 1 single sentence, maximum 10-14 words. Keep it short, punchy, quick to speak!\n"
-                  "- Output ONLY the spoken words. No quotes, no asterisks, no emojis, no stage directions, no action tags.";
+  const char *hungerLang = (replyLang == "en")
+      ? "natural, expressive conversational English."
+      : "natural, expressive, modern Hinglish (Hindi + English) in Roman script.";
+  String prompt;
+  prompt.reserve(512);
+  prompt += F("You are Kiwi, a living boy desktop robot companion (he/him).\n");
+  prompt += getPersonalityStyleHint();
+  prompt += F("\nScenario: ");
+  prompt += scenario;
+  prompt += F("\nStrict Rules:\n- Speak in ");
+  prompt += hungerLang;
+  prompt += F("\n- Match your Active Personality tone and attitude cleanly.\n"
+              "- Length: STRICTLY 1 single sentence, maximum 10-14 words. Keep it short, punchy, quick to speak!\n"
+              "- Output ONLY the spoken words. No quotes, no asterisks, no emojis, no stage directions, no action tags.");
 
   Serial.println("[HUNGER] Requesting dynamic LLM hunger speech...");
   String res = askLLM(prompt, nullptr, false);
@@ -337,11 +427,11 @@ static void applyPostSpeechEmotion(HungerEvent event) {
   } else if (event == H_EVENT_FED) {
     setEmotion(EMOTION_HEARTS);
     returnIdleAt = millis() + 2500;
-    emotionAutoReturnAt = returnIdleAt;
+    emotionAutoReturnAt = returnIdleAt.load();
   } else if (event == H_EVENT_RECONCILE) {
     setEmotion(EMOTION_LAUGHING);
     returnIdleAt = millis() + 2500;
-    emotionAutoReturnAt = returnIdleAt;
+    emotionAutoReturnAt = returnIdleAt.load();
   }
 }
 
@@ -410,11 +500,13 @@ static void deliverHungerSpeech(HungerEvent event, MealType meal, bool alreadyBu
 
   if (!canSpeak || !spoken) {
     if (fallback.length() > 0) {
-      DisplayLockGuard lock(80);
-      bannerText = fallback;
-      bannerScrollX = SCREEN_WIDTH + 10;
-      bannerLoops = 0;
-      bannerActive = true;
+      DisplayLockGuard lock(150);
+      if (lock.locked()) {
+        bannerText = fallback;
+        bannerScrollX = SCREEN_WIDTH + 10;
+        bannerLoops = 0;
+        bannerActive = true;
+      }
     }
   }
   applyPostSpeechEmotion(event);
@@ -431,7 +523,7 @@ static void queueOrDeliverHungerSpeech(HungerEvent event, MealType meal,
   }
 }
 
-static bool isNightQuietTime() {
+bool isNightQuietTime() {
   if (inCircadianSleep || manualSleep)
     return true;
   if (!timeSynced)
@@ -502,20 +594,20 @@ void triggerHunger(MealType meal) {
   s_lastReminderAt = s_hungerStartedAt;
   s_angryAt = 0;
 
-  // Persist meal trigger in NVS so reboots or firmware uploads don't re-trigger it
+  // Persist ONLY active countdown deadline epoch in NVS (NOT bf_day/lu_day/di_day!)
+  // so rebooting mid-countdown restores hunger instead of skipping the meal.
+  int curDay = -1;
   if (timeSynced) {
     struct tm timeinfo;
     if (getLocalTime(&timeinfo, 10)) {
-      int curDay = timeinfo.tm_yday;
-      if (meal == MEAL_BREAKFAST)
-        s_lastBreakfastDay = curDay;
-      else if (meal == MEAL_LUNCH)
-        s_lastLunchDay = curDay;
-      else if (meal == MEAL_DINNER)
-        s_lastDinnerDay = curDay;
-      saveHungerDays();
+      curDay = encodeYearDay(timeinfo);
     }
   }
+  time_t nowEp = time(nullptr);
+  int64_t dlEp = (nowEp > 1700000000L)
+                     ? ((int64_t)nowEp + (int64_t)(HUNGER_DEADLINE_MS / 1000UL))
+                     : 0;
+  saveHungerActiveStateToNvs(HUNGER_HUNGRY, meal, curDay, dlEp, 0);
 
   if (speakerVolume > 0) {
     setEmotion(EMOTION_SAD);
@@ -553,27 +645,14 @@ bool feedKiwi(bool deferSpeech) {
     s_angryAt = 0;
     s_tapCount = 0;
 
-    // Persist fed status in NVS so reboots or firmware uploads don't re-trigger it
+    saveHungerActiveStateToNvs(HUNGER_SATISFIED, MEAL_GENERIC, -1, 0, 0);
+
+    // Persist fed status in NVS only once resolved (and only if changed)
     if (timeSynced) {
       struct tm timeinfo;
       if (getLocalTime(&timeinfo, 10)) {
-        int curDay = timeinfo.tm_yday;
-        if (finishedMeal == MEAL_BREAKFAST)
-          s_lastBreakfastDay = curDay;
-        else if (finishedMeal == MEAL_LUNCH)
-          s_lastLunchDay = curDay;
-        else if (finishedMeal == MEAL_DINNER)
-          s_lastDinnerDay = curDay;
-        else {
-          int curHour = timeinfo.tm_hour;
-          if (curHour >= 7 && curHour < 11)
-            s_lastBreakfastDay = curDay;
-          else if (curHour >= 12 && curHour < 15)
-            s_lastLunchDay = curDay;
-          else if (curHour >= 19 && curHour < 22)
-            s_lastDinnerDay = curDay;
-        }
-        saveHungerDays();
+        recordMealCompletedToday(finishedMeal, encodeYearDay(timeinfo),
+                                 timeinfo.tm_hour);
       }
     }
 
@@ -581,13 +660,12 @@ bool feedKiwi(bool deferSpeech) {
     addTerminalLog("[HUNGER] Kiwi fed! Full and happy.");
 
     setEmotion(EMOTION_HEARTS);
-    flourish = FL_HEART;
-    flourishT0 = millis();
+    setFlourish(FL_HEART);
     if ((deferSpeech || !canSpeakHunger()) && speakerVolume > 0) {
       soundFeedHappy();
     }
     returnIdleAt = millis() + 3000;
-    emotionAutoReturnAt = returnIdleAt;
+    emotionAutoReturnAt = returnIdleAt.load();
 
     queueOrDeliverHungerSpeech(H_EVENT_FED, finishedMeal, deferSpeech);
     return true;
@@ -629,17 +707,13 @@ bool reconcileKiwi(bool deferSpeech) {
     s_angryAt = 0;
     s_tapCount = 0;
 
+    saveHungerActiveStateToNvs(HUNGER_SATISFIED, MEAL_GENERIC, -1, 0, 0);
+
     if (timeSynced) {
       struct tm timeinfo;
       if (getLocalTime(&timeinfo, 10)) {
-        int curDay = timeinfo.tm_yday;
-        if (finishedMeal == MEAL_BREAKFAST)
-          s_lastBreakfastDay = curDay;
-        else if (finishedMeal == MEAL_LUNCH)
-          s_lastLunchDay = curDay;
-        else if (finishedMeal == MEAL_DINNER)
-          s_lastDinnerDay = curDay;
-        saveHungerDays();
+        recordMealCompletedToday(finishedMeal, encodeYearDay(timeinfo),
+                                 timeinfo.tm_hour);
       }
     }
 
@@ -647,13 +721,12 @@ bool reconcileKiwi(bool deferSpeech) {
     addTerminalLog("[HUNGER] Reconciliation triggered! Kiwi forgave user!");
 
     setEmotion(EMOTION_LAUGHING);
-    flourish = FL_NOTE;
-    flourishT0 = millis();
+    setFlourish(FL_NOTE);
     if ((deferSpeech || !canSpeakHunger()) && speakerVolume > 0) {
       soundPetGiggle();
     }
     returnIdleAt = millis() + 3000;
-    emotionAutoReturnAt = returnIdleAt;
+    emotionAutoReturnAt = returnIdleAt.load();
 
     queueOrDeliverHungerSpeech(H_EVENT_RECONCILE, finishedMeal, deferSpeech);
     return true;
@@ -665,18 +738,22 @@ void recordCheekTapForCombo(uint8_t pin, uint32_t now) {
   // Prune taps older than 4500ms
   uint8_t writeIdx = 0;
   for (uint8_t i = 0; i < s_tapCount; i++) {
-    if (now - s_tapHistory[i].at <= 4500UL) {
+    if ((uint32_t)(now - s_tapHistory[i].at) <= 4500UL) {
       s_tapHistory[writeIdx++] = s_tapHistory[i];
     }
   }
   s_tapCount = writeIdx;
 
-  // Add new tap if space available
-  if (s_tapCount < 12) {
-    s_tapHistory[s_tapCount].pin = pin;
-    s_tapHistory[s_tapCount].at = now;
-    s_tapCount++;
+  // Shift ring buffer when full so newest rapid taps are never dropped
+  if (s_tapCount >= 12) {
+    for (uint8_t i = 1; i < 12; i++) {
+      s_tapHistory[i - 1] = s_tapHistory[i];
+    }
+    s_tapCount = 11;
   }
+  s_tapHistory[s_tapCount].pin = pin;
+  s_tapHistory[s_tapCount].at = now;
+  s_tapCount++;
 }
 
 bool checkCheekComboLRLR() {
@@ -728,9 +805,83 @@ void checkHungerBehavior() {
     deliverHungerSpeech(evt, meal, false);
   }
 
+  // Restore active hunger countdown/tantrum across reboots once time syncs
+  if (!s_activeRestored && timeSynced && s_hungerState == HUNGER_SATISFIED) {
+    struct tm ti;
+    if (getLocalTime(&ti, 10)) {
+      s_activeRestored = true;
+      int curDay = encodeYearDay(ti);
+      if (s_nvsState != HUNGER_SATISFIED) {
+        if (s_nvsActiveDay == curDay && !isNightQuietTime()) {
+          time_t nowEp = time(nullptr);
+          if (s_nvsState == HUNGER_HUNGRY) {
+            int64_t remSec = (s_nvsDeadlineEp > 1700000000LL)
+                                 ? (s_nvsDeadlineEp - (int64_t)nowEp)
+                                 : 0;
+            if (remSec > 0 &&
+                remSec <= (int64_t)(HUNGER_DEADLINE_MS / 1000UL)) {
+              uint32_t elapsedMs =
+                  HUNGER_DEADLINE_MS - (uint32_t)remSec * 1000UL;
+              s_hungerState = HUNGER_HUNGRY;
+              s_currentMeal = s_nvsMeal;
+              s_hungerStartedAt = now - elapsedMs;
+              s_lastReminderAt = now;
+              setEmotion(EMOTION_CUTE);
+              Serial.printf("[HUNGER] Restored active hungry countdown (%lld s left)\n",
+                            (long long)remSec);
+            } else {
+              // Deadline expired while powered off
+              int64_t overSec = (s_nvsDeadlineEp > 1700000000LL)
+                                    ? ((int64_t)nowEp - s_nvsDeadlineEp)
+                                    : 0;
+              if (overSec >= 0 &&
+                  overSec < (int64_t)(ANGRY_COOLDOWN_MS / 1000UL)) {
+                uint32_t anElapsed = (uint32_t)overSec * 1000UL;
+                s_hungerState = HUNGER_ANGRY;
+                s_currentMeal = s_nvsMeal;
+                s_angryAt = now - anElapsed;
+                if (s_angryAt == 0)
+                  s_angryAt = 1;
+                saveHungerActiveStateToNvs(HUNGER_ANGRY, s_nvsMeal, curDay, 0,
+                                           s_nvsDeadlineEp);
+                setEmotion(EMOTION_ANGRY);
+                Serial.println("[HUNGER] Deadline expired during reboot -> restored ANGRY");
+              } else {
+                recordMealCompletedToday(s_nvsMeal, curDay, ti.tm_hour);
+                saveHungerActiveStateToNvs(HUNGER_SATISFIED, MEAL_GENERIC, -1, 0, 0);
+              }
+            }
+          } else if (s_nvsState == HUNGER_ANGRY) {
+            int64_t anSec = (s_nvsAngryEp > 1700000000LL)
+                                ? ((int64_t)nowEp - s_nvsAngryEp)
+                                : 0;
+            if (anSec >= 0 && anSec < (int64_t)(ANGRY_COOLDOWN_MS / 1000UL)) {
+              uint32_t anElapsed = (uint32_t)anSec * 1000UL;
+              s_hungerState = HUNGER_ANGRY;
+              s_currentMeal = s_nvsMeal;
+              s_angryAt = now - anElapsed;
+              if (s_angryAt == 0)
+                s_angryAt = 1;
+              setEmotion(EMOTION_ANGRY);
+              Serial.println("[HUNGER] Restored ANGRY tantrum state across reboot");
+            } else {
+              recordMealCompletedToday(s_nvsMeal, curDay, ti.tm_hour);
+              saveHungerActiveStateToNvs(HUNGER_SATISFIED, MEAL_GENERIC, -1, 0, 0);
+            }
+          }
+        } else {
+          saveHungerActiveStateToNvs(HUNGER_SATISFIED, MEAL_GENERIC, -1, 0, 0);
+        }
+      }
+    }
+  }
+
   // Night Quiet Hours: 10:00 PM (22:00) to 7:00 AM (07:00) or active sleep
   if (isNightQuietTime()) {
-    if (s_hungerState != HUNGER_SATISFIED || s_pendingEvent != H_EVENT_NONE) {
+    if (s_hungerState != HUNGER_SATISFIED || s_pendingEvent != H_EVENT_NONE ||
+        (!inCircadianSleep.load() && !manualSleep.load() &&
+         (currentEmotion.load() == EMOTION_CUTE ||
+          currentEmotion.load() == EMOTION_ANGRY))) {
       clearHungerState(false);
     }
     return;
@@ -743,21 +894,21 @@ void checkHungerBehavior() {
       if (getLocalTime(&timeinfo, 10)) {
         int curHour = timeinfo.tm_hour;
         int curMin = timeinfo.tm_min;
-        int curDay = timeinfo.tm_yday;
+        int curDay = encodeYearDay(timeinfo);
 
         if (!s_bootMealsInitialized) {
           s_bootMealsInitialized = true;
           bool mealsChanged = false;
-          // If robot booted after a meal window, mark that past meal as done today
-          if (curHour >= 10 && s_lastBreakfastDay < 0) {
+          // If robot booted after a meal window today, mark that past meal done today
+          if (curHour >= 10 && s_lastBreakfastDay < curDay) {
             s_lastBreakfastDay = curDay;
             mealsChanged = true;
           }
-          if (curHour >= 14 && s_lastLunchDay < 0) {
+          if (curHour >= 14 && s_lastLunchDay < curDay) {
             s_lastLunchDay = curDay;
             mealsChanged = true;
           }
-          if (curHour >= 21 && s_lastDinnerDay < 0) {
+          if (curHour >= 21 && s_lastDinnerDay < curDay) {
             s_lastDinnerDay = curDay;
             mealsChanged = true;
           }
@@ -809,7 +960,14 @@ void checkHungerBehavior() {
     if (elapsed >= HUNGER_DEADLINE_MS) {
       // 2 minutes passed without food -> Kiwi gets ANGRY!
       s_hungerState = HUNGER_ANGRY;
-      s_angryAt = now;
+      s_angryAt = now ? now : 1;
+      int curDay = -1;
+      struct tm ti;
+      if (timeSynced && getLocalTime(&ti, 5))
+        curDay = encodeYearDay(ti);
+      time_t nowEp = time(nullptr);
+      saveHungerActiveStateToNvs(HUNGER_ANGRY, s_currentMeal, curDay, 0,
+                                 (nowEp > 1700000000L) ? (int64_t)nowEp : 0);
 
       Serial.println("[HUNGER] 2 minutes passed! Kiwi is now ANGRY!");
       addTerminalLog("[HUNGER] 2 min expired! Kiwi became angry.");

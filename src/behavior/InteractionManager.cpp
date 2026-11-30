@@ -8,6 +8,7 @@
 #include "core/CoreTypes.h"
 #include "face/BootWakeAnim.h"
 #include "face/FaceEngine.h"
+#include "face/FaceExpressions.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/RgbLed.h"
 #include "hardware/TouchController.h"
@@ -40,53 +41,74 @@ void pumpUI() {
 void triggerPetReaction() {
   if (busyProcessing)
     return;
-  petMood = (PetMood)random(0, PET_MOOD_COUNT - 1); // Exclude PET_SURPRISED
-  flourishT0 = millis();
-  setEmotion(EMOTION_PETTED);
-  switch (petMood) {
+  PetMood pm = (PetMood)random(0, PET_MOOD_COUNT - 1); // Exclude PET_SURPRISED
+  Flourish fl = FL_SPARKLE;
+  switch (pm) {
   case PET_LOVE:
-    flourish = FL_HEART;
+  case PET_SHY:
+  case PET_KISS:
+    fl = FL_HEART;
+    break;
+  case PET_GIGGLE:
+  case PET_PLAYFUL:
+    fl = FL_NOTE;
+    break;
+  case PET_CUDDLE:
+  case PET_SLEEPY:
+    fl = FL_MOON;
+    break;
+  case PET_PROUD:
+    fl = FL_STAR;
+    break;
+  default:
+    fl = FL_SPARKLE;
+    break;
+  }
+
+  uint32_t now = millis();
+  {
+    FaceStateGuard guard;
+    petMood = pm;
+    petMoodT0 = now;
+    flourishT0 = now;
+    flourish = fl;
+  }
+  setEmotion(EMOTION_PETTED);
+  emotionAutoReturnAt = millis() + 3500;
+
+  switch (pm) {
+  case PET_LOVE:
     soundPetLove();
     break;
   case PET_GIGGLE:
-    flourish = FL_NOTE;
     soundPetGiggle();
     break;
   case PET_SHY:
-    flourish = FL_HEART;
     soundPetShy();
     break;
   case PET_SPARKLE:
-    flourish = FL_SPARKLE;
     soundPetSparkle();
     break;
   case PET_KISS:
-    flourish = FL_HEART;
     soundPetKiss();
     break;
   case PET_CUDDLE:
-    flourish = FL_MOON;
     soundPetCuddle();
     break;
   case PET_PLAYFUL:
-    flourish = FL_NOTE;
     soundPetPlayful();
     break;
   case PET_SLEEPY:
-    flourish = FL_MOON;
     soundPetSleepy();
     break;
   case PET_PROUD:
-    flourish = FL_STAR;
     soundPetProud();
     break;
   case PET_SURPRISED:
   default:
-    flourish = FL_SPARKLE;
     soundPetSparkle();
     break;
   }
-  emotionAutoReturnAt = millis() + 3500;
 }
 
 // ============================================================
@@ -95,135 +117,129 @@ void triggerPetReaction() {
 // ============================================================
 // FISH AUDIO & LLM VOCAL EMOTION DETECTOR
 // Maps Fish Audio tags ([happy], [laugh], [whisper], etc.) to Kiwi emotions
+// Zero heap allocation scanner preserving exact priority ranking.
 // ============================================================
 Emotion detectVocalEmotion(const String &text) {
-  String lower = text;
-  lower.toLowerCase();
-
-  auto hasTag = [&](const char *tag) -> bool {
-    String t = tag;
-    return (lower.indexOf("[" + t + "]") >= 0 ||
-            lower.indexOf("(" + t + ")") >= 0);
+  struct VocalTagSpec {
+    const char *tag;
+    uint8_t rank;
+    Emotion emotion;
+  };
+  static const VocalTagSpec kVocalTags[] = {
+      // 1. Laughing / Amused
+      {"laugh", 0, EMOTION_LAUGHING},       {"laughs", 0, EMOTION_LAUGHING},
+      {"laughing", 0, EMOTION_LAUGHING},    {"chuckle", 0, EMOTION_LAUGHING},
+      {"chuckles", 0, EMOTION_LAUGHING},    {"chuckling", 0, EMOTION_LAUGHING},
+      {"giggle", 0, EMOTION_LAUGHING},      {"giggles", 0, EMOTION_LAUGHING},
+      {"giggling", 0, EMOTION_LAUGHING},
+      // 2. Crying / Sobbing
+      {"crying", 1, EMOTION_CRYING},        {"cry", 1, EMOTION_CRYING},
+      {"sob", 1, EMOTION_CRYING},           {"sobbing", 1, EMOTION_CRYING},
+      {"crying loudly", 1, EMOTION_CRYING}, {"tears", 1, EMOTION_CRYING},
+      // 3. Anger / Frustration
+      {"angry", 2, EMOTION_ANGRY},          {"furious", 2, EMOTION_ANGRY},
+      {"frustrated", 2, EMOTION_ANGRY},     {"annoyed", 2, EMOTION_ANGRY},
+      {"mad", 2, EMOTION_ANGRY},
+      // 4. Sadness
+      {"sad", 3, EMOTION_SAD},              {"melancholic", 3, EMOTION_SAD},
+      {"gloomy", 3, EMOTION_SAD},           {"heartbroken", 3, EMOTION_SAD},
+      // 5. Excited
+      {"excited", 4, EMOTION_EXCITED},      {"enthusiastic", 4, EMOTION_EXCITED},
+      {"celebration", 4, EMOTION_EXCITED},  {"energetic", 4, EMOTION_EXCITED},
+      // 6. Happy
+      {"happy", 5, EMOTION_HAPPY},          {"delighted", 5, EMOTION_HAPPY},
+      {"satisfied", 5, EMOTION_HAPPY},      {"cheerful", 5, EMOTION_HAPPY},
+      {"joyful", 5, EMOTION_HAPPY},         {"glad", 5, EMOTION_HAPPY},
+      // 7. Shocked / Surprised
+      {"shocked", 6, EMOTION_SHOCKED},
+      {"surprised", 7, EMOTION_SURPRISED},  {"amazed", 7, EMOTION_SURPRISED},
+      {"astonished", 7, EMOTION_SURPRISED}, {"gasp", 7, EMOTION_SURPRISED},
+      {"gasps", 7, EMOTION_SURPRISED},
+      // 8. Scared
+      {"scared", 8, EMOTION_SCARED},        {"fearful", 8, EMOTION_SCARED},
+      {"terrified", 8, EMOTION_SCARED},     {"worried", 8, EMOTION_SCARED},
+      {"frightened", 8, EMOTION_SCARED},
+      // 9. Nervous
+      {"nervous", 9, EMOTION_NERVOUS},      {"anxious", 9, EMOTION_NERVOUS},
+      {"embarrassed", 9, EMOTION_NERVOUS},  {"hesitant", 9, EMOTION_NERVOUS},
+      {"shy", 9, EMOTION_NERVOUS},
+      // 10. Whispering / Soft
+      {"whisper", 10, EMOTION_CUTE},        {"whispers", 10, EMOTION_CUTE},
+      {"whispering", 10, EMOTION_CUTE},     {"soft", 10, EMOTION_CUTE},
+      {"breathy", 10, EMOTION_CUTE},        {"gentle", 10, EMOTION_CUTE},
+      // 11. Relieved / Calm / Sigh
+      {"calm", 11, EMOTION_RELIEVED},       {"relieved", 11, EMOTION_RELIEVED},
+      {"peaceful", 11, EMOTION_RELIEVED},   {"relaxed", 11, EMOTION_RELIEVED},
+      {"sigh", 11, EMOTION_RELIEVED},       {"sighs", 11, EMOTION_RELIEVED},
+      {"sighing", 11, EMOTION_RELIEVED},    {"groan", 11, EMOTION_RELIEVED},
+      {"groaning", 11, EMOTION_RELIEVED},   {"pant", 11, EMOTION_RELIEVED},
+      {"panting", 11, EMOTION_RELIEVED},
+      // 12. Proud
+      {"proud", 12, EMOTION_PROUD},         {"confident", 12, EMOTION_PROUD},
+      {"assertive", 12, EMOTION_PROUD},
+      // 13. Bored / Sleepy
+      {"bored", 13, EMOTION_BORED},         {"tired", 13, EMOTION_BORED},
+      {"exhausted", 13, EMOTION_BORED},     {"sleepy", 13, EMOTION_BORED},
+      {"yawn", 13, EMOTION_BORED},
+      // 14. Confused / Curious
+      {"confused", 14, EMOTION_CONFUSED},   {"puzzled", 14, EMOTION_CONFUSED},
+      {"curious", 15, EMOTION_CURIOUS},     {"inquisitive", 15, EMOTION_CURIOUS},
+      // 15. Playful / Expressive
+      {"wink", 16, EMOTION_WINK},           {"winking", 16, EMOTION_WINK},
+      {"smug", 17, EMOTION_SMUG},           {"cool", 18, EMOTION_COOL},
+      {"evil", 19, EMOTION_EVIL},           {"dizzy", 20, EMOTION_DIZZY},
+      {"party", 21, EMOTION_PARTY},         {"hearts", 22, EMOTION_HEARTS},
+      {"lovestruck", 22, EMOTION_HEARTS},   {"love", 22, EMOTION_HEARTS},
+      {"cute", 23, EMOTION_CUTE},
   };
 
-  // 1. Laughing / Amused -> Show laughing expression
-  if (hasTag("laugh") || hasTag("laughs") || hasTag("laughing") ||
-      hasTag("chuckle") || hasTag("chuckles") || hasTag("chuckling") ||
-      hasTag("giggle") || hasTag("giggles") || hasTag("giggling")) {
-    return EMOTION_LAUGHING;
+  const char *s = text.c_str();
+  uint8_t bestRank = 255;
+  Emotion bestEmotion = EMOTION_SPEAKING;
+  char tok[32];
+
+  for (size_t i = 0; s[i] != '\0'; i++) {
+    char open = s[i];
+    if (open != '[' && open != '(')
+      continue;
+    char close = (open == '[') ? ']' : ')';
+    size_t len = 0;
+    size_t j = i + 1;
+    bool closed = false;
+    while (s[j] != '\0' && len < sizeof(tok) - 1) {
+      char ch = s[j];
+      if (ch == '[' || ch == '(') {
+        // Restart cleanly at inner bracket without skipping it
+        i = j - 1;
+        break;
+      }
+      if (ch == close) {
+        closed = true;
+        break;
+      }
+      if (ch >= 'A' && ch <= 'Z')
+        ch = (char)(ch - 'A' + 'a');
+      tok[len++] = ch;
+      j++;
+    }
+    if (!closed || len == 0)
+      continue;
+    tok[len] = '\0';
+    for (size_t k = 0; k < sizeof(kVocalTags) / sizeof(kVocalTags[0]); k++) {
+      if (strcmp(tok, kVocalTags[k].tag) == 0) {
+        if (kVocalTags[k].rank < bestRank) {
+          bestRank = kVocalTags[k].rank;
+          bestEmotion = kVocalTags[k].emotion;
+          if (bestRank == 0)
+            return bestEmotion;
+        }
+        break;
+      }
+    }
+    i = j;
   }
 
-  // 2. Crying / Sobbing / Heartbroken
-  if (hasTag("crying") || hasTag("cry") || hasTag("sob") || hasTag("sobbing") ||
-      hasTag("crying loudly") || hasTag("tears")) {
-    return EMOTION_CRYING;
-  }
-
-  // 3. Anger / Frustration
-  if (hasTag("angry") || hasTag("furious") || hasTag("frustrated") ||
-      hasTag("annoyed") || hasTag("mad")) {
-    return EMOTION_ANGRY;
-  }
-
-  // 4. Sadness / Melancholy
-  if (hasTag("sad") || hasTag("melancholic") || hasTag("gloomy") ||
-      hasTag("heartbroken")) {
-    return EMOTION_SAD;
-  }
-
-  // 5. Excited / Energetic / Celebration
-  if (hasTag("excited") || hasTag("enthusiastic") || hasTag("celebration") ||
-      hasTag("energetic")) {
-    return EMOTION_EXCITED;
-  }
-
-  // 6. Happy / Joy / Delighted / Satisfied -> Warm smiling face while speaking
-  if (hasTag("happy") || hasTag("delighted") || hasTag("satisfied") ||
-      hasTag("cheerful") || hasTag("joyful") || hasTag("glad")) {
-    return EMOTION_HAPPY;
-  }
-
-  // 7. Surprised / Shocked / Gasp
-  if (hasTag("shocked")) {
-    return EMOTION_SHOCKED;
-  }
-  if (hasTag("surprised") || hasTag("amazed") || hasTag("astonished") ||
-      hasTag("gasp") || hasTag("gasps")) {
-    return EMOTION_SURPRISED;
-  }
-
-  // 8. Scared / Fearful / Worried
-  if (hasTag("scared") || hasTag("fearful") || hasTag("terrified") ||
-      hasTag("worried") || hasTag("frightened")) {
-    return EMOTION_SCARED;
-  }
-
-  // 9. Nervous / Anxious / Embarrassed / Hesitant
-  if (hasTag("nervous") || hasTag("anxious") || hasTag("embarrassed") ||
-      hasTag("hesitant") || hasTag("shy")) {
-    return EMOTION_NERVOUS;
-  }
-
-  // 10. Whispering / Soft / Breathy (Cute face)
-  if (hasTag("whisper") || hasTag("whispers") || hasTag("whispering") ||
-      hasTag("soft") || hasTag("breathy") || hasTag("gentle")) {
-    return EMOTION_CUTE;
-  }
-
-  // 11. Relieved / Calm / Sigh / Groan
-  if (hasTag("calm") || hasTag("relieved") || hasTag("peaceful") ||
-      hasTag("relaxed") || hasTag("sigh") || hasTag("sighs") ||
-      hasTag("sighing") || hasTag("groan") || hasTag("groaning") ||
-      hasTag("pant") || hasTag("panting")) {
-    return EMOTION_RELIEVED;
-  }
-
-  // 12. Proud / Confident / Assertive
-  if (hasTag("proud") || hasTag("confident") || hasTag("assertive")) {
-    return EMOTION_PROUD;
-  }
-
-  // 13. Bored / Tired / Sleepy
-  if (hasTag("bored") || hasTag("tired") || hasTag("exhausted") ||
-      hasTag("sleepy") || hasTag("yawn")) {
-    return EMOTION_BORED;
-  }
-
-  // 14. Curious / Confused / Inquisitive
-  if (hasTag("confused") || hasTag("puzzled")) {
-    return EMOTION_CONFUSED;
-  }
-  if (hasTag("curious") || hasTag("inquisitive")) {
-    return EMOTION_CURIOUS;
-  }
-
-  // 15. Playful / Expressive moods
-  if (hasTag("wink") || hasTag("winking")) {
-    return EMOTION_WINK;
-  }
-  if (hasTag("smug")) {
-    return EMOTION_SMUG;
-  }
-  if (hasTag("cool")) {
-    return EMOTION_COOL;
-  }
-  if (hasTag("evil")) {
-    return EMOTION_EVIL;
-  }
-  if (hasTag("dizzy")) {
-    return EMOTION_DIZZY;
-  }
-  if (hasTag("party")) {
-    return EMOTION_PARTY;
-  }
-  if (hasTag("hearts") || hasTag("lovestruck") || hasTag("love")) {
-    return EMOTION_HEARTS;
-  }
-  if (hasTag("cute")) {
-    return EMOTION_CUTE;
-  }
-
-  return EMOTION_SPEAKING;
+  return bestEmotion;
 }
 
 static bool isFishVocalTag(const String &tagLower) {
@@ -273,7 +289,8 @@ static Emotion inferFallbackTextEmotion(const String &plainText) {
 static bool speakExpressiveSegments(const String &rawText,
                                     bool holdFaceEmotion = false,
                                     String *unspokenOut = nullptr,
-                                    bool *anySpokenOut = nullptr) {
+                                    bool *anySpokenOut = nullptr,
+                                    bool alreadyPreCleaned = false) {
   if (unspokenOut)
     *unspokenOut = "";
   if (anySpokenOut)
@@ -390,8 +407,10 @@ static bool speakExpressiveSegments(const String &rawText,
     }
   }
 
-  // Merge consecutive segments sharing the exact same facial emotion to save
-  // unnecessary TTS HTTP round-trips.
+  // Merge consecutive segments to avoid multi-second TLS handshake pauses
+  // between comma clauses or short sentences:
+  // - On Fish Audio, inline vocal cues work inside one continuous request.
+  // - On Sarvam / other TTS, batch short/medium adjacent clauses together.
   int mergedCount = 0;
   for (int i = 0; i < segCount; i++) {
     String spokenCheck = stripAudioCues(segs[i].text);
@@ -399,11 +418,28 @@ static bool speakExpressiveSegments(const String &rawText,
     if (!spokenCheck.length())
       continue;
 
-    if (mergedCount > 0 && segs[i].emo == segs[mergedCount - 1].emo) {
+    bool canMerge = false;
+    if (mergedCount > 0) {
+      size_t combinedLen = segs[mergedCount - 1].text.length() + 1 +
+                           segs[i].fishPrefix.length() + segs[i].text.length();
+      if (useFish) {
+        canMerge = (combinedLen <= 450);
+      } else {
+        canMerge =
+            (segs[i].emo == segs[mergedCount - 1].emo) || (combinedLen <= 240);
+      }
+    }
+
+    if (canMerge) {
       segs[mergedCount - 1].text += " ";
       if (segs[i].fishPrefix.length() > 0)
         segs[mergedCount - 1].text += segs[i].fishPrefix;
       segs[mergedCount - 1].text += segs[i].text;
+      if ((segs[mergedCount - 1].emo == EMOTION_SPEAKING ||
+           segs[mergedCount - 1].emo == EMOTION_IDLE) &&
+          segs[i].emo != EMOTION_SPEAKING && segs[i].emo != EMOTION_IDLE) {
+        segs[mergedCount - 1].emo = segs[i].emo;
+      }
     } else {
       if (mergedCount != i) {
         segs[mergedCount] = segs[i];
@@ -427,7 +463,10 @@ static bool speakExpressiveSegments(const String &rawText,
     if (!holdFaceEmotion) {
       setEmotion(segs[i].emo);
     }
-    bool ok = speakText(segs[i].text);
+    bool segClean = alreadyPreCleaned && !useFish &&
+                    (segs[i].text.indexOf('[') < 0) &&
+                    (segs[i].text.indexOf('(') < 0);
+    bool ok = speakText(segs[i].text, segClean);
     if (cancelRequest) {
       if (anySpokenOut)
         *anySpokenOut = anyOk;
@@ -458,6 +497,8 @@ static bool speakExpressiveSegments(const String &rawText,
 
 #if LLM_STREAM_TTS
 struct StreamSpeakerState {
+  static constexpr size_t kMaxPendingBytes = 4096;
+
   bool firstSpoken = false;
   bool ttsFailed = false;
   bool streamActive = false;
@@ -478,6 +519,26 @@ struct StreamSpeakerState {
     heapDecided = false;
     heapOk = false;
     ttsInProgress = false;
+  }
+
+  void appendPending(const String &s) {
+    if (s.length() == 0)
+      return;
+    size_t curLen = pending.length();
+    size_t sep = (curLen > 0) ? 1 : 0;
+    if (curLen + sep >= kMaxPendingBytes)
+      return;
+    size_t avail = kMaxPendingBytes - curLen - sep;
+    if (s.length() > avail) {
+      while (avail > 0 && (((uint8_t)s[avail] & 0xC0) == 0x80)) {
+        avail--;
+      }
+      if (avail == 0)
+        return;
+    }
+    if (sep)
+      pending += " ";
+    pending += (s.length() <= avail) ? s : s.substring(0, avail);
   }
 };
 
@@ -501,10 +562,7 @@ static void streamSentenceCallback(const String &sentence, bool isFinal) {
   // teardown!
   if (isFinal) {
     if (psramFound() && !streamSpk.firstSpoken) {
-      if (streamSpk.pending.length() > 0) {
-        streamSpk.pending += " ";
-      }
-      streamSpk.pending += sentence;
+      streamSpk.appendPending(sentence);
       robotStateDesc = "Speaking...";
       Serial.printf(
           "[LATENCY] question->first_audio=%lu ms (PSRAM 1-turn direct)\n",
@@ -514,7 +572,7 @@ static void streamSentenceCallback(const String &sentence, bool isFinal) {
       String remaining;
       bool anySegSpoken = false;
       bool ok = speakExpressiveSegments(streamSpk.pending, false, &remaining,
-                                        &anySegSpoken);
+                                        &anySegSpoken, true);
       streamSpk.ttsInProgress = false;
       if (anySegSpoken) {
         streamSpk.anySpoken = true;
@@ -528,10 +586,7 @@ static void streamSentenceCallback(const String &sentence, bool isFinal) {
       return;
     }
 
-    if (streamSpk.pending.length() > 0) {
-      streamSpk.pending += " ";
-    }
-    streamSpk.pending += sentence;
+    streamSpk.appendPending(sentence);
     return;
   }
 
@@ -552,19 +607,13 @@ static void streamSentenceCallback(const String &sentence, bool isFinal) {
 
   // d. If heapOk == false -> just append to pending (no TTS during stream).
   if (!streamSpk.heapOk) {
-    if (streamSpk.pending.length() > 0) {
-      streamSpk.pending += " ";
-    }
-    streamSpk.pending += sentence;
+    streamSpk.appendPending(sentence);
     return;
   }
 
   // f. Never call speakText while another speakText is in progress.
   if (streamSpk.ttsInProgress) {
-    if (streamSpk.pending.length() > 0) {
-      streamSpk.pending += " ";
-    }
-    streamSpk.pending += sentence;
+    streamSpk.appendPending(sentence);
     return;
   }
 
@@ -581,10 +630,7 @@ static void streamSentenceCallback(const String &sentence, bool isFinal) {
                     "%u). Deferring.\n",
                     (unsigned)ESP.getMaxAllocHeap(),
                     (unsigned)STREAM_TTS_MIN_MAX_ALLOC);
-      if (streamSpk.pending.length() > 0) {
-        streamSpk.pending += " ";
-      }
-      streamSpk.pending += sentence;
+      streamSpk.appendPending(sentence);
       return;
     }
 
@@ -599,7 +645,7 @@ static void streamSentenceCallback(const String &sentence, bool isFinal) {
     String remaining;
     bool anySegSpoken = false;
     bool ok =
-        speakExpressiveSegments(sentence, false, &remaining, &anySegSpoken);
+        speakExpressiveSegments(sentence, false, &remaining, &anySegSpoken, true);
     streamSpk.ttsInProgress = false;
 
     if (anySegSpoken) {
@@ -608,22 +654,16 @@ static void streamSentenceCallback(const String &sentence, bool isFinal) {
     if (!ok) {
       streamSpk.ttsFailed = true;
       String appendRem = remaining.length() > 0 ? remaining : sentence;
-      if (streamSpk.pending.length() > 0) {
-        streamSpk.pending += " ";
-      }
-      streamSpk.pending += appendRem;
+      streamSpk.appendPending(appendRem);
     }
     return;
   }
 
-  //      - Later sentences: append to pending. Flush pending with per-segment
-  //        expressive OLED animation when pending.length() >= threshold.
-  if (streamSpk.pending.length() > 0) {
-    streamSpk.pending += " ";
-  }
-  streamSpk.pending += sentence;
+  //      - Later sentences: append to pending and batch larger multi-sentence
+  //        chunks to prevent multi-second gaps between sentences.
+  streamSpk.appendPending(sentence);
 
-  size_t flushThreshold = psramFound() ? 60 : 120;
+  size_t flushThreshold = psramFound() ? 220 : 160;
   if (!streamSpk.ttsFailed && streamSpk.pending.length() >= flushThreshold) {
     if (cancelRequest) {
       streamSpk.pending = "";
@@ -642,7 +682,7 @@ static void streamSentenceCallback(const String &sentence, bool isFinal) {
     String remaining;
     bool anySegSpoken = false;
     bool ok = speakExpressiveSegments(streamSpk.pending, false, &remaining,
-                                      &anySegSpoken);
+                                      &anySegSpoken, true);
     streamSpk.ttsInProgress = false;
 
     if (anySegSpoken) {
@@ -671,34 +711,31 @@ void handleQuestion(const String &qIn) {
   // ZERO-LATENCY OFFLINE LOCAL INTENT FAST-PATH (<50ms)
   // Executes locally on ESP32 without touching cloud LLM
   // ============================================================
-  if (handleTimerCommand(q))
+  String qCmd = q;
+  qCmd.toLowerCase();
+  qCmd.trim();
+  if (handleTimerCommand(qCmd))
     return;
-  if (handleTimeCommand(q))
+  if (handleTimeCommand(qCmd))
     return;
-  if (handleVolumeCommand(q))
+  if (handleVolumeCommand(qCmd))
     return;
-  if (handleLightCommand(q))
+  if (handleLightCommand(qCmd))
     return;
-  if (handleSkinCommand(q))
+  if (handleSkinCommand(qCmd))
     return;
-  if (handleSleepCommand(q))
+  if (handleSleepCommand(qCmd))
     return;
-  if (handleWeatherCommand(q))
+  if (handleWeatherCommand(qCmd))
     return;
-  if (handleEmotionCommand(q))
+  if (handlePersonalityCommand(qCmd))
     return;
-  if (handleHungerCommand(q))
+  if (handleEmotionCommand(qCmd))
     return;
-  if (handlePersonalityCommand(q))
+  if (handleHungerCommand(qCmd))
     return;
-  if (hasAny(q, {"new topic", "naya topic", "naya sawal", "reset chat",
-                 "clear memory", "bhool jao", "forget that",
-                 "forget everything"})) {
-    clearConversationHistory();
-    showEmotionFor(EMOTION_CONFUSED);
-    speakText("Theek hai, sab bhool gaya. Naya sawal poocho!");
+  if (handleNewTopicCommand(qCmd))
     return;
-  }
 
   setEmotion(EMOTION_THINKING);
   if (cancelRequest)

@@ -12,9 +12,7 @@
 // COMMAND: TIMER / COUNTDOWN
 // ============================================================
 bool handleTimerCommand(const String &qIn) {
-  String q = qIn;
-  q.toLowerCase();
-  q.trim();
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 
   if (!hasWord(q, {"timer", "countdown", "alarm", "alaram"}) &&
       !hasAny(q, {"टाइमर", "अलार्म", "काउन्टडाउन", "काउंटडाउन"})) {
@@ -52,33 +50,37 @@ bool handleTimerCommand(const String &qIn) {
     return true;
   }
 
-  // 2. Parse duration
+  // 2. Parse duration (compute in uint64_t and clamp <= 86400s to avoid 32-bit ms overflow)
   uint32_t totalSec = 0;
   for (int i = 0; i < (int)q.length(); i++) {
-    if (isdigit(q[i])) {
-      int val = 0;
-      while (i < (int)q.length() && isdigit(q[i])) {
-        if (val < 86400) {
-          val = val * 10 + (q[i] - '0');
-          if (val > 86400)
-            val = 86400;
+    if (isdigit((unsigned char)q[i])) {
+      uint32_t val = 0;
+      while (i < (int)q.length() && isdigit((unsigned char)q[i])) {
+        if (val < 86400UL) {
+          val = val * 10UL + (uint32_t)(q[i] - '0');
+          if (val > 86400UL)
+            val = 86400UL;
         }
         i++;
       }
       if (val > 0) {
+        uint64_t scaledSec = val;
         if (hasWord(q, {"hour", "hours", "hr", "hrs"}) ||
             hasAny(q, {"ghanta", "ghante", "घंटा", "घंटे"})) {
-          totalSec = (uint32_t)val * 3600;
+          scaledSec = (uint64_t)val * 3600ULL;
         } else if (hasWord(q, {"minute", "minutes", "min", "mins"}) ||
                    hasAny(q, {"minto", "minut", "minuite", "मिनट", "मिन्ट"})) {
-          totalSec = (uint32_t)val * 60;
+          scaledSec = (uint64_t)val * 60ULL;
         } else if (hasWord(q, {"second", "seconds", "sec", "secs"}) ||
                    hasAny(q, {"सेकंड", "सेकेंड"})) {
-          totalSec = (uint32_t)val;
+          scaledSec = (uint64_t)val;
         } else {
           // If no unit specified: <= 10 assume minutes, > 10 assume seconds
-          totalSec = (val <= 10) ? ((uint32_t)val * 60) : (uint32_t)val;
+          scaledSec = (val <= 10UL) ? ((uint64_t)val * 60ULL) : (uint64_t)val;
         }
+        if (scaledSec > 86400ULL)
+          scaledSec = 86400ULL;
+        totalSec = (uint32_t)scaledSec;
         break;
       }
     }
@@ -186,9 +188,7 @@ bool handleTimerCommand(const String &qIn) {
 // COMMAND: WLED & HYPERHDR LIGHTS
 // ============================================================
 bool handleLightCommand(const String &qIn) {
-  String q = qIn;
-  q.toLowerCase();
-  q.trim();
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 
   // Negative filter: Prevent science/optics questions from hijacking light
   // control

@@ -12,11 +12,55 @@
 #include "face/SleepyWakeAnim.h"
 #include "behavior/CircadianEngine.h"
 #include "hardware/AudioEngine.h"
+#include "hardware/RgbLed.h"
 #include "hardware/WakeWordEngine.h"
 #include "ai/AiService.h"
 #include "integrations/HyperHdrService.h"
+#include "integrations/WeatherService.h"
 #include "integrations/WledService.h"
+#include "net/WifiManager.h"
+#include "web/WebPortal.h"
 #include <WiFi.h>
+#include <limits.h>
+#include <stdlib.h>
+
+static constexpr uint32_t kMaxTimerSeconds = 86400UL;
+static constexpr size_t kMaxTimerLabelChars = 20;
+static constexpr size_t kMaxBannerChars = 120;
+static constexpr int kMaxActionsPerTurn = 5;
+
+static String sanitizeActionText(const String &raw, size_t maxLen) {
+  String out;
+  out.reserve(min(raw.length(), maxLen));
+  for (size_t i = 0; i < raw.length(); i++) {
+    uint8_t c = (uint8_t)raw[i];
+    if (c < 0x20 || c == 0x7F)
+      continue;
+    if (out.length() >= maxLen)
+      break;
+    out += (char)c;
+  }
+  out.trim();
+  return out;
+}
+
+static bool parseStrictActionInt(const String &raw, long &outVal,
+                                 bool allowTrailingPercent = false) {
+  String s = raw;
+  s.trim();
+  if (allowTrailingPercent && s.endsWith("%")) {
+    s.remove(s.length() - 1);
+    s.trim();
+  }
+  if (s.length() == 0)
+    return false;
+  char *endPtr = nullptr;
+  long v = strtol(s.c_str(), &endPtr, 10);
+  if (endPtr == s.c_str() || *endPtr != '\0')
+    return false;
+  outVal = v;
+  return true;
+}
 
 // ============================================================
 // COUNTDOWN TIMER STATE
@@ -81,14 +125,17 @@ void cancelRobotTimer() {
 void startRobotTimer(uint32_t seconds, const String &label) {
   if (seconds == 0)
     return;
+  if (seconds > kMaxTimerSeconds)
+    seconds = kMaxTimerSeconds;
   if (robotTimerRinging) {
     stopRobotTimerAlarm();
   }
+  String cleanLabel = sanitizeActionText(label, kMaxTimerLabelChars);
   robotTimerActive = true;
   robotTimerRinging = false;
   robotTimerEndMs = millis() + (seconds * 1000UL);
   robotTimerTotalSec = seconds;
-  robotTimerLabel = (label.length() > 0) ? label : "Timer";
+  robotTimerLabel = (cleanLabel.length() > 0) ? cleanLabel : "Timer";
 
   Serial.printf("[TIMER] Started: %u seconds (%s)\n", (unsigned)seconds,
                 robotTimerLabel.c_str());
@@ -206,7 +253,6 @@ void checkRobotTimer() {
 // SKIN AND SOUND RESOLVERS
 // ============================================================
 bool setEyeSkinByName(const String &nameIn) {
-  DisplayLockGuard lock(80);
   String n = nameIn;
   n.toLowerCase();
   n.trim();
@@ -214,7 +260,8 @@ bool setEyeSkinByName(const String &nameIn) {
   // 0. Next / Cycle / Change
   if (n == "next" || n == "cycle" || n == "change" || n == "अगला" ||
       n == "बदलो") {
-    currentEyeSkin = (EyeSkin)(((uint8_t)currentEyeSkin + 1) % SKIN_COUNT);
+    FaceStateGuard guard;
+    currentEyeSkin = (EyeSkin)(((uint8_t)currentEyeSkin.load() + 1) % SKIN_COUNT);
     return true;
   }
 
@@ -255,9 +302,8 @@ bool setEyeSkinByName(const String &nameIn) {
     return true;
   }
 
-  // Gracefully fallback to Kiwi for any unrecognized or retired theme name
-  currentEyeSkin = SKIN_KIWI;
-  return true;
+  // Reject unrecognized eye skin names instead of silently overwriting active skin
+  return false;
 }
 
 void triggerSoundByName(const String &nameIn) {
@@ -275,7 +321,7 @@ void triggerSoundByName(const String &nameIn) {
     if (currentEmotion != EMOTION_SLEEPING) {
       setEmotion(EMOTION_LAUGHING);
       returnIdleAt = millis() + 5000;
-      emotionAutoReturnAt = returnIdleAt;
+      emotionAutoReturnAt = returnIdleAt.load();
     }
   } else if (s == "cry" || s == "crying" || s == "sob") {
     wakeWordSuppressUntil(millis() + 6500UL);
@@ -283,7 +329,7 @@ void triggerSoundByName(const String &nameIn) {
     if (currentEmotion != EMOTION_SLEEPING) {
       setEmotion(EMOTION_CRYING);
       returnIdleAt = millis() + 5000;
-      emotionAutoReturnAt = returnIdleAt;
+      emotionAutoReturnAt = returnIdleAt.load();
     }
   } else if (s == "kiss" || s == "love")
     soundPetKiss();
@@ -303,8 +349,95 @@ void triggerSoundByName(const String &nameIn) {
     soundPetShy();
   else if (s == "error" || s == "alert")
     soundError();
+  else if (s == "dance" || s == "shinchan" || s == "balle" || s == "shava")
+    executeShinchanDanceAction();
   else
     soundPetSparkle();
+}
+
+namespace {
+struct ShinchanDanceCtx {
+  int8_t lastBeat = -1;
+};
+
+static bool onShinchanDanceTick(uint32_t elapsedMs, void *rawCtx) {
+  ShinchanDanceCtx *ctx = static_cast<ShinchanDanceCtx *>(rawCtx);
+  int8_t beat = (int8_t)(elapsedMs / 420UL);
+  if (beat != ctx->lastBeat) {
+    ctx->lastBeat = beat;
+    static const Emotion BEAT_EMOTIONS[4] = {
+        EMOTION_PARTY, EMOTION_SINGING, EMOTION_EXCITED, EMOTION_SMUG};
+    static const uint8_t PARTY_RGB[6][3] = {
+        {255, 0, 175}, {255, 195, 0}, {0, 220, 255},
+        {0, 255, 95},  {255, 65, 0},  {165, 0, 255}};
+    setEmotion(BEAT_EMOTIONS[beat & 3]);
+    setFlourish((beat & 1) ? FL_NOTE : FL_STAR);
+    const uint8_t *c = PARTY_RGB[beat % 6];
+    rgbLedSetOverride(c[0], c[1], c[2]);
+  }
+  return !cancelRequest && !startRecording;
+}
+} // namespace
+
+bool executeShinchanDanceAction() {
+  if (otaInProgress || !txHandle)
+    return false;
+
+  Serial.println("[ACTION] Starting Shinchan Balle Balle Dance!");
+  addTerminalLog("[ACTION] Shinchan Balle Balle Dance!");
+
+  wakeWordSuppressUntil(millis() + 15500UL);
+  wakeWordReset();
+  preWakeReset();
+
+  bool hadRgbOverride = rgbLedGetOverride();
+  uint8_t prevR = 0, prevG = 0, prevB = 0;
+  if (hadRgbOverride)
+    rgbLedGetOverrideColor(prevR, prevG, prevB);
+
+  cancelRequest = false;
+  robotStateDesc = "Dancing! Balle Balle~";
+
+  ShinchanDanceCtx ctx;
+  bool completed = playShinchanDanceAudio(onShinchanDanceTick, &ctx);
+
+  if (hadRgbOverride)
+    rgbLedSetOverride(prevR, prevG, prevB);
+  else
+    rgbLedClearOverride();
+
+  if (completed && !cancelRequest && !startRecording) {
+    wakeWordSuppressUntil(millis() + 1600UL);
+    setEmotion(EMOTION_PROUD);
+    setFlourish(FL_STAR);
+    uint32_t settleAt = millis();
+    while (millis() - settleAt < 450UL) {
+      serviceUi();
+      if (cancelRequest || startRecording)
+        break;
+      yield();
+    }
+  }
+
+  bool bargeInListen = cancelRequest && startRecording;
+  cancelRequest = false;
+  if (bargeInListen) {
+    setEmotion(EMOTION_LISTENING);
+    robotStateDesc = "Listening...";
+  } else {
+    startRecording = false;
+    setEmotion(EMOTION_IDLE);
+    robotStateDesc = "Ready";
+  }
+  returnIdleAt = 0;
+  emotionAutoReturnAt = 0;
+
+  wakeWordReset();
+  preWakeReset();
+  wakeWordSuppressUntil(millis() + 1200UL);
+  Serial.printf("[ACTION] Shinchan dance finished (completed=%d)\n",
+                completed ? 1 : 0);
+  return true;
 }
 
 // ============================================================
@@ -318,6 +451,21 @@ void triggerPendingSleepAction() {
                  "animation running)");
 }
 
+Emotion getPersonalityEmotion(const String &modeIn) {
+  String norm = normalizePersonalityMode(modeIn);
+  if (norm == "funny")
+    return EMOTION_LAUGHING;
+  if (norm == "serious")
+    return EMOTION_COOL;
+  if (norm == "bakchod")
+    return EMOTION_SMUG;
+  if (norm == "cute")
+    return EMOTION_CUTE;
+  if (norm == "custom")
+    return EMOTION_EXCITED;
+  return EMOTION_HAPPY;
+}
+
 bool applyPersonalityMode(const String &modeIn, bool resetHistory, bool save,
                           bool withFeedback) {
   String norm = normalizePersonalityMode(modeIn);
@@ -328,17 +476,7 @@ bool applyPersonalityMode(const String &modeIn, bool resetHistory, bool save,
     clearConversationHistory();
   }
 
-  Emotion targetEmo = EMOTION_HAPPY;
-  if (norm == "funny")
-    targetEmo = EMOTION_LAUGHING;
-  else if (norm == "serious")
-    targetEmo = EMOTION_COOL;
-  else if (norm == "bakchod")
-    targetEmo = EMOTION_SMUG;
-  else if (norm == "cute")
-    targetEmo = EMOTION_CUTE;
-  else if (norm == "custom")
-    targetEmo = EMOTION_EXCITED;
+  Emotion targetEmo = getPersonalityEmotion(norm);
 
   if (withFeedback) {
     // Non-blocking feedback so Core 1 WebServer / loop / WakeWord never stall for 2.6s!
@@ -351,11 +489,7 @@ bool applyPersonalityMode(const String &modeIn, bool resetHistory, bool save,
     }
   }
   if (save && changed) {
-    if (isConfigDirty()) {
-      saveConfig();
-    } else {
-      savePersonalityNvsOnly();
-    }
+    savePersonalityNvsOnly();
   }
   Serial.printf("[ACTION] Personality switched to: %s\n", norm.c_str());
   addTerminalLog("[ACTION] Personality: " + String(getPersonalityLabel(norm)));
@@ -377,15 +511,20 @@ bool executeRobotAction(const String &actionCmd) {
   // 1. VOLUME CONTROL
   if (actionType == "volume" || actionType == "vol" ||
       actionType == "soundlevel") {
-    int v = param.toInt();
+    long v = 0;
+    if (!parseStrictActionInt(param, v, true)) {
+      Serial.printf("[ACTION] Rejected invalid volume parameter: '%s'\n",
+                    param.c_str());
+      return false;
+    }
     if (v < 0)
       v = 0;
     if (v > 100)
       v = 100;
-    speakerVolume = v;
-    saveConfig();
+    speakerVolume = (int)v;
+    saveVolumeNvsOnly();
     soundPetSparkle();
-    addTerminalLog("[ACTION] Volume set to " + String(v) + "%");
+    addTerminalLog("[ACTION] Volume set to " + String((int)v) + "%");
     return true;
   }
 
@@ -419,38 +558,38 @@ bool executeRobotAction(const String &actionCmd) {
       return true;
     }
     int pSpace = param.indexOf(' ');
+    String secToken = (pSpace > 0) ? param.substring(0, pSpace) : param;
+    String lbl = (pSpace > 0) ? param.substring(pSpace + 1) : String("Timer");
+    secToken.trim();
     long parsedSec = 0;
-    String lbl = "Timer";
-    if (pSpace > 0) {
-      parsedSec = param.substring(0, pSpace).toInt();
-      lbl = param.substring(pSpace + 1);
-      lbl.trim();
-    } else {
-      parsedSec = param.toInt();
-    }
-    if (parsedSec > 0) {
-      uint32_t sec = (uint32_t)parsedSec;
-      startRobotTimer(sec, lbl);
-      addTerminalLog("[ACTION] Timer set for " + String(sec) + "s (" + lbl +
-                     ")");
-      return true;
-    }
-    return false;
+    if (!parseStrictActionInt(secToken, parsedSec, false) || parsedSec <= 0)
+      return false;
+    uint32_t sec = (parsedSec > (long)kMaxTimerSeconds) ? kMaxTimerSeconds
+                                                        : (uint32_t)parsedSec;
+    lbl = sanitizeActionText(lbl, kMaxTimerLabelChars);
+    if (!lbl.length())
+      lbl = "Timer";
+    startRobotTimer(sec, lbl);
+    addTerminalLog("[ACTION] Timer set for " + String(sec) + "s (" + lbl + ")");
+    return true;
   }
 
   // 5. MARQUEE / BANNER SCROLL
   if (actionType == "marquee" || actionType == "banner" ||
       actionType == "text") {
-    if (param.length() > 0) {
+    String cleanBanner = sanitizeActionText(param, kMaxBannerChars);
+    if (cleanBanner.length() > 0) {
       {
-        DisplayLockGuard lock(80);
-        bannerText = param;
+        DisplayLockGuard lock(150);
+        if (!lock.locked())
+          return false;
+        bannerText = cleanBanner;
         bannerScrollX = SCREEN_WIDTH + 10;
         bannerLoops = 0;
         bannerActive = true;
       }
       soundPetSparkle();
-      addTerminalLog("[ACTION] Marquee banner: \"" + param + "\"");
+      addTerminalLog("[ACTION] Marquee banner: \"" + cleanBanner + "\"");
       return true;
     }
     return false;
@@ -475,16 +614,26 @@ bool executeRobotAction(const String &actionCmd) {
     return true;
   }
 
-  // 8. WEATHER DISPLAY
+  // 8. WEATHER DISPLAY (non-blocking screen activation without duplicate speech)
   if (actionType == "weather" || actionType == "forecast") {
-    handleWeatherCommand("weather");
+    showClockScreen = false;
+    showWeatherScreen = true;
+    if (shouldRefreshWeather(15UL * 60UL * 1000UL)) {
+      fetchWeatherAsync();
+    }
+    soundWeather();
     addTerminalLog("[ACTION] Displayed weather");
     return true;
   }
 
-  // 9. TIME / CLOCK DISPLAY
+  // 9. TIME / CLOCK DISPLAY (non-blocking screen activation without duplicate speech)
   if (actionType == "time" || actionType == "clock") {
-    handleTimeCommand("time");
+    showWeatherScreen = false;
+    showClockScreen = true;
+    if (!timeSynced && WiFi.status() == WL_CONNECTED) {
+      startNtpAsync();
+    }
+    soundClock();
     addTerminalLog("[ACTION] Displayed clock");
     return true;
   }
@@ -508,6 +657,12 @@ bool executeRobotAction(const String &actionCmd) {
     return true;
   }
 
+  // 11. SHINCHAN BALLE BALLE DANCE
+  if (actionType == "dance" || actionType == "shinchan" ||
+      actionType == "balle") {
+    return executeShinchanDanceAction();
+  }
+
   // 12. PERSONALITY MODE SWITCH
   if (actionType == "personality" || actionType == "persona" ||
       actionType == "vibe") {
@@ -515,6 +670,14 @@ bool executeRobotAction(const String &actionCmd) {
       return applyPersonalityMode(param, true, true, true);
     }
     return false;
+  }
+
+  // 13. NEW TOPIC / CHAT HISTORY RESET
+  if (actionType == "new_topic" || actionType == "reset_chat" ||
+      actionType == "clear_chat") {
+    clearConversationHistory();
+    addTerminalLog("[ACTION] Conversation history reset");
+    return true;
   }
 
   return false;
@@ -527,6 +690,7 @@ int lastActionsExecuted = 0;
 // ============================================================
 int parseAndExecuteActions(String &text) {
   int actionCount = 0;
+  int tagsProcessed = 0;
   while (true) {
     int start = -1;
     for (int i = 0; i < (int)text.length(); i++) {
@@ -547,13 +711,16 @@ int parseAndExecuteActions(String &text) {
     if (end < 0)
       break;
 
-    int colon = text.indexOf(':', start);
-    if (colon > start && colon < end) {
-      String actionCmd = text.substring(colon + 1, end);
-      actionCmd.trim();
-      if (actionCmd.length() > 0) {
-        if (executeRobotAction(actionCmd)) {
-          actionCount++;
+    if (tagsProcessed < kMaxActionsPerTurn) {
+      int colon = text.indexOf(':', start);
+      if (colon > start && colon < end) {
+        String actionCmd = text.substring(colon + 1, end);
+        actionCmd.trim();
+        if (actionCmd.length() > 0) {
+          tagsProcessed++;
+          if (executeRobotAction(actionCmd)) {
+            actionCount++;
+          }
         }
       }
     }

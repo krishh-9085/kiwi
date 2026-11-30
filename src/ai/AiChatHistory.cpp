@@ -3,7 +3,7 @@
 #include "config/AppConfig.h"
 #include <utility>
 
-int maxChatHistory = 2;
+int maxChatHistory = 4;
 ChatTurn chatHistory[MAX_CHAT_HISTORY];
 int chatHistoryCount = 0;
 static uint32_t lastChatTime = 0;
@@ -40,10 +40,17 @@ void addChatHistory(const String &q, const String &a) {
     return;
   int limit = (maxChatHistory >= 1 && maxChatHistory <= MAX_CHAT_HISTORY) ? maxChatHistory : 4;
   if (chatHistoryCount >= limit) {
-    for (int i = 0; i < chatHistoryCount - 1; i++) {
-      chatHistory[i] = std::move(chatHistory[i + 1]);
+    int shift = (chatHistoryCount - limit) + 1;
+    int keep = chatHistoryCount - shift;
+    for (int i = 0; i < keep; i++) {
+      chatHistory[i] = std::move(chatHistory[i + shift]);
     }
-    chatHistoryCount = limit - 1;
+    for (int i = keep; i < MAX_CHAT_HISTORY; i++) {
+      chatHistory[i].question = "";
+      chatHistory[i].answer = "";
+      chatHistory[i].persona = "";
+    }
+    chatHistoryCount = keep;
   }
   chatHistory[chatHistoryCount].question = utf8Truncate(q, 160);
   chatHistory[chatHistoryCount].answer = utf8Truncate(a, 220);

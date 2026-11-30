@@ -29,12 +29,6 @@ class TabErrorBoundary extends React.Component {
     }
   }
 
-  componentDidUpdate(prevProps) {
-    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
-      this.setState({ error: null })
-    }
-  }
-
   render() {
     if (this.state.error) {
       return (
@@ -149,7 +143,12 @@ export default function App() {
   const fastPollUntilRef = useRef(0)
   const pollFastRef = useRef(false)
   const triggerNextPollRef = useRef(null)
-  const localRecordingUntilRef = useRef(0)
+  const localRecordingTimerRef = useRef(null)
+  const refreshTimerRef = useRef(null)
+  const actionSeqRef = useRef(0)
+  const prevConnectedRef = useRef(false)
+  const csrfTokenRef = useRef('')
+  const manualOtaActiveRef = useRef(false)
 
   const isMicRecording = localRecording || Boolean(
     status?.busy && (
@@ -173,21 +172,9 @@ export default function App() {
 
   useEffect(() => () => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+    if (localRecordingTimerRef.current) clearTimeout(localRecordingTimerRef.current)
+    if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
   }, [])
-
-  useEffect(() => {
-    if (Date.now() < localRecordingUntilRef.current) return
-    const isStillBusyListening = Boolean(
-      status?.busy && (
-        status?.emotion === 'listening' ||
-        status?.state?.toLowerCase().includes('listen') ||
-        status?.state?.toLowerCase().includes('transcrib')
-      )
-    )
-    if (!isStillBusyListening) {
-      setLocalRecording(false)
-    }
-  }, [status?.busy, status?.emotion, status?.state])
 
   const showToast = useCallback((msg) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
@@ -199,6 +186,11 @@ export default function App() {
   }, [])
 
   const saveRobotHost = (newHost) => {
+    actionSeqRef.current += 1
+    csrfTokenRef.current = ''
+    setConnected(false)
+    setStatus(null)
+    setConfig(null)
     setRobotHost(newHost)
     localStorage.setItem('kiwi_robot_host', newHost)
     showToast(`Target set to: ${newHost || 'Local Host'}`)
@@ -209,73 +201,123 @@ export default function App() {
     return robotHost.replace(/\/$/, '')
   }, [robotHost])
 
+  const ensureCsrfToken = useCallback(async (forceRefresh = false, externalSignal = null) => {
+    if (!forceRefresh && csrfTokenRef.current) return csrfTokenRef.current
+    if (externalSignal?.aborted) return ''
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), 2500)
+    const onExternalAbort = () => controller.abort()
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+    try {
+      const url = getBaseUrl() ? `${getBaseUrl()}/csrf` : '/csrf'
+      const res = await fetch(url, { signal: controller.signal })
+      if (!res.ok) return ''
+      const data = await res.json().catch(() => null)
+      const tok = data?.csrf || data?.csrfToken || ''
+      if (tok) csrfTokenRef.current = tok
+      return tok
+    } catch {
+      return ''
+    } finally {
+      clearTimeout(timeoutId)
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort)
+      }
+    }
+  }, [getBaseUrl])
+
   const fetchStatus = useCallback(async () => {
-    if (statusInFlightRef.current) return
+    if (statusInFlightRef.current) return null
     statusInFlightRef.current = true
+    const startSeq = actionSeqRef.current
     try {
       const url = getBaseUrl() ? `${getBaseUrl()}/status` : '/status'
       const res = await fetch(url, { signal: AbortSignal.timeout(2500) })
       if (!res.ok) throw new Error('status failed')
       const newStatus = await res.json()
-      setStatus(prev => ({
-        ...(prev || {}),
-        ...newStatus
-      }))
-      setConnected(true)
-    } catch {
-      if (getBaseUrl()) {
-        try {
-          const res2 = await fetch('/status', { signal: AbortSignal.timeout(2000) })
-          if (res2.ok) {
-            const newStatus = await res2.json()
-            setStatus(prev => ({ ...(prev || {}), ...newStatus }))
-            setConnected(true)
-            return
-          }
-        } catch { }
+      if (!newStatus || typeof newStatus !== 'object') throw new Error('invalid status')
+      if (newStatus.csrfToken) {
+        csrfTokenRef.current = newStatus.csrfToken
       }
+      if (startSeq === actionSeqRef.current) {
+        setStatus(prev => ({
+          ...(prev || {}),
+          ...newStatus
+        }))
+      }
+      setConnected(true)
+      return true
+    } catch {
       setConnected(false)
+      return false
     } finally {
       statusInFlightRef.current = false
     }
   }, [getBaseUrl])
 
-  const fetchConfig = useCallback(async () => {
+  const loadDeviceConfig = useCallback(async () => {
     try {
       const url = getBaseUrl() ? `${getBaseUrl()}/config` : '/config'
       const res = await fetch(url, { signal: AbortSignal.timeout(3000) })
-      if (res.ok) setConfig(await res.json())
-    } catch {
-      if (getBaseUrl()) {
-        try {
-          const res2 = await fetch('/config', { signal: AbortSignal.timeout(2000) })
-          if (res2.ok) setConfig(await res2.json())
-        } catch { }
+      if (!res.ok) return null
+      const cfg = await res.json()
+      if (cfg && typeof cfg === 'object' && cfg.csrfToken) {
+        csrfTokenRef.current = cfg.csrfToken
       }
+      return cfg && typeof cfg === 'object' ? cfg : null
+    } catch {
+      return null
     }
   }, [getBaseUrl])
 
   useEffect(() => {
-    if (activeTab === 'settings') {
-      fetchConfig()
+    const wasConnected = prevConnectedRef.current
+    prevConnectedRef.current = connected
+    if (connected && !wasConnected) {
+      let cancelled = false
+      loadDeviceConfig().then((cfg) => {
+        if (!cancelled && cfg) setConfig(cfg)
+      })
+      return () => { cancelled = true }
     }
-  }, [activeTab, fetchConfig])
+  }, [connected, loadDeviceConfig])
+
+  const fetchConfig = useCallback(async () => {
+    const cfg = await loadDeviceConfig()
+    if (cfg) setConfig(cfg)
+    return cfg
+  }, [loadDeviceConfig])
 
   useEffect(() => {
-    fetchConfig()
+    if (activeTab !== 'settings') return
+    let cancelled = false
+    loadDeviceConfig().then((cfg) => {
+      if (!cancelled && cfg) setConfig(cfg)
+    })
+    return () => { cancelled = true }
+  }, [activeTab, loadDeviceConfig])
+
+  useEffect(() => {
     let timerId = null
     let cancelled = false
+    loadDeviceConfig().then((cfg) => {
+      if (!cancelled && cfg) setConfig(cfg)
+    })
 
     const scheduleNext = (delayMs) => {
       if (cancelled || document.hidden) return
       if (timerId) clearTimeout(timerId)
-      const ms = delayMs ?? ((pollFastRef.current || Date.now() < fastPollUntilRef.current) ? 450 : 2000)
+      const ms = delayMs ?? ((pollFastRef.current || Date.now() < fastPollUntilRef.current) ? 600 : 2000)
       timerId = setTimeout(tickPoll, ms)
     }
 
     const tickPoll = async () => {
       if (cancelled || document.hidden) return
-      await fetchStatus()
+      if (!manualOtaActiveRef.current) {
+        await fetchStatus()
+      }
       scheduleNext()
     }
 
@@ -300,19 +342,67 @@ export default function App() {
       if (timerId) clearTimeout(timerId)
       document.removeEventListener('visibilitychange', handleVisibility)
     }
-  }, [fetchStatus, fetchConfig])
+  }, [fetchStatus, loadDeviceConfig])
 
-  const triggerAction = useCallback(async (endpointAndQuery) => {
+  const triggerAction = useCallback(async (endpointAndQuery, extraBodyParams = null) => {
     try {
+      actionSeqRef.current += 1
       fastPollUntilRef.current = Date.now() + 2500
-      const res = await fetch(`${getBaseUrl()}${endpointAndQuery}`, { method: 'POST' })
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) {
-        return { ok: false, status: res.status, error: data?.error || `HTTP ${res.status}`, ...data }
+      const qIdx = endpointAndQuery.indexOf('?')
+      const params = new URLSearchParams(qIdx >= 0 ? endpointAndQuery.slice(qIdx + 1) : '')
+      const timeoutMs =
+        (extraBodyParams && extraBodyParams.ask != null) || params.has('ask') ? 15000 : 8000
+      let encodedBody = null
+      if (extraBodyParams && typeof extraBodyParams === 'object') {
+        const bodyParams = new URLSearchParams()
+        for (const [k, v] of Object.entries(extraBodyParams)) {
+          if (v !== undefined && v !== null) {
+            const s = String(v)
+            bodyParams.append(k, s)
+            params.set(k, s)
+          }
+        }
+        encodedBody = bodyParams.toString()
       }
-      if (data && data.ok !== false) {
-        const qIdx = endpointAndQuery.indexOf('?')
-        const params = new URLSearchParams(qIdx >= 0 ? endpointAndQuery.slice(qIdx + 1) : '')
+
+      const sendWithToken = async (tok) => {
+        const headers = {}
+        if (tok) headers['X-CSRF-Token'] = tok
+        if (encodedBody !== null) {
+          headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8'
+        }
+        const fetchOpts = {
+          method: 'POST',
+          signal: AbortSignal.timeout(timeoutMs)
+        }
+        if (Object.keys(headers).length > 0) fetchOpts.headers = headers
+        if (encodedBody !== null) fetchOpts.body = encodedBody
+        return fetch(`${getBaseUrl()}${endpointAndQuery}`, fetchOpts)
+      }
+
+      let tok = await ensureCsrfToken()
+      let res = await sendWithToken(tok)
+      if (res.status === 403) {
+        const refreshed = await ensureCsrfToken(true)
+        if (refreshed && refreshed !== tok) {
+          res = await sendWithToken(refreshed)
+        }
+      }
+      const rawText = await res.text()
+      let data = null
+      try {
+        data = rawText ? JSON.parse(rawText) : null
+      } catch {
+        return { ok: false, status: res.status, error: 'Invalid non-JSON response from device' }
+      }
+      if (!data || typeof data !== 'object') {
+        return { ok: false, status: res.status, error: 'Empty or invalid response from device' }
+      }
+      if (!res.ok) {
+        return { ok: false, status: res.status, error: data.error || `HTTP ${res.status}`, ...data }
+      }
+      if (data.ok !== false) {
+        actionSeqRef.current += 1
         setStatus(prev => {
           const next = { ...(prev || {}) }
           if (data.volume != null) next.volume = data.volume
@@ -433,7 +523,11 @@ export default function App() {
           return next
         })
         if (data.personality != null) {
-          setConfig((cPrev) => (cPrev ? { ...cPrev, personality: data.personality } : cPrev))
+          setConfig((cPrev) => (cPrev ? {
+            ...cPrev,
+            personality: data.personality,
+            ...(data.customPrompt != null ? { customPrompt: data.customPrompt, prompt: data.customPrompt } : {})
+          } : cPrev))
         }
         if (data.tts_pace != null) {
           setConfig((cPrev) => (cPrev ? { ...cPrev, tts: { ...(cPrev.tts || {}), pace: data.tts_pace } } : cPrev))
@@ -457,11 +551,14 @@ export default function App() {
       console.warn('Action failed:', err)
       return null
     }
-  }, [getBaseUrl])
+  }, [ensureCsrfToken, getBaseUrl])
 
   const handleMicClick = async () => {
     if (isMicRecording) {
-      localRecordingUntilRef.current = 0
+      if (localRecordingTimerRef.current) {
+        clearTimeout(localRecordingTimerRef.current)
+        localRecordingTimerRef.current = null
+      }
       setLocalRecording(false)
       setStatus(prev => prev ? { ...prev, busy: false, emotion: 'idle', state: 'Ready' } : prev)
       const res = await triggerAction('/do?record=0')
@@ -475,12 +572,19 @@ export default function App() {
         showToast('Kiwi is offline — cannot start listening')
         return
       }
-      localRecordingUntilRef.current = Date.now() + 1800
+      if (localRecordingTimerRef.current) clearTimeout(localRecordingTimerRef.current)
       setLocalRecording(true)
+      localRecordingTimerRef.current = setTimeout(() => {
+        setLocalRecording(false)
+        localRecordingTimerRef.current = null
+      }, 1800)
       setStatus(prev => prev ? { ...prev, busy: true, emotion: 'listening', state: 'Listening...' } : prev)
       const res = await triggerAction('/do?record=1')
       if (!res || res.ok === false) {
-        localRecordingUntilRef.current = 0
+        if (localRecordingTimerRef.current) {
+          clearTimeout(localRecordingTimerRef.current)
+          localRecordingTimerRef.current = null
+        }
         setLocalRecording(false)
         setStatus(prev => prev ? { ...prev, busy: false, emotion: 'idle', state: 'Ready' } : prev)
         showToast(res?.reason === 'ota_in_progress' ? 'OTA update in progress' : 'Failed to reach Kiwi')
@@ -492,15 +596,37 @@ export default function App() {
 
   const handleSaveConfig = async (formDataParams, expectsReboot = false) => {
     try {
-      const res = await fetch(`${getBaseUrl()}/save`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-        body: formDataParams.toString()
-      })
+      const postSave = async (tok) => {
+        const headers = { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' }
+        if (tok) headers['X-CSRF-Token'] = tok
+        return fetch(`${getBaseUrl()}/save`, {
+          method: 'POST',
+          headers,
+          body: formDataParams.toString(),
+          signal: AbortSignal.timeout(8000)
+        })
+      }
+      let tok = await ensureCsrfToken()
+      let res = await postSave(tok)
+      if (res.status === 403) {
+        const refreshed = await ensureCsrfToken(true)
+        if (refreshed && refreshed !== tok) {
+          res = await postSave(refreshed)
+        }
+      }
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`)
       }
-      const data = await res.json().catch(() => ({}))
+      const raw = await res.text()
+      let data = {}
+      try {
+        data = raw ? JSON.parse(raw) : {}
+      } catch {
+        throw new Error('Invalid JSON response from /save')
+      }
+      if (data?.ok === false) {
+        throw new Error(data.error || 'Settings rejected by device')
+      }
       if (data?.reboot) {
         setRebootMessage(data.message || 'Settings saved. Kiwi is restarting...')
         setRebooting(true)
@@ -508,7 +634,9 @@ export default function App() {
         fetchConfig()
       }
     } catch (err) {
-      if (expectsReboot) {
+      const isDisconnect =
+        err?.name === 'TypeError' || err?.name === 'AbortError' || err?.name === 'TimeoutError'
+      if (expectsReboot && isDisconnect) {
         setRebootMessage('Network settings sent! Kiwi is restarting to apply changes...')
         setRebooting(true)
         return
@@ -524,7 +652,11 @@ export default function App() {
       const okCount = results.filter((r) => r.status === 'fulfilled' && r.value).length
       showToast(okCount > 0 ? 'Telemetry refreshed!' : 'Could not reach Kiwi — device offline')
     } finally {
-      setTimeout(() => setRefreshing(false), 600)
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
+      refreshTimerRef.current = setTimeout(() => {
+        setRefreshing(false)
+        refreshTimerRef.current = null
+      }, 600)
     }
   }
 
@@ -552,6 +684,13 @@ export default function App() {
       window.location.replace(url.toString())
     } catch {
       window.location.reload()
+    }
+  }, [])
+
+  const handleUploadActiveChange = useCallback((active) => {
+    manualOtaActiveRef.current = Boolean(active)
+    if (!active && triggerNextPollRef.current) {
+      triggerNextPollRef.current(150)
     }
   }, [])
 
@@ -621,7 +760,7 @@ export default function App() {
             className="flux-tab-enter"
             style={{ width: '100%', flex: 1, display: 'flex', flexDirection: 'column' }}
           >
-            <TabErrorBoundary resetKey={activeTab}>
+            <TabErrorBoundary>
               {activeTab === 'live' && (
                 <HomeView
                   status={status}
@@ -659,8 +798,11 @@ export default function App() {
                 <OtaUpdateView
                   status={status}
                   getBaseUrl={getBaseUrl}
+                  ensureCsrfToken={ensureCsrfToken}
                   onToast={showToast}
+                  onUploadActiveChange={handleUploadActiveChange}
                   onRebootTriggered={(msg) => {
+                    manualOtaActiveRef.current = false
                     setRebootMessage(msg || 'Firmware update complete! Kiwi is restarting...')
                     setRebooting(true)
                   }}
@@ -678,7 +820,12 @@ export default function App() {
         onMicClick={handleMicClick}
       />
 
-      <RebootOverlay open={rebooting} message={rebootMessage} getBaseUrl={getBaseUrl} />
+      <RebootOverlay
+        open={rebooting}
+        message={rebootMessage}
+        getBaseUrl={getBaseUrl}
+        onClose={() => setRebooting(false)}
+      />
       <Toast toast={toastMessage} onClose={() => setToastMessage(null)} />
     </>
   )

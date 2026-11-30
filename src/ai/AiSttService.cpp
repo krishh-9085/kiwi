@@ -1,23 +1,27 @@
 #include "ai/AiSttService.h"
-#include "ai/AiTransport.h"
 #include "ai/AiTextTools.h"
-#include "memory/MemoryService.h"
+#include "ai/AiTransport.h"
+#include "behavior/InteractionManager.h"
 #include "config/AppConfig.h"
+#include "config/RootCaBundle.h"
 #include "core/Timing.h"
+#include "face/FaceEngine.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
 #include "hardware/WakeWordEngine.h"
-#include "face/FaceEngine.h"
+#include "memory/MemoryService.h"
 #include "net/WifiManager.h"
 #include "web/WebPortal.h"
-#include "behavior/InteractionManager.h"
 #include <WiFiClientSecure.h>
+#include <esp_heap_caps.h>
+
 
 // ============================================================
 // HTTP/1.1 CHUNKED TRANSFER HELPER
 // ============================================================
 static bool writeChunk(WiFiClient &c, const uint8_t *p, size_t n) {
-  if (n == 0) return true;
+  if (n == 0)
+    return true;
   char hexBuf[16];
   int hLen = snprintf(hexBuf, sizeof(hexBuf), "%X\r\n", (unsigned int)n);
   if (hLen <= 0)
@@ -42,123 +46,58 @@ static bool writeChunk(WiFiClient &c, const uint8_t *p, size_t n) {
 // ============================================================
 // SPEECH-TO-TEXT (STT)
 // ============================================================
-SttCfg resolveStt() {
+static SttCfg resolveSttByProvider(bool useGroq) {
   SttCfg c;
-  if (sttProvider == "groq") {
+  if (useGroq) {
     c.url = groqSttEndpoint;
-    c.key = groqSttKey.length() ? groqSttKey : (groqKey.length() ? groqKey : llmKey);
+    c.key = groqSttKey;
     c.model = groqSttModel;
     c.sarvam = false;
   } else {
     c.url = sttEndpoint;
-    c.key = sttKey.length() ? sttKey : (ttsKey.length() ? ttsKey : llmKey);
+    c.key = sttKey;
     c.model = sttModel;
     c.sarvam = true;
   }
   return c;
 }
 
-String recordAndTranscribe(uint32_t recordSeconds) {
-  sttFail = "";
-  SttCfg cfg = resolveStt();
-  if (!cfg.key.length()) {
-    Serial.println("[STT] No API key.");
-    sttFail = "no API key";
-    return "";
-  }
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("[STT] No Wi-Fi.");
-    sttFail = "no Wi-Fi";
-    return "";
-  }
-  if (!rxHandle) {
-    Serial.println("[STT] Mic not ready.");
-    sttFail = "mic not ready";
-    return "";
-  }
-  String host, path;
-  if (!parseUrl(cfg.url, host, path)) {
-    sttFail = "bad URL";
-    return "";
-  }
-  Serial.printf("[STT] Provider=%s lang=%s model=%s\n", sttProvider.c_str(),
-                sttLang.c_str(), cfg.model.c_str());
-  Serial.printf("[STT] Free heap: %u  max block: %u\n",
-                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
-  setEmotion(EMOTION_LISTENING);
-  bool hasPreWakeEntry = preWakeHasData();
-  if (!hasPreWakeEntry) {
-    soundListening();
-  }
-  // Finish listening chime / any active prompt tone while easing face into listening pose
-  uint32_t toneWaitStart = millis();
-  while (isTonePlaying() && (millis() - toneWaitStart < 250)) {
-    updateTonePlayer();
-    serviceUi();
-    yield();
-  }
+SttCfg resolveStt() { return resolveSttByProvider(sttProvider == "groq"); }
 
-  bool apWasUp = suspendLocalNet();
-  serviceUi();  // Keep face alive after network suspend
-  WiFiClientSecure client;
-  client.setInsecure();
-  client.setTimeout(8000);
-  client.setHandshakeTimeout(8);
+static bool resolveAlternateStt(const SttCfg &primary, SttCfg &altOut,
+                                String &altHost, String &altPath) {
+  altOut = resolveSttByProvider(primary.sarvam);
+  if (!altOut.key.length())
+    return false;
+  return parseUrl(altOut.url, altHost, altPath);
+}
 
-  auto bail = [&](const char *why) -> String {
-    Serial.printf("[STT] FAIL: %s\n", why);
-    sttFail = why;
-    soundLevelResetListening();
-    client.stop();
-    restoreWebAndAP(apWasUp);
-    return String("");
-  };
+static void buildSttMultipartParts(const SttCfg &cfg, const String &boundary,
+                                   String &part1, String &part2,
+                                   String &ending) {
+  part1 = "--" + boundary +
+          "\r\n"
+          "Content-Disposition: form-data; name=\"file\"; "
+          "filename=\"audio.wav\"\r\n"
+          "Content-Type: audio/wav\r\n\r\n";
 
-  if (!psramFound() && ESP.getMaxAllocHeap() < 30000)
-    return bail("low memory");
-  if (WiFi.status() != WL_CONNECTED) {
-    uint32_t tw = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - tw < 4000) {
-      serviceUi();
-      yield();
-    }
-    if (WiFi.status() != WL_CONNECTED)
-      return bail("Wi-Fi dropped");
-  }
-  serviceUi();
-  if (!ensureDns(host))
-    return bail("DNS failed");
-  pumpUI();
-  if (!tlsConnect(client, host, "STT"))
-    return bail("connect failed");
-  pumpUI();
-
-  const String boundary = "----MyRobotBoundary9A7F";
-  const uint32_t recordSamples = SAMPLE_RATE * recordSeconds;
-
-  String part1 = "--" + boundary +
-                 "\r\n"
-                 "Content-Disposition: form-data; name=\"file\"; "
-                 "filename=\"audio.wav\"\r\n"
-                 "Content-Type: audio/wav\r\n\r\n";
-
-  String part2;
+  part2 = "";
   part2.reserve(384);
   if (cfg.sarvam) {
     String sarvamLang = sarvamSttLangCode();
-    part2 =
-        "\r\n--" + boundary +
-        "\r\n"
-        "Content-Disposition: form-data; name=\"model\"\r\n\r\n" +
-        cfg.model +
-        "\r\n";
+    part2 = "\r\n--" + boundary +
+            "\r\n"
+            "Content-Disposition: form-data; name=\"model\"\r\n\r\n" +
+            cfg.model + "\r\n";
     if (sarvamLang.length()) {
-      part2 += "--" + boundary +
-              "\r\n"
-              "Content-Disposition: form-data; name=\"language_code\"\r\n\r\n" +
-              sarvamLang + "\r\n";
+      part2 +=
+          "--" + boundary +
+          "\r\n"
+          "Content-Disposition: form-data; name=\"language_code\"\r\n\r\n" +
+          sarvamLang + "\r\n";
     }
-    part2 += "--" + boundary +
+    part2 +=
+        "--" + boundary +
         "\r\n"
         "Content-Disposition: form-data; name=\"mode\"\r\n\r\ntranscribe\r\n";
   } else {
@@ -193,7 +132,9 @@ String recordAndTranscribe(uint32_t recordSeconds) {
         sttPrompt += ", युनय";
       }
     }
-    sttPrompt += "। क्या हाल है? सुनो कीवी, आज का मौसम कैसा है? क्या समय हुआ है? Hello Kiwi, how are you? Suno kiwi, time kya hua hai, mausam kaisa hai.\r\n";
+    sttPrompt +=
+        "। क्या हाल है? सुनो कीवी, आज का मौसम कैसा है? क्या समय हुआ है? Hello Kiwi, "
+        "how are you? Suno kiwi, time kya hua hai, mausam kaisa hai.\r\n";
 
     part2 += "--" + boundary +
              "\r\n"
@@ -201,18 +142,359 @@ String recordAndTranscribe(uint32_t recordSeconds) {
              sttPrompt;
   }
 
-  String ending = "--" + boundary + "--\r\n";
+  ending = "--" + boundary + "--\r\n";
+}
 
-  client.printf("POST %s HTTP/1.1\r\n", path.c_str());
-  client.printf("Host: %s\r\n", host.c_str());
-  if (cfg.sarvam)
-    client.printf("api-subscription-key: %s\r\n", cfg.key.c_str());
-  else
-    client.printf("Authorization: Bearer %s\r\n", cfg.key.c_str());
-  client.printf("Content-Type: multipart/form-data; boundary=%s\r\n",
-                boundary.c_str());
-  client.print("Transfer-Encoding: chunked\r\n");
-  client.print("Connection: close\r\n\r\n");
+static int readSttHttpResponse(WiFiClientSecure &client, const char *logTag,
+                               String &responseOut, String &retryAfterOut) {
+  retryAfterOut = "";
+  uint32_t waitStart = millis();
+  while (!client.available() && client.connected() &&
+         millis() - waitStart < 12000) {
+    if (cancelRequest) {
+      client.stop();
+      return -2;
+    }
+    serviceUi();
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+
+  Serial.printf(
+      "[%s] Response received after %lu ms (connected=%d, avail=%d)\n", logTag,
+      (unsigned long)(millis() - waitStart), client.connected(),
+      client.available());
+
+  responseOut = "";
+  responseOut.reserve(1024);
+  uint32_t readStart = millis();
+  int hdrEndIdx = -1;
+  long expectedContentLen = -1;
+  bool isChunkedResp = false;
+  while ((client.connected() || client.available()) &&
+         millis() - readStart < 10000 && responseOut.length() < 6000) {
+    if (cancelRequest)
+      break;
+    while (client.available() && responseOut.length() < 6000) {
+      uint8_t tmp[256];
+      size_t room = (size_t)(6000 - responseOut.length());
+      size_t want = room < sizeof(tmp) ? room : sizeof(tmp);
+      int nr = client.read(tmp, want);
+      if (nr <= 0)
+        break;
+      responseOut.concat((const char *)tmp, nr);
+      readStart = millis();
+    }
+    if (hdrEndIdx < 0) {
+      hdrEndIdx = responseOut.indexOf("\r\n\r\n");
+      if (hdrEndIdx >= 0) {
+        String hdrLower = responseOut.substring(0, hdrEndIdx);
+        hdrLower.toLowerCase();
+        if (hdrLower.indexOf("transfer-encoding:") >= 0 &&
+            hdrLower.indexOf("chunked") >= 0) {
+          isChunkedResp = true;
+        }
+        int clPos = hdrLower.indexOf("content-length:");
+        if (clPos >= 0) {
+          int clEnd = hdrLower.indexOf('\n', clPos);
+          String clVal = (clEnd > clPos)
+                             ? hdrLower.substring(clPos + 15, clEnd)
+                             : hdrLower.substring(clPos + 15);
+          clVal.trim();
+          expectedContentLen = clVal.toInt();
+        }
+        int raPos = hdrLower.indexOf("retry-after:");
+        if (raPos >= 0) {
+          int raEnd = hdrLower.indexOf('\n', raPos);
+          retryAfterOut = (raEnd > raPos)
+                              ? hdrLower.substring(raPos + 12, raEnd)
+                              : hdrLower.substring(raPos + 12);
+          retryAfterOut.trim();
+        }
+      }
+    }
+    if (hdrEndIdx >= 0) {
+      size_t bodyOff = (size_t)hdrEndIdx + 4;
+      if (expectedContentLen >= 0 &&
+          responseOut.length() >= bodyOff + (size_t)expectedContentLen) {
+        break;
+      }
+      if (isChunkedResp &&
+          (responseOut.indexOf("\r\n0\r\n\r\n", hdrEndIdx) >= 0 ||
+           responseOut.startsWith("0\r\n\r\n", bodyOff))) {
+        break;
+      }
+    }
+    serviceUi();
+    yield();
+  }
+  client.stop();
+  if (cancelRequest)
+    return -2;
+
+  int nlIdx = responseOut.indexOf("\r\n");
+  String statusLine = (nlIdx > 0) ? responseOut.substring(0, nlIdx) : responseOut;
+  int statusCode = 0;
+  if (statusLine.startsWith("HTTP/1.")) {
+    int sp = statusLine.indexOf(' ');
+    if (sp > 0)
+      statusCode = statusLine.substring(sp + 1, sp + 4).toInt();
+  }
+  Serial.printf("[%s] HTTP %d\n", logTag, statusCode);
+  int body = responseOut.indexOf("\r\n\r\n");
+  if (body >= 0)
+    responseOut = responseOut.substring(body + 4);
+  if (isChunkedResp && responseOut.length() > 0) {
+    String decoded;
+    decoded.reserve(responseOut.length());
+    size_t pos = 0;
+    while (pos < responseOut.length()) {
+      int lineEnd = responseOut.indexOf("\r\n", pos);
+      if (lineEnd < 0)
+        break;
+      long cLen = strtol(responseOut.substring(pos, lineEnd).c_str(), NULL, 16);
+      pos = (size_t)lineEnd + 2;
+      if (cLen <= 0)
+        break;
+      size_t take = min((size_t)cLen, responseOut.length() - pos);
+      decoded += responseOut.substring(pos, pos + take);
+      pos += take + 2;
+    }
+    if (decoded.length() > 0)
+      responseOut = decoded;
+  }
+  return statusCode;
+}
+
+static int uploadSttReplay(const SttCfg &cfg, const String &host,
+                           const String &path, const int16_t *pcm,
+                           size_t count, String &responseOut,
+                           String &retryAfterOut) {
+  if (!ensureDns(host))
+    return 0;
+  WiFiClientSecure fbClient;
+  fbClient.setCACert(kKiwiTrustedRootCas);
+  fbClient.setTimeout(8000);
+  fbClient.setHandshakeTimeout(8);
+  if (!tlsConnect(fbClient, host, "STT-FB"))
+    return 0;
+
+  const String boundary = "----MyRobotBoundary9A7F";
+  String part1, part2, ending;
+  buildSttMultipartParts(cfg, boundary, part1, part2, ending);
+  size_t pcmBytes = count * sizeof(int16_t);
+  size_t totalLen = part1.length() + 44 + pcmBytes + part2.length() + ending.length();
+
+  String reqHdr;
+  reqHdr.reserve(320);
+  reqHdr = "POST " + path + " HTTP/1.1\r\n" +
+           "Host: " + host + "\r\n" +
+           (cfg.sarvam ? ("api-subscription-key: " + cfg.key + "\r\n")
+                       : ("Authorization: Bearer " + cfg.key + "\r\n")) +
+           "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n" +
+           "Content-Length: " + String((unsigned long)totalLen) + "\r\n" +
+           "Connection: close\r\n\r\n";
+
+  if (!clientWriteAll(fbClient, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) ||
+      !clientWriteAll(fbClient, (const uint8_t *)part1.c_str(), part1.length())) {
+    fbClient.stop();
+    return 0;
+  }
+
+  uint8_t wav[44];
+  makeWavHeader(wav, (uint32_t)pcmBytes);
+  if (!clientWriteAll(fbClient, wav, 44)) {
+    fbClient.stop();
+    return 0;
+  }
+
+  const uint8_t *rawBytes = (const uint8_t *)pcm;
+  size_t off = 0;
+  while (off < pcmBytes) {
+    if (cancelRequest) {
+      fbClient.stop();
+      return -2;
+    }
+    size_t chunk = min((size_t)2048, pcmBytes - off);
+    if (!clientWriteAll(fbClient, rawBytes + off, chunk)) {
+      fbClient.stop();
+      return 0;
+    }
+    off += chunk;
+    serviceUi();
+  }
+
+  if (!clientWriteAll(fbClient, (const uint8_t *)part2.c_str(), part2.length()) ||
+      !clientWriteAll(fbClient, (const uint8_t *)ending.c_str(), ending.length())) {
+    fbClient.stop();
+    return 0;
+  }
+  fbClient.flush();
+  return readSttHttpResponse(fbClient, "STT-FB", responseOut, retryAfterOut);
+}
+
+String recordAndTranscribe(uint32_t recordSeconds) {
+  sttFail = "";
+  SttCfg cfg = resolveStt();
+  SttCfg altCfg;
+  String altHost, altPath;
+  bool altAvailable = resolveAlternateStt(cfg, altCfg, altHost, altPath);
+  bool triedFallback = false;
+
+  if (!cfg.key.length()) {
+    if (altAvailable) {
+      cfg = altCfg;
+      altAvailable = false;
+    } else {
+      Serial.println("[STT] No API key.");
+      sttFail = "no API key";
+      return "";
+    }
+  }
+  struct SttReplayBuf {
+    int16_t *pcm = nullptr;
+    size_t cap = 0;
+    size_t count = 0;
+    void init(size_t maxSamples) {
+      if (maxSamples == 0 || !psramFound())
+        return;
+      pcm = (int16_t *)heap_caps_malloc(maxSamples * sizeof(int16_t),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (pcm) {
+        cap = maxSamples;
+        count = 0;
+      }
+    }
+    inline void push(int16_t s) {
+      if (pcm && count < cap) {
+        pcm[count++] = s;
+      }
+    }
+    void release() {
+      if (pcm) {
+        heap_caps_free(pcm);
+        pcm = nullptr;
+      }
+      cap = 0;
+      count = 0;
+    }
+    ~SttReplayBuf() { release(); }
+  };
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[STT] No Wi-Fi.");
+    sttFail = "no Wi-Fi";
+    return "";
+  }
+  if (!rxHandle) {
+    Serial.println("[STT] Mic not ready.");
+    sttFail = "mic not ready";
+    return "";
+  }
+  String host, path;
+  if (!parseUrl(cfg.url, host, path)) {
+    if (altAvailable) {
+      cfg = altCfg;
+      host = altHost;
+      path = altPath;
+      altAvailable = false;
+      triedFallback = true;
+    } else {
+      sttFail = "bad URL";
+      return "";
+    }
+  }
+  Serial.printf("[STT] Provider=%s lang=%s model=%s\n",
+                cfg.sarvam ? "sarvam" : "groq", sttLang.c_str(),
+                cfg.model.c_str());
+  Serial.printf("[STT] Free heap: %u  max block: %u\n",
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+  setEmotion(EMOTION_LISTENING);
+  bool hasPreWakeEntry = preWakeHasData() || preWakeIsBridgeActive();
+  if (!hasPreWakeEntry) {
+    soundListening();
+  }
+  // Finish listening chime / any active prompt tone while easing face into
+  // listening pose
+  uint32_t toneWaitStart = millis();
+  while (isTonePlaying() && (millis() - toneWaitStart < 250)) {
+    updateTonePlayer();
+    serviceUi();
+    yield();
+  }
+
+  bool apWasUp = suspendLocalNet();
+  serviceUi(); // Keep face alive after network suspend
+  WiFiClientSecure client;
+  client.setCACert(kKiwiTrustedRootCas);
+  client.setTimeout(8000);
+  client.setHandshakeTimeout(8);
+
+  auto bail = [&](const char *why) -> String {
+    Serial.printf("[STT] FAIL: %s\n", why);
+    sttFail = why;
+    soundLevelResetListening();
+    client.stop();
+    restoreWebAndAP(apWasUp);
+    return String("");
+  };
+
+  if (!psramFound() && ESP.getMaxAllocHeap() < 30000)
+    return bail("low memory");
+  if (WiFi.status() != WL_CONNECTED) {
+    uint32_t tw = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - tw < 4000) {
+      serviceUi();
+      yield();
+    }
+    if (WiFi.status() != WL_CONNECTED)
+      return bail("Wi-Fi dropped");
+  }
+  serviceUi();
+  bool connectedOk = ensureDns(host);
+  if (connectedOk) {
+    pumpUI();
+    connectedOk = tlsConnect(client, host, "STT");
+  }
+  if (!connectedOk && altAvailable) {
+    Serial.printf("[STT] Primary %s unreachable -> falling back to %s\n",
+                  cfg.sarvam ? "sarvam" : "groq",
+                  altCfg.sarvam ? "sarvam" : "groq");
+    cfg = altCfg;
+    host = altHost;
+    path = altPath;
+    altAvailable = false;
+    triedFallback = true;
+    connectedOk = ensureDns(host);
+    if (connectedOk) {
+      pumpUI();
+      connectedOk = tlsConnect(client, host, "STT-FB");
+    }
+  }
+  if (!connectedOk)
+    return bail("connect failed");
+  pumpUI();
+
+  const String boundary = "----MyRobotBoundary9A7F";
+  const uint32_t recordSamples = SAMPLE_RATE * recordSeconds;
+  SttReplayBuf replayBuf;
+  if (altAvailable && psramFound()) {
+    replayBuf.init(recordSamples);
+  }
+
+  String part1, part2, ending;
+  buildSttMultipartParts(cfg, boundary, part1, part2, ending);
+
+  String reqHdr;
+  reqHdr.reserve(320);
+  reqHdr = "POST " + path + " HTTP/1.1\r\n" +
+           "Host: " + host + "\r\n" +
+           (cfg.sarvam ? ("api-subscription-key: " + cfg.key + "\r\n")
+                       : ("Authorization: Bearer " + cfg.key + "\r\n")) +
+           "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n" +
+           "Transfer-Encoding: chunked\r\n" +
+           "Connection: close\r\n\r\n";
+  if (!clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()))
+    return bail("upload failed");
 
   if (!writeChunk(client, (const uint8_t *)part1.c_str(), part1.length()))
     return bail("upload failed");
@@ -251,7 +533,8 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   setEmotion(EMOTION_LISTENING);
   pumpUI();
   if (!hasPreWake) {
-    drainMic(); // Flush prompt chime / ambient residue from mic buffer before recording
+    drainMic(); // Flush prompt chime / ambient residue from mic buffer before
+                // recording
     pumpUI();
   }
   if (!micSlotLocked && getMicSlot() < 0) {
@@ -261,9 +544,10 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   robotStateDesc = "Listening...";
   setEmotion(EMOTION_LISTENING);
   soundLevelResetListening();
-  Serial.printf("[STT] Recording %lu s (mic slot %d%s, gain %.1f, preWake=%s)...\n",
-                (unsigned long)recordSeconds, micSlot, micSlotLocked ? " [cached]" : "",
-                (double)MIC_GAIN, hasPreWake ? "YES" : "NO");
+  Serial.printf(
+      "[STT] Recording %lu s (mic slot %d%s, gain %.1f, preWake=%s)...\n",
+      (unsigned long)recordSeconds, micSlot, micSlotLocked ? " [cached]" : "",
+      (double)MIC_GAIN, hasPreWake ? "YES" : "NO");
 
   constexpr size_t RAW_BYTES = AUDIO_FRAMES * 2 * sizeof(int32_t);
   constexpr size_t OUT_BYTES = UPLOAD_BATCH * 2;
@@ -328,15 +612,17 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   uint32_t consecutiveSpeechBlocks = 0;
   uint32_t silenceSamples = 0;
   uint32_t speechSamples = 0;
+  uint32_t liveSpeechSamples = 0;
   uint32_t aboveGateSpikes = 0;
   uint32_t liveSent = 0;
 
   // ---- Noise floor & gate ---------------------------------------------------
   // Calibration accumulates the first 250 ms of live mic samples.
-  // The pre-wake drain uses the initial estimate (200) and updates it afterwards
-  // from the FIRST calibration window that is classified as non-speech.
-  float noiseFloor = 200.0f;         // initial estimate; refined during calib
-  float peakSpeechEnergy = 0.0f;     // running max over speech blocks
+  // The pre-wake drain uses the initial estimate (200) and updates it
+  // afterwards from the FIRST calibration window that is classified as
+  // non-speech.
+  float noiseFloor = 200.0f;     // initial estimate; refined during calib
+  float peakSpeechEnergy = 0.0f; // running max over speech blocks
   // EMA alpha for ambient noise adaptation (non-speech blocks only)
   const float NOISE_EMA_ALPHA = 0.08f;
   // Speech-entry gate: noiseFloor * sttNoiseK (clamped to >=380)
@@ -370,9 +656,11 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   // Updates speechStarted, speechSamples, silenceSamples, peakSpeechEnergy,
   // captureStopped, and the noise EMA.  Returns immediately if calib not done.
   auto processBlock = [&](float avg, bool inPreWake) {
-    if (!calibDone && !inPreWake) return; // calib not complete yet
+    if (!calibDone && !inPreWake)
+      return; // calib not complete yet
 
-    if (avg > maxBlkAvg) maxBlkAvg = avg;
+    if (avg > maxBlkAvg)
+      maxBlkAvg = avg;
     speechActivityGate = computeSpeechGate();
     float silGate = computeSilenceGate();
 
@@ -381,35 +669,45 @@ String recordAndTranscribe(uint32_t recordSeconds) {
       if (avg >= speechActivityGate) {
         consecutiveSpeechBlocks++;
         // Enter speech immediately on big spike OR after 2 consecutive blocks
-        if (consecutiveSpeechBlocks >= 2 || avg >= speechActivityGate * SPEECH_ENTRY_HYST) {
+        if (consecutiveSpeechBlocks >= 2 ||
+            avg >= speechActivityGate * SPEECH_ENTRY_HYST) {
           speechStarted = true;
           speechSamples = BLK * consecutiveSpeechBlocks;
+          if (!inPreWake) {
+            liveSpeechSamples += BLK * consecutiveSpeechBlocks;
+          }
           peakSpeechEnergy = avg;
           silenceSamples = 0;
           aboveGateSpikes = 0;
-          Serial.printf("[STT] Speech started at %.2fs (level=%.0f gate=%.0f noise=%.0f%s)\n",
-                        (float)sent / SAMPLE_RATE, avg, speechActivityGate, noiseFloor,
-                        inPreWake ? " pre-wake" : "");
+          Serial.printf("[STT] Speech started at %.2fs (level=%.0f gate=%.0f "
+                        "noise=%.0f%s)\n",
+                        (float)sent / SAMPLE_RATE, avg, speechActivityGate,
+                        noiseFloor, inPreWake ? " pre-wake" : "");
         }
       } else {
         consecutiveSpeechBlocks = 0;
         // Adapt noise EMA upward-only while pre-speech (cap at 400)
-        noiseFloor = min(400.0f, noiseFloor * (1.0f - NOISE_EMA_ALPHA) + avg * NOISE_EMA_ALPHA);
+        noiseFloor = min(400.0f, noiseFloor * (1.0f - NOISE_EMA_ALPHA) +
+                                     avg * NOISE_EMA_ALPHA);
         speechActivityGate = computeSpeechGate();
 
         if (!inPreWake && liveSent >= INITIAL_SILENCE_TIMEOUT_SAMPLES) {
           captureStopped = true;
-          Serial.printf("[STT] No speech detected in first %.1fs; stopping early\n",
-                        (float)INITIAL_SILENCE_TIMEOUT_SAMPLES / SAMPLE_RATE);
+          Serial.printf(
+              "[STT] No speech detected in first %.1fs; stopping early\n",
+              (float)INITIAL_SILENCE_TIMEOUT_SAMPLES / SAMPLE_RATE);
         }
       }
     } else {
       // --- Post-speech: track peak, detect silence, adapt noise ---
-      if (avg > peakSpeechEnergy) peakSpeechEnergy = avg;
+      if (avg > peakSpeechEnergy)
+        peakSpeechEnergy = avg;
 
       if (currentLogLevel >= LOG_LEVEL_DEBUG) {
-        Serial.printf("[STT-BLK] t=%.2fs avg=%.0f silGate=%.0f spGate=%.0f sil=%lums peak=%.0f noise=%.0f\n",
-                      (float)sent / SAMPLE_RATE, avg, silGate, speechActivityGate,
+        Serial.printf("[STT-BLK] t=%.2fs avg=%.0f silGate=%.0f spGate=%.0f "
+                      "sil=%lums peak=%.0f noise=%.0f\n",
+                      (float)sent / SAMPLE_RATE, avg, silGate,
+                      speechActivityGate,
                       (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
                       peakSpeechEnergy, noiseFloor);
       }
@@ -418,12 +716,19 @@ String recordAndTranscribe(uint32_t recordSeconds) {
         // Block is speech-level
         if (silenceSamples == 0) {
           speechSamples += BLK;
+          if (!inPreWake) {
+            liveSpeechSamples += BLK;
+          }
           aboveGateSpikes = 0;
         } else {
           aboveGateSpikes++;
-          // Strong speech spike (>= speechActivityGate) or 2 consecutive blocks resets silence counter
+          // Strong speech spike (>= speechActivityGate) or 2 consecutive blocks
+          // resets silence counter
           if (avg >= speechActivityGate || aboveGateSpikes >= 2) {
             speechSamples += BLK * aboveGateSpikes;
+            if (!inPreWake) {
+              liveSpeechSamples += BLK * aboveGateSpikes;
+            }
             silenceSamples = 0;
             aboveGateSpikes = 0;
           }
@@ -432,112 +737,117 @@ String recordAndTranscribe(uint32_t recordSeconds) {
         aboveGateSpikes = 0;
         silenceSamples += BLK;
         // Adapt noise EMA down slowly during post-speech silence
-        noiseFloor = min(400.0f, noiseFloor * (1.0f - NOISE_EMA_ALPHA * 0.5f)
-                         + avg * (NOISE_EMA_ALPHA * 0.5f));
+        noiseFloor = min(400.0f, noiseFloor * (1.0f - NOISE_EMA_ALPHA * 0.5f) +
+                                     avg * (NOISE_EMA_ALPHA * 0.5f));
 
-        // ENDPOINTING CUTOFF ONLY APPLIES TO LIVE MIC AUDIO, NEVER TO PRE-WAKE DRAIN!
+        // ENDPOINTING CUTOFF ONLY APPLIES TO LIVE MIC AUDIO, NEVER TO PRE-WAKE
+        // DRAIN!
         if (!inPreWake && speechSamples >= MIN_SPEECH_SAMPLES) {
           // Normal snappy cutoff: TRAILING_SILENCE_SAMPLES after min speech
           if (silenceSamples >= TRAILING_SILENCE_SAMPLES) {
             captureStopped = true;
             Serial.printf(
-              "[STT] Endpoint at %.2fs (speech %.2fs, trailing_sil %lums, "
-              "noise %.0f, peak %.0f, silGate %.0f)\n",
-              (float)sent / SAMPLE_RATE,
-              (float)speechSamples / SAMPLE_RATE,
-              (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
-              noiseFloor, peakSpeechEnergy, silGate);
+                "[STT] Endpoint at %.2fs (speech %.2fs, trailing_sil %lums, "
+                "noise %.0f, peak %.0f, silGate %.0f)\n",
+                (float)sent / SAMPLE_RATE, (float)speechSamples / SAMPLE_RATE,
+                (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
+                noiseFloor, peakSpeechEnergy, silGate);
           }
           // Hard cap: stop even if trailing didn't trigger
           else if (silenceSamples >= MAX_SILENCE_SAMPLES) {
             captureStopped = true;
             Serial.printf(
-              "[STT] Endpoint (hard-cap) at %.2fs (speech %.2fs, sil %lums, "
-              "noise %.0f, peak %.0f, silGate %.0f)\n",
-              (float)sent / SAMPLE_RATE,
-              (float)speechSamples / SAMPLE_RATE,
-              (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
-              noiseFloor, peakSpeechEnergy, silGate);
+                "[STT] Endpoint (hard-cap) at %.2fs (speech %.2fs, sil %lums, "
+                "noise %.0f, peak %.0f, silGate %.0f)\n",
+                (float)sent / SAMPLE_RATE, (float)speechSamples / SAMPLE_RATE,
+                (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
+                noiseFloor, peakSpeechEnergy, silGate);
           }
         }
       }
     }
   };
 
-  // Stream pre-wake audio from PSRAM ring buffer if available!
+  // Stream pre-wake audio from PSRAM ring buffer cleanly without locking permanent buffers!
   if (hasPreWake) {
-    const size_t DRAIN_MAX = 24000;
-    static int16_t *s_psramDrainBuf = nullptr;
-    if (psramFound() && !s_psramDrainBuf) {
-      s_psramDrainBuf = (int16_t *)heap_caps_malloc(
-          DRAIN_MAX * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t capSamples = 0;
+    int16_t *drainBuf = nullptr;
+    if (psramFound()) {
+      drainBuf = (int16_t *)heap_caps_malloc(
+          24000 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (drainBuf) {
+        capSamples = 24000;
+      }
     }
-    int16_t *drainBuf = s_psramDrainBuf;
-    if (!drainBuf) drainBuf = (int16_t *)malloc(DRAIN_MAX * sizeof(int16_t));
-    if (drainBuf) {
-      size_t nDrained = preWakeDrain(drainBuf, DRAIN_MAX);
-      Serial.printf("[STT] Streaming %u pre-wake samples (%.2fs) from PSRAM ring buffer\n",
+    if (!drainBuf) {
+      const size_t fallbackSamples = 2048; // 4 KB bounded SRAM fallback
+      drainBuf = (int16_t *)malloc(fallbackSamples * sizeof(int16_t));
+      if (drainBuf) {
+        capSamples = fallbackSamples;
+      }
+    }
+    if (drainBuf && capSamples > 0) {
+      size_t nDrained = preWakeDrain(drainBuf, capSamples);
+      Serial.printf("[STT] Streaming %u pre-wake samples (%.2fs) from ring buffer\n",
                     (unsigned)nDrained, (float)nDrained / SAMPLE_RATE);
 
-      // First pass: calibrate noise floor from quiet pre-wake blocks
-      // We use a two-pass approach: accumulate block averages below initial gate,
-      // set noiseFloor, then process them through the state machine.
+      // Single noise-floor calibration pass before state machine run
       float preWakeNoiseAcc = 0.0f;
       uint32_t preWakeNoiseCnt = 0;
       {
-        uint32_t pN = 0; float pSum = 0;
+        uint32_t pN = 0;
+        float pSum = 0;
         for (size_t i = 0; i < nDrained; i++) {
           pSum += abs((int)drainBuf[i]);
           if (++pN >= BLK) {
             float avg = pSum / (float)pN;
-            if (avg < computeSpeechGate()) { // non-speech block
+            if (avg < computeSpeechGate()) {
               preWakeNoiseAcc += avg;
               preWakeNoiseCnt++;
             }
-            pSum = 0; pN = 0;
+            pSum = 0;
+            pN = 0;
           }
         }
       }
-      if (preWakeNoiseCnt > 0) {
+      if (preWakeNoiseCnt >= 4) {
         float measuredNoise = preWakeNoiseAcc / (float)preWakeNoiseCnt;
         noiseFloor = constrain(measuredNoise, 80.0f, 400.0f);
         speechActivityGate = computeSpeechGate();
+        calibDone = true;
         Serial.printf("[STT] Pre-wake noise floor %.0f -> speech gate %.0f\n",
                       noiseFloor, speechActivityGate);
       }
-      calibDone = true; // noise calibrated from pre-wake; skip live calib window
 
-      // Second pass: run full block state machine over drained samples
-      uint32_t pN = 0; float pSum = 0;
+      uint32_t pN = 0;
+      float pSum = 0;
       for (size_t i = 0; i < nDrained && sent < recordSamples; i++) {
         int16_t pcm = drainBuf[i];
         uint32_t a = abs((int)pcm);
         sumAbs += a;
-        if (a > vuMax) vuMax = a;
+        if (a > vuMax)
+          vuMax = a;
         pSum += a;
         if (++pN >= BLK) {
           float avg = pSum / (float)pN;
           processBlock(avg, true);
-          pSum = 0; pN = 0;
+          pSum = 0;
+          pN = 0;
         }
+        replayBuf.push(pcm);
         out[outPos++] = pcm & 0xff;
         out[outPos++] = (pcm >> 8) & 0xff;
         sent++;
         if (outPos >= (int)OUT_BYTES) {
           if (!writeChunk(client, out, outPos)) {
-            if (drainBuf != s_psramDrainBuf) free(drainBuf);
+            heap_caps_free(drainBuf);
             return bail("upload failed");
           }
           outPos = 0;
         }
       }
-      if (drainBuf != s_psramDrainBuf) free(drainBuf);
+      heap_caps_free(drainBuf);
 
-      // Pre-wake audio contains the wake word "Alexa" and any trailing bridge silence.
-      // If the user paused after saying "Alexa" (silence at the end of the pre-wake buffer),
-      // the wake word has concluded and the robot is now waiting for the user's actual command.
-      // Reset speechStarted to false so the user gets the full 3.5s timeout window to speak their query,
-      // rather than being cut off 450ms after the wake word!
       if (silenceSamples >= BLK * 2) {
         speechStarted = false;
         speechSamples = 0;
@@ -546,9 +856,9 @@ String recordAndTranscribe(uint32_t recordSeconds) {
         consecutiveSpeechBlocks = 0;
         peakSpeechEnergy = 0.0f;
         maxBlkAvg = 0.0f;
-        Serial.println("[STT] Wake word concluded with pause; waiting for command in live audio");
+        Serial.println("[STT] Wake word concluded with pause; waiting for "
+                       "command in live audio");
       } else {
-        // Speech was actively ongoing at the end of pre-wake (continuous utterance: "Alexa, what...")
         silenceSamples = 0;
         aboveGateSpikes = 0;
       }
@@ -559,8 +869,7 @@ String recordAndTranscribe(uint32_t recordSeconds) {
     if (cancelRequest)
       return bail("cancelled");
     size_t bytesRead = 0;
-    esp_err_t e =
-        i2s_channel_read(rxHandle, raw, RAW_BYTES, &bytesRead, 1000);
+    esp_err_t e = i2s_channel_read(rxHandle, raw, RAW_BYTES, &bytesRead, 1000);
     if (e != ESP_OK)
       return bail("mic read failed");
     int frames = bytesRead / (2 * sizeof(int32_t));
@@ -575,7 +884,8 @@ String recordAndTranscribe(uint32_t recordSeconds) {
       prevIn = x;
       prevOut = y;
       y *= MIC_GAIN;
-      // Soft saturation compression knee prevents harsh digital square-wave clipping
+      // Soft saturation compression knee prevents harsh digital square-wave
+      // clipping
       if (y > 28000.0f) {
         y = 28000.0f + (y - 28000.0f) * 0.25f;
       } else if (y < -28000.0f) {
@@ -606,20 +916,24 @@ String recordAndTranscribe(uint32_t recordSeconds) {
               } else if (calibSumR > 3.0f * calibSumL && calibSumR > 20.0f) {
                 setMicSlot(1, false);
               }
-              Serial.printf("[STT] Auto-calibrated Mic Slot: %d (L=%.1f, R=%.1f)\n",
-                            micSlot, calibSumL / noiseSamples, calibSumR / noiseSamples);
+              Serial.printf(
+                  "[STT] Auto-calibrated Mic Slot: %d (L=%.1f, R=%.1f)\n",
+                  micSlot, calibSumL / noiseSamples, calibSumR / noiseSamples);
             }
             float measuredNoise = noiseSum / (float)noiseSamples;
             noiseFloor = constrain(measuredNoise, 80.0f, 400.0f);
             speechActivityGate = computeSpeechGate();
             calibDone = true;
-            Serial.printf("[STT] Ambient noise floor %.0f (raw %.0f) -> speech gate %.0f (Mic Slot %d)\n",
-                          noiseFloor, measuredNoise, speechActivityGate, micSlot);
+            Serial.printf("[STT] Ambient noise floor %.0f (raw %.0f) -> speech "
+                          "gate %.0f (Mic Slot %d)\n",
+                          noiseFloor, measuredNoise, speechActivityGate,
+                          micSlot);
           }
         }
       } else {
         // ---- Endpointer block accumulation ----
-        if (a > vuMax) vuMax = a;
+        if (a > vuMax)
+          vuMax = a;
         blkSum += a;
         if (++blkN >= BLK) {
           float avg = blkSum / (float)blkN;
@@ -629,6 +943,7 @@ String recordAndTranscribe(uint32_t recordSeconds) {
         }
       }
 
+      replayBuf.push(pcm);
       out[outPos++] = pcm & 0xff;
       out[outPos++] = (pcm >> 8) & 0xff;
       sent++;
@@ -639,7 +954,8 @@ String recordAndTranscribe(uint32_t recordSeconds) {
       }
     }
     if (chunkFrames > 0) {
-      soundLevelUpdateListening(chunkAbsSum / (float)chunkFrames, speechStarted);
+      soundLevelUpdateListening(chunkAbsSum / (float)chunkFrames,
+                                speechStarted);
     }
     if (sent - lastProgress >= SAMPLE_RATE) {
       lastProgress = sent;
@@ -655,8 +971,16 @@ String recordAndTranscribe(uint32_t recordSeconds) {
 
   uint32_t capturedSamples = sent;
   soundLevelResetListening();
-  if (!speechStarted) {
-    Serial.println("[STT] Silence threshold not met (no speech detected), aborting upload");
+  const bool hadRealLiveSpeech =
+      speechStarted && (speechSamples >= MIN_SPEECH_SAMPLES) &&
+      (liveSpeechSamples >= BLK * 3) &&
+      (peakSpeechEnergy >= max(650.0f, noiseFloor * 2.4f));
+  if (!hadRealLiveSpeech) {
+    Serial.printf("[STT] Silence/noise threshold not met (speech=%.2fs "
+                  "live=%.2fs peak=%.0f noise=%.0f), aborting upload\n",
+                  (float)speechSamples / SAMPLE_RATE,
+                  (float)liveSpeechSamples / SAMPLE_RATE, peakSpeechEnergy,
+                  noiseFloor);
     return bail("quiet");
   }
 
@@ -672,17 +996,19 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   if (!captureStopped) {
     // Recording reached the hard 7-second max without endpoint firing
     Serial.printf(
-      "[STT] Endpoint at %.2fs (speech %.2fs, trailing_sil %lums [max-time], "
-      "noise %.0f, peak %.0f, spGate %.0f)\n",
-      (float)capturedSamples / SAMPLE_RATE,
-      (float)speechSamples / SAMPLE_RATE,
-      (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
-      noiseFloor, peakSpeechEnergy, speechActivityGate);
+        "[STT] Endpoint at %.2fs (speech %.2fs, trailing_sil %lums [max-time], "
+        "noise %.0f, peak %.0f, spGate %.0f)\n",
+        (float)capturedSamples / SAMPLE_RATE,
+        (float)speechSamples / SAMPLE_RATE,
+        (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE), noiseFloor,
+        peakSpeechEnergy, speechActivityGate);
   }
 
-  Serial.printf("[STT] Done. captured %.2f s, avg %.0f, loudest 100ms block %.0f (gate %.0f)\n",
+  Serial.printf("[STT] Done. captured %.2f s, avg %.0f, loudest 100ms block "
+                "%.0f (gate %.0f)\n",
                 (float)capturedSamples / SAMPLE_RATE,
-                (sent > 0 ? sumAbs / sent : 0.0f), maxBlkAvg, speechActivityGate);
+                (sent > 0 ? sumAbs / sent : 0.0f), maxBlkAvg,
+                speechActivityGate);
   if (!speechStarted)
     return bail("quiet");
 
@@ -700,130 +1026,72 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   Serial.println("[STT] Upload complete. Waiting for response...");
   setEmotion(EMOTION_THINKING);
 
-  // Speculatively pre-resolve DNS for active LLM & TTS hosts while waiting for STT response
+  // Speculatively pre-resolve DNS for active LLM & TTS hosts while waiting for
+  // STT response
   String llmHost, llmPath;
   if (llmProvider == "groq") {
-    if (parseUrl(groqEndpoint, llmHost, llmPath)) ensureDns(llmHost);
-    else ensureDns("api.groq.com");
+    if (parseUrl(groqEndpoint, llmHost, llmPath))
+      ensureDns(llmHost);
+    else
+      ensureDns("api.groq.com");
   } else {
-    if (parseUrl(llmEndpoint, llmHost, llmPath)) ensureDns(llmHost);
-    else ensureDns("generativelanguage.googleapis.com");
+    if (parseUrl(llmEndpoint, llmHost, llmPath))
+      ensureDns(llmHost);
+    else
+      ensureDns("generativelanguage.googleapis.com");
   }
   String ttsHost, ttsPath;
   if (ttsProvider == "fish" || ttsProvider == "fishaudio") {
-    if (parseUrl(fishEndpoint, ttsHost, ttsPath)) ensureDns(ttsHost);
+    if (parseUrl(fishEndpoint, ttsHost, ttsPath))
+      ensureDns(ttsHost);
   } else {
-    if (parseUrl(ttsEndpoint, ttsHost, ttsPath)) ensureDns(ttsHost);
+    if (parseUrl(ttsEndpoint, ttsHost, ttsPath))
+      ensureDns(ttsHost);
   }
-
-  uint32_t waitStart = millis();
-  while (!client.available() && client.connected() &&
-         millis() - waitStart < 12000) {
-    if (cancelRequest)
-      return bail("cancelled");
-    serviceUi();
-    vTaskDelay(pdMS_TO_TICKS(1));
-  }
-
-  Serial.printf("[STT] Response received after %lu ms (connected=%d, avail=%d)\n",
-                (unsigned long)(millis() - waitStart), client.connected(), client.available());
 
   String response;
-  response.reserve(512);
-  uint32_t readStart = millis();
-  int hdrEndIdx = -1;
-  long expectedContentLen = -1;
-  bool isChunkedResp = false;
-  while ((client.connected() || client.available()) &&
-         millis() - readStart < 10000 && response.length() < 6000) {
-    if (cancelRequest)
-      break;
-    while (client.available() && response.length() < 6000) {
-      uint8_t tmp[256];
-      size_t room = (size_t)(6000 - response.length());
-      size_t want = room < sizeof(tmp) ? room : sizeof(tmp);
-      int nr = client.read(tmp, want);
-      if (nr <= 0)
-        break;
-      response.concat((const char *)tmp, nr);
-      readStart = millis();
-    }
-    if (hdrEndIdx < 0) {
-      hdrEndIdx = response.indexOf("\r\n\r\n");
-      if (hdrEndIdx >= 0) {
-        String hdrLower = response.substring(0, hdrEndIdx);
-        hdrLower.toLowerCase();
-        if (hdrLower.indexOf("transfer-encoding:") >= 0 &&
-            hdrLower.indexOf("chunked") >= 0) {
-          isChunkedResp = true;
-        }
-        int clPos = hdrLower.indexOf("content-length:");
-        if (clPos >= 0) {
-          int clEnd = hdrLower.indexOf('\n', clPos);
-          String clVal = (clEnd > clPos) ? hdrLower.substring(clPos + 15, clEnd)
-                                         : hdrLower.substring(clPos + 15);
-          clVal.trim();
-          expectedContentLen = clVal.toInt();
-        }
-      }
-    }
-    if (hdrEndIdx >= 0) {
-      size_t bodyOff = (size_t)hdrEndIdx + 4;
-      if (expectedContentLen >= 0 &&
-          response.length() >= bodyOff + (size_t)expectedContentLen) {
-        break;
-      }
-      if (isChunkedResp &&
-          (response.indexOf("\r\n0\r\n\r\n", hdrEndIdx) >= 0 ||
-           response.startsWith("0\r\n\r\n", bodyOff))) {
-        break;
-      }
-    }
-    serviceUi();
-    yield();
-  }
-  client.stop();
-  if (cancelRequest) {
-    restoreWebAndAP(apWasUp);
-    return "";
+  String retryAfterVal;
+  int statusCode =
+      readSttHttpResponse(client, "STT", response, retryAfterVal);
+  if (statusCode == -2 || cancelRequest) {
+    return bail("cancelled");
   }
 
-  int nlIdx = response.indexOf("\r\n");
-  String statusLine = (nlIdx > 0) ? response.substring(0, nlIdx) : response;
-  int statusCode = 0;
-  if (statusLine.startsWith("HTTP/1.")) {
-    int sp = statusLine.indexOf(' ');
-    if (sp > 0)
-      statusCode = statusLine.substring(sp + 1, sp + 4).toInt();
-  }
-  Serial.printf("[STT] HTTP %d\n", statusCode);
-  int body = response.indexOf("\r\n\r\n");
-  if (body >= 0)
-    response = response.substring(body + 4);
-  if (isChunkedResp && response.length() > 0) {
-    String decoded;
-    decoded.reserve(response.length());
-    size_t pos = 0;
-    while (pos < response.length()) {
-      int lineEnd = response.indexOf("\r\n", pos);
-      if (lineEnd < 0)
-        break;
-      long cLen = strtol(response.substring(pos, lineEnd).c_str(), NULL, 16);
-      pos = (size_t)lineEnd + 2;
-      if (cLen <= 0)
-        break;
-      size_t take = min((size_t)cLen, response.length() - pos);
-      decoded += response.substring(pos, pos + take);
-      pos += take + 2;
+  if ((statusCode == 0 || statusCode == 429 || statusCode >= 500) &&
+      !triedFallback && altAvailable && replayBuf.count > 0) {
+    Serial.printf("[STT] Primary HTTP %d -> falling back to %s\n", statusCode,
+                  altCfg.sarvam ? "sarvam" : "groq");
+    addTerminalLog("[STT] Primary failed (HTTP " + String(statusCode) +
+                   ") -> fallback to " +
+                   String(altCfg.sarvam ? "Sarvam" : "Groq"));
+    triedFallback = true;
+    String fbResp, fbRetry;
+    int fbStatus = uploadSttReplay(altCfg, altHost, altPath, replayBuf.pcm,
+                                   replayBuf.count, fbResp, fbRetry);
+    if (fbStatus == -2 || cancelRequest) {
+      return bail("cancelled");
     }
-    if (decoded.length() > 0)
-      response = decoded;
+    if (fbStatus == 200 || statusCode == 0 ||
+        (statusCode >= 500 && fbStatus > 0 && fbStatus != 429)) {
+      statusCode = fbStatus;
+      response = fbResp;
+      retryAfterVal = fbRetry;
+    }
   }
+  replayBuf.release();
+
   if (statusCode != 200) {
     Serial.print("[STT] Error body: ");
     Serial.println(response.substring(0, 300));
-    sttFail =
-        (statusCode > 0) ? ("HTTP " + String(statusCode)) : String("no reply");
+    if (statusCode == 429) {
+      sttFail = retryAfterVal.length()
+                    ? ("HTTP 429 (retry after " + retryAfterVal + "s)")
+                    : String("HTTP 429 (rate limited)");
+      addTerminalLog("[STT] " + sttFail);
+    } else {
+      sttFail =
+          (statusCode > 0) ? ("HTTP " + String(statusCode)) : String("no reply");
+    }
     restoreWebAndAP(apWasUp);
     return "";
   }
@@ -833,8 +1101,19 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   text.trim();
   Serial.print("[STT] Text: ");
   Serial.println(text);
-  if (!text.length())
-    sttFail = "empty";
+  if (!text.length()) {
+    const uint32_t MIN_UNCLEAR_SPEECH_SAMPLES = (SAMPLE_RATE * 450UL) / 1000UL;
+    if (liveSpeechSamples >= MIN_UNCLEAR_SPEECH_SAMPLES &&
+        peakSpeechEnergy >= max(900.0f, noiseFloor * 3.0f)) {
+      sttFail = "empty";
+    } else {
+      Serial.printf("[STT] Empty transcript after brief/low audio "
+                    "(live=%.2fs peak=%.0f noise=%.0f); treating as quiet\n",
+                    (float)liveSpeechSamples / SAMPLE_RATE, peakSpeechEnergy,
+                    noiseFloor);
+      sttFail = "quiet";
+    }
+  }
   restoreWebAndAP(apWasUp);
   return text;
 }

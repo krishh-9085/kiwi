@@ -67,10 +67,9 @@ bool hasAny(const String &s, std::initializer_list<const char *> words) {
 // ============================================================
 // COMMAND: TIME / CLOCK
 // ============================================================
+// Helper avoids redundant heap copy + lowercasing when caller already normalized qIn
 bool handleTimeCommand(const String &qIn) {
-  String q = qIn;
-  q.toLowerCase();
-  q.trim();
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 
   // If query is about a timer or alarm, do NOT intercept as clock!
   if (hasAny(q, {"timer", "countdown", "alarm", "alaram", "टाइमर", "अलार्म",
@@ -197,9 +196,7 @@ bool handleTimeCommand(const String &qIn) {
 // COMMAND: WEATHER
 // ============================================================
 bool handleWeatherCommand(const String &qIn) {
-  String q = qIn;
-  q.toLowerCase();
-  q.trim();
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 
   // Negative filter: Prevent science, educational, or biology questions from
   // being hijacked
@@ -253,15 +250,26 @@ bool handleWeatherCommand(const String &qIn) {
 
   Serial.println("[CMD] weather requested");
   setEmotion(EMOTION_THINKING);
-  if (millis() - lastWeatherFetchAt > 15 * 60 * 1000 || weatherCode < 0) {
+  if (shouldRefreshWeather(15UL * 60UL * 1000UL)) {
     fetchWeather();
   }
   showWeatherScreen = true;
   soundWeather();
 
   String voiceReply;
-  if (sttLang == "hi" || containsDevanagari(qIn) ||
-      hasAny(q, {"mausam", "मौसम", "वेदर"})) {
+  if (!hasValidWeatherData()) {
+    if (sttLang == "hi" || containsDevanagari(qIn) ||
+        hasAny(q, {"mausam", "मौसम", "वेदर"})) {
+      voiceReply = (WiFi.status() != WL_CONNECTED)
+                       ? "Abhi Wi-Fi connected nahi hai, mausam nahi dekh paa raha."
+                       : "Abhi live mausam ki jankari nahi mil paa rahi hai.";
+    } else {
+      voiceReply = (WiFi.status() != WL_CONNECTED)
+                       ? "Wi-Fi is offline, so I cannot fetch the live weather right now."
+                       : "I could not fetch the live weather right now.";
+    }
+  } else if (sttLang == "hi" || containsDevanagari(qIn) ||
+             hasAny(q, {"mausam", "मौसम", "वेदर"})) {
     voiceReply = weatherCity + " mein mausam " + weatherDesc +
                  " hai, aur taapmaan " + String((int)round(weatherTemp)) +
                  " degree Celsius hai.";
@@ -297,9 +305,7 @@ bool handleWeatherCommand(const String &qIn) {
 // COMMAND: VOLUME FAST-PATH (<50ms)
 // ============================================================
 bool handleVolumeCommand(const String &qIn) {
-  String q = qIn;
-  q.toLowerCase();
-  q.trim();
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 
   // Negative filter: Prevent science/acoustics questions from triggering volume
   if (hasAny(q, {"speed of sound", "sound wave", "sound waves", "ultrasound",
@@ -362,7 +368,7 @@ bool handleVolumeCommand(const String &qIn) {
 
   if (targetVol >= 0) {
     speakerVolume = targetVol;
-    saveConfig();
+    saveVolumeNvsOnly();
 
     // Instant acoustic feedback in new volume
     if (targetVol == 0) {
@@ -403,9 +409,7 @@ bool handleVolumeCommand(const String &qIn) {
 // COMMAND: SLEEP MODE FAST-PATH (<50ms)
 // ============================================================
 bool handleSleepCommand(const String &qIn) {
-  String q = qIn;
-  q.toLowerCase();
-  q.trim();
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 
   // Negative filter: Reject explanations or questions about sleep
   if (hasAny(q, {"why do", "how much", "what is", "explain", "story",
@@ -454,8 +458,7 @@ bool handleSleepCommand(const String &qIn) {
 // COMMAND: HUNGER & PET FEEDING / APOLOGY
 // ============================================================
 bool handleHungerCommand(const String &qIn) {
-  String q = qIn;
-  q.toLowerCase();
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 
   // 1. Toggle / Disable Hunger Routine
   if (hasAny(q, {"bhook band", "bhookh band", "hunger band", "disable hunger",
@@ -519,14 +522,13 @@ bool handleHungerCommand(const String &qIn) {
 // COMMAND: PERSONALITY MODE SWITCH (<50ms FAST-PATH)
 // ============================================================
 bool handlePersonalityCommand(const String &qIn) {
-  String q = qIn;
-  q.toLowerCase();
-  q.trim();
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 
-  // Never hijack jokes, stories, or general questions
+  // Never hijack jokes, stories, face expression commands, or general questions
   if (hasWord(q, {"joke", "jokes", "story", "kahani", "chutkula", "meaning",
-                  "matlab", "why", "explain"}) ||
-      hasAny(q, {"sunao", "batao", "tell me a", "kya kar raha"})) {
+                  "matlab", "why", "explain", "face", "expression"}) ||
+      hasAny(q, {"sunao", "batao", "tell me a", "kya kar raha",
+                 "चेहरा", "फेस", "एक्सप्रेशन"})) {
     return false;
   }
 
@@ -586,7 +588,7 @@ bool handlePersonalityCommand(const String &qIn) {
   if (target.length() == 0)
     return false;
 
-  applyPersonalityMode(target, true, true, true);
+  applyPersonalityMode(target, true, true, false);
   bool preferEn = (replyLang == "en") ||
                   (sttLang == "en" && !containsDevanagari(qIn) &&
                    !hasAny(q, {"karo", "kardo", "bano", "jao", "lagao", "aao",
@@ -597,8 +599,31 @@ bool handlePersonalityCommand(const String &qIn) {
       break;
     }
   }
-  setEmotion(EMOTION_IDLE);
-  returnIdleAt = 0;
+  setEmotion(getPersonalityEmotion(target));
+  returnIdleAt = millis() + 1800UL;
   emotionAutoReturnAt = 0;
+  return true;
+}
+
+// ============================================================
+// COMMAND: NEW TOPIC / RESET CONVERSATION HISTORY
+// ============================================================
+bool handleNewTopicCommand(const String &qIn) {
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
+
+  if (!hasAny(q, {"new topic", "naya topic", "naya sawal", "reset chat",
+                  "clear chat", "forget chat", "clear conversation",
+                  "clear memory", "bhool jao", "forget that",
+                  "forget everything"})) {
+    return false;
+  }
+
+  clearConversationHistory();
+  showEmotionFor(EMOTION_CONFUSED);
+  bool preferEn = (replyLang == "en") ||
+                  (sttLang == "en" && !containsDevanagari(qIn) &&
+                   !hasAny(q, {"naya", "bhool", "jao"}));
+  speakText(preferEn ? "Alright, starting fresh! Ask me anything new."
+                     : "Theek hai, sab bhool gaya. Naya sawal poocho!");
   return true;
 }

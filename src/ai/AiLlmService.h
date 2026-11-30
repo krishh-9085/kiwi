@@ -6,4 +6,5 @@ typedef std::function<void(const String &sentence, bool isFinal)> SentenceCallba
 
 String askGemini(const String &prompt, SentenceCallback onSentence = nullptr, bool includeHistory = true);
 String askGroq(const String &prompt, SentenceCallback onSentence = nullptr, bool includeHistory = true);
-String askLLM(const String &prompt, SentenceCallback onSentence = nullptr, bool saveChatHistory = true);
+String askLLM(const String &prompt, SentenceCallback onSentence = nullptr,
+              bool saveChatHistory = true, bool executeActions = true);

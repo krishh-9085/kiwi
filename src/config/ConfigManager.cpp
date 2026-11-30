@@ -6,11 +6,105 @@
 #include "web/WebPortal.h"
 #include <Preferences.h>
 #include <WiFi.h>
+#include <esp_rom_crc.h>
 
 static Preferences prefs;
 static bool configDirty = false;
 static uint32_t configDirtyAt = 0;
-static const uint32_t CONFIG_DEBOUNCE_MS = 10000; // 10 seconds of idle debounce
+static const uint32_t CONFIG_DEBOUNCE_MS = 2500; // 2.5 seconds of idle debounce
+
+static uint32_t crcFeedStr(uint32_t crc, const String &s) {
+  uint32_t len = (uint32_t)s.length();
+  crc = esp_rom_crc32_le(crc, (const uint8_t *)&len, sizeof(len));
+  if (len > 0)
+    crc = esp_rom_crc32_le(crc, (const uint8_t *)s.c_str(), len);
+  return crc;
+}
+
+static uint32_t calcConfigCrc() {
+  uint32_t crc = 0;
+  crc = crcFeedStr(crc, wifiSSID);
+  crc = crcFeedStr(crc, wifiPassword);
+  crc = crcFeedStr(crc, sttProvider);
+  crc = crcFeedStr(crc, sttLang);
+  crc = crcFeedStr(crc, sttEndpoint);
+  crc = crcFeedStr(crc, sttKey);
+  crc = crcFeedStr(crc, sttModel);
+  crc = crcFeedStr(crc, groqSttEndpoint);
+  crc = crcFeedStr(crc, groqSttKey);
+  crc = crcFeedStr(crc, groqSttModel);
+  crc = crcFeedStr(crc, systemPrompt);
+  crc = crcFeedStr(crc, personalityMode);
+  crc = crcFeedStr(crc, llmProvider);
+  crc = crcFeedStr(crc, llmEndpoint);
+  crc = crcFeedStr(crc, llmModel);
+  crc = crcFeedStr(crc, llmKey);
+  crc = crcFeedStr(crc, groqEndpoint);
+  crc = crcFeedStr(crc, groqModel);
+  crc = crcFeedStr(crc, groqKey);
+  crc = crcFeedStr(crc, ttsProvider);
+  crc = crcFeedStr(crc, ttsEndpoint);
+  crc = crcFeedStr(crc, ttsModel);
+  crc = crcFeedStr(crc, ttsVoice);
+  crc = crcFeedStr(crc, ttsKey);
+  crc = crcFeedStr(crc, fishEndpoint);
+  crc = crcFeedStr(crc, fishModel);
+  crc = crcFeedStr(crc, fishVoice);
+  crc = crcFeedStr(crc, fishKey);
+  crc = crcFeedStr(crc, replyLang);
+  crc = crcFeedStr(crc, weatherCity);
+  crc = crcFeedStr(crc, weatherLat);
+  crc = crcFeedStr(crc, weatherLon);
+  crc = crcFeedStr(crc, mdnsHostname);
+  crc = crcFeedStr(crc, String(apPasswordBuf));
+  int32_t ints[] = {
+      speakerVolume,
+      displayBrightness,
+      nightMode,
+      nightBrightness,
+      tzOffsetMin,
+      circadianSleepStart,
+      circadianSleepStartMin,
+      circadianSleepEnd,
+      circadianSleepEndMin,
+      boredomMinutes,
+      (int32_t)currentEyeSkin.load(),
+      touchDebounceMs,
+      (int32_t)touchActTopTap,
+      (int32_t)touchActTopDbl,
+      (int32_t)touchActTopTpl,
+      (int32_t)touchActTopHold,
+      (int32_t)touchActLeftTap,
+      (int32_t)touchActLeftDbl,
+      (int32_t)touchActRightTap,
+      (int32_t)touchActRightDbl,
+      (int32_t)touchActLeftHold,
+      (int32_t)touchActRightHold,
+      micSlotLocked.load() ? micSlot : -1,
+      faceTweenMs.load(),
+      maxChatHistory,
+      sttTrailingMs,
+      sttMaxSilenceMs};
+  crc = esp_rom_crc32_le(crc, (const uint8_t *)ints, sizeof(ints));
+  uint8_t flags[] = {(uint8_t)circadianSleepEnabled,
+                     (uint8_t)ecoSleepEnabled,
+                     (uint8_t)greetingsEnabled,
+                     (uint8_t)hungerEnabled,
+                     (uint8_t)soundReactiveEnabled.load(),
+                     (uint8_t)wakeWordEnabled.load(),
+                     wakeWordModel,
+                     (uint8_t)wakeWordSpikeTrigger,
+                     (uint8_t)rgbLedEnabled.load(),
+                     rgbLedBrightness.load(),
+                     (uint8_t)boredomEnabled,
+                     (uint8_t)showMouth.load(),
+                     (uint8_t)touchFeedbackSound,
+                     (uint8_t)micSlotLocked.load()};
+  crc = esp_rom_crc32_le(crc, flags, sizeof(flags));
+  float flts[] = {ttsPace, wakeWordCutoff, wakeWordGain, sttNoiseK, sttRelK};
+  crc = esp_rom_crc32_le(crc, (const uint8_t *)flts, sizeof(flts));
+  return crc;
+}
 
 String sanitizeHostname(const String &raw) {
   String out = "";
@@ -165,8 +259,14 @@ void loadConfig() {
       sanitizeField(prefs.getString("groqsttmodel", DEFAULT_GROQ_STT_MODEL),
                     DEFAULT_GROQ_STT_MODEL);
 
-  systemPrompt =
+  String legacyPrompt =
       sanitizeField(prefs.getString("prompt", DEFAULT_PROMPT), DEFAULT_PROMPT);
+  if (prefs.isKey("custom_prompt")) {
+    systemPrompt = sanitizeField(prefs.getString("custom_prompt", legacyPrompt),
+                                 legacyPrompt.c_str());
+  } else {
+    systemPrompt = legacyPrompt;
+  }
   if (systemPrompt.length() == 0) {
     systemPrompt = DEFAULT_PROMPT;
   }
@@ -289,25 +389,30 @@ void loadConfig() {
   hungerEnabled = prefs.getBool("hunger_en", true);
   soundReactiveEnabled = prefs.getBool("snd_react", false);
   wakeWordEnabled = prefs.getBool("ww_en", true);
-  wakeWordModel = prefs.getUChar("ww_model", WAKE_WORD_HEY_KIWI);
-  if (wakeWordModel > WAKE_WORD_HEY_KIWI)
-    wakeWordModel = WAKE_WORD_HEY_KIWI;
+  wakeWordModel = prefs.getUChar("ww_model", WAKE_WORD_ALEXA);
+  if (wakeWordModel != WAKE_WORD_ALEXA)
+    wakeWordModel = WAKE_WORD_ALEXA;
 
-  float defCutoff = (wakeWordModel == WAKE_WORD_HEY_KIWI) ? 0.92f : 0.90f;
-  wakeWordCutoff = prefs.getFloat("ww_cutoff", defCutoff);
-  if (!prefs.getBool("ww_kiwi_v1", false)) {
-    // One-time activation of newly trained Hey Kiwi model & 0-FAPH cutoff (0.92)
-    wakeWordModel = WAKE_WORD_HEY_KIWI;
-    wakeWordCutoff = 0.92f;
+  wakeWordCutoff = prefs.getFloat("ww_cutoff", 0.90f);
+  if (!prefs.getBool("ww_alexa_only_v1", false)) {
+    // One-time migration off removed Hey Kiwi model back to Alexa (cutoff=0.90)
+    uint8_t storedModel = prefs.getUChar("ww_model", WAKE_WORD_ALEXA);
+    bool wasLegacyKiwi = (storedModel != WAKE_WORD_ALEXA) ||
+                         (fabsf(wakeWordCutoff - 0.95f) < 0.005f);
+    if (wasLegacyKiwi) {
+      wakeWordCutoff = 0.90f;
+    }
+    wakeWordModel = WAKE_WORD_ALEXA;
     prefs.end();
-    prefs.begin("myrobot", false);
-    prefs.putUChar("ww_model", wakeWordModel);
-    prefs.putFloat("ww_cutoff", wakeWordCutoff);
-    prefs.putBool("ww_mig_v1", true);
-    prefs.putBool("ww_kiwi_v1", true);
-    prefs.end();
+    if (prefs.begin("myrobot", false)) {
+      prefs.putUChar("ww_model", wakeWordModel);
+      prefs.putFloat("ww_cutoff", wakeWordCutoff);
+      prefs.putBool("ww_alexa_only_v1", true);
+      prefs.end();
+    }
     prefs.begin("myrobot", true);
-    Serial.println("[CONFIG] Activated Hey Kiwi wake-word model (cutoff=0.92)");
+    Serial.printf("[CONFIG] Wake word standardized on Alexa (cutoff=%.2f)\n",
+                  wakeWordCutoff);
   }
 
   rgbLedEnabled = prefs.getBool("rgb_en", true);
@@ -358,8 +463,7 @@ void loadConfig() {
 
   touchFeedbackSound = prefs.getBool("tch_snd", true);
 
-  touchActTopTap =
-      (TouchAction)prefs.getInt("act_top_tap", (int)TOUCH_ACT_PET);
+  touchActTopTap = (TouchAction)prefs.getInt("act_top_tap", (int)TOUCH_ACT_PET);
   if ((int)touchActTopTap < 0 || (int)touchActTopTap > (int)TOUCH_ACT_NONE) {
     touchActTopTap = TOUCH_ACT_PET;
   }
@@ -415,14 +519,15 @@ void loadConfig() {
   if (savedApPass.length() < 8 || savedApPass.startsWith("kiwi-")) {
     savedApPass = "25691128";
     prefs.end();
-    prefs.begin("myrobot", false);
-    prefs.putString("ap_pass", savedApPass);
-    prefs.end();
+    if (prefs.begin("myrobot", false)) {
+      prefs.putString("ap_pass", savedApPass);
+      prefs.end();
+    }
     prefs.begin("myrobot", true);
   }
   strncpy(apPasswordBuf, savedApPass.c_str(), sizeof(apPasswordBuf) - 1);
   apPasswordBuf[sizeof(apPasswordBuf) - 1] = 0;
-  Serial.printf("[AP] AP Password: %s\n", apPasswordBuf);
+  Serial.println("[AP] AP Password loaded from NVS");
 
   mdnsHostname = sanitizeHostname(prefs.getString("hostname", "kiwi"));
   maxChatHistory = prefs.getInt("chat_hist", 4);
@@ -447,20 +552,37 @@ void loadConfig() {
   if (sttMaxSilenceMs < 300 || sttMaxSilenceMs > 5000)
     sttMaxSilenceMs = 1200;
 
-  // One-time migration to Single-Sensor Hold-to-Listen layout (preserves future UI edits)
-  if (!prefs.getBool("top_hold_v2", false)) {
+  // Schema-versioned one-time migration to Single-Sensor Hold-to-Listen layout
+  int cfgVer = prefs.getInt("cfg_ver", prefs.getBool("top_hold_v2", false) ? 2 : 1);
+  if (cfgVer < 2) {
     touchActTopTap = TOUCH_ACT_PET;
     touchActTopDbl = TOUCH_ACT_CLOCK;
     touchActTopTpl = TOUCH_ACT_CYCLE_SKIN;
     touchActTopHold = TOUCH_ACT_LISTEN;
     prefs.end();
-    prefs.begin("myrobot", false);
-    prefs.putInt("act_top_tap", (int)touchActTopTap);
-    prefs.putInt("act_top_dbl", (int)touchActTopDbl);
-    prefs.putInt("act_top_tpl", (int)touchActTopTpl);
-    prefs.putInt("act_top_hld", (int)touchActTopHold);
-    prefs.putBool("top_hold_v2", true);
-    Serial.println("[CONFIG] Migrated Top Head to Single-Sensor Hold-to-Listen profile (v2)");
+    if (prefs.begin("myrobot", false)) {
+      prefs.putInt("act_top_tap", (int)touchActTopTap);
+      prefs.putInt("act_top_dbl", (int)touchActTopDbl);
+      prefs.putInt("act_top_tpl", (int)touchActTopTpl);
+      prefs.putInt("act_top_hld", (int)touchActTopHold);
+      prefs.putBool("top_hold_v2", true);
+      prefs.putInt("cfg_ver", 2);
+      prefs.end();
+    }
+    Serial.println("[CONFIG] Migrated Top Head to Single-Sensor Hold-to-Listen "
+                   "profile (cfg_ver=2)");
+    return;
+  }
+
+  if (prefs.isKey("cfg_crc")) {
+    uint32_t storedCrc = prefs.getUInt("cfg_crc", 0);
+    uint32_t actualCrc = calcConfigCrc();
+    if (storedCrc != actualCrc) {
+      Serial.printf(
+          "[CONFIG] Warning: NVS CRC mismatch (stored=0x%08lX actual=0x%08lX); re-syncing CRC\n",
+          (unsigned long)storedCrc, (unsigned long)actualCrc);
+      saveConfig();
+    }
   }
 
   prefs.end();
@@ -474,158 +596,208 @@ void saveConfig() {
 }
 
 void savePersonalityNvsOnly() {
-  prefs.begin("myrobot", false);
-  prefs.putString("persona", personalityMode);
+  if (!prefs.begin("myrobot", false)) {
+    saveConfig();
+    return;
+  }
+  bool ok = (prefs.putString("persona", personalityMode) ==
+             personalityMode.length());
+  if (ok) {
+    uint32_t crc = calcConfigCrc();
+    if (prefs.putUInt("cfg_crc", crc) != sizeof(uint32_t))
+      ok = false;
+  }
   prefs.end();
+  if (!ok) {
+    saveConfig();
+  }
 }
 
-void saveConfigImmediate() {
-  prefs.begin("myrobot", false);
+void saveVolumeNvsOnly() {
+  if (!prefs.begin("myrobot", false)) {
+    saveConfig();
+    return;
+  }
+  bool ok = (prefs.putInt("volume", speakerVolume) == 4);
+  if (ok) {
+    uint32_t crc = calcConfigCrc();
+    if (prefs.putUInt("cfg_crc", crc) != sizeof(uint32_t))
+      ok = false;
+  }
+  prefs.end();
+  if (!ok) {
+    saveConfig();
+  }
+}
 
-  prefs.putString("ssid", wifiSSID);
-
-  prefs.putString("pass", wifiPassword);
-
-  prefs.putString("sttprov", sttProvider);
-
-  prefs.putString("sttlang", sttLang);
-
-  prefs.putString("stturl", sttEndpoint);
-
-  prefs.putString("sttkey", sttKey);
-
-  prefs.putString("sttmodel", sttModel);
-
-  prefs.putString("groqstturl", groqSttEndpoint);
-
-  prefs.putString("groqsttkey", groqSttKey);
-
-  prefs.putString("groqsttmodel", groqSttModel);
-
-  prefs.putString("prompt", systemPrompt);
-  prefs.putString("persona", personalityMode);
-
-  prefs.putString("llmprov", llmProvider);
-
-  prefs.putString("llmurl", llmEndpoint);
-
-  prefs.putString("llmmodel", llmModel);
-
-  prefs.putString("llmkey", llmKey);
-
-  prefs.putString("groqurl", groqEndpoint);
-
-  prefs.putString("groqmodel", groqModel);
-
-  prefs.putString("groqkey", groqKey);
-
-  prefs.putString("ttsprov", ttsProvider);
-
-  prefs.putString("ttsurl", ttsEndpoint);
-
-  prefs.putString("ttsmodel", ttsModel);
-
-  prefs.putString("ttsvoice", ttsVoice);
-
-  prefs.putFloat("tts_pace", ttsPace);
-
-  prefs.putString("ttskey", ttsKey);
-
-  prefs.putString("fishurl", fishEndpoint);
-
-  prefs.putString("fishmodel", fishModel);
-
-  prefs.putString("fishvoice", fishVoice);
-
-  prefs.putString("fishkey", fishKey);
-
-  prefs.putString("replang", replyLang);
-
-  prefs.putInt("volume", speakerVolume);
-
-  prefs.putInt("disp_bright", displayBrightness);
-
-  prefs.putInt("night_mode", nightMode);
-
-  prefs.putInt("night_bright", nightBrightness);
-
-  prefs.putBool("circ_en", circadianSleepEnabled);
-  prefs.putBool("eco_slp", ecoSleepEnabled);
-  prefs.putInt("tz_min", tzOffsetMin);
-  prefs.putBool("greet_en", greetingsEnabled);
-  prefs.putBool("hunger_en", hungerEnabled);
-  prefs.putBool("snd_react", soundReactiveEnabled);
-  prefs.putBool("ww_en", wakeWordEnabled);
-  prefs.putFloat("ww_cutoff", wakeWordCutoff);
-  prefs.putUChar("ww_model", wakeWordModel);
-  prefs.putFloat("ww_gain", wakeWordGain);
-  prefs.putBool("ww_spike", wakeWordSpikeTrigger);
-  prefs.putBool("rgb_en", rgbLedEnabled);
-  prefs.putUChar("rgb_bright", rgbLedBrightness);
-
-  prefs.putInt("circ_start", circadianSleepStart);
-  prefs.putInt("circ_smin", circadianSleepStartMin);
-
-  prefs.putInt("circ_end", circadianSleepEnd);
-  prefs.putInt("circ_emin", circadianSleepEndMin);
-
-  prefs.putBool("boredom", boredomEnabled);
-
-  prefs.putInt("boredom_mins", boredomMinutes);
-
-  prefs.putInt("eyeskin", (int)currentEyeSkin);
-
-  prefs.putBool("showmouth", showMouth);
-
-  prefs.putString("wthr_city", weatherCity);
-
-  prefs.putString("wthr_lat", weatherLat);
-
-  prefs.putString("wthr_lon", weatherLon);
-
-  prefs.putInt("tch_deb", touchDebounceMs);
-
-  prefs.putBool("tch_snd", touchFeedbackSound);
-
-  prefs.putInt("act_top_tap", (int)touchActTopTap);
-  prefs.putInt("act_top_dbl", (int)touchActTopDbl);
-  prefs.putInt("act_top_tpl", (int)touchActTopTpl);
-  prefs.putInt("act_top_hld", (int)touchActTopHold);
-  prefs.putInt("act_lt_tap", (int)touchActLeftTap);
-
-  prefs.putInt("act_lt_dbl", (int)touchActLeftDbl);
-
-  prefs.putInt("act_rt_tap", (int)touchActRightTap);
-
-  prefs.putInt("act_rt_dbl", (int)touchActRightDbl);
-
-  prefs.putInt("act_lt_hld", (int)touchActLeftHold);
-
-  prefs.putInt("act_rt_hld", (int)touchActRightHold);
-
-  if (micSlotLocked) {
-    prefs.putInt("micslot", micSlot);
-    prefs.putBool("micslot_lock", true);
-  } else {
-    prefs.remove("micslot");
-    prefs.putBool("micslot_lock", false);
+bool saveConfigImmediate() {
+  if (!prefs.begin("myrobot", false)) {
+    Serial.println("[CONFIG] ERROR: Failed to open NVS namespace for write!");
+    configDirty = true;
+    configDirtyAt = millis();
+    return false;
   }
 
-  prefs.putString("hostname", mdnsHostname);
-  prefs.putInt("face_tween", faceTweenMs);
-  prefs.putInt("chat_hist", maxChatHistory);
-  prefs.putString("ap_pass", String(apPasswordBuf));
+  bool ok = true;
+  bool wroteAny = false;
+  auto putStr = [&](const char *k, const String &v) {
+    if (!prefs.isKey(k) || prefs.getString(k, "") != v) {
+      if (prefs.putString(k, v) != v.length()) {
+        ok = false;
+      }
+      wroteAny = true;
+    }
+  };
+  auto putInt = [&](const char *k, int32_t v) {
+    if (!prefs.isKey(k) || prefs.getInt(k, INT32_MIN) != v) {
+      if (prefs.putInt(k, v) != 4) {
+        ok = false;
+      }
+      wroteAny = true;
+    }
+  };
+  auto putBool = [&](const char *k, bool v) {
+    if (!prefs.isKey(k) || prefs.getBool(k, !v) != v) {
+      if (prefs.putBool(k, v) != 1) {
+        ok = false;
+      }
+      wroteAny = true;
+    }
+  };
+  auto putUChar = [&](const char *k, uint8_t v) {
+    if (!prefs.isKey(k) || prefs.getUChar(k, (uint8_t)(v ^ 0xFF)) != v) {
+      if (prefs.putUChar(k, v) != 1) {
+        ok = false;
+      }
+      wroteAny = true;
+    }
+  };
+  auto putFlt = [&](const char *k, float v) {
+    float cur = prefs.isKey(k) ? prefs.getFloat(k, NAN) : NAN;
+    if (!prefs.isKey(k) || isnan(cur) || cur != v) {
+      if (prefs.putFloat(k, v) != sizeof(float)) {
+        ok = false;
+      }
+      wroteAny = true;
+    }
+  };
+
+  putInt("cfg_ver", 2);
+  putStr("ssid", wifiSSID);
+  putStr("pass", wifiPassword);
+  putStr("sttprov", sttProvider);
+  putStr("sttlang", sttLang);
+  putStr("stturl", sttEndpoint);
+  putStr("sttkey", sttKey);
+  putStr("sttmodel", sttModel);
+  putStr("groqstturl", groqSttEndpoint);
+  putStr("groqsttkey", groqSttKey);
+  putStr("groqsttmodel", groqSttModel);
+  putStr("prompt", systemPrompt);
+  putStr("custom_prompt", systemPrompt);
+  putStr("persona", personalityMode);
+  putStr("llmprov", llmProvider);
+  putStr("llmurl", llmEndpoint);
+  putStr("llmmodel", llmModel);
+  putStr("llmkey", llmKey);
+  putStr("groqurl", groqEndpoint);
+  putStr("groqmodel", groqModel);
+  putStr("groqkey", groqKey);
+  putStr("ttsprov", ttsProvider);
+  putStr("ttsurl", ttsEndpoint);
+  putStr("ttsmodel", ttsModel);
+  putStr("ttsvoice", ttsVoice);
+  putFlt("tts_pace", ttsPace);
+  putStr("ttskey", ttsKey);
+  putStr("fishurl", fishEndpoint);
+  putStr("fishmodel", fishModel);
+  putStr("fishvoice", fishVoice);
+  putStr("fishkey", fishKey);
+  putStr("replang", replyLang);
+  putInt("volume", speakerVolume);
+  putInt("disp_bright", displayBrightness);
+  putInt("night_mode", nightMode);
+  putInt("night_bright", nightBrightness);
+  putBool("circ_en", circadianSleepEnabled);
+  putBool("eco_slp", ecoSleepEnabled);
+  putInt("tz_min", tzOffsetMin);
+  putBool("greet_en", greetingsEnabled);
+  putBool("hunger_en", hungerEnabled);
+  putBool("snd_react", soundReactiveEnabled);
+  putBool("ww_en", wakeWordEnabled);
+  putFlt("ww_cutoff", wakeWordCutoff);
+  putUChar("ww_model", wakeWordModel);
+  putFlt("ww_gain", wakeWordGain);
+  putBool("ww_spike", wakeWordSpikeTrigger);
+  putBool("rgb_en", rgbLedEnabled);
+  putUChar("rgb_bright", rgbLedBrightness);
+  putInt("circ_start", circadianSleepStart);
+  putInt("circ_smin", circadianSleepStartMin);
+  putInt("circ_end", circadianSleepEnd);
+  putInt("circ_emin", circadianSleepEndMin);
+  putBool("boredom", boredomEnabled);
+  putInt("boredom_mins", boredomMinutes);
+  putInt("eyeskin", (int)currentEyeSkin);
+  putBool("showmouth", showMouth);
+  putStr("wthr_city", weatherCity);
+  putStr("wthr_lat", weatherLat);
+  putStr("wthr_lon", weatherLon);
+  putInt("tch_deb", touchDebounceMs);
+  putBool("tch_snd", touchFeedbackSound);
+  putInt("act_top_tap", (int)touchActTopTap);
+  putInt("act_top_dbl", (int)touchActTopDbl);
+  putInt("act_top_tpl", (int)touchActTopTpl);
+  putInt("act_top_hld", (int)touchActTopHold);
+  putInt("act_lt_tap", (int)touchActLeftTap);
+  putInt("act_lt_dbl", (int)touchActLeftDbl);
+  putInt("act_rt_tap", (int)touchActRightTap);
+  putInt("act_rt_dbl", (int)touchActRightDbl);
+  putInt("act_lt_hld", (int)touchActLeftHold);
+  putInt("act_rt_hld", (int)touchActRightHold);
+
+  if (micSlotLocked) {
+    putInt("micslot", micSlot);
+    putBool("micslot_lock", true);
+  } else {
+    if (prefs.isKey("micslot")) {
+      prefs.remove("micslot");
+      wroteAny = true;
+    }
+    putBool("micslot_lock", false);
+  }
+
+  putStr("hostname", mdnsHostname);
+  putInt("face_tween", faceTweenMs);
+  putInt("chat_hist", maxChatHistory);
+  putStr("ap_pass", String(apPasswordBuf));
 
   // STT Adaptive Endpointer Parameters
-  prefs.putInt("stt_trail_ms", sttTrailingMs);
-  prefs.putFloat("stt_noise_k", sttNoiseK);
-  prefs.putFloat("stt_rel_k", sttRelK);
-  prefs.putInt("stt_max_sil", sttMaxSilenceMs);
+  putInt("stt_trail_ms", sttTrailingMs);
+  putFlt("stt_noise_k", sttNoiseK);
+  putFlt("stt_rel_k", sttRelK);
+  putInt("stt_max_sil", sttMaxSilenceMs);
+
+  uint32_t crc = calcConfigCrc();
+  if (wroteAny || !prefs.isKey("cfg_crc") || prefs.getUInt("cfg_crc", 0) != crc) {
+    if (prefs.putUInt("cfg_crc", crc) != sizeof(uint32_t)) {
+      ok = false;
+    }
+    wroteAny = true;
+  }
 
   prefs.end();
-  configDirty = false;
-  configDirtyAt = 0;
-  Serial.println("[CONFIG] NVS flash write completed.");
+  if (ok) {
+    configDirty = false;
+    configDirtyAt = 0;
+    if (wroteAny) {
+      Serial.println("[CONFIG] NVS flash write completed.");
+    }
+  } else {
+    configDirty = true;
+    configDirtyAt = millis();
+    Serial.println("[CONFIG] ERROR: NVS flash write failed!");
+  }
+  return ok;
 }
 
 void serviceConfigManager() {

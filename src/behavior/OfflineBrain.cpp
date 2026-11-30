@@ -73,52 +73,45 @@ void handleOfflineBuddyTap() {
   case 0:
     // Loving Wink & Kiss
     setEmotion(EMOTION_WINK);
-    flourish = FL_HEART;
-    flourishT0 = millis();
+    setFlourish(FL_HEART);
     soundPetKiss();
     break;
 
   case 1:
     // Kawaii Puppy Eyes & Sparkle
     setEmotion(EMOTION_CUTE);
-    flourish = FL_SPARKLE;
-    flourishT0 = millis();
+    setFlourish(FL_SPARKLE);
     soundPetSparkle();
     break;
 
   case 2:
     // Musical Giggle & Laugh
     setEmotion(EMOTION_LAUGHING);
-    flourish = FL_NOTE;
-    flourishT0 = millis();
+    setFlourish(FL_NOTE);
     soundLaughing();
     break;
 
   case 3:
     // Lovestruck Hearts
     setEmotion(EMOTION_HEARTS);
-    flourish = FL_HEART;
-    flourishT0 = millis();
+    setFlourish(FL_HEART);
     soundPetLove();
     break;
 
   case 4:
     // Cheerful Desk Party
     setEmotion(EMOTION_PARTY);
-    flourish = FL_STAR;
-    flourishT0 = millis();
+    setFlourish(FL_STAR);
     soundPetPlayful();
     break;
 
   case 5:
   default:
     // Cute Desk Buddy Toast Notice (non-intrusive, friendly)
-    if (displayLock(100)) {
+    if (displayLock(150)) {
       statusOverlayUntil = millis() + 1200;
       drawMessage("Kiwi Desk Buddy", "Offline Mode <3");
       displayUnlock();
-    } else {
-      statusOverlayUntil = millis() + 1200;
     }
     soundPetSparkle();
     waitMs(1200, []() -> bool { return (bool)cancelRequest; });

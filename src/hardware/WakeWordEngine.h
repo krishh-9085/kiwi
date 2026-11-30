@@ -24,7 +24,7 @@ float wakeWordGetSensitivity();
 bool wakeWordIsEnabled();
 void wakeWordSetEnabled(bool en);
 
-// Set / switch wake word model (0=Alexa, 1=Hey Kiwi)
+// Set / switch wake word model (0=Alexa)
 bool wakeWordSetModel(uint8_t modelIndex);
 bool wakeWordParseModelIndex(const String &arg, uint8_t &outIdx);
 uint8_t wakeWordGetModel();

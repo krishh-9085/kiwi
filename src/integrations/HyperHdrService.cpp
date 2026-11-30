@@ -7,21 +7,55 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
+static portMUX_TYPE s_hyperInitMux = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t s_hyperMutex = NULL;
 static inline void ensureHyperMutex() {
-  if (!s_hyperMutex)
-    s_hyperMutex = xSemaphoreCreateMutex();
+  if (s_hyperMutex)
+    return;
+  SemaphoreHandle_t created = xSemaphoreCreateMutex();
+  portENTER_CRITICAL(&s_hyperInitMux);
+  if (!s_hyperMutex) {
+    s_hyperMutex = created;
+    created = NULL;
+  }
+  portEXIT_CRITICAL(&s_hyperInitMux);
+  if (created)
+    vSemaphoreDelete(created);
 }
 static inline bool hyperLock(uint32_t ms = 100) {
   ensureHyperMutex();
-  return !s_hyperMutex || xSemaphoreTake(s_hyperMutex, pdMS_TO_TICKS(ms)) == pdTRUE;
+  if (!s_hyperMutex)
+    return false;
+  return xSemaphoreTake(s_hyperMutex, pdMS_TO_TICKS(ms)) == pdTRUE;
 }
 static inline void hyperUnlock() {
   if (s_hyperMutex)
     xSemaphoreGive(s_hyperMutex);
+}
+
+static String escapeJsonValue(const String &s) {
+  String out;
+  out.reserve(s.length() + 4);
+  for (size_t i = 0; i < s.length(); i++) {
+    uint8_t c = (uint8_t)s[i];
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += (char)c;
+    } else if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else if (c == '\t') {
+      out += "\\t";
+    } else if (c >= 0x20 && c != 0x7F) {
+      out += (char)c;
+    }
+  }
+  return out;
 }
 
 static String s_discoveredHyperHdrIp = "";
@@ -167,6 +201,7 @@ bool discoverHyperHdrAsync(bool force) {
   if (!force && millis() - s_lastHyperHdrDiscovery < 15000)
     return false;
   s_lastHyperHdrDiscovery = millis();
+  s_hyperHdrDiscoveryActive = true;
 
   BaseType_t res = xTaskCreate(hyperHdrDiscoveryTask, "hhdr_disc_task", 4096, NULL, 1, &s_hyperHdrDiscoveryTaskHandle);
   if (res != pdPASS) {
@@ -179,59 +214,31 @@ bool discoverHyperHdrAsync(bool force) {
 }
 
 bool discoverHyperHdr(bool force) {
-  if (WiFi.status() != WL_CONNECTED)
-    return false;
-
-  bool hasIp = false;
-  bool isManual = false;
-  if (hyperLock()) {
-    if (s_manualHyperHdrIp.length() > 0) {
-      s_discoveredHyperHdrIp = s_manualHyperHdrIp;
-      s_discoveredHyperHdrPort = s_manualHyperHdrPort;
-      isManual = true;
-    }
-    hasIp = s_discoveredHyperHdrIp.length() > 0;
-    hyperUnlock();
-  }
-
-  if (isManual)
-    return true;
-
-  if (hasIp && !force)
-    return true;
-
-  if (!s_hyperHdrDiscoveryActive) {
-    if (!discoverHyperHdrAsync(force)) {
-      return isHyperHdrDiscovered();
-    }
-  }
-
-  uint32_t t0 = millis();
-  while (s_hyperHdrDiscoveryActive && (millis() - t0 < 3500)) {
-    serviceUi();
-    vTaskDelay(20 / portTICK_PERIOD_MS);
-  }
-
+  discoverHyperHdrAsync(force);
   return isHyperHdrDiscovered();
 }
 
-bool sendHyperHdrJson(const String &jsonPayload, String *outResponse) {
+struct HyperCmdItem {
+  char jsonPayload[256];
+};
+
+static QueueHandle_t s_hyperCmdQueue = NULL;
+static TaskHandle_t s_hyperCmdTaskHandle = NULL;
+
+static bool sendHyperHdrJsonSync(const String &jsonPayload,
+                                 String *outResponse) {
   if (WiFi.status() != WL_CONNECTED)
     return false;
 
   String ip = getHyperHdrIp();
-  if (!ip.length()) {
-    if (!discoverHyperHdr(false))
-      return false;
-    ip = getHyperHdrIp();
-  }
   if (!ip.length())
     return false;
 
   uint16_t port = getHyperHdrPort();
   HTTPClient http;
   WiFiClient client;
-  http.setTimeout(1200);
+  http.setConnectTimeout(400);
+  http.setTimeout(800);
 
   String url = "http://" + ip + ":" + String(port) + "/json-rpc";
   if (!http.begin(client, url))
@@ -248,9 +255,9 @@ bool sendHyperHdrJson(const String &jsonPayload, String *outResponse) {
     Serial.printf("[HYPERHDR] Command OK (%d): %s\n", code, jsonPayload.c_str());
   } else {
     Serial.printf("[HYPERHDR] Command failed (%d) url=%s body=%s\n", code, url.c_str(), jsonPayload.c_str());
-    // Respect 15s discovery cooldown after failure so retries do not freeze on mDNS
-    s_lastHyperHdrDiscovery = millis();
     if (hyperLock()) {
+      // Respect 15s discovery cooldown after failure so retries do not freeze on mDNS
+      s_lastHyperHdrDiscovery = millis();
       if (!s_manualHyperHdrIp.length()) {
         s_discoveredHyperHdrIp = ""; // allow re-scan after cooldown
       }
@@ -258,12 +265,90 @@ bool sendHyperHdrJson(const String &jsonPayload, String *outResponse) {
     }
   }
   http.end();
+  client.stop();
   return ok;
+}
+
+static void hyperCmdWorkerTask(void *param) {
+  (void)param;
+  HyperCmdItem item;
+  for (;;) {
+    if (xQueueReceive(s_hyperCmdQueue, &item, portMAX_DELAY) == pdTRUE) {
+      item.jsonPayload[sizeof(item.jsonPayload) - 1] = '\0';
+      sendHyperHdrJsonSync(String(item.jsonPayload), nullptr);
+    }
+  }
+}
+
+static bool ensureHyperWorker() {
+  if (s_hyperCmdQueue && s_hyperCmdTaskHandle)
+    return true;
+
+  if (!s_hyperCmdQueue) {
+    QueueHandle_t q = xQueueCreate(12, sizeof(HyperCmdItem));
+    portENTER_CRITICAL(&s_hyperInitMux);
+    if (!s_hyperCmdQueue) {
+      s_hyperCmdQueue = q;
+      q = NULL;
+    }
+    portEXIT_CRITICAL(&s_hyperInitMux);
+    if (q)
+      vQueueDelete(q);
+  }
+  if (!s_hyperCmdQueue)
+    return false;
+
+  if (!s_hyperCmdTaskHandle) {
+    TaskHandle_t handle = NULL;
+    if (xTaskCreate(hyperCmdWorkerTask, "hhdr_cmd_task", 4096, NULL, 1, &handle) != pdPASS) {
+      return false;
+    }
+    portENTER_CRITICAL(&s_hyperInitMux);
+    if (!s_hyperCmdTaskHandle) {
+      s_hyperCmdTaskHandle = handle;
+      handle = NULL;
+    }
+    portEXIT_CRITICAL(&s_hyperInitMux);
+    if (handle)
+      vTaskDelete(handle);
+  }
+  return true;
+}
+
+bool sendHyperHdrJson(const String &jsonPayload, String *outResponse) {
+  if (WiFi.status() != WL_CONNECTED)
+    return false;
+
+  String ip = getHyperHdrIp();
+  if (!ip.length()) {
+    discoverHyperHdrAsync(false);
+    return false;
+  }
+
+  if (outResponse != nullptr) {
+    return sendHyperHdrJsonSync(jsonPayload, outResponse);
+  }
+
+  if (jsonPayload.length() == 0 ||
+      jsonPayload.length() >= sizeof(HyperCmdItem::jsonPayload)) {
+    return false;
+  }
+  if (!ensureHyperWorker())
+    return false;
+
+  HyperCmdItem item;
+  strlcpy(item.jsonPayload, jsonPayload.c_str(), sizeof(item.jsonPayload));
+  if (xQueueSend(s_hyperCmdQueue, &item, 0) != pdTRUE) {
+    Serial.println("[HYPERHDR] Command queue full");
+    return false;
+  }
+  return true;
 }
 
 bool setHyperHdrComponentState(const String &component, bool state) {
   String body = "{\"command\":\"componentstate\",\"componentstate\":{\"component\":\"" +
-                component + "\",\"state\":" + (state ? "true" : "false") + "}}";
+                escapeJsonValue(component) + "\",\"state\":" +
+                (state ? "true" : "false") + "}}";
   return sendHyperHdrJson(body);
 }
 
@@ -330,7 +415,7 @@ bool setHyperHdrEffect(const String &effectName, int priority, int durationMs) {
     return false;
 
   String body = "{\"command\":\"effect\",\"priority\":" + String(priority) +
-                ",\"effect\":{\"name\":\"" + effectName + "\"}" +
+                ",\"effect\":{\"name\":\"" + escapeJsonValue(effectName) + "\"}" +
                 ",\"duration\":" + String(durationMs) +
                 ",\"origin\":\"MyRobot\"}";
   s_screenSyncActive = false;

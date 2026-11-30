@@ -6,17 +6,31 @@
 #include "core/Timing.h"
 #include "net/WifiManager.h"
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
+static constexpr size_t kMaxWledEffectsBytes = 8192;
+static portMUX_TYPE s_wledInitMux = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t s_wledMutex = NULL;
 static inline void ensureWledMutex() {
-  if (!s_wledMutex)
-    s_wledMutex = xSemaphoreCreateMutex();
+  if (s_wledMutex)
+    return;
+  SemaphoreHandle_t created = xSemaphoreCreateMutex();
+  portENTER_CRITICAL(&s_wledInitMux);
+  if (!s_wledMutex) {
+    s_wledMutex = created;
+    created = NULL;
+  }
+  portEXIT_CRITICAL(&s_wledInitMux);
+  if (created)
+    vSemaphoreDelete(created);
 }
 static inline bool wledLock(uint32_t ms = 100) {
   ensureWledMutex();
-  return !s_wledMutex || xSemaphoreTake(s_wledMutex, pdMS_TO_TICKS(ms)) == pdTRUE;
+  if (!s_wledMutex)
+    return false;
+  return xSemaphoreTake(s_wledMutex, pdMS_TO_TICKS(ms)) == pdTRUE;
 }
 static inline void wledUnlock() {
   if (s_wledMutex)
@@ -117,15 +131,55 @@ bool fetchWledEffectsList() {
 
   HTTPClient http;
   WiFiClient client;
-  http.setTimeout(1800);
+  http.setConnectTimeout(500);
+  http.setTimeout(1000);
   String url = "http://" + ip + "/json/eff";
   if (!http.begin(client, url))
     return false;
 
   int code = http.GET();
   if (code == 200) {
-    String body = http.getString();
+    int sz = http.getSize();
+    if (sz > (int)kMaxWledEffectsBytes) {
+      Serial.printf("[WLED] Effects response too large (%d B), skipping\n", sz);
+      http.end();
+      client.stop();
+      return false;
+    }
+    String body;
+    body.reserve(sz > 0 ? min(sz + 1, (int)kMaxWledEffectsBytes + 1) : 1024);
+    WiFiClient *stream = http.getStreamPtr();
+    uint8_t chunk[256];
+    uint32_t lastReadAt = millis();
+    bool ok = true;
+    while ((http.connected() || stream->available() > 0) &&
+           (sz < 0 || body.length() < (size_t)sz)) {
+      size_t avail = stream->available();
+      if (avail > 0) {
+        size_t want = avail > sizeof(chunk) ? sizeof(chunk) : avail;
+        int n = stream->read(chunk, want);
+        if (n > 0) {
+          if (body.length() + (size_t)n > kMaxWledEffectsBytes) {
+            Serial.println("[WLED] Effects JSON exceeded 8 KB cap; truncating");
+            ok = false;
+            break;
+          }
+          body.concat((const char *)chunk, (unsigned int)n);
+          lastReadAt = millis();
+        }
+      } else {
+        if (millis() - lastReadAt > 1000) {
+          ok = false;
+          break;
+        }
+        vTaskDelay(2 / portTICK_PERIOD_MS);
+      }
+    }
     http.end();
+    client.stop();
+    if (!ok || body.length() == 0)
+      return false;
+
     size_t len = body.length();
     if (wledLock()) {
       wledEffectsJson = body;
@@ -135,11 +189,28 @@ bool fetchWledEffectsList() {
     return true;
   }
   http.end();
+  client.stop();
   return false;
 }
 
 static void wledDiscoveryTask(void *param) {
+  (void)param;
   s_wledDiscoveryActive = true;
+
+  String mIp;
+  if (wledLock()) {
+    mIp = manualWledIp;
+    wledUnlock();
+  }
+
+  if (mIp.length() > 0) {
+    fetchWledEffectsList();
+    s_wledDiscoveryActive = false;
+    s_wledDiscoveryTaskHandle = NULL;
+    vTaskDelete(NULL);
+    return;
+  }
+
   Serial.println("[WLED] Auto-discovering WLED in background via mDNS...");
 
   String foundIp = "";
@@ -201,7 +272,15 @@ bool discoverWledAsync(bool force) {
   }
 
   if (mIp.length() > 0) {
-    if (!hasEff) fetchWledEffectsList();
+    if (hasEff || s_wledDiscoveryActive)
+      return true;
+    s_wledDiscoveryActive = true;
+    BaseType_t res = xTaskCreate(wledDiscoveryTask, "wled_disc_task", 4096, NULL,
+                                 1, &s_wledDiscoveryTaskHandle);
+    if (res != pdPASS) {
+      s_wledDiscoveryActive = false;
+      s_wledDiscoveryTaskHandle = NULL;
+    }
     return true;
   }
 
@@ -216,6 +295,7 @@ bool discoverWledAsync(bool force) {
     return false;
   lastDiscoveryAttempt = millis();
 
+  s_wledDiscoveryActive = true;
   BaseType_t res = xTaskCreate(wledDiscoveryTask, "wled_disc_task", 4096, NULL, 1, &s_wledDiscoveryTaskHandle);
   if (res != pdPASS) {
     Serial.println("[WLED] Failed to spawn background discovery task");
@@ -227,73 +307,40 @@ bool discoverWledAsync(bool force) {
 }
 
 bool discoverWled(bool force) {
-  if (WiFi.status() != WL_CONNECTED)
-    return false;
-
-  String mIp;
-  String dIp;
-  bool hasEff = false;
-  if (wledLock()) {
-    mIp = manualWledIp;
-    if (mIp.length() > 0) {
-      discoveredWledIp = mIp;
-    }
-    dIp = discoveredWledIp;
-    hasEff = wledEffectsJson.length() > 0;
-    wledUnlock();
-  }
-
-  if (mIp.length() > 0) {
-    if (!hasEff) fetchWledEffectsList();
-    return true;
-  }
-
-  if (dIp.length() > 0 && !force)
-    return true;
-
-  // Start background task if not already in progress
-  if (!s_wledDiscoveryActive) {
-    if (!discoverWledAsync(force)) {
-      return isWledDiscovered();
-    }
-  }
-
-  // Non-blocking wait while servicing procedural UI animations
-  uint32_t t0 = millis();
-  while (s_wledDiscoveryActive && (millis() - t0 < 3500)) {
-    serviceUi();
-    vTaskDelay(20 / portTICK_PERIOD_MS);
-  }
-
+  discoverWledAsync(force);
   return isWledDiscovered();
 }
 
-bool sendWledCommand(const String &urlParams) {
+struct WledCmdItem {
+  char urlParams[164];
+};
+
+static QueueHandle_t s_wledCmdQueue = NULL;
+static TaskHandle_t s_wledCmdTaskHandle = NULL;
+
+static bool sendWledCommandSync(const char *urlParams) {
   if (WiFi.status() != WL_CONNECTED)
     return false;
 
   String ip = getWledIp();
-  if (!ip.length()) {
-    if (!discoverWled(true))
-      return false;
-    ip = getWledIp();
-  }
   if (!ip.length())
     return false;
 
   HTTPClient http;
   WiFiClient client;
-  http.setTimeout(1200); // 1.2s timeout prevents freezing robot UI
-  String url = "http://" + ip + "/win" + urlParams;
+  http.setConnectTimeout(400);
+  http.setTimeout(800);
+  String url = "http://" + ip + "/win" + String(urlParams);
 
   if (!http.begin(client, url))
     return false;
 
   int code = http.GET();
   http.end();
+  client.stop();
 
   if (code > 0) {
-    Serial.printf("[WLED] Command OK (%d): %s\n", code, urlParams.c_str());
+    Serial.printf("[WLED] Command OK (%d): %s\n", code, urlParams);
     return true;
   } else {
     Serial.printf("[WLED] Command failed (%d), will re-scan IP on next command\n", code);
@@ -305,6 +352,76 @@ bool sendWledCommand(const String &urlParams) {
     }
     return false;
   }
+}
+
+static void wledCmdWorkerTask(void *param) {
+  (void)param;
+  WledCmdItem item;
+  for (;;) {
+    if (xQueueReceive(s_wledCmdQueue, &item, portMAX_DELAY) == pdTRUE) {
+      item.urlParams[sizeof(item.urlParams) - 1] = '\0';
+      sendWledCommandSync(item.urlParams);
+    }
+  }
+}
+
+static bool ensureWledWorker() {
+  if (s_wledCmdQueue && s_wledCmdTaskHandle)
+    return true;
+
+  if (!s_wledCmdQueue) {
+    QueueHandle_t q = xQueueCreate(8, sizeof(WledCmdItem));
+    portENTER_CRITICAL(&s_wledInitMux);
+    if (!s_wledCmdQueue) {
+      s_wledCmdQueue = q;
+      q = NULL;
+    }
+    portEXIT_CRITICAL(&s_wledInitMux);
+    if (q)
+      vQueueDelete(q);
+  }
+  if (!s_wledCmdQueue)
+    return false;
+
+  if (!s_wledCmdTaskHandle) {
+    TaskHandle_t handle = NULL;
+    if (xTaskCreate(wledCmdWorkerTask, "wled_cmd_task", 4096, NULL, 1, &handle) != pdPASS) {
+      return false;
+    }
+    portENTER_CRITICAL(&s_wledInitMux);
+    if (!s_wledCmdTaskHandle) {
+      s_wledCmdTaskHandle = handle;
+      handle = NULL;
+    }
+    portEXIT_CRITICAL(&s_wledInitMux);
+    if (handle)
+      vTaskDelete(handle);
+  }
+  return true;
+}
+
+bool sendWledCommand(const String &urlParams) {
+  if (WiFi.status() != WL_CONNECTED)
+    return false;
+  if (urlParams.length() == 0 || urlParams.length() >= sizeof(WledCmdItem::urlParams))
+    return false;
+
+  String ip = getWledIp();
+  if (!ip.length()) {
+    discoverWledAsync(false);
+    return false;
+  }
+
+  if (!ensureWledWorker())
+    return false;
+
+  WledCmdItem item;
+  strlcpy(item.urlParams, urlParams.c_str(), sizeof(item.urlParams));
+  if (xQueueSend(s_wledCmdQueue, &item, 0) != pdTRUE) {
+    Serial.println("[WLED] Command queue full, dropping oldest/new command");
+    return false;
+  }
+  return true;
 }
 
 bool setWledPower(bool on) {
@@ -359,11 +476,7 @@ int findWledEffectId(const String &query, String *outMatchedName) {
     wledUnlock();
   }
   if (!effectsSnap.length() && WiFi.status() == WL_CONNECTED && getWledIp().length()) {
-    fetchWledEffectsList();
-    if (wledLock()) {
-      effectsSnap = wledEffectsJson;
-      wledUnlock();
-    }
+    discoverWledAsync(false);
   }
 
   // 1. If we have live JSON list from WLED device, parse dynamically!

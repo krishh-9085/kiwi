@@ -4,7 +4,10 @@
 
 String escJson(String s);
 void invalidateStatusCache();
+bool tryParseEyeSkinArg(const String &raw, EyeSkin &outSkin);
 EyeSkin parseEyeSkinArg(const String &raw);
+bool parseStrictInt(const String &raw, int &outVal);
+bool parseStrictFloat(const String &raw, float &outVal);
 
 inline bool parsePortalBool(const String &v) {
   return (v == "1" || v == "true" || v == "on");

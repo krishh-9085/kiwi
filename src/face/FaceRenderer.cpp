@@ -21,15 +21,60 @@ static const float PI_F = 3.1415927f;
 static const float HALF_PI_F = 1.5707963f;
 
 static inline float clampf(float v, float lo, float hi) {
+  if (!isfinite(v))
+    return lo;
   return v < lo ? lo : (v > hi ? hi : v);
 }
-static inline int iround(float v) { return (int)lroundf(v); }
+static inline int iround(float v) {
+  if (!isfinite(v))
+    return 0;
+  return (int)lroundf(v);
+}
 static inline int minI(int a, int b) { return a < b ? a : b; }
 static inline int maxI(int a, int b) { return a > b ? a : b; }
 
+static inline float approachK(float cur, float tgt, float k) {
+  if (!isfinite(tgt))
+    return isfinite(cur) ? cur : 0.0f;
+  if (!isfinite(cur) || !isfinite(k))
+    return tgt;
+  return cur + (tgt - cur) * k;
+}
+
 // Frame-rate independent exponential smoothing.
 static inline float approach(float cur, float tgt, float rate, float dt) {
+  if (!isfinite(tgt))
+    return isfinite(cur) ? cur : 0.0f;
+  if (!isfinite(cur) || !isfinite(rate) || !isfinite(dt))
+    return tgt;
   return cur + (tgt - cur) * (1.0f - expf(-rate * dt));
+}
+
+// Precomputed 256-entry sin lookup table in [0, 1) turns (eliminates per-frame
+// trig loops).
+static constexpr int SIN_LUT_SIZE = 256;
+static float s_sinLut[SIN_LUT_SIZE];
+static bool s_sinLutReady = false;
+
+static void ensureSinLut() {
+  if (s_sinLutReady)
+    return;
+  for (int i = 0; i < SIN_LUT_SIZE; i++) {
+    s_sinLut[i] = sinf((float)i * (TWO_PI_F / (float)SIN_LUT_SIZE));
+  }
+  s_sinLutReady = true;
+}
+
+static inline float fastSinNorm(float turns) {
+  if (!isfinite(turns))
+    return 0.0f;
+  ensureSinLut();
+  float f = turns - floorf(turns);
+  float idxF = f * (float)SIN_LUT_SIZE;
+  int i0 = (int)idxF & (SIN_LUT_SIZE - 1);
+  int i1 = (i0 + 1) & (SIN_LUT_SIZE - 1);
+  float frac = idxF - (float)(int)idxF;
+  return s_sinLut[i0] + (s_sinLut[i1] - s_sinLut[i0]) * frac;
 }
 
 // sin()/cos() of (t / div) that stay precise after days of uptime: the phase is
@@ -40,17 +85,25 @@ static inline uint32_t periodOf(float div) {
 }
 static inline float swing(uint32_t t, float div) {
   uint32_t p = periodOf(div);
-  return sinf(TWO_PI_F * (float)(t % p) / (float)p);
+  return fastSinNorm((float)(t % p) / (float)p);
 }
 static inline float cwing(uint32_t t, float div) {
   uint32_t p = periodOf(div);
-  return cosf(TWO_PI_F * (float)(t % p) / (float)p);
+  return fastSinNorm((float)(t % p) / (float)p + 0.25f);
 }
 
 // Damped spring (semi-implicit Euler, sub-stepped so it is always stable).
 // Gives sizes a lively, slightly elastic "squash & stretch" settle.
 static void springStep(float &x, float &v, float tgt, float omega, float zeta,
                        float dt) {
+  if (!isfinite(tgt))
+    return;
+  if (!isfinite(x) || !isfinite(v) || !isfinite(dt) || !isfinite(omega) ||
+      !isfinite(zeta)) {
+    x = tgt;
+    v = 0.0f;
+    return;
+  }
   float left = dt;
   while (left > 0.0001f) {
     float h = left > 0.008f ? 0.008f : left;
@@ -58,6 +111,10 @@ static void springStep(float &x, float &v, float tgt, float omega, float zeta,
     v += a * h;
     x += v * h;
     left -= h;
+  }
+  if (!isfinite(x) || !isfinite(v)) {
+    x = tgt;
+    v = 0.0f;
   }
 }
 
@@ -73,51 +130,51 @@ static float speakGazeTgtX = 0.0f;
 static float speakGazeTgtY = -1.2f;
 static bool speakLookingAtUser = true;
 
-static void stepFace(float dt) {
+static void stepFace(const FaceRenderState &rs, float dt) {
   float omega = 24.0f;
   float zeta = 0.62f;
-  if (currentEmotion == EMOTION_SURPRISED ||
-      currentEmotion == EMOTION_SHOCKED || currentEmotion == EMOTION_SCARED ||
-      currentEmotion == EMOTION_EXCITED || currentEmotion == EMOTION_PARTY) {
+  if (rs.emotion == EMOTION_SURPRISED || rs.emotion == EMOTION_SHOCKED ||
+      rs.emotion == EMOTION_SCARED || rs.emotion == EMOTION_EXCITED ||
+      rs.emotion == EMOTION_PARTY) {
     omega = 29.0f;
     zeta = 0.52f;
-  } else if (currentEmotion == EMOTION_BORED || currentEmotion == EMOTION_SAD ||
-             currentEmotion == EMOTION_CRYING ||
-             currentEmotion == EMOTION_SLEEPING ||
-             currentEmotion == EMOTION_RELIEVED) {
+  } else if (rs.emotion == EMOTION_BORED || rs.emotion == EMOTION_SAD ||
+             rs.emotion == EMOTION_CRYING || rs.emotion == EMOTION_SLEEPING ||
+             rs.emotion == EMOTION_RELIEVED) {
     omega = 16.0f;
     zeta = 0.84f;
   }
 
-  springStep(faceNow.w, velW, faceTgt.w, omega, zeta, dt);
-  springStep(faceNow.h, velH, faceTgt.h, omega, zeta, dt);
-  springStep(faceNow.gap, velGap, faceTgt.gap, omega, zeta, dt);
-  springStep(faceNow.y, velY, faceTgt.y, omega, zeta, dt);
-  if (faceNow.w < 2.0f)
+  const FaceState &tgt = rs.tgt;
+  springStep(faceNow.w, velW, tgt.w, omega, zeta, dt);
+  springStep(faceNow.h, velH, tgt.h, omega, zeta, dt);
+  springStep(faceNow.gap, velGap, tgt.gap, omega, zeta, dt);
+  springStep(faceNow.y, velY, tgt.y, omega, zeta, dt);
+  if (!isfinite(faceNow.w) || faceNow.w < 2.0f)
     faceNow.w = 2.0f;
-  if (faceNow.h < 0.0f)
+  if (!isfinite(faceNow.h) || faceNow.h < 0.0f)
     faceNow.h = 0.0f;
 
-  const float R = 11.5f;
-  faceNow.r = approach(faceNow.r, faceTgt.r, R, dt);
-  faceNow.lidIn = approach(faceNow.lidIn, faceTgt.lidIn, R, dt);
-  faceNow.lidOut = approach(faceNow.lidOut, faceTgt.lidOut, R, dt);
-  faceNow.lidInR = approach(faceNow.lidInR, faceTgt.lidInR, R, dt);
-  faceNow.lidOutR = approach(faceNow.lidOutR, faceTgt.lidOutR, R, dt);
-  faceNow.cheek = approach(faceNow.cheek, faceTgt.cheek, R, dt);
-  faceNow.cheekR = approach(faceNow.cheekR, faceTgt.cheekR, R, dt);
-  faceNow.hR = approach(faceNow.hR, faceTgt.hR, R, dt);
-  faceNow.wR = approach(faceNow.wR, faceTgt.wR, R, dt);
-  faceNow.headTilt = approach(faceNow.headTilt, faceTgt.headTilt, 10.0f, dt);
-  faceNow.glint = approach(faceNow.glint, faceTgt.glint, 13.0f, dt);
-  faceNow.blush = approach(faceNow.blush, faceTgt.blush, 5.5f, dt);
-  faceNow.mouthW = approach(faceNow.mouthW, faceTgt.mouthW, R, dt);
-  faceNow.mouthH = approach(faceNow.mouthH, faceTgt.mouthH, R, dt);
-  faceNow.mouthCurve = approach(faceNow.mouthCurve, faceTgt.mouthCurve, R, dt);
-  faceNow.mouthY = approach(faceNow.mouthY, faceTgt.mouthY, R, dt);
-  faceNow.mouthStyle = faceTgt.mouthStyle;
-  faceNow.pupilScale =
-      approach(faceNow.pupilScale, faceTgt.pupilScale, 9.0f, dt);
+  // Factor shared R = 11.5f exponential coefficient once per frame.
+  const float kR = 1.0f - expf(-11.5f * dt);
+  faceNow.r = approachK(faceNow.r, tgt.r, kR);
+  faceNow.lidIn = approachK(faceNow.lidIn, tgt.lidIn, kR);
+  faceNow.lidOut = approachK(faceNow.lidOut, tgt.lidOut, kR);
+  faceNow.lidInR = approachK(faceNow.lidInR, tgt.lidInR, kR);
+  faceNow.lidOutR = approachK(faceNow.lidOutR, tgt.lidOutR, kR);
+  faceNow.cheek = approachK(faceNow.cheek, tgt.cheek, kR);
+  faceNow.cheekR = approachK(faceNow.cheekR, tgt.cheekR, kR);
+  faceNow.hR = approachK(faceNow.hR, tgt.hR, kR);
+  faceNow.wR = approachK(faceNow.wR, tgt.wR, kR);
+  faceNow.headTilt = approach(faceNow.headTilt, tgt.headTilt, 10.0f, dt);
+  faceNow.glint = approach(faceNow.glint, tgt.glint, 13.0f, dt);
+  faceNow.blush = approach(faceNow.blush, tgt.blush, 5.5f, dt);
+  faceNow.mouthW = approachK(faceNow.mouthW, tgt.mouthW, kR);
+  faceNow.mouthH = approachK(faceNow.mouthH, tgt.mouthH, kR);
+  faceNow.mouthCurve = approachK(faceNow.mouthCurve, tgt.mouthCurve, kR);
+  faceNow.mouthY = approachK(faceNow.mouthY, tgt.mouthY, kR);
+  faceNow.mouthStyle = tgt.mouthStyle;
+  faceNow.pupilScale = approach(faceNow.pupilScale, tgt.pupilScale, 9.0f, dt);
 }
 
 // ---------------------------------------------------------------------------
@@ -151,13 +208,13 @@ static void drawMouthShape(int cx, int cy, int w, int h, float curve,
   }
 
   if (style == MOUTH_WAVY) {
-    int amp = clampf((float)maxI(1, h / 2), 1.0f, 3.0f);
+    int amp = iround(clampf((float)maxI(1, h / 2), 1.0f, 3.0f));
     for (int x = -halfW; x <= halfW; x++) {
       float t = (float)x / (float)halfW;
-      int y = cy + iround(sinf(t * TWO_PI_F) * (float)amp);
+      int y = cy + iround(fastSinNorm(t) * (float)amp);
       int nx = (x < 0) ? x + 1 : (x > 0 ? x - 1 : 0);
       float tn = (float)nx / (float)halfW;
-      int yn = cy + iround(sinf(tn * TWO_PI_F) * (float)amp);
+      int yn = cy + iround(fastSinNorm(tn) * (float)amp);
       int lo = minI(y, yn);
       int hi = maxI(y, yn);
       display.drawFastVLine(cx + x, lo, (hi - lo) + 2, SSD1306_WHITE);
@@ -330,15 +387,16 @@ static void drawOneFlourishGlyph(Flourish fl, int x, int y, bool smallOnly) {
   }
 }
 
-static void drawFlourishAt(uint32_t now) {
-  if (flourish == FL_NONE)
+static void drawFlourishAt(uint32_t now, const FaceRenderState &rs) {
+  if (rs.flourish == FL_NONE)
     return;
-  uint32_t dt = now - flourishT0;
+  uint32_t dt = now - rs.flourishT0;
   if (dt > 1300) {
-    flourish = FL_NONE;
+    Flourish expected = rs.flourish;
+    flourish.compare_exchange_strong(expected, FL_NONE);
     return;
   }
-  if (currentEmotion == EMOTION_SLEEPING)
+  if (rs.emotion == EMOTION_SLEEPING)
     return;
   float p = dt / 1300.0f;
   if (p > 0.85f)
@@ -349,7 +407,7 @@ static void drawFlourishAt(uint32_t now) {
   int dx = iround(swing(dt, 120.0f) * 3.0f * p);
   // Flicker out near the end instead of vanishing abruptly
   if (!(p > 0.7f && ((now / 60) & 1))) {
-    drawOneFlourishGlyph(flourish, 64 + dx, y, false);
+    drawOneFlourishGlyph(rs.flourish, 64 + dx, y, false);
   }
   // Secondary trailing mini-particle for extra sparkle
   if (dt > 180) {
@@ -358,7 +416,7 @@ static void drawFlourishAt(uint32_t now) {
       float e2 = 1.0f - (1.0f - p2) * (1.0f - p2);
       int y2 = 52 - iround(e2 * 22.0f);
       int dx2 = -iround(swing(dt, 140.0f) * 4.0f * p2);
-      drawOneFlourishGlyph(flourish, 64 + 12 + dx2, y2, true);
+      drawOneFlourishGlyph(rs.flourish, 64 + 12 + dx2, y2, true);
     }
   }
 }
@@ -450,17 +508,18 @@ static EyeSkin lastEyeSkin = (EyeSkin)-1;
 
 static void drawDizzySpiral(int cx, int cy, int maxR, uint32_t now,
                             bool reverse) {
-  float spin = (float)fmod((double)now * 0.014, (double)TWO_PI_F);
+  const uint32_t spinPeriod = 449UL;
+  float spin = (float)(now % spinPeriod) / (float)spinPeriod;
   if (reverse)
     spin = -spin;
   int prevX = cx, prevY = cy;
   const int STEPS = 36;
   for (int i = 1; i <= STEPS; i++) {
     float frac = (float)i / (float)STEPS;
-    float ang = frac * TWO_PI_F * 2.25f + spin;
+    float turns = frac * 2.25f + spin;
     float rad = frac * (float)maxR;
-    int px = cx + iround(cosf(ang) * rad);
-    int py = cy + iround(sinf(ang) * rad);
+    int px = cx + iround(fastSinNorm(turns + 0.25f) * rad);
+    int py = cy + iround(fastSinNorm(turns) * rad);
     display.drawLine(prevX, prevY, px, py, SSD1306_WHITE);
     prevX = px;
     prevY = py;
@@ -519,14 +578,22 @@ static void drawCoolSunglasses(int cxL, int cyL, int cxR, int cyR, int wL,
 void drawFace(float soundLevel) {
   if (!oledOK)
     return;
-  if (bootInfoUntil && millis() < bootInfoUntil)
+  uint32_t infoUntil = bootInfoUntil.load();
+  if (infoUntil != 0 && (int32_t)(millis() - infoUntil) < 0)
     return;
   uint32_t now = millis();
+  if (!isfinite(soundLevel))
+    soundLevel = 0.0f;
+
+  FaceRenderState rs;
+  faceStateSnapshot(rs);
 
   float eyeOffset = 0.0f;
   float mouthPulse = 0.0f;
-  if (soundReactiveEnabled && bootWakeDone() && soundLevel > SOUND_REACT_ACTIVE_LEVEL) {
-    float norm = (soundLevel - SOUND_REACT_ACTIVE_LEVEL) / (1.0f - SOUND_REACT_ACTIVE_LEVEL);
+  if (soundReactiveEnabled && bootWakeDone() &&
+      soundLevel > SOUND_REACT_ACTIVE_LEVEL) {
+    float norm = (soundLevel - SOUND_REACT_ACTIVE_LEVEL) /
+                 (1.0f - SOUND_REACT_ACTIVE_LEVEL);
     if (norm > 1.0f)
       norm = 1.0f;
     if (norm > 0.78f) {
@@ -540,9 +607,9 @@ void drawFace(float soundLevel) {
   }
 
   bool skinChanged = false;
-  if (lastEyeSkin != currentEyeSkin) {
+  if (lastEyeSkin != rs.skin) {
     skinChanged = true;
-    lastEyeSkin = currentEyeSkin;
+    lastEyeSkin = rs.skin;
   }
 
   float dt =
@@ -550,44 +617,48 @@ void drawFace(float soundLevel) {
   lastRenderAt = now;
   dt = clampf(dt, 0.001f, 0.08f);
 
-  if (faceTweenMs <= 0 || skinChanged) {
-    faceNow = faceTgt;
+  if (rs.tweenMs <= 0 || skinChanged) {
+    faceNow = rs.tgt;
     velW = velH = velGap = velY = 0.0f;
   } else {
-    float speedScale = clampf(220.0f / (float)faceTweenMs, 0.35f, 2.5f);
-    stepFace(dt * speedScale);
+    float speedScale = clampf(220.0f / (float)rs.tweenMs, 0.35f, 2.5f);
+    stepFace(rs, dt * speedScale);
   }
 
-  if (currentEmotion == EMOTION_SLEEPING) {
+  if (rs.emotion == EMOTION_SLEEPING) {
     drawSleepingFace(now);
     return;
   }
 
   // ---- Gaze -------------------------------------------------------------
-  float tx = gazeTgtX, ty = gazeTgtY;
-  bool speechGazeActive = (currentEmotion == EMOTION_SPEAKING) ||
-                          (isSpeechPlaying() && !faceTgt.gazeLock);
+  float tx = rs.gazeTgtX, ty = rs.gazeTgtY;
+  if (!isfinite(tx))
+    tx = 0.0f;
+  if (!isfinite(ty))
+    ty = 0.0f;
+  bool speechGazeActive = (rs.emotion == EMOTION_SPEAKING) ||
+                          (isSpeechPlaying() && !rs.tgt.gazeLock);
 
-  if (faceTgt.gazeLock) {
-    tx = faceTgt.lockX;
-    ty = faceTgt.lockY;
-  } else if (currentEmotion != EMOTION_THINKING &&
-             currentEmotion != EMOTION_LISTENING && !speechGazeActive) {
+  if (rs.tgt.gazeLock) {
+    tx = isfinite(rs.tgt.lockX) ? rs.tgt.lockX : 0.0f;
+    ty = isfinite(rs.tgt.lockY) ? rs.tgt.lockY : 0.0f;
+  } else if (rs.emotion != EMOTION_THINKING &&
+             rs.emotion != EMOTION_LISTENING && !speechGazeActive) {
     tx += gazeMicroX; // involuntary micro-saccades
     ty += gazeMicroY;
   }
-  if (currentEmotion == EMOTION_THINKING) {
+  if (rs.emotion == EMOTION_THINKING) {
     // Calm, pensive upward-corner gaze
     tx = 2.2f + swing(now, 2600.0f) * 0.4f;
     ty = -3.8f + swing(now, 2000.0f) * 0.3f;
-  } else if (currentEmotion == EMOTION_LISTENING) {
+  } else if (rs.emotion == EMOTION_LISTENING) {
     // Attentive listening gaze: looking slightly up towards user's face
     tx = swing(now, 500.0f) * 1.5f;
     ty = -4.5f;
   } else if (speechGazeActive) {
     // Dynamic conversational gaze: mostly direct eye contact with user,
     // punctuated by realistic thinking saccades and speech-reactive micro-nods.
-    if (now >= speakNextSaccadeAt) {
+    if ((int32_t)(now - speakNextSaccadeAt) >= 0) {
       if (!speakLookingAtUser) {
         speakLookingAtUser = true;
         speakGazeTgtX = (float)random(-8, 9) * 0.1f;
@@ -631,7 +702,7 @@ void drawFace(float soundLevel) {
 
   // ---- Per-emotion body motion -----------------------------------------
   float offX = 0, offY = 0, sc = 1.0f;
-  switch (currentEmotion) {
+  switch (rs.emotion) {
   case EMOTION_IDLE: {
     // Continuous respiratory breath cycle (~3.2s period) + organic desk sigh
     // offset
@@ -655,7 +726,7 @@ void drawFace(float soundLevel) {
     offY = swing(now, 110.0f) * 2.0f;
     break;
   case EMOTION_ERROR: {
-    uint32_t t = now - emotionStartedAt;
+    uint32_t t = now - rs.emotionStartedAt;
     if (t < 800) {
       float damp = 1.0f - (float)t / 800.0f; // shake decays smoothly
       offX = sinf((float)t * 0.11f) * 3.0f * damp;
@@ -663,8 +734,8 @@ void drawFace(float soundLevel) {
     break;
   }
   case EMOTION_PETTED: {
-    uint32_t t = now - petMoodT0;
-    switch (petMood) {
+    uint32_t t = now - rs.petMoodT0;
+    switch (rs.petMood) {
     case PET_LOVE:
       offX = swing(t, 230.0f) * 2.5f;
       break;
@@ -713,7 +784,7 @@ void drawFace(float soundLevel) {
     offY = swing(now, 130.0f) * 2.5f;
     break;
   case EMOTION_SCARED: {
-    uint32_t t = now - emotionStartedAt;
+    uint32_t t = now - rs.emotionStartedAt;
     if (t < 500) {
       float damp = 1.0f - (float)t / 500.0f;
       offX = sinf((float)t * 0.14f) * 3.5f * damp;
@@ -766,20 +837,18 @@ void drawFace(float soundLevel) {
   }
 
   bool hasLivelyBounce =
-      (currentEmotion == EMOTION_HAPPY || currentEmotion == EMOTION_EXCITED ||
-       currentEmotion == EMOTION_PETTED || currentEmotion == EMOTION_PARTY ||
-       currentEmotion == EMOTION_SINGING ||
-       currentEmotion == EMOTION_LAUGHING || currentEmotion == EMOTION_CUTE ||
-       currentEmotion == EMOTION_HEARTS ||
-       currentEmotion == EMOTION_LOVESTRUCK ||
-       currentEmotion == EMOTION_PROUD || currentEmotion == EMOTION_RELIEVED ||
-       currentEmotion == EMOTION_CURIOUS || currentEmotion == EMOTION_WINK ||
-       currentEmotion == EMOTION_SMUG || currentEmotion == EMOTION_COOL ||
-       currentEmotion == EMOTION_SURPRISED);
+      (rs.emotion == EMOTION_HAPPY || rs.emotion == EMOTION_EXCITED ||
+       rs.emotion == EMOTION_PETTED || rs.emotion == EMOTION_PARTY ||
+       rs.emotion == EMOTION_SINGING || rs.emotion == EMOTION_LAUGHING ||
+       rs.emotion == EMOTION_CUTE || rs.emotion == EMOTION_HEARTS ||
+       rs.emotion == EMOTION_LOVESTRUCK || rs.emotion == EMOTION_PROUD ||
+       rs.emotion == EMOTION_RELIEVED || rs.emotion == EMOTION_CURIOUS ||
+       rs.emotion == EMOTION_WINK || rs.emotion == EMOTION_SMUG ||
+       rs.emotion == EMOTION_COOL || rs.emotion == EMOTION_SURPRISED);
   if (hasLivelyBounce) {
     offY += swing(now, 480.0f) * 1.3f;
   }
-  if (isSpeechPlaying() && currentEmotion != EMOTION_SPEAKING) {
+  if (isSpeechPlaying() && rs.emotion != EMOTION_SPEAKING) {
     float spk = getSpeechAmplitude();
     offY += spk * 2.8f;
     sc += spk * 0.035f;
@@ -790,9 +859,9 @@ void drawFace(float soundLevel) {
   // Elastic Squash & Stretch: width expands up to +7.5% at closure and springs
   // back!
   float squash = 1.0f + 0.075f * (1.0f - open) * (1.0f - open);
-  int w = iround(faceNow.w * sc * squash);
+  int w = maxI(2, iround(faceNow.w * sc * squash));
   int wL = w;
-  int wR = iround(w * faceNow.wR);
+  int wR = maxI(2, iround((float)w * clampf(faceNow.wR, 0.2f, 2.0f)));
 
   // Eyelid-Gaze Coupling: Looking UP widens eye (+2.5px); Looking DOWN droops
   // upper lid (-2.5px)
@@ -813,7 +882,7 @@ void drawFace(float soundLevel) {
 
   float hBase = faceNow.h * sc;
   float hBaseReact = hBase + eyeOffset + couplingH;
-  if (hBaseReact < 4.0f)
+  if (!isfinite(hBaseReact) || hBaseReact < 4.0f)
     hBaseReact = 4.0f;
   int r = iround(faceNow.r);
   int gap = iround(faceNow.gap);
@@ -829,9 +898,9 @@ void drawFace(float soundLevel) {
   int cxR = 64 + gap + scleraShiftX;
 
   float hLf = hBaseReact * open;
-  float hRf = hBaseReact * faceNow.hR * open;
+  float hRf = hBaseReact * clampf(faceNow.hR, 0.1f, 2.0f) * open;
   float speechCheekScale =
-      (isSpeechPlaying() && currentEmotion == EMOTION_HAPPY) ? 0.45f : 1.0f;
+      (isSpeechPlaying() && rs.emotion == EMOTION_HAPPY) ? 0.45f : 1.0f;
   float cheekL = faceNow.cheek * speechCheekScale * open;
   float cheekR = faceNow.cheekR * speechCheekScale * open;
   if (eyeBlinking) {
@@ -843,11 +912,12 @@ void drawFace(float soundLevel) {
   }
 
   // Active micro-wink during non-idle emotions: smooth close and re-open
-  if (activeWinkEnd > now) {
-    float rem = (float)(activeWinkEnd - now);
+  uint32_t winkEnd = activeWinkEnd.load();
+  if (winkEnd != 0 && (int32_t)(winkEnd - now) > 0) {
+    float rem = (float)(winkEnd - now);
     float t = clampf(1.0f - rem / 260.0f, 0.0f, 1.0f);
     float wink = clampf(sinf(PI_F * t) * 1.6f, 0.0f, 1.0f);
-    if (activeWinkLeft) {
+    if (activeWinkLeft.load()) {
       hLf += (3.0f - hLf) * wink;
       cheekL *= (1.0f - wink);
     } else {
@@ -855,12 +925,29 @@ void drawFace(float soundLevel) {
     }
   }
 
-  int h = iround(hBase);
-  int hL = minI(iround(hLf), SCREEN_HEIGHT - 4);
-  int hR = minI(iround(hRf), SCREEN_HEIGHT - 4);
+  int h = maxI(0, minI(iround(hBase), SCREEN_HEIGHT - 4));
+  int hL = maxI(0, minI(iround(hLf), SCREEN_HEIGHT - 4));
+  int hR = maxI(0, minI(iround(hRf), SCREEN_HEIGHT - 4));
 
-  // Clamp eye centers cleanly inside the 128x64 OLED so upward bounces,
-  // wide-eyed emotions, or gaze shifts never clip or overflow past row 0.
+  // Clamp eye centers horizontally and vertically inside the 128x64 OLED.
+  int minCxL = wL / 2;
+  int maxCxL = SCREEN_WIDTH - (wL - minCxL);
+  if (minCxL > maxCxL)
+    minCxL = maxCxL = SCREEN_WIDTH / 2;
+  if (cxL < minCxL)
+    cxL = minCxL;
+  else if (cxL > maxCxL)
+    cxL = maxCxL;
+
+  int minCxR = wR / 2;
+  int maxCxR = SCREEN_WIDTH - (wR - minCxR);
+  if (minCxR > maxCxR)
+    minCxR = maxCxR = SCREEN_WIDTH / 2;
+  if (cxR < minCxR)
+    cxR = minCxR;
+  else if (cxR > maxCxR)
+    cxR = maxCxR;
+
   int minCyL = hL / 2 + 1;
   int maxCyL = SCREEN_HEIGHT - 2 - hL / 2;
   if (cyL < minCyL)
@@ -885,13 +972,13 @@ void drawFace(float soundLevel) {
 
   display.clearDisplay();
   bool gl = faceNow.glint > 0.5f;
-  if (currentEmotion == EMOTION_COOL) {
+  if (rs.emotion == EMOTION_COOL) {
     drawCoolSunglasses(cxL, cyL, cxR, cyR, wL, wR, hL, hR, now);
-  } else if (currentEmotion == EMOTION_DIZZY) {
+  } else if (rs.emotion == EMOTION_DIZZY) {
     int maxR = maxI(8, minI(wL, hL) / 2 - 1);
     drawDizzySpiral(cxL, cyL, maxR, now, false);
     drawDizzySpiral(cxR, cyR, maxR, now, true);
-  } else if (currentEmotion == EMOTION_DEAD) {
+  } else if (rs.emotion == EMOTION_DEAD) {
     for (int d = -1; d <= 1; d++) {
       display.drawLine(cxL - 8 + d, cyL - 8, cxL + 8 + d, cyL + 8,
                        SSD1306_WHITE);
@@ -903,8 +990,10 @@ void drawFace(float soundLevel) {
                        SSD1306_WHITE);
     }
   } else {
-    drawEye(cxL, cyL, wL, hL, r, lidInL, lidOutL, iround(cheekL), true, gl);
-    drawEye(cxR, cyR, wR, hR, r, lidInR, lidOutR, iround(cheekR), false, gl);
+    drawEyeWithSkin(rs.skin, rs.emotion, rs.petMood, cxL, cyL, wL, hL, r,
+                    lidInL, lidOutL, iround(cheekL), true, gl);
+    drawEyeWithSkin(rs.skin, rs.emotion, rs.petMood, cxR, cyR, wR, hR, r,
+                    lidInR, lidOutR, iround(cheekR), false, gl);
     drawSkinAccents(now, cxL, cxR, cy, w, h, lidInL, lidOutL);
   }
 
@@ -920,9 +1009,9 @@ void drawFace(float soundLevel) {
   float toneSpk =
       (!speechActive && isTonePlaying()) ? getToneMouthAmplitude() : 0.0f;
   bool mouthTalking =
-      (currentEmotion == EMOTION_SPEAKING) || speechActive || (toneSpk > 0.02f);
+      (rs.emotion == EMOTION_SPEAKING) || speechActive || (toneSpk > 0.02f);
 
-  if (currentEmotion == EMOTION_IDLE && idleYawnMouth > 0.08f) {
+  if (rs.emotion == EMOTION_IDLE && idleYawnMouth > 0.08f) {
     int mw = 8 + iround(idleYawnMouth * 6.0f);
     int mh = 3 + iround(idleYawnMouth * 8.0f);
     drawMouthShape(mx, myBase, mw, mh, 0.0f, MOUTH_NORMAL);
@@ -970,13 +1059,13 @@ void drawFace(float soundLevel) {
         drawMouthShape(mx, myTalk, mw, mh, 0.0f, MOUTH_NORMAL);
       }
     }
-  } else if (showMouth && faceNow.mouthW > 3) {
+  } else if (rs.showMouth && faceNow.mouthW > 3) {
     drawMouthShape(mx, myBase + iround(faceNow.mouthY), iround(faceNow.mouthW),
                    iround(faceNow.mouthH + mouthPulse), faceNow.mouthCurve,
                    faceNow.mouthStyle);
   }
 
-  if (currentEmotion == EMOTION_LISTENING) {
+  if (rs.emotion == EMOTION_LISTENING) {
     // -----------------------------------------------------------------------
     // MINIMAL & MODERN VOICE DOTS (Google / Siri / ChatGPT style):
     // 4 smooth rounded glowing capsules reacting to live microphone energy!
@@ -1000,7 +1089,7 @@ void drawFace(float soundLevel) {
     }
   }
 
-  if (currentEmotion == EMOTION_ERROR && !eyeBlinking) {
+  if (rs.emotion == EMOTION_ERROR && !eyeBlinking) {
     if (((now / 260) & 1) == 0 && hL > 12) {
       // Draw bold high-contrast '!' badge in center between eyes so it pops on
       // all 5 skins
@@ -1011,7 +1100,7 @@ void drawFace(float soundLevel) {
     }
   }
 
-  if (currentEmotion == EMOTION_THINKING) {
+  if (rs.emotion == EMOTION_THINKING) {
     float p = (float)(now % 1200UL) / 1200.0f;
     if (p > 0.15f)
       display.fillCircle(114, 15, 1, SSD1306_WHITE);
@@ -1021,14 +1110,14 @@ void drawFace(float soundLevel) {
       display.fillCircle(122, 5, 2, SSD1306_WHITE);
   }
 
-  if (currentEmotion == EMOTION_EVIL) {
+  if (rs.emotion == EMOTION_EVIL) {
     display.fillTriangle(cxL - 10, cyL - h / 2 - 1, cxL - 16, cyL - h / 2 - 9,
                          cxL - 4, cyL - h / 2 - 1, SSD1306_WHITE);
     display.fillTriangle(cxR + 4, cyR - h / 2 - 1, cxR + 16, cyR - h / 2 - 9,
                          cxR + 10, cyR - h / 2 - 1, SSD1306_WHITE);
   }
 
-  if (currentEmotion == EMOTION_CRYING) {
+  if (rs.emotion == EMOTION_CRYING) {
     int tearY = (int)((now / 40) % 18);
     int tearY2 = (tearY + 9) % 18;
     // Tears shrink as they fall so they seem to drip away
@@ -1038,26 +1127,26 @@ void drawFace(float soundLevel) {
                        tearY2 > 12 ? 1 : 2, SSD1306_WHITE);
   }
 
-  if (currentEmotion == EMOTION_HEARTS) {
+  if (rs.emotion == EMOTION_HEARTS) {
     int hY = 10 + iround(swing(now, 180.0f) * 3.0f);
     display.drawBitmap(12, hY, heartBmp, 7, 6, SSD1306_WHITE);
     display.drawBitmap(108, hY, heartBmp, 7, 6, SSD1306_WHITE);
   }
 
-  if (currentEmotion == EMOTION_SINGING) {
+  if (rs.emotion == EMOTION_SINGING) {
     int noteY = 12 + iround(swing(now, 150.0f) * 4.0f);
     display.fillCircle(112, noteY + 4, 2, SSD1306_WHITE);
     display.drawFastVLine(114, noteY, 5, SSD1306_WHITE);
     display.drawFastHLine(114, noteY, 3, SSD1306_WHITE);
   }
 
-  if (currentEmotion == EMOTION_NERVOUS) {
+  if (rs.emotion == EMOTION_NERVOUS) {
     int swY = 10 + iround(swing(now, 200.0f) * 2.0f);
     display.fillCircle(112, swY + 3, 2, SSD1306_WHITE);
     display.drawPixel(112, swY, SSD1306_WHITE);
   }
 
-  if (currentEmotion == EMOTION_PARTY) {
+  if (rs.emotion == EMOTION_PARTY) {
     if (((now / 150) % 2) == 0) {
       display.drawPixel(16, 12, SSD1306_WHITE);
       display.drawPixel(112, 14, SSD1306_WHITE);
@@ -1071,7 +1160,7 @@ void drawFace(float soundLevel) {
     }
   }
 
-  drawFlourishAt(now);
+  drawFlourishAt(now, rs);
 
   float holdProg = getTopTouchHoldProgress();
   if (holdProg > 0.01f) {

@@ -3,18 +3,23 @@
 #include "config/AppConfig.h"
 #include "face/BootWakeAnim.h"
 #include "face/FaceDisplay.h"
+#include "face/FaceIdle.h"
 #include "face/SleepyWakeAnim.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
 #include "hardware/TouchController.h"
 #include "web/WebPortal.h"
 
+static inline uint32_t activeFaceStepMs() {
+  return (getDisplayI2cClockHz() >= 800000UL) ? FACE_FRAME_MS_ACTIVE : 33UL;
+}
+
 void updateFaceFrameRate() {
   uint32_t now = millis();
   bool active = false;
 
   // Touch activity in the last 5 s
-  if (now - lastUserInteractionAt < 5000) {
+  if ((uint32_t)(now - lastUserInteractionAt) < 5000) {
     active = true;
   }
   // Speaking or tones
@@ -22,7 +27,7 @@ void updateFaceFrameRate() {
     active = true;
   }
   // Tickle active
-  else if (now - lastTickleTriggeredAt < TICKLE_COOLDOWN_MS) {
+  else if ((uint32_t)(now - lastTickleTriggeredAt) < TICKLE_COOLDOWN_MS) {
     active = true;
   }
   // Boot wake animation active
@@ -30,7 +35,7 @@ void updateFaceFrameRate() {
     active = true;
   }
   // Emotion changed in the last 2 s
-  else if (now - lastEmotionChangeAt < 2000) {
+  else if ((uint32_t)(now - lastEmotionChangeAt) < 2000) {
     active = true;
   }
   // Sound-reactive enabled and above noise gate
@@ -42,23 +47,24 @@ void updateFaceFrameRate() {
     active = true;
   }
 
-  // Run lip-sync & expressions smoothly at 30 FPS during active speech/output
+  const uint32_t activeMs = activeFaceStepMs();
+  const uint32_t idleMs = activeMs * 2UL;
+
+  // Run lip-sync & expressions smoothly at full rate during active speech/output
   if (currentEmotion == EMOTION_SPEAKING ||
-      (kiwiIsOutputting() && !isTonePlaying())) {
-    gFaceFrameMs = FACE_FRAME_MS_ACTIVE; // 33 ms (~30 FPS)
-  } else if (active) {
-    gFaceFrameMs = FACE_FRAME_MS_ACTIVE; // 33 ms
+      (kiwiIsOutputting() && !isTonePlaying()) || active) {
+    gFaceFrameMs = activeMs;
   } else {
-    gFaceFrameMs = FACE_FRAME_MS_IDLE; // 100 ms
+    gFaceFrameMs = idleMs;
   }
 
 #if BOOT_TIMING_LOG
   static uint32_t lastFpsLogAt = 0;
   static uint32_t frameCount = 0;
   frameCount++;
-  if (now - lastFpsLogAt >= 5000) {
+  if ((uint32_t)(now - lastFpsLogAt) >= 5000) {
     Serial.printf("[FACE] Frame rate: %lu ms target, %lu frames in 5s\n",
-                  (unsigned long)gFaceFrameMs, (unsigned long)frameCount);
+                  (unsigned long)gFaceFrameMs.load(), (unsigned long)frameCount);
     frameCount = 0;
     lastFpsLogAt = now;
   }
@@ -69,10 +75,16 @@ void updateFaceFrameRate() {
 #include "power/PowerManager.h"
 
 void tickFace() {
-  if (!oledOK || otaInProgress || !displayPowerState)
+  if (!oledOK || otaInProgress)
     return;
   if (!displayLock(0))
     return;
+
+  flushPendingDisplayControlsLocked();
+  if (!displayPowerState.load()) {
+    displayUnlock();
+    return;
+  }
 
   updateFaceFrameRate();
   if (!bootWakeDone() && bootWakeTick()) {
@@ -104,41 +116,59 @@ void tickFace() {
     displayUnlock();
     return;
   }
+  static uint32_t s_lastScreenDrawAt = 0;
   if (bannerActive) {
-    if (now - lastFaceDrawAt < 33) {
+    if ((uint32_t)(now - s_lastScreenDrawAt) < 33) {
       displayUnlock();
       return;
     }
-    lastFaceDrawAt = now;
+    s_lastScreenDrawAt = now;
     drawBannerScreen();
     displayUnlock();
     return;
   }
   if (showClockScreen) {
-    if (now - lastFaceDrawAt < 200) {
+    if ((uint32_t)(now - s_lastScreenDrawAt) < 200) {
       displayUnlock();
       return;
     }
-    lastFaceDrawAt = now;
+    s_lastScreenDrawAt = now;
     drawClockScreen();
     displayUnlock();
     return;
   }
   if (showWeatherScreen) {
-    if (now - lastFaceDrawAt < 100) {
+    if ((uint32_t)(now - s_lastScreenDrawAt) < 100) {
       displayUnlock();
       return;
     }
-    lastFaceDrawAt = now;
+    s_lastScreenDrawAt = now;
     drawWeatherScreen();
     displayUnlock();
     return;
   }
-  if (now - lastFaceDrawAt < gFaceFrameMs) {
+
+  const uint32_t stepMs = activeFaceStepMs();
+  const uint32_t targetMs = gFaceFrameMs.load();
+  if (uiTaskRunning.load()) {
+    // uiDisplayTask already wakes at exact stepMs via vTaskDelayUntil;
+    // when idle (targetMs >= 2 * stepMs), draw every 2nd tick without jitter drops.
+    static bool s_idleSkipTick = false;
+    if (targetMs > stepMs) {
+      s_idleSkipTick = !s_idleSkipTick;
+      if (s_idleSkipTick) {
+        displayUnlock();
+        return;
+      }
+    } else {
+      s_idleSkipTick = false;
+    }
+  } else if ((uint32_t)(now - lastFaceDrawAt) < targetMs) {
     displayUnlock();
     return;
   }
   lastFaceDrawAt = now;
+
   if (sleepyWakeIsActive()) {
     sleepyWakeDraw(display, now);
     displayUnlock();
@@ -149,6 +179,9 @@ void tickFace() {
     displayUnlock();
     return;
   }
+  if (uiTaskRunning.load()) {
+    updateIdleVariety();
+  }
   float sndLevel = soundLevelGet();
   eyesUpdateAnim(now);
   drawFace(sndLevel);
@@ -158,9 +191,12 @@ void tickFace() {
 static TaskHandle_t s_uiTaskHandle = NULL;
 
 static void uiDisplayTask(void *params) {
-  Serial.println("[UI_TASK] Dedicated Display & NeoPixel worker running on Core " + String(xPortGetCoreID()));
+  const uint32_t stepMs = activeFaceStepMs();
+  Serial.println("[UI_TASK] Dedicated Display & NeoPixel worker running on Core " +
+                 String(xPortGetCoreID()) + " (" + String(1000UL / stepMs) +
+                 " Hz max)");
   TickType_t xLastWakeTime = xTaskGetTickCount();
-  const TickType_t xFrequency = pdMS_TO_TICKS(25); // 40 FPS
+  const TickType_t xFrequency = pdMS_TO_TICKS(stepMs);
 
   for (;;) {
     if (bootCompleted && !powerIsHardwareSleeping()) {
@@ -177,7 +213,7 @@ void startUiDisplayTask() {
   BaseType_t res = xTaskCreatePinnedToCore(
       uiDisplayTask,
       "ui_disp_task",
-      4096, // 4KB stack
+      5120, // 5KB stack
       NULL,
       1,    // Priority 1
       &s_uiTaskHandle,
@@ -185,7 +221,7 @@ void startUiDisplayTask() {
   );
   if (res == pdPASS) {
     uiTaskRunning = true;
-    Serial.println("[UI_TASK] Offloaded Display & LED to Core 0 (40 FPS)!");
+    Serial.println("[UI_TASK] Offloaded Display & LED to Core 0!");
   } else {
     Serial.println("[UI_TASK] Failed to create UI task, fallback to loop()");
   }

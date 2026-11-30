@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include <atomic>
 
 class Adafruit_SSD1306;
 
@@ -23,6 +24,8 @@ void markDisplayDirty();
 
 bool displayLock(uint32_t waitMs = 50);
 void displayUnlock();
+void flushPendingDisplayControlsLocked();
+uint32_t getDisplayI2cClockHz();
 
 class DisplayLockGuard {
 public:
@@ -40,5 +43,5 @@ private:
   bool locked_;
 };
 
-extern bool displayPowerState;
-extern uint8_t currentAppliedBrightness;
+extern std::atomic<bool> displayPowerState;
+extern std::atomic<uint8_t> currentAppliedBrightness;

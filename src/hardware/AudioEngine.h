@@ -20,7 +20,7 @@ void setMicSlotLocked(bool locked);
 
 // ---------- Speaker Output & DSP ----------
 bool spkWriteAll(const void *data, size_t bytes);
-void spkFlush();
+bool spkFlush();
 void spkPushSample(int16_t s);
 void spkBeginSpeech();
 void spkEndSpeech();
@@ -30,7 +30,7 @@ void audioSleepWake();
 void makeWavHeader(uint8_t *h, uint32_t dataSize);
 
 // ---------- Tone Synthesis Engine ----------
-void playToneQueue(Tone *tones, int count, bool lipSync = true);
+void playToneQueue(Tone *tones, int count, bool lipSync = false);
 void updateTonePlayer();
 void toneStop();
 bool isTonePlaying();
@@ -70,3 +70,9 @@ void soundCoin();
 void soundSadViolin();
 void soundCrying();
 void soundLaughing();
+bool playAdpcmClip(const uint8_t *data, size_t byteLen, uint32_t sampleRate,
+                   uint32_t totalSamples = 0,
+                   bool (*onTick)(uint32_t elapsedMs, void *ctx) = nullptr,
+                   void *ctx = nullptr);
+bool playShinchanDanceAudio(bool (*onTick)(uint32_t elapsedMs, void *ctx) = nullptr,
+                            void *ctx = nullptr);

@@ -87,7 +87,7 @@ export default function WakeSlider({
     return () => mq.removeEventListener?.('change', onChangeMq);
   }, []);
 
-  const paint = (force = false) => {
+  const paint = useCallback((force = false) => {
     const st = springRef.current;
     const rawVal = reduce ? st.target : st.head;
     const curVal = clamp(Number.isFinite(rawVal) ? rawVal : st.target, 0, 100);
@@ -114,12 +114,12 @@ export default function WakeSlider({
       if (crest) crest.style.opacity = String(lift);
     }
     lastAmp.current = amp;
-  };
+  }, [bars, reach, reduce, rest, sensitivity, skew]);
   const paintRef = useRef(paint);
   useLayoutEffect(() => {
     paintRef.current = paint;
     paint(true);
-  });
+  }, [paint]);
 
   const stopAnim = useCallback(() => {
     const st = springRef.current;

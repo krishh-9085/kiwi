@@ -8,8 +8,9 @@ build-cli-upload/
 *.o
 *.d
 
-# PlatformIO build output
+# PlatformIO build output & local machine overrides
 .pio/
+platformio.local.ini
 
 # Local backups
 *.bak

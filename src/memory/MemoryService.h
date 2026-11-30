@@ -16,19 +16,19 @@ struct MemoryProfile {
 extern MemoryProfile kiwiMemory;
 
 void initMemory();
-void saveMemory();
-void setOwnerName(const String &name);
+bool saveMemory();
+bool setOwnerName(const String &name);
 void setOwnerNameNoSave(const String &name);
 String getOwnerName();
-void setFriendsFamily(const String &ff);
+bool setFriendsFamily(const String &ff);
 void setFriendsFamilyNoSave(const String &ff);
 void addFriendOrFamily(const String &entry);
 void addFriendOrFamilyNoSave(const String &entry);
 String getFriendsFamily();
 bool addMemoryFact(const String &fact);
 bool addMemoryFactNoSave(const String &fact, bool stampDate = true);
-void removeMemoryFact(int index);
-void syncMemoryFacts(const String *facts, int count);
+bool removeMemoryFact(int index);
+bool syncMemoryFacts(const String *facts, int count);
 void clearAllMemory();
 
 String getFormattedMemoryPrompt();

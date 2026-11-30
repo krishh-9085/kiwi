@@ -1,10 +1,139 @@
 #include "integrations/WeatherService.h"
+#include "ai/AiTransport.h"
 #include "config/AppConfig.h"
+#include "config/RootCaBundle.h"
 #include "face/FaceDisplay.h"
 #include <HTTPClient.h>
+#include <Stream.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <atomic>
+#include <ctype.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <math.h>
+#include <stdlib.h>
+
+static std::atomic<bool> s_weatherFetchRunning{false};
+static std::atomic<bool> s_weatherFetchError{false};
+static constexpr size_t kMaxWeatherPayloadBytes = 16384;
+static constexpr size_t kWeatherTaskStackBytes = 10240;
+
+class BoundedStringStream final : public Stream {
+public:
+  BoundedStringStream(String &out, size_t maxBytes)
+      : out_(out), maxBytes_(maxBytes) {}
+
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override {}
+
+  size_t write(uint8_t b) override { return write(&b, 1); }
+
+  size_t write(const uint8_t *buf, size_t size) override {
+    if (!buf || size == 0)
+      return 0;
+    if (out_.length() + size > maxBytes_) {
+      overflowed_ = true;
+      setWriteError(1);
+      return 0;
+    }
+    out_.concat((const char *)buf, (unsigned int)size);
+    return size;
+  }
+
+  bool overflowed() const { return overflowed_; }
+
+private:
+  String &out_;
+  size_t maxBytes_;
+  bool overflowed_ = false;
+};
+
+bool isWeatherFetchRunning() { return s_weatherFetchRunning.load(); }
+bool hasWeatherFetchError() { return s_weatherFetchError.load(); }
+
+bool hasValidWeatherData() {
+  if (!displayLock(100)) {
+    return lastWeatherFetchAt != 0 && weatherCode >= 0;
+  }
+  bool ok = (lastWeatherFetchAt != 0 && weatherCode >= 0 &&
+             weatherDesc.length() > 0);
+  displayUnlock();
+  return ok;
+}
+
+bool shouldRefreshWeather(uint32_t maxAgeMs) {
+  if (!hasValidWeatherData())
+    return true;
+  return (uint32_t)(millis() - lastWeatherFetchAt) > maxAgeMs;
+}
+
+static bool hasWeatherFetchHeap(uint32_t minNoPsramHeap) {
+  if (psramFound() && ESP.getFreePsram() >= 65536) {
+    return ESP.getFreeHeap() >= 14000;
+  }
+  return ESP.getFreeHeap() >= minNoPsramHeap;
+}
+
+static bool extractCurrentObject(const String &payload, String &outObj) {
+  const char *p = payload.c_str();
+  const char *needle = "\"current\"";
+  const char *pos = strstr(p, needle);
+  while (pos) {
+    const char *q = pos + 9;
+    while (*q && isspace((unsigned char)*q)) {
+      q++;
+    }
+    if (*q == ':') {
+      q++;
+      while (*q && isspace((unsigned char)*q)) {
+        q++;
+      }
+      if (*q == '{') {
+        int start = (int)(q - p);
+        int end = payload.indexOf('}', start + 1);
+        if (end > start) {
+          outObj = payload.substring(start, end + 1);
+          return true;
+        }
+      }
+    }
+    pos = strstr(pos + 9, needle);
+  }
+  return false;
+}
+
+static bool extractJsonNumber(const String &obj, const char *key, double &outVal) {
+  if (!key || !key[0])
+    return false;
+  const char *p = obj.c_str();
+  size_t klen = strlen(key);
+  const char *scan = p;
+  while ((scan = strstr(scan, key)) != nullptr) {
+    if (scan > p && scan[-1] == '"' && scan[klen] == '"') {
+      const char *q = scan + klen + 1;
+      while (*q && isspace((unsigned char)*q)) {
+        q++;
+      }
+      if (*q == ':') {
+        q++;
+        while (*q && isspace((unsigned char)*q)) {
+          q++;
+        }
+        char *endPtr = nullptr;
+        double v = strtod(q, &endPtr);
+        if (endPtr != q && isfinite(v)) {
+          outVal = v;
+          return true;
+        }
+      }
+    }
+    scan += klen;
+  }
+  return false;
+}
 
 String getWeatherCodeDescription(int code) {
   switch (code) {
@@ -44,9 +173,44 @@ String getWeatherCodeDescription(int code) {
   }
 }
 
-bool fetchWeather() {
+static bool parseFiniteCoord(const String &raw, double minVal, double maxVal,
+                             double &outVal) {
+  String s = raw;
+  s.trim();
+  if (s.length() == 0 || s.length() > 24)
+    return false;
+  char *endPtr = nullptr;
+  double val = strtod(s.c_str(), &endPtr);
+  if (endPtr == s.c_str())
+    return false;
+  while (*endPtr == ' ' || *endPtr == '\t') {
+    endPtr++;
+  }
+  if (*endPtr != '\0')
+    return false;
+  if (!isfinite(val) || val < minVal || val > maxVal)
+    return false;
+  outVal = val;
+  return true;
+}
+
+static bool fetchWeatherImpl() {
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("[WEATHER] No Wi-Fi");
+    return false;
+  }
+
+  String latRaw;
+  String lonRaw;
+  String citySnap;
+  float prevTemp = 0.0f;
+  int prevHum = 0;
+  int prevCode = 0;
+  String prevDesc;
+  float prevWind = 0.0f;
+
+  if (!displayLock(250)) {
+    Serial.println("[WEATHER] Could not lock display state; skipping fetch");
     return false;
   }
   weatherLat.trim();
@@ -55,122 +219,187 @@ bool fetchWeather() {
     weatherLat = "28.6139";
     weatherLon = "77.2090";
   }
-  HTTPClient http;
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.setTimeout(4000);
-  String url = "http://api.open-meteo.com/v1/forecast?latitude=" + weatherLat +
-               "&longitude=" + weatherLon +
-               "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m";
-  Serial.printf("[WEATHER] Fetching: %s\n", url.c_str());
-  if (!http.begin(url)) {
-    Serial.println("[WEATHER] Failed to begin HTTP");
+  latRaw = weatherLat;
+  lonRaw = weatherLon;
+  citySnap = weatherCity;
+  prevTemp = weatherTemp;
+  prevHum = weatherHumidity;
+  prevCode = weatherCode;
+  prevDesc = weatherDesc;
+  prevWind = weatherWind;
+  displayUnlock();
+
+  double latVal = 0.0;
+  double lonVal = 0.0;
+  if (!parseFiniteCoord(latRaw, -90.0, 90.0, latVal) ||
+      !parseFiniteCoord(lonRaw, -180.0, 180.0, lonVal)) {
+    Serial.printf("[WEATHER] Invalid coordinates: lat='%s' lon='%s'\n",
+                  latRaw.c_str(), lonRaw.c_str());
     return false;
   }
+
+  if (!hasWeatherFetchHeap(26000)) {
+    Serial.printf("[WEATHER] Low heap (%u B), aborting HTTPS fetch\n",
+                  (unsigned)ESP.getFreeHeap());
+    return false;
+  }
+
+  if (!ensureDns("api.open-meteo.com")) {
+    Serial.println("[WEATHER] DNS lookup failed for api.open-meteo.com");
+    return false;
+  }
+
+  char urlBuf[192];
+  snprintf(urlBuf, sizeof(urlBuf),
+           "https://api.open-meteo.com/v1/forecast?latitude=%.6f&longitude=%.6f"
+           "&current=temperature_2m,relative_humidity_2m,weather_code,wind_"
+           "speed_10m",
+           latVal, lonVal);
+  Serial.printf("[WEATHER] Fetching: %s\n", urlBuf);
+
+  WiFiClientSecure client;
+  client.setCACert(kKiwiTrustedRootCas);
+  client.setTimeout(6000);
+
+  HTTPClient http;
+  http.setReuse(false);
+  http.setAcceptEncoding("identity");
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setConnectTimeout(5000);
+  http.setTimeout(6000);
+  if (!http.begin(client, urlBuf)) {
+    Serial.println("[WEATHER] Failed to begin HTTPS");
+    return false;
+  }
+
   int code = http.GET();
   if (code != 200) {
-    Serial.printf("[WEATHER] HTTP response: %d\n", code);
+    if (code < 0) {
+      Serial.printf("[WEATHER] HTTP GET error: %d (%s)\n", code,
+                    HTTPClient::errorToString(code).c_str());
+    } else {
+      Serial.printf("[WEATHER] HTTP response: %d\n", code);
+    }
     http.end();
+    client.stop();
     return false;
   }
-  if (ESP.getFreeHeap() < 25000) {
-    Serial.println("[WEATHER] Low heap, aborting fetch");
+
+  int contentLen = http.getSize();
+  if (contentLen > (int)kMaxWeatherPayloadBytes) {
+    Serial.printf("[WEATHER] Payload too large (%d B)\n", contentLen);
     http.end();
+    client.stop();
     return false;
   }
-  String payload = http.getString();
+
+  String payload;
+  payload.reserve(contentLen > 0
+                      ? min(contentLen + 1, (int)kMaxWeatherPayloadBytes + 1)
+                      : 1024);
+  BoundedStringStream sink(payload, kMaxWeatherPayloadBytes);
+  int written = http.writeToStream(&sink);
   http.end();
-  int curIdx = payload.indexOf("\"current\":");
-  if (curIdx < 0) {
+  client.stop();
+
+  if (written <= 0 || sink.overflowed() || payload.length() == 0) {
+    Serial.printf("[WEATHER] Body read failed: written=%d (%s), len=%u, overflow=%d\n",
+                  written, HTTPClient::errorToString(written).c_str(),
+                  (unsigned)payload.length(), sink.overflowed() ? 1 : 0);
+    return false;
+  }
+
+  String cur;
+  if (!extractCurrentObject(payload, cur)) {
     Serial.println("[WEATHER] Current block missing");
     return false;
   }
-  String cur = payload.substring(curIdx);
-  float newTemp = weatherTemp;
-  int newHumidity = weatherHumidity;
-  int newCode = weatherCode;
-  String newDesc = weatherDesc;
-  float newWind = weatherWind;
 
-  int tIdx = cur.indexOf("\"temperature_2m\":");
-  if (tIdx >= 0) {
-    int comma = cur.indexOf(',', tIdx);
-    if (comma < 0)
-      comma = cur.indexOf('}', tIdx);
-    if (comma > tIdx + 17)
-      newTemp = cur.substring(tIdx + 17, comma).toFloat();
+  float newTemp = prevTemp;
+  int newHumidity = prevHum;
+  int newCode = prevCode;
+  String newDesc = prevDesc;
+  float newWind = prevWind;
+  double num = 0.0;
+  bool gotCoreMetric = false;
+
+  if (extractJsonNumber(cur, "temperature_2m", num)) {
+    newTemp = (float)num;
+    gotCoreMetric = true;
   }
-  int hIdx = cur.indexOf("\"relative_humidity_2m\":");
-  if (hIdx >= 0) {
-    int comma = cur.indexOf(',', hIdx);
-    if (comma < 0)
-      comma = cur.indexOf('}', hIdx);
-    if (comma > hIdx + 23)
-      newHumidity = cur.substring(hIdx + 23, comma).toInt();
+  if (extractJsonNumber(cur, "relative_humidity_2m", num)) {
+    newHumidity = (int)lround(num);
   }
-  int wIdx = cur.indexOf("\"weather_code\":");
-  if (wIdx >= 0) {
-    int comma = cur.indexOf(',', wIdx);
-    if (comma < 0)
-      comma = cur.indexOf('}', wIdx);
-    if (comma > wIdx + 15) {
-      newCode = cur.substring(wIdx + 15, comma).toInt();
-      newDesc = getWeatherCodeDescription(newCode);
-    }
+  if (extractJsonNumber(cur, "weather_code", num)) {
+    newCode = (int)lround(num);
+    newDesc = getWeatherCodeDescription(newCode);
+    gotCoreMetric = true;
   }
-  int wsIdx = cur.indexOf("\"wind_speed_10m\":");
-  if (wsIdx >= 0) {
-    int comma = cur.indexOf(',', wsIdx);
-    if (comma < 0)
-      comma = cur.indexOf('}', wsIdx);
-    if (comma > wsIdx + 17)
-      newWind = cur.substring(wsIdx + 17, comma).toFloat();
+  if (extractJsonNumber(cur, "wind_speed_10m", num)) {
+    newWind = (float)num;
   }
 
-  if (displayLock(250)) {
-    weatherTemp = newTemp;
-    weatherHumidity = newHumidity;
-    weatherCode = newCode;
-    weatherDesc = newDesc;
-    weatherWind = newWind;
-    lastWeatherFetchAt = millis();
-    displayUnlock();
-  } else {
-    weatherTemp = newTemp;
-    weatherHumidity = newHumidity;
-    weatherCode = newCode;
-    weatherDesc = newDesc;
-    weatherWind = newWind;
-    lastWeatherFetchAt = millis();
+  if (!gotCoreMetric) {
+    Serial.println("[WEATHER] No valid weather fields parsed");
+    return false;
   }
+
+  if (!displayLock(1000)) {
+    Serial.println(
+        "[WEATHER] Failed to acquire displayLock; dropping stale update");
+    return false;
+  }
+  weatherTemp = newTemp;
+  weatherHumidity = newHumidity;
+  weatherCode = newCode;
+  weatherDesc = newDesc;
+  weatherWind = newWind;
+  lastWeatherFetchAt = millis();
+  if (lastWeatherFetchAt == 0)
+    lastWeatherFetchAt = 1;
+  displayUnlock();
+
   Serial.printf("[WEATHER] %s: %.1f C, %s, H:%d%%, Wind:%.1f km/h\n",
-                weatherCity.c_str(), weatherTemp, weatherDesc.c_str(),
-                weatherHumidity, weatherWind);
+                citySnap.c_str(), newTemp, newDesc.c_str(), newHumidity,
+                newWind);
   return true;
 }
 
-static volatile bool s_weatherFetchRunning = false;
+bool fetchWeather() {
+  bool expected = false;
+  if (!s_weatherFetchRunning.compare_exchange_strong(expected, true)) {
+    return false;
+  }
+  bool ok = fetchWeatherImpl();
+  s_weatherFetchError.store(!ok);
+  s_weatherFetchRunning.store(false);
+  return ok;
+}
 
 static void weatherFetchTask(void *param) {
   (void)param;
-  fetchWeather();
-  s_weatherFetchRunning = false;
+  bool ok = fetchWeatherImpl();
+  s_weatherFetchError.store(!ok);
+  s_weatherFetchRunning.store(false);
   vTaskDelete(NULL);
 }
 
 bool fetchWeatherAsync() {
   if (WiFi.status() != WL_CONNECTED)
     return false;
-  if (s_weatherFetchRunning)
-    return true;
-  if (ESP.getFreeHeap() < 28000) {
-    Serial.println("[WEATHER] Low heap, skipping async fetch");
+  if (!hasWeatherFetchHeap(32000)) {
+    Serial.printf("[WEATHER] Low heap (%u B), skipping async fetch\n",
+                  (unsigned)ESP.getFreeHeap());
     return false;
   }
-  s_weatherFetchRunning = true;
-  BaseType_t ok = xTaskCreatePinnedToCore(weatherFetchTask, "wthr_task", 5120,
-                                          NULL, 1, NULL, 1);
+  bool expected = false;
+  if (!s_weatherFetchRunning.compare_exchange_strong(expected, true))
+    return true;
+  BaseType_t ok = xTaskCreatePinnedToCore(weatherFetchTask, "wthr_task",
+                                          kWeatherTaskStackBytes, NULL, 1, NULL, 1);
   if (ok != pdPASS) {
-    s_weatherFetchRunning = false;
+    s_weatherFetchError.store(true);
+    s_weatherFetchRunning.store(false);
     Serial.println("[WEATHER] Failed to spawn async fetch task");
     return false;
   }

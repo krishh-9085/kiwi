@@ -53,8 +53,9 @@ static inline void maskEmoCheek(int cx, int bot, int w, int cheek) {
   }
 }
 
-void drawEmoEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
-                int cheek, bool isLeft, bool glint) {
+void drawEmoEyeForState(Emotion emotion, PetMood pm, int cx, int cy, int w,
+                        int h, int r, int lidIn, int lidOut, int cheek,
+                        bool isLeft, bool glint) {
   int x0 = cx - w / 2;
   int x1 = x0 + w;
   int top = cy - h / 2;
@@ -67,9 +68,8 @@ void drawEmoEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
   }
 
   // 2. Love / Hearts: EMO's signature glowing heart eyes
-  if (currentEmotion == EMOTION_HEARTS ||
-      currentEmotion == EMOTION_LOVESTRUCK ||
-      (currentEmotion == EMOTION_PETTED && petMood == PET_LOVE)) {
+  if (emotion == EMOTION_HEARTS || emotion == EMOTION_LOVESTRUCK ||
+      (emotion == EMOTION_PETTED && pm == PET_LOVE)) {
     drawEmoHeart(cx, cy, w, h);
     return;
   }
@@ -91,4 +91,10 @@ void drawEmoEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
 
   // 5. Procedural Cheeks (Upward crescent bite for happy / laughing)
   maskEmoCheek(cx, bot, w, cheek);
+}
+
+void drawEmoEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
+                int cheek, bool isLeft, bool glint) {
+  drawEmoEyeForState(currentEmotion.load(), petMood.load(), cx, cy, w, h, r,
+                     lidIn, lidOut, cheek, isLeft, glint);
 }

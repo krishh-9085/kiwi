@@ -13,12 +13,16 @@
 #include "hardware/SoundLevel.h"
 #include "hardware/TouchController.h"
 #include "hardware/WakeWordEngine.h"
+#include "integrations/HyperHdrService.h"
+#include "integrations/WeatherService.h"
+#include "integrations/WledService.h"
 #include "net/WifiManager.h"
 #include "web/WebPortal.h"
 #include <DNSServer.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <driver/gpio.h>
+#include <esp_ota_ops.h>
 #include <esp_private/esp_clk.h>
 #include <esp_rtc_time.h>
 #include <esp_sleep.h>
@@ -34,6 +38,7 @@ RTC_DATA_ATTR uint32_t rtcMagic = 0;
 RTC_DATA_ATTR uint8_t rtcSleepMode = 0;        // 0 = none, 1 = circadian deep, 2 = manual deep
 RTC_DATA_ATTR uint64_t rtcEpochAtSleepUs = 0;   // epoch time in microseconds, if timeSynced
 RTC_DATA_ATTR uint64_t rtcRtcTimeAtSleepUs = 0; // esp_rtc_get_time_us() at sleep start
+RTC_DATA_ATTR uint8_t rtcWakeCyclesWithoutNtp = 0;
 
 // ============================================================
 // MODULE STATE
@@ -64,8 +69,18 @@ bool powerIsSleepRequested() {
     return false;
   if (isRobotTimerActive() || isRobotTimerRinging())
     return false;
-  if (otaInProgress)
+  if (otaInProgress || isOtaTaskActive())
     return false;
+  if (isWeatherFetchRunning() || isWledDiscoveryRunning() ||
+      isHyperHdrDiscoveryRunning())
+    return false;
+  const esp_partition_t *running = esp_ota_get_running_partition();
+  esp_ota_img_states_t otaState = ESP_OTA_IMG_UNDEFINED;
+  if (running &&
+      esp_ota_get_state_partition(running, &otaState) == ESP_OK &&
+      otaState == ESP_OTA_IMG_PENDING_VERIFY) {
+    return false;
+  }
   if (kiwiIsOutputting() || isTonePlaying())
     return false;
   if (sleepyFallAsleepIsActive() || sleepyWakeIsActive())
@@ -94,6 +109,11 @@ static void enterLightSleep(uint64_t wakeUs, const char *reason) {
   rgbLedShow(0, 0, 0);
   audioSleepPrepare();
 
+  bool apWasActive = apMode;
+  if (apWasActive) {
+    dnsServer.stop();
+  }
+  server.stop();
   WiFi.setSleep(true);
 
   Serial.printf("[POWER] Entering LIGHT sleep, reason=%s, wake_in=%llu s\n",
@@ -127,6 +147,11 @@ static void enterLightSleep(uint64_t wakeUs, const char *reason) {
   Serial.printf("[POWER] Woke from LIGHT sleep, cause=%d\n", (int)cause);
 
   audioSleepWake();
+
+  if (apWasActive && apMode) {
+    dnsServer.start(53, "*", apIP);
+  }
+  server.begin();
 
   if (wifiSSID.length() > 0 && WiFi.status() != WL_CONNECTED) {
     Serial.println("[POWER] WiFi disconnected after light sleep, reconnecting...");
@@ -174,8 +199,12 @@ static void enterDeepSleep(uint8_t mode, uint64_t wakeUs, const char *reason) {
     struct timeval tv;
     gettimeofday(&tv, nullptr);
     rtcEpochAtSleepUs = (uint64_t)tv.tv_sec * 1000000ULL + tv.tv_usec;
+    if (!timeApproxFromRtc) {
+      rtcWakeCyclesWithoutNtp = 0;
+    }
   } else {
     rtcEpochAtSleepUs = 0;
+    rtcWakeCyclesWithoutNtp = 0;
   }
   rtcRtcTimeAtSleepUs = esp_rtc_get_time_us();
 
@@ -189,11 +218,15 @@ static void enterDeepSleep(uint8_t mode, uint64_t wakeUs, const char *reason) {
   }
   Serial.flush();
 
+  if (digitalRead(PIN_TOUCH_TOP) == LOW) {
 #if defined(ESP_GPIO_WAKEUP_GPIO_HIGH)
-  esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_TOUCH_TOP, ESP_GPIO_WAKEUP_GPIO_HIGH);
+    esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_TOUCH_TOP, ESP_GPIO_WAKEUP_GPIO_HIGH);
 #else
-  esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_TOUCH_TOP, 1);
+    esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_TOUCH_TOP, 1);
 #endif
+  } else {
+    Serial.println("[POWER] WARN: Top touch pin stuck HIGH; skipping GPIO deep-sleep wakeup");
+  }
   esp_deep_sleep_start();
 }
 
@@ -226,9 +259,14 @@ void powerInit() {
       tv.tv_usec = (suseconds_t)(newEpochUs % 1000000ULL);
       settimeofday(&tv, nullptr);
       timeSynced = true;
+      timeApproxFromRtc = true;
       ntpNeedsRefresh = true;
-      Serial.printf("[POWER] Wall-clock time restored from RTC: elapsed=%llu s (NTP refresh queued)\n",
-                    (unsigned long long)(elapsedUs / 1000000ULL));
+      if (rtcWakeCyclesWithoutNtp < 255) {
+        rtcWakeCyclesWithoutNtp++;
+      }
+      Serial.printf("[POWER] Wall-clock time restored from RTC: elapsed=%llu s, unverifiedCycles=%u (NTP refresh queued)\n",
+                    (unsigned long long)(elapsedUs / 1000000ULL),
+                    (unsigned)rtcWakeCyclesWithoutNtp);
     }
 
     if (rtcSleepMode == 1) {
@@ -242,10 +280,21 @@ void powerInit() {
     if (cause == ESP_SLEEP_WAKEUP_TIMER) {
       bool inWindow = isCircadianScheduleActiveNow();
       if (timeSynced && inWindow && (rtcSleepMode == 1 || rtcSleepMode == 2)) {
-        Serial.println("[POWER] Timer woke within circadian sleep window. Returning to deep sleep.");
-        int secUntilEnd = computeSecondsUntilScheduleWake();
-        if (secUntilEnd > 0) {
-          enterDeepSleep(rtcSleepMode, (uint64_t)secUntilEnd * 1000000ULL, "circadian_reenter");
+        if (wifiSSID.length() == 0 || rtcWakeCyclesWithoutNtp < 6) {
+          Serial.println("[POWER] Timer woke within circadian sleep window. Returning to deep sleep.");
+          int secUntilEnd = computeSecondsUntilScheduleWake();
+          if (secUntilEnd > 0) {
+            enterDeepSleep(rtcSleepMode, (uint64_t)secUntilEnd * 1000000ULL, "circadian_reenter");
+          }
+        } else {
+          Serial.println("[POWER] 6 RTC sleep cycles elapsed without NTP; staying awake 30s to resync clock.");
+          suppressBootGreeting = true;
+          skipBootWakeAnim = true;
+          bootWakeForceDone();
+          wakeFromDeepSleepWakeAnim = false;
+          circadianTempWakeUntil = millis() + 30000UL;
+          lastActivityAt = millis();
+          return;
         }
       }
       Serial.println("[POWER] Scheduled sleep window finished (or time unsynced). Waking up.");
@@ -255,7 +304,6 @@ void powerInit() {
       rtcMagic = 0;
       suppressBootGreeting = !greetingsEnabled;
       skipBootWakeAnim = true;
-      bootCompleted = true;
       bootWakeForceDone();
       wakeFromDeepSleepWakeAnim = true;
       circadianTempWakeUntil = millis() + CIRCADIAN_TEMP_WAKE_MS;
@@ -267,7 +315,6 @@ void powerInit() {
       rtcMagic = 0;
       suppressBootGreeting = true;
       skipBootWakeAnim = true;
-      bootCompleted = true;
       bootWakeForceDone();
       wakeFromDeepSleepWakeAnim = true;
       circadianTempWakeUntil = millis() + CIRCADIAN_TEMP_WAKE_MS;

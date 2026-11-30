@@ -21,7 +21,9 @@ const SETTING_TABS = [
 const API_KEY_FIELDS = [
   { name: 'llmkey', label: 'GOOGLE GEMINI API', placeholder: 'AIzaSy...' },
   { name: 'ttskey', label: 'SARVAM AI API', placeholder: 'sk_...' },
+  { name: 'sttkey', label: 'SARVAM STT API (OPTIONAL)', placeholder: 'Shares Sarvam AI key if blank' },
   { name: 'groqkey', label: 'GROQ CLOUD API', placeholder: 'gsk_...' },
+  { name: 'groqsttkey', label: 'GROQ STT API (OPTIONAL)', placeholder: 'Shares Groq Cloud key if blank' },
   { name: 'fishkey', label: 'FISH AUDIO API', placeholder: 'fa_...' }
 ]
 
@@ -155,16 +157,11 @@ const TTS_FISH_MODELS = [
 const TTS_FISH_VOICES = [
   { val: '', lbl: 'Default Voice (Fish Audio)' },
   { val: '11a2a8934f7b4f799c6579cc9dce0c8a', lbl: 'Shinchan' },
-  { val: '817eba7f1aea469f9802326568d427b9', lbl: 'Jarvis' },
+  { val: '817eba7f1aea469f9802326568d427b9', lbl: 'Jarvis (Hindi)' },
   { val: '2b9e2a84cb664489a7ab9ca71af5dff5', lbl: 'Indian Girl' },
   { val: 'a32f14ad4d66457193d68abb997ed6c1', lbl: 'Doraemon' },
   { val: 'fb05f07c94d941c8be1b1ebb84422ef0', lbl: 'Alexa' },
   { val: '__custom__', lbl: 'Custom Reference ID...' }
-]
-
-const WAKE_WORD_OPTIONS = [
-  { val: '1', lbl: 'Hey Kiwi' },
-  { val: '0', lbl: 'Alexa' }
 ]
 
 const fieldLabelStyle = {
@@ -197,14 +194,16 @@ function PasswordEyeBtn({ visible, onClick, label }) {
       aria-label={label}
       style={{
         position: 'absolute',
-        right: '8px',
+        right: 0,
         top: '50%',
         transform: 'translateY(-50%)',
         background: 'transparent',
         border: 'none',
         color: 'var(--text-muted)',
         cursor: 'pointer',
-        padding: '4px',
+        minWidth: '44px',
+        minHeight: '44px',
+        padding: 0,
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center'
@@ -227,7 +226,9 @@ export default function SettingsView({
     pass: '',
     llmkey: '',
     ttskey: '',
+    sttkey: '',
     groqkey: '',
+    groqsttkey: '',
     fishkey: '',
     sttprovider: 'sarvam',
     sttlang: 'auto',
@@ -239,8 +240,8 @@ export default function SettingsView({
     stt_noise_k: 2.2,
     stt_rel_k: 0.20,
     stt_max_sil: 1200,
-    ww_model: '1',
-    ww_cutoff: 0.92,
+    ww_model: '0',
+    ww_cutoff: 0.90,
     ww_gain: 8.0,
     ww_spike: '0',
     mic_mode: 'auto',
@@ -294,11 +295,26 @@ export default function SettingsView({
   const dirtyFieldsRef = useRef(new Set())
   const dirtyFactsRef = useRef(false)
   const customPromptDraftRef = useRef('')
+  const clearMemTimerRef = useRef(null)
+  const savedTimerRef = useRef(null)
+  const scanAbortRef = useRef(null)
+  const scanTimerRef = useRef(null)
+
+  useEffect(() => () => {
+    if (clearMemTimerRef.current) clearTimeout(clearMemTimerRef.current)
+    if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
+    if (scanTimerRef.current) clearTimeout(scanTimerRef.current)
+    if (scanAbortRef.current) scanAbortRef.current.abort()
+  }, [])
 
   useEffect(() => {
     if (!config) return
     const dirty = dirtyFieldsRef.current
     const pick = (name, nextVal) => (dirty.has(name) ? undefined : nextVal)
+    const rawCustom = config.customPrompt ?? config.prompt ?? config.systemPrompt
+    if (rawCustom && !dirty.has('prompt')) {
+      customPromptDraftRef.current = rawCustom
+    }
 
     setFormData((prev) => {
       const loadedLlmModel = config.llm?.model || config.llmModel || prev.llmmodel
@@ -312,7 +328,9 @@ export default function SettingsView({
         pass: config.wifi?.password || config.wifiPassword || config.pass || prev.pass,
         llmkey: config.llm?.key || config.llmKey || prev.llmkey,
         ttskey: config.tts?.key || config.ttsKey || prev.ttskey,
-        groqkey: config.llm?.groqKey || config.groqKey || config.stt?.groqKey || prev.groqkey,
+        sttkey: config.stt?.key || config.sttKey || prev.sttkey,
+        groqkey: config.llm?.groqKey || config.groqKey || prev.groqkey,
+        groqsttkey: config.stt?.groqKey || config.groqSttKey || prev.groqsttkey,
         fishkey: config.tts?.fishKey || config.fishKey || prev.fishkey,
         sttprovider: config.stt?.provider || config.sttProvider || prev.sttprovider,
         sttlang: config.stt?.lang || config.sttLang || prev.sttlang,
@@ -324,7 +342,7 @@ export default function SettingsView({
         stt_noise_k: config.sttVad?.noiseK ?? prev.stt_noise_k,
         stt_rel_k: config.sttVad?.relK ?? prev.stt_rel_k,
         stt_max_sil: config.sttVad?.maxSilenceMs ?? prev.stt_max_sil,
-        ww_model: config.wakeWord?.model != null ? String(config.wakeWord.model) : prev.ww_model,
+        ww_model: '0',
         ww_cutoff: config.wakeWord?.cutoff ?? prev.ww_cutoff,
         ww_gain: config.wakeWord?.gain ?? prev.ww_gain,
         ww_spike: config.wakeWord?.spike != null ? (config.wakeWord.spike ? '1' : '0') : prev.ww_spike,
@@ -356,9 +374,8 @@ export default function SettingsView({
         personality: config.personality || prev.personality,
         prompt: (() => {
           const loadedPersona = config.personality || prev.personality || 'friendly'
-          const rawP = config.prompt != null ? config.prompt : (config.systemPrompt != null ? config.systemPrompt : prev.prompt)
+          const rawP = config.customPrompt ?? config.prompt ?? config.systemPrompt ?? prev.prompt
           if (loadedPersona === 'custom' && rawP) {
-            customPromptDraftRef.current = rawP
             return rawP
           }
           return getPersonalityMeta(loadedPersona)?.prompt || rawP
@@ -397,7 +414,7 @@ export default function SettingsView({
         dirtyFieldsRef.current.add('llmurl')
       }
       if (name === 'ww_model') {
-        updated.ww_cutoff = String(val) === '0' ? 0.90 : 0.92
+        updated.ww_cutoff = 0.90
         dirtyFieldsRef.current.add('ww_cutoff')
       }
       return updated
@@ -433,18 +450,86 @@ export default function SettingsView({
   }
 
   const handleScanWifi = async () => {
+    if (scanTimerRef.current) {
+      clearTimeout(scanTimerRef.current)
+      scanTimerRef.current = null
+    }
+    if (scanAbortRef.current) {
+      scanAbortRef.current.abort()
+    }
+    const ctrl = new AbortController()
+    scanAbortRef.current = ctrl
     setScanningWifi(true)
+
+    const waitDelay = (ms) => new Promise((resolve) => {
+      if (ctrl.signal.aborted) {
+        resolve()
+        return
+      }
+      const onAbort = () => {
+        if (scanTimerRef.current) {
+          clearTimeout(scanTimerRef.current)
+          scanTimerRef.current = null
+        }
+        resolve()
+      }
+      ctrl.signal.addEventListener('abort', onAbort, { once: true })
+      scanTimerRef.current = setTimeout(() => {
+        ctrl.signal.removeEventListener('abort', onAbort)
+        scanTimerRef.current = null
+        resolve()
+      }, ms)
+    })
+
     try {
-      const res = await fetch(`${getBaseUrl()}/scan`)
-      const data = await res.json()
-      if (Array.isArray(data)) {
-        setWifiNetworks(data)
-        onToast(`Found ${data.length} Wi-Fi networks!`)
+      let networks = null
+      for (let attempt = 0; attempt < 6; attempt++) {
+        if (ctrl.signal.aborted) return
+        const reqCtrl = new AbortController()
+        const onParentAbort = () => reqCtrl.abort()
+        ctrl.signal.addEventListener('abort', onParentAbort, { once: true })
+        const reqTimer = setTimeout(() => reqCtrl.abort(), 5000)
+
+        let res
+        try {
+          res = await fetch(`${getBaseUrl()}/scan`, { signal: reqCtrl.signal })
+        } finally {
+          clearTimeout(reqTimer)
+          ctrl.signal.removeEventListener('abort', onParentAbort)
+        }
+
+        if (ctrl.signal.aborted) return
+        if (res.status === 202) {
+          if (attempt < 5) {
+            await waitDelay(1200)
+            continue
+          }
+          onToast('Wi-Fi scan timed out — try again')
+          return
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const data = await res.json()
+        if (Array.isArray(data)) {
+          networks = data
+          break
+        }
+        onToast('Wi-Fi scan returned unexpected data')
+        return
+      }
+      if (!ctrl.signal.aborted && networks) {
+        setWifiNetworks(networks)
+        onToast(`Found ${networks.length} Wi-Fi networks!`)
       }
     } catch {
-      onToast('Wi-Fi scan failed')
+      if (!ctrl.signal.aborted) {
+        onToast('Wi-Fi scan failed')
+      }
+    } finally {
+      if (scanAbortRef.current === ctrl) {
+        scanAbortRef.current = null
+        setScanningWifi(false)
+      }
     }
-    setScanningWifi(false)
   }
 
   const familyMembers = String(formData.mem_friends || '')
@@ -490,7 +575,7 @@ export default function SettingsView({
 
     const updated = nextList.join(', ')
     if (onTriggerAction) {
-      const res = await onTriggerAction('/do?setfriends=' + encodeURIComponent(updated))
+      const res = await onTriggerAction('/do', { setfriends: updated })
       if (!res || res.ok === false) {
         onToast('Device offline — could not save family/friend.')
         return
@@ -505,7 +590,7 @@ export default function SettingsView({
   const handleRemoveFamily = async (idx) => {
     const updated = familyMembers.filter((_, i) => i !== idx).join(', ')
     if (onTriggerAction) {
-      const res = await onTriggerAction('/do?setfriends=' + encodeURIComponent(updated))
+      const res = await onTriggerAction('/do', { setfriends: updated })
       if (!res || res.ok === false) {
         onToast('Device offline — could not remove member.')
         return
@@ -526,7 +611,7 @@ export default function SettingsView({
       return
     }
     if (onTriggerAction) {
-      const res = await onTriggerAction('/do?addmem=' + encodeURIComponent(txt))
+      const res = await onTriggerAction('/do', { addmem: txt })
       if (!res || res.ok === false) {
         onToast('Device offline — fact not saved.')
         return
@@ -567,8 +652,16 @@ export default function SettingsView({
   const handleClearAllMemory = async () => {
     if (!confirmClearMem) {
       setConfirmClearMem(true)
-      setTimeout(() => setConfirmClearMem(false), 4000)
+      if (clearMemTimerRef.current) clearTimeout(clearMemTimerRef.current)
+      clearMemTimerRef.current = setTimeout(() => {
+        setConfirmClearMem(false)
+        clearMemTimerRef.current = null
+      }, 4000)
       return
+    }
+    if (clearMemTimerRef.current) {
+      clearTimeout(clearMemTimerRef.current)
+      clearMemTimerRef.current = null
     }
     setConfirmClearMem(false)
     if (onTriggerAction) {
@@ -624,7 +717,7 @@ export default function SettingsView({
     const expectsReboot = Boolean(
       (nextSsid && nextSsid !== oldSsid) ||
       isClearedWifiPass ||
-      (nextPass && nextPass !== oldPass && !/^\*+$/.test(nextPass))
+      (nextPass && nextPass !== oldPass && !/^(\*{4}|••••)/.test(nextPass))
     )
 
     try {
@@ -636,7 +729,11 @@ export default function SettingsView({
       }
       setSaved(true)
       onToast('Configuration saved & applied successfully!')
-      setTimeout(() => setSaved(false), 3000)
+      if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
+      savedTimerRef.current = setTimeout(() => {
+        setSaved(false)
+        savedTimerRef.current = null
+      }, 3000)
     } catch {
       onToast('Failed to save configuration. Check device connection.')
     } finally {
@@ -679,9 +776,10 @@ export default function SettingsView({
                 type="button"
                 onClick={() => setActiveSection(tab.id)}
                 style={{
-                  padding: '6px 12px',
+                  minHeight: '44px',
+                  padding: '8px 14px',
                   borderRadius: '999px',
-                  fontSize: '11.5px',
+                  fontSize: '12px',
                   fontWeight: active ? 700 : 600,
                   fontFamily: 'inherit',
                   whiteSpace: 'nowrap',
@@ -731,62 +829,89 @@ export default function SettingsView({
                 <button
                   type="button"
                   onClick={() => setWifiNetworks([])}
-                  style={{ background: 'transparent', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: 0, display: 'flex' }}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'var(--text-muted)',
+                    cursor: 'pointer',
+                    padding: 0,
+                    minWidth: '44px',
+                    minHeight: '44px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center'
+                  }}
                   aria-label="Clear scan results"
                 >
                   <X size={13} />
                 </button>
               </div>
               <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                {wifiNetworks.map((net, i) => (
-                  <button
-                    key={i}
-                    type="button"
-                    onClick={() => setFormData((prev) => ({ ...prev, ssid: net.ssid }))}
-                    className="flux-btn"
-                    style={{
-                      padding: '4px 10px',
-                      fontSize: '11px',
-                      borderRadius: '999px',
-                      background: net.ssid === formData.ssid ? 'var(--card-muted)' : 'var(--card-white)',
-                      color: 'var(--text-dark)',
-                      border: net.ssid === formData.ssid ? '1px solid var(--border-dark)' : '1px solid var(--border-light)'
-                    }}
-                  >
-                    <span>{net.ssid}</span>
-                    <span style={{ fontSize: '10px', color: 'var(--text-muted)' }}>({net.rssi} dBm)</span>
-                  </button>
-                ))}
+                {(() => {
+                  const seenWifi = new Map()
+                  return wifiNetworks.map((net) => {
+                    const keyBase = `${net.ssid || 'hidden'}`
+                    const n = (seenWifi.get(keyBase) || 0) + 1
+                    seenWifi.set(keyBase, n)
+                    return (
+                      <button
+                        key={`${keyBase}#${n}`}
+                        type="button"
+                        onClick={() => {
+                          dirtyFieldsRef.current.add('ssid')
+                          setFormData((prev) => ({ ...prev, ssid: net.ssid }))
+                        }}
+                        className="flux-btn"
+                        style={{
+                          minHeight: '44px',
+                          padding: '6px 12px',
+                          fontSize: '11.5px',
+                          borderRadius: '999px',
+                          background: net.ssid === formData.ssid ? 'var(--card-muted)' : 'var(--card-white)',
+                          color: 'var(--text-dark)',
+                          border: net.ssid === formData.ssid ? '1px solid var(--border-dark)' : '1px solid var(--border-light)'
+                        }}
+                      >
+                        <span>{net.ssid}</span>
+                        <span style={{ fontSize: '10px', color: 'var(--text-muted)' }}>({net.rssi} dBm)</span>
+                      </button>
+                    )
+                  })
+                })()}
               </div>
             </div>
           )}
 
           <div className="flux-grid-2">
             <div>
-              <label style={fieldLabelStyle}>WI-FI NETWORK (SSID) *</label>
+              <label htmlFor="cfg-ssid" style={fieldLabelStyle}>WI-FI NETWORK (SSID) *</label>
               <input
+                id="cfg-ssid"
                 type="text"
                 name="ssid"
                 value={formData.ssid}
                 onChange={handleChange}
                 autoComplete="off"
+                maxLength={32}
                 placeholder="Your 2.4GHz Wi-Fi Name"
                 className="flux-field-input"
               />
             </div>
 
             <div>
-              <label style={fieldLabelStyle}>WI-FI PASSWORD</label>
+              <label htmlFor="cfg-pass" style={fieldLabelStyle}>WI-FI PASSWORD</label>
               <div style={{ position: 'relative' }}>
                 <input
+                  id="cfg-pass"
                   type={showPass ? 'text' : 'password'}
                   name="pass"
                   value={formData.pass}
                   onChange={handleChange}
                   autoComplete="new-password"
+                  maxLength={63}
                   placeholder="Enter password"
                   className="flux-field-input"
-                  style={{ paddingRight: '38px' }}
+                  style={{ paddingRight: '44px' }}
                 />
                 <PasswordEyeBtn
                   visible={showPass}
@@ -825,17 +950,19 @@ export default function SettingsView({
               const isVisible = showAllKeys || Boolean(revealedKeys[field.name])
               return (
                 <div key={field.name}>
-                  <label style={fieldLabelStyle}>{field.label}</label>
+                  <label htmlFor={`cfg-${field.name}`} style={fieldLabelStyle}>{field.label}</label>
                   <div style={{ position: 'relative' }}>
                     <input
+                      id={`cfg-${field.name}`}
                       type={isVisible ? 'text' : 'password'}
                       name={field.name}
                       value={formData[field.name]}
                       onChange={handleChange}
+                      maxLength={200}
                       placeholder={field.placeholder}
                       className="flux-field-input"
                       style={{
-                        paddingRight: '38px',
+                        paddingRight: '44px',
                         fontFamily: isVisible ? 'monospace' : 'inherit',
                         fontSize: isVisible ? '12px' : '13px'
                       }}
@@ -865,8 +992,9 @@ export default function SettingsView({
 
           <div className="flux-grid-2" style={{ marginBottom: '14px' }}>
             <div>
-              <label style={fieldLabelStyle}>STT PROVIDER</label>
+              <label htmlFor="cfg-sttprovider" style={fieldLabelStyle}>STT PROVIDER</label>
               <FluxSelect
+                id="cfg-sttprovider"
                 name="sttprovider"
                 value={formData.sttprovider}
                 onChange={handleChange}
@@ -875,8 +1003,9 @@ export default function SettingsView({
             </div>
 
             <div>
-              <label style={fieldLabelStyle}>STT LANGUAGE</label>
+              <label htmlFor="cfg-sttlang" style={fieldLabelStyle}>STT LANGUAGE</label>
               <FluxSelect
+                id="cfg-sttlang"
                 name="sttlang"
                 value={formData.sttlang}
                 onChange={handleChange}
@@ -891,8 +1020,9 @@ export default function SettingsView({
                 <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Sarvam AI Settings</h3>
                 <div className="flux-grid-2">
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
+                    <label htmlFor="cfg-stturl" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
                     <input
+                      id="cfg-stturl"
                       type="url"
                       name="stturl"
                       value={formData.stturl}
@@ -902,8 +1032,8 @@ export default function SettingsView({
                     />
                   </div>
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
-                    <FluxSelect name="sttmodel" value={formData.sttmodel} onChange={handleChange} options={STT_SARVAM_MODELS} />
+                    <label htmlFor="cfg-sttmodel" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
+                    <FluxSelect id="cfg-sttmodel" name="sttmodel" value={formData.sttmodel} onChange={handleChange} options={STT_SARVAM_MODELS} />
                   </div>
                 </div>
               </div>
@@ -914,8 +1044,9 @@ export default function SettingsView({
                 <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Groq Whisper Settings</h3>
                 <div className="flux-grid-2">
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
+                    <label htmlFor="cfg-groqstturl" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
                     <input
+                      id="cfg-groqstturl"
                       type="url"
                       name="groqstturl"
                       value={formData.groqstturl}
@@ -925,8 +1056,8 @@ export default function SettingsView({
                     />
                   </div>
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
-                    <FluxSelect name="groqsttmodel" value={formData.groqsttmodel} onChange={handleChange} options={STT_GROQ_MODELS} />
+                    <label htmlFor="cfg-groqsttmodel" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
+                    <FluxSelect id="cfg-groqsttmodel" name="groqsttmodel" value={formData.groqsttmodel} onChange={handleChange} options={STT_GROQ_MODELS} />
                   </div>
                 </div>
               </div>
@@ -937,9 +1068,19 @@ export default function SettingsView({
             <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '12px' }}>
               Microphone &amp; Wake-Word Sensitivity
             </h3>
-            <div style={{ marginBottom: '12px' }}>
-              <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Wake Word Model (ww_model)</label>
-              <FluxSelect name="ww_model" value={formData.ww_model} onChange={handleChange} options={WAKE_WORD_OPTIONS} />
+            <div style={{ marginBottom: '12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+              <span style={{ ...fieldLabelStyle, marginBottom: 0, fontWeight: 600 }}>Wake Word Model</span>
+              <span style={{
+                fontSize: '11.5px',
+                fontWeight: 700,
+                color: 'var(--text-dark)',
+                padding: '4px 10px',
+                borderRadius: '999px',
+                background: 'var(--card-muted)',
+                border: '1px solid var(--border-light)'
+              }}>
+                Alexa (Active)
+              </span>
             </div>
             <div className="flux-grid-2" style={{ gap: '14px', marginBottom: '12px' }}>
               <div>
@@ -980,7 +1121,7 @@ export default function SettingsView({
                   value={Number(formData.ww_cutoff)}
                   min={0.5}
                   max={0.98}
-                  step={0.02}
+                  step={0.01}
                   bars={32}
                   height={44}
                   restHeight={10}
@@ -999,8 +1140,8 @@ export default function SettingsView({
 
             <div className="flux-grid-2" style={{ alignItems: 'center', gap: '12px' }}>
               <div>
-                <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Microphone Channel (micslot)</label>
-                <FluxSelect name="mic_mode" value={formData.mic_mode} onChange={handleChange} options={MIC_MODE_OPTIONS} />
+                <label htmlFor="cfg-mic_mode" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Microphone Channel (micslot)</label>
+                <FluxSelect id="cfg-mic_mode" name="mic_mode" value={formData.mic_mode} onChange={handleChange} options={MIC_MODE_OPTIONS} />
               </div>
 
               <div style={{ paddingTop: '14px' }}>
@@ -1102,8 +1243,9 @@ export default function SettingsView({
 
           <div className="flux-grid-2" style={{ marginBottom: '14px' }}>
             <div>
-              <label style={fieldLabelStyle}>LLM PROVIDER</label>
+              <label htmlFor="cfg-llmprovider" style={fieldLabelStyle}>LLM PROVIDER</label>
               <FluxSelect
+                id="cfg-llmprovider"
                 name="llmprovider"
                 value={formData.llmprovider}
                 onChange={handleChange}
@@ -1112,8 +1254,9 @@ export default function SettingsView({
             </div>
 
             <div>
-              <label style={fieldLabelStyle}>REPLY LANGUAGE (replyLang)</label>
+              <label htmlFor="cfg-replang" style={fieldLabelStyle}>REPLY LANGUAGE (replyLang)</label>
               <FluxSelect
+                id="cfg-replang"
                 name="replang"
                 value={formData.replang}
                 onChange={handleChange}
@@ -1128,12 +1271,13 @@ export default function SettingsView({
                 <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Gemini Model &amp; Settings</h3>
                 <div className="flux-grid-2">
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
-                    <FluxSelect name="llmmodel" value={formData.llmmodel} onChange={handleChange} options={LLM_GEMINI_MODELS} />
+                    <label htmlFor="cfg-llmmodel" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
+                    <FluxSelect id="cfg-llmmodel" name="llmmodel" value={formData.llmmodel} onChange={handleChange} options={LLM_GEMINI_MODELS} />
                   </div>
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
+                    <label htmlFor="cfg-llmurl" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
                     <input
+                      id="cfg-llmurl"
                       type="url"
                       name="llmurl"
                       value={formData.llmurl}
@@ -1150,12 +1294,13 @@ export default function SettingsView({
                 <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Groq Model &amp; Settings</h3>
                 <div className="flux-grid-2">
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
-                    <FluxSelect name="groqmodel" value={formData.groqmodel} onChange={handleChange} options={LLM_GROQ_MODELS} />
+                    <label htmlFor="cfg-groqmodel" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
+                    <FluxSelect id="cfg-groqmodel" name="groqmodel" value={formData.groqmodel} onChange={handleChange} options={LLM_GROQ_MODELS} />
                   </div>
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
+                    <label htmlFor="cfg-groqurl" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
                     <input
+                      id="cfg-groqurl"
                       type="url"
                       name="groqurl"
                       value={formData.groqurl}
@@ -1181,8 +1326,9 @@ export default function SettingsView({
           </div>
 
           <div style={{ marginBottom: '14px' }}>
-            <label style={fieldLabelStyle}>TTS PROVIDER</label>
+            <label htmlFor="cfg-ttsprovider" style={fieldLabelStyle}>TTS PROVIDER</label>
             <FluxSelect
+              id="cfg-ttsprovider"
               name="ttsprovider"
               value={formData.ttsprovider}
               onChange={handleChange}
@@ -1196,8 +1342,9 @@ export default function SettingsView({
                 <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Sarvam TTS Settings</h3>
                 <div className="flux-grid-autofit">
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
+                    <label htmlFor="cfg-ttsurl" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
                     <input
+                      id="cfg-ttsurl"
                       type="url"
                       name="ttsurl"
                       value={formData.ttsurl}
@@ -1206,12 +1353,12 @@ export default function SettingsView({
                     />
                   </div>
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
-                    <FluxSelect name="ttsmodel" value={formData.ttsmodel} onChange={handleChange} options={TTS_SARVAM_MODELS} />
+                    <label htmlFor="cfg-ttsmodel" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
+                    <FluxSelect id="cfg-ttsmodel" name="ttsmodel" value={formData.ttsmodel} onChange={handleChange} options={TTS_SARVAM_MODELS} />
                   </div>
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Voice / Speaker</label>
-                    <FluxSelect name="ttsvoice" value={formData.ttsvoice} onChange={handleChange} options={TTS_SARVAM_VOICES} />
+                    <label htmlFor="cfg-ttsvoice" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Voice / Speaker</label>
+                    <FluxSelect id="cfg-ttsvoice" name="ttsvoice" value={formData.ttsvoice} onChange={handleChange} options={TTS_SARVAM_VOICES} />
                   </div>
                 </div>
 
@@ -1303,8 +1450,9 @@ export default function SettingsView({
                 <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Fish Audio Settings</h3>
                 <div className="flux-grid-autofit">
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
+                    <label htmlFor="cfg-fishurl" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
                     <input
+                      id="cfg-fishurl"
                       type="url"
                       name="fishurl"
                       value={formData.fishurl}
@@ -1313,12 +1461,13 @@ export default function SettingsView({
                     />
                   </div>
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
-                    <FluxSelect name="fishmodel" value={formData.fishmodel} onChange={handleChange} options={TTS_FISH_MODELS} />
+                    <label htmlFor="cfg-fishmodel" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
+                    <FluxSelect id="cfg-fishmodel" name="fishmodel" value={formData.fishmodel} onChange={handleChange} options={TTS_FISH_MODELS} />
                   </div>
                   <div>
-                    <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Voice / Reference ID</label>
+                    <label htmlFor="cfg-fishvoice-sel" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Voice / Reference ID</label>
                     <FluxSelect
+                      id="cfg-fishvoice-sel"
                       name="fishvoice_select"
                       value={
                         customFishVoice
@@ -1481,8 +1630,8 @@ export default function SettingsView({
             <div className="flux-grid-2" style={{ gap: '12px' }}>
               {TOP_TOUCH_FIELDS.map((f) => (
                 <div key={f.name}>
-                  <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontSize: '11px', fontWeight: 600 }}>{f.label}</label>
-                  <FluxSelect compact name={f.name} value={formData[f.name]} onChange={handleChange} options={TOUCH_ACTION_OPTIONS} />
+                  <label htmlFor={`cfg-${f.name}`} style={{ ...fieldLabelStyle, marginBottom: '4px', fontSize: '11px', fontWeight: 600 }}>{f.label}</label>
+                  <FluxSelect compact id={`cfg-${f.name}`} name={f.name} value={formData[f.name]} onChange={handleChange} options={TOUCH_ACTION_OPTIONS} />
                 </div>
               ))}
             </div>
@@ -1530,8 +1679,9 @@ export default function SettingsView({
           </div>
 
           <div style={{ marginBottom: '12px' }}>
-            <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>City Name</label>
+            <label htmlFor="cfg-wthr-city" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>City Name</label>
             <input
+              id="cfg-wthr-city"
               type="text"
               name="wthr_city"
               value={formData.wthr_city}
@@ -1543,8 +1693,9 @@ export default function SettingsView({
 
           <div className="flux-grid-2">
             <div>
-              <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Latitude (-90 to 90)</label>
+              <label htmlFor="cfg-wthr-lat" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Latitude (-90 to 90)</label>
               <input
+                id="cfg-wthr-lat"
                 type="number"
                 step="any"
                 min="-90"
@@ -1558,8 +1709,9 @@ export default function SettingsView({
             </div>
 
             <div>
-              <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Longitude (-180 to 180)</label>
+              <label htmlFor="cfg-wthr-lon" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Longitude (-180 to 180)</label>
               <input
+                id="cfg-wthr-lon"
                 type="number"
                 step="any"
                 min="-180"
@@ -1602,7 +1754,7 @@ export default function SettingsView({
             </div>
 
             <div style={{ marginBottom: '14px' }}>
-              <label style={{ ...fieldLabelStyle, marginBottom: '8px', fontWeight: 600 }}>Preset Mode</label>
+              <div style={{ ...fieldLabelStyle, marginBottom: '8px', fontWeight: 600 }}>Preset Mode</div>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(128px, 1fr))', gap: '8px' }}>
                 {PERSONALITY_PRESETS.map((p) => {
                   const active = formData.personality === p.id
@@ -1638,12 +1790,14 @@ export default function SettingsView({
             </div>
 
             <div>
-              <label style={{ ...fieldLabelStyle, marginBottom: '6px', fontWeight: 600 }}>
+              <label htmlFor="cfg-prompt" style={{ ...fieldLabelStyle, marginBottom: '6px', fontWeight: 600 }}>
                 {formData.personality === 'custom' ? 'Custom System Prompt' : `System Prompt (${activePersonaMeta.label} Template)`}
               </label>
               <textarea
+                id="cfg-prompt"
                 name="prompt"
                 rows={5}
+                maxLength={1500}
                 value={formData.prompt}
                 onChange={handleChange}
                 placeholder="You are Kiwi, an autonomous companion robot..."
@@ -1706,7 +1860,9 @@ export default function SettingsView({
               </div>
               <button
                 type="button"
+                className="flux-hit-btn"
                 onClick={handleClearFollowUp}
+                aria-label="Dismiss follow-up"
                 title="Dismiss follow-up"
                 style={{ background: 'transparent', border: 'none', color: '#F43F5E', cursor: 'pointer', padding: '2px 4px', flexShrink: 0, display: 'flex' }}
               >
@@ -1716,10 +1872,12 @@ export default function SettingsView({
           )}
 
           <div style={{ marginBottom: '14px' }}>
-            <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Your Name (Owner)</label>
+            <label htmlFor="cfg-mem-name" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Your Name (Owner)</label>
             <input
+              id="cfg-mem-name"
               type="text"
               name="mem_name"
+              maxLength={40}
               value={formData.mem_name}
               onChange={handleChange}
               placeholder="Enter your name (e.g. Rohil)"
@@ -1728,66 +1886,86 @@ export default function SettingsView({
           </div>
 
           <div style={{ marginBottom: '14px' }}>
-            <label style={{ ...fieldLabelStyle, fontWeight: 600 }}>
+            <label htmlFor="cfg-mem-friends" style={{ ...fieldLabelStyle, fontWeight: 600 }}>
               Friends &amp; Family Members ({familyMembers.length})
             </label>
 
             {familyMembers.length > 0 ? (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '10px' }}>
-                {familyMembers.map((member, idx) => {
-                  const { name, rel } = formatFamilyMember(member)
-                  const relParts = rel ? rel.split(/\s*(?:\|| - )\s*/).filter(Boolean) : []
-                  const baseRel = relParts[0] || ''
-                  const linkNote = relParts.slice(1).join(' · ')
-                  const isEditing = editingFamIdx === idx
-                  return (
-                    <span
-                      key={idx}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '4px',
-                        padding: '4px 9px',
-                        borderRadius: '999px',
-                        fontSize: '12px',
-                        background: isEditing ? 'var(--card-muted)' : 'var(--card-subtle)',
-                        border: isEditing ? '1px solid var(--border-dark)' : '1px solid var(--border-light)',
-                        color: 'var(--text-dark)'
-                      }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleEditFamily(idx)}
-                        title="Tap to edit"
+                {(() => {
+                  const seenFam = new Map()
+                  return familyMembers.map((member, idx) => {
+                    const count = (seenFam.get(member) || 0) + 1
+                    seenFam.set(member, count)
+                    const { name, rel } = formatFamilyMember(member)
+                    const relParts = rel ? rel.split(/\s*(?:\|| - )\s*/).filter(Boolean) : []
+                    const baseRel = relParts[0] || ''
+                    const linkNote = relParts.slice(1).join(' · ')
+                    const isEditing = editingFamIdx === idx
+                    return (
+                      <span
+                        key={`${member}#${count}`}
                         style={{
                           display: 'inline-flex',
                           alignItems: 'center',
-                          gap: '5px',
-                          flexWrap: 'wrap',
-                          background: 'transparent',
-                          border: 'none',
-                          padding: 0,
-                          cursor: 'pointer',
-                          color: 'inherit',
-                          fontSize: 'inherit',
-                          textAlign: 'left'
+                          gap: '2px',
+                          padding: '0 2px 0 12px',
+                          minHeight: '44px',
+                          borderRadius: '999px',
+                          fontSize: '12px',
+                          background: isEditing ? 'var(--card-muted)' : 'var(--card-subtle)',
+                          border: isEditing ? '1px solid var(--border-dark)' : '1px solid var(--border-light)',
+                          color: 'var(--text-dark)'
                         }}
                       >
-                        <span style={{ fontWeight: 600 }}>{name}</span>
-                        {baseRel && <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>({baseRel})</span>}
-                        {linkNote && <span style={{ color: 'var(--text-muted)', fontSize: '10px', fontWeight: 600 }}>· {linkNote}</span>}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveFamily(idx)}
-                        title="Remove member"
-                        style={{ background: 'transparent', border: 'none', color: '#F43F5E', cursor: 'pointer', padding: '0 2px', display: 'flex' }}
-                      >
-                        <X size={12} />
-                      </button>
-                    </span>
-                  )
-                })}
+                        <button
+                          type="button"
+                          onClick={() => handleEditFamily(idx)}
+                          aria-label={`Edit ${name}`}
+                          title="Tap to edit"
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                            flexWrap: 'wrap',
+                            background: 'transparent',
+                            border: 'none',
+                            minHeight: '44px',
+                            padding: 0,
+                            cursor: 'pointer',
+                            color: 'inherit',
+                            fontSize: 'inherit',
+                            textAlign: 'left'
+                          }}
+                        >
+                          <span style={{ fontWeight: 600 }}>{name}</span>
+                          {baseRel && <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>({baseRel})</span>}
+                          {linkNote && <span style={{ color: 'var(--text-muted)', fontSize: '10px', fontWeight: 600 }}>· {linkNote}</span>}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveFamily(idx)}
+                          aria-label={`Remove ${name}`}
+                          title="Remove member"
+                          style={{
+                            background: 'transparent',
+                            border: 'none',
+                            color: '#F43F5E',
+                            cursor: 'pointer',
+                            minWidth: '44px',
+                            minHeight: '44px',
+                            padding: 0,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center'
+                          }}
+                        >
+                          <X size={13} />
+                        </button>
+                      </span>
+                    )
+                  })
+                })()}
               </div>
             ) : (
               <div style={{ color: 'var(--text-muted)', fontSize: '12px', marginBottom: '8px' }}>
@@ -1798,6 +1976,8 @@ export default function SettingsView({
             <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
               <input
                 type="text"
+                aria-label="Family member name"
+                maxLength={40}
                 value={newFamName}
                 onChange={(e) => setNewFamName(e.target.value)}
                 onKeyDown={(e) => {
@@ -1810,6 +1990,8 @@ export default function SettingsView({
               />
               <input
                 type="text"
+                aria-label="Family member relation"
+                maxLength={40}
                 value={newFamRel}
                 onChange={(e) => setNewFamRel(e.target.value)}
                 onKeyDown={(e) => {
@@ -1824,7 +2006,7 @@ export default function SettingsView({
                 type="button"
                 onClick={handleAddFamily}
                 className="flux-btn"
-                style={{ ...neutralBtnStyle, padding: '0 16px', minHeight: '36px' }}
+                style={{ ...neutralBtnStyle, padding: '0 16px', minHeight: '44px' }}
               >
                 <Plus size={14} />
                 <span>{editingFamIdx !== null ? 'Update' : 'Add'}</span>
@@ -1836,7 +2018,7 @@ export default function SettingsView({
                   style={{
                     padding: '0 12px',
                     borderRadius: '999px',
-                    minHeight: '36px',
+                    minHeight: '44px',
                     fontSize: '12px',
                     fontWeight: 600,
                     cursor: 'pointer',
@@ -1851,8 +2033,10 @@ export default function SettingsView({
             </div>
 
             <input
+              id="cfg-mem-friends"
               type="text"
               name="mem_friends"
+              maxLength={300}
               value={formData.mem_friends}
               onChange={(e) => {
                 if (editingFamIdx !== null) setEditingFamIdx(null)
@@ -1865,9 +2049,9 @@ export default function SettingsView({
           </div>
 
           <div style={{ marginBottom: '14px' }}>
-            <label style={{ ...fieldLabelStyle, fontWeight: 600 }}>
+            <div style={{ ...fieldLabelStyle, fontWeight: 600 }}>
               Facts Kiwi Remembers About You ({facts.length}/16)
-            </label>
+            </div>
             <div style={{
               ...subPanelStyle,
               padding: '10px 14px',
@@ -1875,47 +2059,67 @@ export default function SettingsView({
               overflowY: 'auto',
               display: 'flex',
               flexDirection: 'column',
-              gap: '6px'
+              gap: '4px'
             }}>
               {facts.length === 0 ? (
                 <div style={{ color: 'var(--text-muted)', fontSize: '12px', padding: '6px 0' }}>
                   No memory facts stored yet.
                 </div>
               ) : (
-                facts.map((fact, idx) => {
-                  const dm = String(fact).match(/^(\[\d{1,2}\s+[A-Za-z]{3}\])\s*(.+)$/)
-                  return (
-                    <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', fontSize: '12px', color: 'var(--text-dark)' }}>
-                      <span>
-                        {dm ? (
-                          <>
-                            <span style={{ fontSize: '10px', fontWeight: 700, color: 'var(--text-muted)', marginRight: '6px' }}>{dm[1]}</span>
-                            <span>{dm[2]}</span>
-                          </>
-                        ) : (
-                          <>• {fact}</>
-                        )}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteFact(idx)}
-                        style={{ background: 'transparent', border: 'none', color: '#F43F5E', cursor: 'pointer', padding: '2px 4px', flexShrink: 0, display: 'flex' }}
-                      >
-                        <X size={13} />
-                      </button>
-                    </div>
-                  )
-                })
+                (() => {
+                  const seenFacts = new Map()
+                  return facts.map((fact, idx) => {
+                    const count = (seenFacts.get(fact) || 0) + 1
+                    seenFacts.set(fact, count)
+                    const dm = String(fact).match(/^(\[\d{1,2}\s+[A-Za-z]{3}\])\s*(.+)$/)
+                    return (
+                      <div key={`${fact}#${count}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', fontSize: '12px', color: 'var(--text-dark)' }}>
+                        <span>
+                          {dm ? (
+                            <>
+                              <span style={{ fontSize: '10px', fontWeight: 700, color: 'var(--text-muted)', marginRight: '6px' }}>{dm[1]}</span>
+                              <span>{dm[2]}</span>
+                            </>
+                          ) : (
+                            <>• {fact}</>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`Delete memory fact: ${fact}`}
+                          onClick={() => handleDeleteFact(idx)}
+                          style={{
+                            background: 'transparent',
+                            border: 'none',
+                            color: '#F43F5E',
+                            cursor: 'pointer',
+                            minWidth: '44px',
+                            minHeight: '44px',
+                            padding: 0,
+                            flexShrink: 0,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center'
+                          }}
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    )
+                  })
+                })()
               )}
             </div>
           </div>
 
           <div>
-            <label style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Add New Memory Fact / Event</label>
+            <label htmlFor="cfg-new-mem" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Add New Memory Fact / Event</label>
             <div style={{ display: 'flex', gap: '8px' }}>
               <input
+                id="cfg-new-mem"
                 type="text"
                 name="new_mem"
+                maxLength={120}
                 value={formData.new_mem}
                 onChange={handleChange}
                 onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddFact() } }}
@@ -1927,7 +2131,7 @@ export default function SettingsView({
                 type="button"
                 onClick={handleAddFact}
                 className="flux-btn"
-                style={{ ...neutralBtnStyle, padding: '0 16px' }}
+                style={{ ...neutralBtnStyle, padding: '0 16px', minHeight: '44px' }}
               >
                 <Plus size={14} />
                 <span>Add Fact</span>

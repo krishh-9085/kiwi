@@ -30,10 +30,58 @@ const SOUND_FX_BUTTONS = [
   { id: 'fart', label: 'Cheeky' }
 ]
 
+const ALLOWED_SVG_TAGS = new Set(['svg', 'g', 'path', 'circle', 'rect', 'ellipse', 'line', 'polyline', 'polygon'])
+const SVG_ATTR_MAP = {
+  d: 'd', cx: 'cx', cy: 'cy', r: 'r', rx: 'rx', ry: 'ry',
+  x: 'x', y: 'y', width: 'width', height: 'height',
+  x1: 'x1', y1: 'y1', x2: 'x2', y2: 'y2',
+  points: 'points', fill: 'fill', stroke: 'stroke',
+  'stroke-width': 'strokeWidth', 'stroke-linecap': 'strokeLinecap',
+  'stroke-linejoin': 'strokeLinejoin', opacity: 'opacity',
+  transform: 'transform', 'fill-rule': 'fillRule', 'clip-rule': 'clipRule'
+}
+const SVG_AST_CACHE = new Map()
+
+function parseSafeSvgAst(markup) {
+  if (!markup || typeof DOMParser === 'undefined') return []
+  if (SVG_AST_CACHE.has(markup)) return SVG_AST_CACHE.get(markup)
+  const doc = new DOMParser().parseFromString(
+    `<svg xmlns="http://www.w3.org/2000/svg">${markup}</svg>`,
+    'image/svg+xml'
+  )
+  const root = doc.documentElement
+  if (!root || root.querySelector('parsererror')) return []
+  const walk = (el) => {
+    const tag = el.localName?.toLowerCase()
+    if (!ALLOWED_SVG_TAGS.has(tag)) return null
+    const props = {}
+    for (const attr of Array.from(el.attributes || [])) {
+      const mapped = SVG_ATTR_MAP[attr.name.toLowerCase()]
+      if (mapped) props[mapped] = attr.value
+    }
+    const children = Array.from(el.children || []).map(walk).filter(Boolean)
+    return { tag, props, children }
+  }
+  const ast = Array.from(root.children || []).map(walk).filter(Boolean)
+  SVG_AST_CACHE.set(markup, ast)
+  return ast
+}
+
+function renderSvgAst(nodes, prefix = 'n') {
+  return nodes.map((node, idx) =>
+    React.createElement(
+      node.tag,
+      { ...node.props, key: `${prefix}-${idx}` },
+      node.children.length > 0 ? renderSvgAst(node.children, `${prefix}-${idx}`) : null
+    )
+  )
+}
+
 // Mini OLED Aperture Screen with CRT scanlines & vector glow - Expands to fill outer container
 const FaceAperture = React.memo(function FaceAperture({ svgContent, color = '#38BDF8', width = '100%', height = 'auto', active = false, style = {} }) {
   const isNumericWidth = typeof width === 'number'
   const isNumericHeight = typeof height === 'number'
+  const svgNodes = useMemo(() => parseSafeSvgAst(svgContent), [svgContent])
 
   return (
     <div
@@ -66,7 +114,7 @@ const FaceAperture = React.memo(function FaceAperture({ svgContent, color = '#38
           zIndex: 2
         }}
       />
-      {svgContent ? (
+      {svgNodes.length > 0 ? (
         <svg
           viewBox="0 0 64 32"
           fill="none"
@@ -80,8 +128,9 @@ const FaceAperture = React.memo(function FaceAperture({ svgContent, color = '#38
             color: 'inherit',
             filter: active ? 'drop-shadow(0 0 3.5px currentColor)' : 'none'
           }}
-          dangerouslySetInnerHTML={{ __html: svgContent }}
-        />
+        >
+          {renderSvgAst(svgNodes)}
+        </svg>
       ) : null}
     </div>
   )
@@ -218,7 +267,7 @@ export default function FacesStudioView({
     const txt = rawText.trim()
     if (!txt) return
     setBannerText(txt)
-    const res = await onTriggerAction(`/do?banner=${encodeURIComponent(txt)}`)
+    const res = await onTriggerAction('/do', { banner: txt })
     if (notifyAction(res, `Scrolling "${txt}" on OLED display`)) {
       setActiveScreen(null)
     }
@@ -441,19 +490,20 @@ export default function FacesStudioView({
         >
           <input
             type="text"
+            aria-label="OLED banner text"
+            maxLength={120}
             value={bannerText}
             onChange={(e) => setBannerText(e.target.value)}
             placeholder="Enter banner text..."
             style={{
               flex: 1,
               minWidth: 0,
-              height: '36px',
+              height: '40px',
               background: 'transparent',
               border: 'none',
               color: 'var(--text-dark)',
               fontSize: '13px',
-              fontFamily: 'inherit',
-              outline: 'none'
+              fontFamily: 'inherit'
             }}
           />
           <Tooltip title="Stop scrolling OLED banner">
@@ -462,8 +512,8 @@ export default function FacesStudioView({
               onClick={handleStopBanner}
               aria-label="Stop banner"
               style={{
-                width: '34px',
-                height: '34px',
+                width: '44px',
+                height: '44px',
                 padding: 0,
                 borderRadius: '50%',
                 display: 'flex',
@@ -485,7 +535,7 @@ export default function FacesStudioView({
             disabled={!canSendBanner}
             aria-label="Scroll banner"
             style={{
-              height: '36px',
+              height: '44px',
               padding: '0 14px',
               borderRadius: '999px',
               display: 'inline-flex',
@@ -518,7 +568,8 @@ export default function FacesStudioView({
               type="button"
               onClick={() => sendBannerText(txt)}
               style={{
-                padding: '4px 10px',
+                minHeight: '44px',
+                padding: '6px 12px',
                 borderRadius: '999px',
                 background: 'var(--card-subtle)',
                 border: '1px solid var(--border-light)',
@@ -553,6 +604,7 @@ export default function FacesStudioView({
             <button
               key={fx.id}
               type="button"
+              className="flux-hit-btn"
               onClick={() => handleTriggerSoundFx(fx)}
               style={{
                 padding: '6px 12px',
@@ -620,6 +672,7 @@ export default function FacesStudioView({
                   checked={Boolean(showMouth)}
                   onChange={handleToggleMouth}
                 />
+                <span className="flux-sr-only">Toggle animated OLED mouth</span>
                 <span className="flux-toggle-slider" />
               </label>
             </Tooltip>
@@ -689,13 +742,14 @@ export default function FacesStudioView({
             <Search size={13} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
             <input
               type="text"
+              aria-label="Filter face presets"
+              maxLength={40}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Filter presets..."
               style={{
                 border: 'none',
                 background: 'transparent',
-                outline: 'none',
                 color: 'var(--text-dark)',
                 fontSize: '12px',
                 fontFamily: 'inherit',
@@ -706,6 +760,7 @@ export default function FacesStudioView({
             {searchQuery && (
               <button
                 type="button"
+                className="flux-hit-btn"
                 onClick={() => setSearchQuery('')}
                 aria-label="Clear search"
                 style={{
@@ -734,7 +789,8 @@ export default function FacesStudioView({
                 type="button"
                 onClick={() => setSelectedCategory(cat)}
                 style={{
-                  padding: '5px 11px',
+                  minHeight: '44px',
+                  padding: '6px 13px',
                   borderRadius: '999px',
                   fontSize: '11px',
                   fontWeight: activeCat ? 700 : 600,

@@ -30,6 +30,7 @@ void saveHungerDays();
 void loadHungerDays();
 void resetHungerForToday();
 void clearHungerState(bool resetFace = true);
+bool isNightQuietTime();
 bool reconcileKiwi(bool deferSpeech = true);
 void handleAngryRejection(bool deferSpeech = true);
 void handleAngryFeedAttempt(bool deferSpeech = true);

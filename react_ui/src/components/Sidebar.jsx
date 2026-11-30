@@ -32,6 +32,7 @@ export default function Sidebar({ activeTab, onTabChange, status, connected, onT
             return (
               <button
                 key={item.id}
+                type="button"
                 onClick={() => onTabChange(item.id)}
                 className={`flux-nav-item ${isActive ? 'active' : ''}`}
               >
@@ -57,6 +58,7 @@ export default function Sidebar({ activeTab, onTabChange, status, connected, onT
           marginBottom: '8px'
         }}>
           <span
+            aria-hidden="true"
             style={{
               width: '6px',
               height: '6px',
@@ -78,6 +80,7 @@ export default function Sidebar({ activeTab, onTabChange, status, connected, onT
           placement="top"
         >
           <button
+            type="button"
             onClick={() => onTriggerAction(`/do?sleep=${isSleeping ? '0' : '1'}`)}
             className="flux-promo-btn"
           >

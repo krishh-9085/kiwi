@@ -1,4 +1,5 @@
 #pragma once
+#include "core/CoreTypes.h"
 #include <Arduino.h>
 
 // ============================================================
@@ -21,11 +22,15 @@ bool executeRobotAction(const String &actionCmd);
 bool setEyeSkinByName(const String &nameIn);
 
 // Switches active personality mode ("friendly", "funny", "serious", "bakchod", "cute", "custom")
+Emotion getPersonalityEmotion(const String &modeIn);
 bool applyPersonalityMode(const String &modeIn, bool resetHistory = true,
                           bool save = true, bool withFeedback = true);
 
 // Plays named sound effect
 void triggerSoundByName(const String &nameIn);
+
+// Performs Kiwi's Shinchan "Balle Balle Te Shava Shava" dance choreography
+bool executeShinchanDanceAction();
 
 // Countdown timer subsystem
 void checkRobotTimer();

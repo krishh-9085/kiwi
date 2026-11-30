@@ -6,6 +6,7 @@
 #include <Adafruit_SSD1306.h>
 #include <Wire.h>
 #include <math.h>
+#include <new>
 
 // ---- Tunables (override in AppConfig.h or build flags) ---------------------
 
@@ -56,8 +57,8 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1,
                          FACE_I2C_CLK_DURING, FACE_I2C_CLK_AFTER);
 
 bool oledOK = false;
-bool displayPowerState = true;
-uint8_t currentAppliedBrightness = 80;
+std::atomic<bool> displayPowerState{true};
+std::atomic<uint8_t> currentAppliedBrightness{80};
 
 static bool brightnessKnown = false;
 static uint32_t brightnessSentAt = 0;
@@ -68,10 +69,36 @@ static uint32_t lastFrameHash = 0;
 static bool frameHashValid = false;
 static uint32_t lastPresentAt = 0;
 static SemaphoreHandle_t s_displayMutex = NULL;
+static portMUX_TYPE s_displayMuxCreateLock = portMUX_INITIALIZER_UNLOCKED;
+
+static uint32_t s_activeI2cClockHz = FACE_I2C_CLK_DURING;
+static uint8_t s_i2cFailCount = 0;
+static std::atomic<int> s_pendingPower{-1};       // -1=none, 0=off, 1=on
+static std::atomic<int> s_pendingBrightness{-1};  // -1=none, 0..100
+static std::atomic<bool> s_pendingDim{false};
+static std::atomic<bool> s_pendingModeSync{false};
+
+static void recoverI2cBus();
+static void setDisplayPowerLocked(bool on);
+static void setDisplayBrightnessLocked(uint8_t percent);
+static void updateDisplayBrightnessModeLocked();
+
+uint32_t getDisplayI2cClockHz() { return s_activeI2cClockHz; }
+
+static bool ensureDisplayMutex() {
+  if (s_displayMutex)
+    return true;
+  portENTER_CRITICAL(&s_displayMuxCreateLock);
+  if (!s_displayMutex) {
+    s_displayMutex = xSemaphoreCreateRecursiveMutex();
+  }
+  portEXIT_CRITICAL(&s_displayMuxCreateLock);
+  return s_displayMutex != NULL;
+}
 
 bool displayLock(uint32_t waitMs) {
-  if (!s_displayMutex)
-    return true;
+  if (!ensureDisplayMutex())
+    return false;
   return xSemaphoreTakeRecursive(s_displayMutex, pdMS_TO_TICKS(waitMs)) ==
          pdTRUE;
 }
@@ -79,6 +106,25 @@ bool displayLock(uint32_t waitMs) {
 void displayUnlock() {
   if (s_displayMutex)
     xSemaphoreGiveRecursive(s_displayMutex);
+}
+
+void flushPendingDisplayControlsLocked() {
+  if (!oledOK)
+    return;
+  int pwr = s_pendingPower.exchange(-1);
+  if (pwr >= 0) {
+    setDisplayPowerLocked(pwr != 0);
+  }
+  if (s_pendingModeSync.exchange(false)) {
+    updateDisplayBrightnessModeLocked();
+  }
+  int br = s_pendingBrightness.exchange(-1);
+  if (br >= 0) {
+    setDisplayBrightnessLocked((uint8_t)br);
+  }
+  if (s_pendingDim.exchange(false) && displayPowerState.load()) {
+    setDisplayBrightnessLocked(FACE_OLED_DIM_PERCENT);
+  }
 }
 
 // ---- Frame presentation ----------------------------------------------------
@@ -91,8 +137,18 @@ bool presentDisplay(bool force) {
   if (otaInProgress && !force)
     return false;
 
+  DisplayLockGuard lock(50);
+  if (!lock.locked())
+    return false;
+
+  flushPendingDisplayControlsLocked();
+  if (!displayPowerState.load())
+    return false;
+
   uint32_t now = millis();
   uint8_t *buf = display.getBuffer();
+  if (!buf)
+    return false;
   const size_t n = (size_t)SCREEN_WIDTH * (size_t)SCREEN_HEIGHT / 8;
 
   uint32_t hsh = 2166136261u; // FNV-1a
@@ -102,7 +158,7 @@ bool presentDisplay(bool force) {
   }
 
   if (!force && frameHashValid && hsh == lastFrameHash &&
-      (now - lastPresentAt) < 1000)
+      (uint32_t)(now - lastPresentAt) < 1000)
     return false;
 
   // Keep SSD1306 vertical start line & display offset anchored at 0 so the
@@ -111,6 +167,28 @@ bool presentDisplay(bool force) {
   display.ssd1306_command(SSD1306_SETDISPLAYOFFSET);
   display.ssd1306_command(0x00);
   display.display();
+
+  Wire.beginTransmission(OLED_ADDR);
+  uint8_t err = Wire.endTransmission();
+  if (err != 0) {
+    s_i2cFailCount++;
+    frameHashValid = false;
+    Serial.printf("[OLED] I2C frame error (%u, streak=%u)\n", err,
+                  s_i2cFailCount);
+    if (s_i2cFailCount >= 3) {
+      Serial.println("[OLED] Recovering I2C bus after repeated frame errors");
+      recoverI2cBus();
+      Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
+      Wire.setTimeOut(50);
+      Wire.setClock(s_activeI2cClockHz);
+      s_i2cFailCount = 0;
+      powerKnown = false;
+      brightnessKnown = false;
+    }
+    return false;
+  }
+
+  s_i2cFailCount = 0;
   lastFrameHash = hsh;
   frameHashValid = true;
   lastPresentAt = now;
@@ -138,10 +216,11 @@ static void setDisplayPowerLocked(bool on) {
     return;
 
   uint32_t now = millis();
-  if (powerKnown && on == displayPowerState && (now - powerSentAt) < 5000)
+  bool curPower = displayPowerState.load();
+  if (powerKnown && on == curPower && (uint32_t)(now - powerSentAt) < 5000)
     return;
 
-  displayPowerState = on;
+  displayPowerState.store(on);
   powerKnown = true;
   powerSentAt = now;
   display.ssd1306_command(on ? SSD1306_DISPLAYON : SSD1306_DISPLAYOFF);
@@ -158,13 +237,15 @@ static void setDisplayBrightnessLocked(uint8_t percent) {
     percent = 100;
 
   uint32_t now = millis();
+  uint8_t curBr = currentAppliedBrightness.load();
+  bool curPwr = displayPowerState.load();
 
   // 0% means fully black: turn the panel off rather than leaving pixels faintly
   // lit.
   if (percent == 0) {
-    if (!(brightnessKnown && currentAppliedBrightness == 0 &&
-          !displayPowerState && (now - brightnessSentAt) < 5000)) {
-      currentAppliedBrightness = 0;
+    if (!(brightnessKnown && curBr == 0 && !curPwr &&
+          (uint32_t)(now - brightnessSentAt) < 5000)) {
+      currentAppliedBrightness.store(0);
       brightnessKnown = true;
       brightnessSentAt = now;
       setDisplayPowerLocked(false);
@@ -174,15 +255,15 @@ static void setDisplayBrightnessLocked(uint8_t percent) {
 
   // Non-zero brightness requires the panel to be on. This check comes before
   // the cache so a power-off is never left in place by a cached brightness.
-  if (!displayPowerState)
+  if (!curPwr)
     setDisplayPowerLocked(true);
 
   // Skip redundant I2C traffic; refresh every 5 s in case the panel reset.
-  if (brightnessKnown && percent == currentAppliedBrightness &&
-      (now - brightnessSentAt) < 5000)
+  if (brightnessKnown && percent == curBr &&
+      (uint32_t)(now - brightnessSentAt) < 5000)
     return;
 
-  currentAppliedBrightness = percent;
+  currentAppliedBrightness.store(percent);
   brightnessKnown = true;
   brightnessSentAt = now;
 
@@ -190,45 +271,22 @@ static void setDisplayBrightnessLocked(uint8_t percent) {
   display.ssd1306_command(percentToContrast(percent));
 }
 
-void setDisplayPower(bool on) {
-  if (!oledOK)
-    return;
-  if (!displayLock(80))
-    return;
-  setDisplayPowerLocked(on);
-  displayUnlock();
-}
-
-void setDisplayBrightness(uint8_t percent) {
-  if (!oledOK)
-    return;
-  if (!displayLock(80))
-    return;
-  setDisplayBrightnessLocked(percent);
-  displayUnlock();
-}
-
-void updateDisplayBrightnessMode() {
-  if (!oledOK)
-    return;
-  if (!displayLock(80))
-    return;
-
+static void updateDisplayBrightnessModeLocked() {
   uint32_t now = millis();
   if (isRobotTimerRinging()) {
     setDisplayPowerLocked(true);
     setDisplayBrightnessLocked((uint8_t)displayBrightness);
-    displayUnlock();
     return;
   }
+  uint32_t wakeUntil = circadianTempWakeUntil.load();
   bool isTemporarilyAwake =
-      (circadianTempWakeUntil > 0 && (int32_t)(circadianTempWakeUntil - now) > 0);
-  bool isNight = (inCircadianSleep || manualSleep) && !isTemporarilyAwake;
+      (wakeUntil > 0 && (int32_t)(wakeUntil - now) > 0);
+  bool isNight =
+      (inCircadianSleep.load() || manualSleep.load()) && !isTemporarilyAwake;
 
   if (isNight) {
     if (nightMode == NIGHT_SCREEN_OFF) {
       setDisplayPowerLocked(false);
-      displayUnlock();
       return;
     }
 
@@ -244,6 +302,50 @@ void updateDisplayBrightnessMode() {
     setDisplayPowerLocked(true);
     setDisplayBrightnessLocked((uint8_t)displayBrightness);
   }
+}
+
+void setDisplayPower(bool on) {
+  if (!oledOK)
+    return;
+  if (!on) {
+    s_pendingBrightness.store(-1);
+    s_pendingDim.store(false);
+  }
+  if (!displayLock(80)) {
+    s_pendingPower.store(on ? 1 : 0);
+    return;
+  }
+  s_pendingPower.store(-1);
+  setDisplayPowerLocked(on);
+  displayUnlock();
+}
+
+void setDisplayBrightness(uint8_t percent) {
+  if (!oledOK)
+    return;
+  uint8_t clamped = (percent > 100) ? 100 : percent;
+  s_pendingDim.store(false);
+  if (!displayLock(80)) {
+    s_pendingBrightness.store((int)clamped);
+    return;
+  }
+  s_pendingBrightness.store(-1);
+  setDisplayBrightnessLocked(clamped);
+  displayUnlock();
+}
+
+void updateDisplayBrightnessMode() {
+  if (!oledOK)
+    return;
+  s_pendingBrightness.store(-1);
+  s_pendingDim.store(false);
+  if (!displayLock(80)) {
+    s_pendingModeSync.store(true);
+    return;
+  }
+  s_pendingModeSync.store(false);
+  s_pendingPower.store(-1);
+  updateDisplayBrightnessModeLocked();
   displayUnlock();
 }
 
@@ -265,13 +367,12 @@ static void recoverI2cBus() {
 }
 
 bool initDisplay() {
-  if (!s_displayMutex) {
-    s_displayMutex = xSemaphoreCreateRecursiveMutex();
-  }
+  ensureDisplayMutex();
   recoverI2cBus();
   Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
   Wire.setTimeOut(50);
   uint32_t targetClock = FACE_I2C_CLK_DURING;
+  s_activeI2cClockHz = targetClock;
   Wire.setClock(targetClock);
 
   oledOK = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
@@ -288,6 +389,13 @@ bool initDisplay() {
   if (!oledOK && targetClock > 400000UL) {
     Serial.printf("[OLED] %lu kHz failed, falling back to 400 kHz\n",
                   targetClock / 1000UL);
+    display.~Adafruit_SSD1306();
+    new (&display) Adafruit_SSD1306(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1,
+                                    400000UL, FACE_I2C_CLK_AFTER);
+    s_activeI2cClockHz = 400000UL;
+    recoverI2cBus();
+    Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
+    Wire.setTimeOut(50);
     Wire.setClock(400000UL);
     oledOK = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
     if (oledOK) {
@@ -297,6 +405,11 @@ bool initDisplay() {
     }
   }
 
+  s_i2cFailCount = 0;
+  s_pendingPower.store(-1);
+  s_pendingBrightness.store(-1);
+  s_pendingDim.store(false);
+  s_pendingModeSync.store(false);
   brightnessKnown = false;
   powerKnown = false;
   frameHashValid = false;
@@ -322,7 +435,17 @@ void setOledDim(bool dim) {
     return;
 
   if (dim) {
-    setDisplayBrightness(FACE_OLED_DIM_PERCENT);
+    if (!displayPowerState.load())
+      return;
+    if (!displayLock(80)) {
+      s_pendingDim.store(true);
+      return;
+    }
+    s_pendingDim.store(false);
+    if (displayPowerState.load()) {
+      setDisplayBrightnessLocked(FACE_OLED_DIM_PERCENT);
+    }
+    displayUnlock();
   } else {
     updateDisplayBrightnessMode();
   }

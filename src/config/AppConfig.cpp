@@ -371,85 +371,11 @@ int sttMaxSilenceMs = 1200; // hard cap: stop if silent > 1.2 s after speech
 std::atomic<EyeSkin> currentEyeSkin{SKIN_KIWI};
 std::atomic<bool> showMouth{true};
 
-// ---------- Boot & Crash Diagnostics ----------
+// ---------- Boot Diagnostics ----------
 String bootResetReason = "UNKNOWN";
-bool bootHasCoredump = false;
-String bootCoredumpTask = "";
-String bootCoredumpReason = "";
 
-// ---------- Live AI Interaction & USB Serial Logging ----------
+// ---------- Live AI Interaction ----------
 String lastTranscribedQuestion = "";
 String lastLlmAnswer = "";
 String robotStateDesc = "Ready";
 String webQueuedQuestion = "";
-
-static portMUX_TYPE s_termLogMux = portMUX_INITIALIZER_UNLOCKED;
-static constexpr size_t kTermLogSlots = 16;
-static constexpr size_t kTermLogLineMax = 128;
-static char s_termLogs[kTermLogSlots][kTermLogLineMax] = {};
-static size_t s_termLogHead = 0;
-static size_t s_termLogCount = 0;
-
-void addTerminalLog(const String &msg) {
-  Serial.println(msg);
-  if (msg.length() == 0)
-    return;
-  portENTER_CRITICAL(&s_termLogMux);
-  size_t copyLen = msg.length();
-  if (copyLen >= kTermLogLineMax)
-    copyLen = kTermLogLineMax - 1;
-  memcpy(s_termLogs[s_termLogHead], msg.c_str(), copyLen);
-  s_termLogs[s_termLogHead][copyLen] = '\0';
-  s_termLogHead = (s_termLogHead + 1) % kTermLogSlots;
-  if (s_termLogCount < kTermLogSlots)
-    s_termLogCount++;
-  portEXIT_CRITICAL(&s_termLogMux);
-}
-
-String getTerminalJson() {
-  char snap[kTermLogSlots][kTermLogLineMax];
-  size_t count = 0;
-  size_t oldest = 0;
-  portENTER_CRITICAL(&s_termLogMux);
-  count = s_termLogCount;
-  oldest = (s_termLogHead + kTermLogSlots - count) % kTermLogSlots;
-  for (size_t i = 0; i < count; i++) {
-    size_t idx = (oldest + i) % kTermLogSlots;
-    memcpy(snap[i], s_termLogs[idx], kTermLogLineMax);
-  }
-  portEXIT_CRITICAL(&s_termLogMux);
-
-  String json;
-  json.reserve(count * 96 + 8);
-  json = "[";
-  for (size_t i = 0; i < count; i++) {
-    if (i > 0)
-      json += ',';
-    json += '"';
-    for (size_t k = 0; snap[i][k] != '\0'; k++) {
-      unsigned char c = (unsigned char)snap[i][k];
-      if (c == '"')
-        json += "\\\"";
-      else if (c == '\\')
-        json += "\\\\";
-      else if (c == '\n')
-        json += "\\n";
-      else if (c == '\r')
-        json += "\\r";
-      else if (c == '\t')
-        json += "\\t";
-      else if (c >= 0x20)
-        json += (char)c;
-    }
-    json += '"';
-  }
-  json += ']';
-  return json;
-}
-
-void clearTerminalLog() {
-  portENTER_CRITICAL(&s_termLogMux);
-  s_termLogHead = 0;
-  s_termLogCount = 0;
-  portEXIT_CRITICAL(&s_termLogMux);
-}

@@ -1,5 +1,4 @@
 #include "face/FaceEngine.h"
-#include "face/AnimationEngine.h"
 #include "config/AppConfig.h"
 #include "face/BootWakeAnim.h"
 #include "face/FaceDisplay.h"
@@ -107,14 +106,6 @@ void tickFace() {
     }
     statusOverlayUntil = 0;
     markDisplayDirty();
-  }
-  if (animationIsActive()) {
-    // The animation engine draws straight to the panel, so make sure the next
-    // face/screen frame is always pushed afterwards.
-    markDisplayDirty();
-    tickAnimation(now);
-    displayUnlock();
-    return;
   }
   static uint32_t s_lastScreenDrawAt = 0;
   if (bannerActive) {

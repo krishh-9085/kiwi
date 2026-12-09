@@ -797,6 +797,8 @@ input[type="range"]::-webkit-slider-thumb:hover {
   cursor: pointer;
   user-select: none;
   min-height: 36px;
+  touch-action: manipulation;         /* removes 300ms tap delay on mobile */
+  -webkit-tap-highlight-color: transparent; /* no grey flash on iOS tap */
 }
 
 .flux-toggle input[type="checkbox"] {

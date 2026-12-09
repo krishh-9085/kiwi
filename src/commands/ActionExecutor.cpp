@@ -15,9 +15,7 @@
 #include "hardware/RgbLed.h"
 #include "hardware/WakeWordEngine.h"
 #include "ai/AiService.h"
-#include "integrations/HyperHdrService.h"
 #include "integrations/WeatherService.h"
-#include "integrations/WledService.h"
 #include "net/WifiManager.h"
 #include "web/WebPortal.h"
 #include <WiFi.h>
@@ -636,18 +634,6 @@ bool executeRobotAction(const String &actionCmd) {
     soundClock();
     addTerminalLog("[ACTION] Displayed clock");
     return true;
-  }
-
-  // 11. WLED & HYPERHDR SMART LIGHT CONTROL
-  if (actionType == "light" || actionType == "wled" || actionType == "lamp" ||
-      actionType == "ambilight" || actionType == "hyperhdr" ||
-      actionType == "screen_sync") {
-    if (executeUnifiedLightAction(param)) {
-      soundPetSparkle();
-      addTerminalLog("[ACTION] Light control: " + param);
-      return true;
-    }
-    return false;
   }
 
   // 10. SOUND FX

@@ -8,7 +8,6 @@
 #include "behavior/InteractionManager.h"
 #include "commands/ActionExecutor.h"
 #include "config/AppConfig.h"
-#include "face/AnimationEngine.h"
 #include "face/FaceEngine.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/TouchController.h"
@@ -376,7 +375,7 @@ void checkAutonomousBoredom() {
     return;
   if (isTonePlaying() || isSpeechPlaying())
     return;
-  if (animationIsActive() || isRobotTimerActive() || isRobotTimerRinging())
+  if (isRobotTimerActive() || isRobotTimerRinging())
     return;
   if (showClockScreen || showWeatherScreen || bannerActive)
     return;

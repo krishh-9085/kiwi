@@ -27,7 +27,6 @@ void handleRoot();
 void handleSave();
 void handleDoAction();
 void handleStatus();
-void handleLogs();
 void handleConfigApi();
 void handleScanNetworks();
 void handleOtaStatus();

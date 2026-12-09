@@ -1,4 +1,3 @@
-#include "face/AnimationEngine.h"
 #include "commands/ActionExecutor.h"
 #include "behavior/HungerEngine.h"
 #include "config/AppConfig.h"
@@ -19,7 +18,6 @@
 #include "web/WebPortalApiInternal.h"
 #include <WebServer.h>
 #include <WiFi.h>
-#include <esp_core_dump.h>
 
 static bool isValidSafeMemoryText(const String &s, size_t maxBytes, bool allowEmpty) {
   if (s.length() > maxBytes)
@@ -41,17 +39,6 @@ static bool isValidSafeMemoryText(const String &s, size_t maxBytes, bool allowEm
 }
 
 void handleDoAction() {
-  if (server.method() == HTTP_GET && server.hasArg("animations") &&
-      server.args() == 1) {
-    notifyWebRequest();
-    if (!verifyPortalSameOrigin()) {
-      sendPortalRejectOrigin();
-      return;
-    }
-    server.send(200, "application/json", animationListJson());
-    return;
-  }
-
   if (!verifyPortalWriteRequest()) {
     return;
   }
@@ -64,9 +51,7 @@ void handleDoAction() {
 
   lastUserInteractionAt = millis();
   extendTempWakeIfActive(CIRCADIAN_TEMP_WAKE_MS);
-  if (!server.hasArg("animations")) {
-    invalidateStatusCache();
-  }
+  invalidateStatusCache();
 
   // Web Mic Audio Record Trigger
   if (server.hasArg("record")) {
@@ -134,24 +119,6 @@ void handleDoAction() {
     }
     addTerminalLog("[WEB] Queued prompt: \"" + q + "\"");
     server.send(200, "application/json", "{\"ok\":true,\"queued\":true}");
-    return;
-  }
-
-  // Clear Terminal Output
-  if (server.hasArg("clearlog")) {
-    clearTerminalLog();
-    server.send(200, "application/json", "{\"ok\":true,\"cleared\":true}");
-    return;
-  }
-
-  // Erase stored flash crash coredump after inspection
-  if (server.hasArg("clearcoredump")) {
-    esp_core_dump_image_erase();
-    bootHasCoredump = false;
-    bootCoredumpTask = "";
-    bootCoredumpReason = "";
-    invalidateStatusCache();
-    server.send(200, "application/json", "{\"ok\":true,\"coredumpCleared\":true}");
     return;
   }
 
@@ -281,30 +248,7 @@ void handleDoAction() {
     return;
   }
 
-  // Custom OLED Marquee Banner & Animations
-  if (server.hasArg("animation")) {
-    int slot = -1;
-    if (!parseStrictInt(server.arg("animation"), slot) || slot < 0 || slot > 2 ||
-        !hasCustomAnimationSlot((uint8_t)slot)) {
-      server.send(400, "application/json",
-                  "{\"ok\":false,\"error\":\"Invalid or empty animation slot\"}");
-      return;
-    }
-    bannerActive = false;
-    playAnimation((uint8_t)slot);
-    server.send(200, "application/json", "{\"ok\":true}");
-    return;
-  }
-  if (server.hasArg("stopanimation")) {
-    stopAnimation();
-    setEmotion(EMOTION_IDLE);
-    server.send(200, "application/json", "{\"ok\":true}");
-    return;
-  }
-  if (server.hasArg("animations")) {
-    server.send(200, "application/json", animationListJson());
-    return;
-  }
+  // Custom OLED Marquee Banner
   if (server.hasArg("banner")) {
     String bTxt = server.arg("banner");
     bTxt.trim();
@@ -313,7 +257,6 @@ void handleDoAction() {
                   "{\"ok\":false,\"error\":\"Banner must be 1..120 characters\"}");
       return;
     }
-    stopAnimation();
     {
       DisplayLockGuard lock(150);
       if (!lock.locked()) {

@@ -1,7 +1,6 @@
 #include "web/WebPortal.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
-#include "face/AnimationEngine.h"
 #include "net/WifiManager.h"
 #include "power/PowerManager.h"
 #include "web/dashboard_html_gz.h"
@@ -18,9 +17,6 @@ volatile bool otaInProgress = false;
 volatile uint32_t lastWebRequestAt = 0;
 static bool webRoutesSet = false;
 static bool s_webServerStarted = false;
-static bool customAnimationUploadResult = false;
-static bool customAnimationAuthRejected = false;
-static String customAnimationError = "";
 static String s_csrfToken = "";
 static String s_manualOtaError = "";
 static int s_manualOtaHttpCode = 500;
@@ -298,82 +294,8 @@ void startWeb() {
     server.on("/do", HTTP_GET, handleDoAction);
     server.on("/do", HTTP_POST, handleDoAction);
 
-    server.on("/animations", HTTP_GET, []() {
-      notifyWebRequest();
-      if (!verifyPortalSameOrigin()) {
-        sendPortalRejectOrigin();
-        return;
-      }
-      server.send(200, "application/json", animationListJson());
-    });
-
-    server.on(
-        "/animation-upload", HTTP_POST,
-        []() {
-          notifyWebRequest();
-          if (customAnimationAuthRejected) {
-            customAnimationAuthRejected = false;
-            server.send(403, "application/json",
-                        "{\"ok\":false,\"error\":\"CSRF or cross-origin check "
-                        "failed\"}");
-            return;
-          }
-          server.send(
-              customAnimationUploadResult ? 200 : 400, "application/json",
-              customAnimationUploadResult
-                  ? "{\"ok\":true}"
-                  : (customAnimationError.length()
-                         ? ("{\"ok\":false,\"error\":\"" +
-                            customAnimationError + "\"}")
-                         : "{\"ok\":false,\"error\":\"Expected 1024 bitmap "
-                           "bytes or all 3 custom slots full\"}"));
-        },
-        []() {
-          notifyWebRequest();
-          HTTPUpload &upload = server.upload();
-          if (upload.status == UPLOAD_FILE_START) {
-            customAnimationUploadResult = false;
-            customAnimationError = "";
-            customAnimationAuthRejected = false;
-            if (!verifyPortalSameOrigin() || !verifyPortalCsrfToken()) {
-              customAnimationAuthRejected = true;
-              return;
-            }
-            if (server.hasHeader("Content-Length") &&
-                server.header("Content-Length").toInt() > 16384) {
-              customAnimationError = "Animation upload too large (max 16 KB)";
-              return;
-            }
-            stopAnimation();
-            beginCustomAnimationUpload(upload.filename, server.arg("name"));
-          } else if (upload.status == UPLOAD_FILE_WRITE) {
-            if (customAnimationAuthRejected ||
-                customAnimationError.length() > 0)
-              return;
-            if (!writeCustomAnimationUpload(upload.buf, upload.currentSize)) {
-              customAnimationUploadResult = false;
-              if (customAnimationError.length() == 0)
-                customAnimationError = "Invalid or oversized bitmap payload";
-            }
-          } else if (upload.status == UPLOAD_FILE_END) {
-            if (customAnimationAuthRejected ||
-                customAnimationError.length() > 0)
-              return;
-            customAnimationUploadResult = finishCustomAnimationUpload();
-            if (!customAnimationUploadResult &&
-                customAnimationError.length() == 0) {
-              customAnimationError =
-                  "Expected 1024 bitmap bytes or all 3 custom slots full";
-            }
-          } else if (upload.status == UPLOAD_FILE_ABORTED) {
-            cancelCustomAnimationUpload();
-            customAnimationUploadResult = false;
-          }
-        });
-
     server.on("/status", HTTP_GET, handleStatus);
     server.on("/api/status", HTTP_GET, handleStatus);
-    server.on("/logs", HTTP_GET, handleLogs);
     server.on("/config", HTTP_GET, handleConfigApi);
     server.on("/scan", HTTP_GET, handleScanNetworks);
 

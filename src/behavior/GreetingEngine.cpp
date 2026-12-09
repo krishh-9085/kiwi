@@ -2,7 +2,6 @@
 #include "behavior/HungerEngine.h"
 #include "commands/ActionExecutor.h"
 #include "config/AppConfig.h"
-#include "face/AnimationEngine.h"
 #include "face/FaceEngine.h"
 #include "face/SleepyWakeAnim.h"
 #include "hardware/AudioEngine.h"
@@ -415,7 +414,7 @@ void checkGreetings() {
     return;
   if (inCircadianSleep || manualSleep || sleepyWakeIsActive() || sleepyFallAsleepIsActive())
     return;
-  if (bannerActive || animationIsActive() || showClockScreen || showWeatherScreen ||
+  if (bannerActive || showClockScreen || showWeatherScreen ||
       isKiwiHungry() || isKiwiAngry())
     return;
   if (currentEmotion == EMOTION_SPEAKING || isSpeechPlaying() || isTonePlaying())

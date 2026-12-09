@@ -316,17 +316,36 @@ extern int   sttMaxSilenceMs;  // NVS: stt_max_sil   – hard silence cap after 
 extern std::atomic<EyeSkin> currentEyeSkin;
 extern std::atomic<bool> showMouth;
 
-// ---------- Boot & Crash Diagnostics ----------
+// ---------- Boot Diagnostics ----------
 extern String bootResetReason;
-extern bool bootHasCoredump;
-extern String bootCoredumpTask;
-extern String bootCoredumpReason;
 
-// ---------- Live AI Interaction & Web Serial Terminal ----------
+// ---------- Live AI Interaction ----------
 extern String lastTranscribedQuestion;
 extern String lastLlmAnswer;
 extern String robotStateDesc;
 extern String webQueuedQuestion;
-void addTerminalLog(const String &msg);
-String getTerminalJson();
-void clearTerminalLog();
+#define addTerminalLog(msg) ((void)0)
+
+#if defined(KIWI_DISABLE_SERIAL_LOGS) && KIWI_DISABLE_SERIAL_LOGS
+// Suppresses Serial.print/println/printf in release builds while keeping
+// Serial.begin/available/read/flush working for USB CDC and command input.
+struct KiwiNullSerial : public Print {
+  decltype(Serial) &_raw;
+  KiwiNullSerial(decltype(Serial) &raw) : _raw(raw) {}
+  inline void begin(unsigned long baud = 115200) { _raw.begin(baud); }
+  inline int available() { return _raw.available(); }
+  inline int read() { return _raw.read(); }
+  inline void flush() { _raw.flush(); }
+  size_t write(uint8_t) override { return 1; }
+  size_t write(const uint8_t *, size_t size) override { return size; }
+  template <typename... Args> inline size_t print(Args &&...) { return 0; }
+  template <typename... Args> inline size_t println(Args &&...) { return 0; }
+  template <typename... Args> inline size_t printf(const char *, Args &&...) {
+    return 0;
+  }
+  inline explicit operator bool() { return static_cast<bool>(_raw); }
+};
+static KiwiNullSerial kiwiNullSerial(Serial);
+#undef Serial
+#define Serial kiwiNullSerial
+#endif

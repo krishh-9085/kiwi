@@ -5,8 +5,6 @@
 #include "hardware/AudioEngine.h"
 #include "hardware/RgbLed.h"
 #include "ai/AiService.h"
-#include "integrations/HyperHdrService.h"
-#include "integrations/WledService.h"
 
 // ============================================================
 // COMMAND: TIMER / COUNTDOWN
@@ -185,7 +183,7 @@ bool handleTimerCommand(const String &qIn) {
 }
 
 // ============================================================
-// COMMAND: WLED & HYPERHDR LIGHTS
+// COMMAND: ONBOARD RGB LED LIGHTS
 // ============================================================
 bool handleLightCommand(const String &qIn) {
   KIWI_NORMALIZE_CMD_QUERY(qIn, q)
@@ -198,62 +196,13 @@ bool handleLightCommand(const String &qIn) {
     return false;
   }
 
-  // ambilight / hyperhdr / monitor / batti / bulb
-  bool hasScreenTrigger =
-      hasWord(q, {"sync", "ambilight", "hyperhdr", "monitor"}) ||
-      hasAny(q, {"screen sync", "pc sync", "screen light", "monitor light"});
   bool hasLightTrigger =
       hasWord(q, {"light", "lights", "led", "leds", "rgb", "bulb", "lamp",
-                  "wled", "brightness", "torch", "color", "colour"}) ||
+                  "brightness", "torch", "color", "colour"}) ||
       hasAny(q, {"batti", "roshni", "बत्ती", "रोशनी", "लाइट", "एलईडी", "color",
-                 "colour", "onboard"}) ||
-      hasScreenTrigger;
-  int directFxId = -1;
-  String directFxName = "";
-
+                 "colour", "onboard"});
   if (!hasLightTrigger) {
-    // If "light" is not explicitly mentioned, only match if query has "mode" or
-    // "effect" AND matches a valid WLED effect
-    if (hasWord(q, {"mode", "effect"})) {
-      directFxId = findWledEffectId(q, &directFxName);
-      if (directFxId < 0)
-        return false;
-    } else {
-      return false;
-    }
-  }
-
-  // 0. Screen Sync / Ambilight Controls
-  if (hasScreenTrigger) {
-    if (hasWord(q, {"off", "close", "stop", "pause"}) ||
-        hasAny(q, {"band", "bujha", "turn off", "switch off", "pause"})) {
-      if (executeUnifiedLightAction("screensyncoff")) {
-        setEmotion(EMOTION_IDLE);
-        soundPetSparkle();
-        speakText((sttLang == "hi") ? "Screen sync band kar diya!"
-                                    : "Screen sync paused!");
-        return true;
-      }
-    } else {
-      if (executeUnifiedLightAction("screensync")) {
-        setEmotion(EMOTION_SPEAKING);
-        soundPetSparkle();
-        speakText((sttLang == "hi") ? "Screen sync chalu kar diya!"
-                                    : "Screen sync activated!");
-        return true;
-      }
-    }
-  }
-
-  // HDR Mode Toggle
-  if (hasWord(q, {"hdr"})) {
-    bool enableHdr =
-        !(hasWord(q, {"off", "close"}) || hasAny(q, {"band", "turn off"}));
-    if (executeUnifiedLightAction(enableHdr ? "hdr on" : "hdr off")) {
-      soundPetSparkle();
-      speakText(enableHdr ? "HDR mode on kar diya!" : "HDR mode off kar diya!");
-      return true;
-    }
+    return false;
   }
 
   // Onboard RGB LED specific controls (must run before generic on/off/color)
@@ -283,7 +232,6 @@ bool handleLightCommand(const String &qIn) {
   if (hasWord(q, {"off", "close"}) ||
       hasAny(q, {"band", "bujha", "turn off", "switch off", "close light",
                  "बंद"})) {
-    executeUnifiedLightAction("off");
     rgbLedClearOverride();
     rgbLedShow(0, 0, 0);
     setEmotion(EMOTION_IDLE);
@@ -299,7 +247,6 @@ bool handleLightCommand(const String &qIn) {
       (hasWord(q, {"on", "open"}) ||
        hasAny(q, {"chalu", "turn on", "switch on", "jalao", "on kar",
                   "open light", "चालू", "जलाओ"}))) {
-    executeUnifiedLightAction("on");
     rgbLedSetOverride(255, 240, 220);
     setEmotion(EMOTION_IDLE);
     soundPetSparkle();
@@ -312,7 +259,6 @@ bool handleLightCommand(const String &qIn) {
   // 3. Brightness presets
   if (hasWord(q, {"dim", "low", "night", "slight"}) ||
       hasAny(q, {"kam", "dheemi", "kam karo", "कम"})) {
-    executeUnifiedLightAction("dim");
     rgbLedSetOverride(60, 40, 20);
     setEmotion(EMOTION_IDLE);
     soundPetSparkle();
@@ -321,7 +267,6 @@ bool handleLightCommand(const String &qIn) {
   }
   if (hasWord(q, {"bright", "full", "max", "increase"}) ||
       hasAny(q, {"tez", "badhao", "poori", "puri", "तेज़"})) {
-    executeUnifiedLightAction("full");
     rgbLedSetOverride(255, 255, 255);
     setEmotion(EMOTION_IDLE);
     soundPetSparkle();
@@ -330,7 +275,6 @@ bool handleLightCommand(const String &qIn) {
     return true;
   }
   if (hasWord(q, {"medium", "half"}) || hasAny(q, {"aadhi", "adha", "आधी"})) {
-    executeUnifiedLightAction("medium");
     rgbLedSetOverride(160, 140, 100);
     setEmotion(EMOTION_IDLE);
     soundPetSparkle();
@@ -339,161 +283,83 @@ bool handleLightCommand(const String &qIn) {
     return true;
   }
 
-  // 4. Effects / Modes
-  // 4a. Next / Change Mode
-  if (hasAny(q, {"mode badlo",   "mode badal",    "effect badlo",
-                 "effect badal", "change mode",   "next mode",
-                 "switch mode",  "koi aur mode",  "aur koi mode",
-                 "dusra mode",   "doosra mode",   "agla mode",
-                 "next effect",  "aur effect",    "koi aur effect",
-                 "dusra effect", "doosra effect", "agla effect",
-                 "random mode",  "random effect", "kuch aur dikhao",
-                 "aur mode",     "mode change",   "effect change"})) {
-    if (isHyperHdrDiscovered()) {
-      setHyperHdrLedDevice(false);
-    }
-    if (setWledNextEffect()) {
-      showEmotionFor(EMOTION_PARTY, 2000);
-      soundPetSparkle();
-      speakText((sttLang == "hi") ? "Light ka agla mode laga diya!"
-                                  : "Switched to next light mode!");
-      return true;
-    }
-  }
-
-  // 4b. Find ANY named effect (from all 160+ WLED effects!)
-  String effectQuery = q;
-  if (hasAny(q, {"aag", "mombatti"}))
-    effectQuery += " fire candle";
-  if (hasAny(q, {"rang birang", "disco", "party"}))
-    effectQuery += " rainbow";
-  if (hasAny(q, {"jugnu", "taare", "tare"}))
-    effectQuery += " twinkle";
-  if (hasAny(q, {"samundar", "lahar", "pani"}))
-    effectQuery += " pacifica waves";
-  if (hasAny(q, {"bijli", "tufan"}))
-    effectQuery += " lightning";
-  if (hasAny(q, {"barish"}))
-    effectQuery += " rain";
-  if (hasAny(q, {"patakha", "diwali"}))
-    effectQuery += " fireworks";
-  if (hasAny(q, {"suraj", "subah", "dhoop"}))
-    effectQuery += " sunrise";
-  if (hasAny(q, {"dhadkan"}))
-    effectQuery += " heartbeat";
-  if (hasAny(q, {"bhoot"}))
-    effectQuery += " halloween eyes";
-  if (hasAny(q, {"siren"}))
-    effectQuery += " police";
-
-  String matchedFx = directFxName;
-  int fxId = (directFxId >= 0) ? directFxId
-                               : findWledEffectId(effectQuery, &matchedFx);
-  if (fxId >= 0) {
-    if (isHyperHdrDiscovered()) {
-      setHyperHdrLedDevice(false);
-    }
-    if (setWledEffectById(fxId, matchedFx)) {
-      showEmotionFor(EMOTION_PARTY, 2200);
-      soundPetSparkle();
-      String reply = (sttLang == "hi")
-                         ? "Light ka " + matchedFx + " mode laga diya!"
-                         : "Light set to " + matchedFx + " mode!";
-      speakText(reply);
-      return true;
-    }
-  }
-
-  // 5. Colors (Leaves brightness untouched!)
+  // 4. Colors
   struct ColorMatch {
     const char *names[5];
-    const char *action;
     uint8_t r, g, b;
     const char *hiReply;
     const char *enReply;
   } colors[] = {{{"red", "laal", nullptr},
-                 "red",
                  255,
                  0,
                  0,
                  "Light red kar di!",
                  "Light set to red!"},
                 {{"green", "hara", "haree", nullptr},
-                 "green",
                  0,
                  255,
                  0,
                  "Light green kar di!",
                  "Light set to green!"},
                 {{"blue", "neela", "neeli", nullptr},
-                 "blue",
                  0,
                  100,
                  255,
                  "Light blue kar di!",
                  "Light set to blue!"},
                 {{"yellow", "peela", "peeli", nullptr},
-                 "yellow",
                  255,
                  200,
                  0,
                  "Light yellow kar di!",
                  "Light set to yellow!"},
                 {{"pink", "gulabi", nullptr},
-                 "pink",
                  255,
                  50,
                  150,
                  "Light pink kar di!",
                  "Light set to pink!"},
                 {{"purple", "violet", "baingani", nullptr},
-                 "purple",
                  160,
                  0,
                  255,
                  "Light purple kar di!",
                  "Light set to purple!"},
                 {{"orange", "narangi", nullptr},
-                 "orange",
                  255,
                  100,
                  0,
                  "Light orange kar di!",
                  "Light set to orange!"},
                 {{"cyan", "aqua", "firozi", nullptr},
-                 "cyan",
                  0,
                  255,
                  255,
                  "Light cyan kar di!",
                  "Light set to cyan!"},
                 {{"white", "safed", nullptr},
-                 "white",
                  255,
                  255,
                  255,
                  "Light white kar di!",
                  "Light set to white!"},
                 {{"warm", "night", nullptr},
-                 "warm",
                  255,
                  180,
                  80,
                  "Warm light on kar di!",
                  "Warm light activated!"},
                 {{"cool", nullptr},
-                 "cool",
                  200,
                  220,
                  255,
                  "Cool white light on kar di!",
                  "Cool white light activated!"},
-                {{nullptr}, nullptr, 0, 0, 0, nullptr, nullptr}};
+                {{nullptr}, 0, 0, 0, nullptr, nullptr}};
 
-  for (int i = 0; colors[i].action != nullptr; i++) {
+  for (int i = 0; colors[i].hiReply != nullptr; i++) {
     for (int k = 0; colors[i].names[k] != nullptr; k++) {
       if (matchWord(q, colors[i].names[k])) {
-        executeUnifiedLightAction(colors[i].action);
         rgbLedSetOverride(colors[i].r, colors[i].g, colors[i].b);
         setEmotion(EMOTION_IDLE);
         soundPetSparkle();
@@ -501,31 +367,6 @@ bool handleLightCommand(const String &qIn) {
         return true;
       }
     }
-  }
-
-  // 6. Status / Discover query
-  if (hasWord(q, {"status", "connected", "scan"}) ||
-      hasAny(q, {"kahan hai", "dhundo"})) {
-    String reply = "";
-    bool hhdrOk = discoverHyperHdr(true);
-    bool wledOk = discoverWled(true);
-    if (hhdrOk) {
-      reply += "HyperHDR is connected at " + getHyperHdrIp() + ". ";
-    }
-    if (wledOk) {
-      reply += "WLED light is connected at " + getWledIp() + ".";
-    }
-    if (!hhdrOk && !wledOk) {
-      reply = (sttLang == "hi")
-                  ? "Mujhe network par koi light ya HyperHDR nahi "
-                    "mila."
-                  : "No light or HyperHDR server found on network.";
-      showEmotionFor(EMOTION_CONFUSED, 1800);
-    } else {
-      setEmotion(EMOTION_IDLE);
-    }
-    speakText(reply);
-    return true;
   }
 
   return false;

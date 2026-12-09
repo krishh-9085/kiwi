@@ -1,5 +1,4 @@
 #include "hardware/TouchController.h"
-#include "face/AnimationEngine.h"
 #include "commands/ActionExecutor.h"
 #include "behavior/HungerEngine.h"
 #include "config/AppConfig.h"
@@ -238,13 +237,6 @@ void executeTouchAction(TouchAction act, uint8_t pin) {
     return;
   }
 
-  if (animationIsActive()) {
-    stopAnimation();
-    setEmotion(EMOTION_IDLE);
-    returnIdleAt = 0;
-    soundPetSparkle();
-    return;
-  }
   if (bannerActive) {
     bannerActive = false;
     setEmotion(EMOTION_IDLE);

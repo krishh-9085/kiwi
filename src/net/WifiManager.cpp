@@ -3,9 +3,7 @@
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
 #include "core/Timing.h"
-#include "integrations/HyperHdrService.h"
 #include "integrations/WeatherService.h"
-#include "integrations/WledService.h"
 #include "web/WebPortal.h"
 #include <DNSServer.h>
 #include <ESPmDNS.h>
@@ -197,8 +195,6 @@ void finalizeWifiConnected() {
   lastWeatherFetchAt = 0;
   Serial.printf("[WIFI] Connected! IP: %s\n",
                 WiFi.localIP().toString().c_str());
-  discoverWledAsync();
-  discoverHyperHdrAsync();
 }
 
 void finalizeWifiOffline() {

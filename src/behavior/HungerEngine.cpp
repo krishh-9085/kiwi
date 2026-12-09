@@ -6,7 +6,6 @@
 #include "commands/ActionExecutor.h"
 #include "config/AppConfig.h"
 #include "core/Timing.h"
-#include "face/AnimationEngine.h"
 #include "face/FaceEngine.h"
 #include "face/SleepyWakeAnim.h"
 #include "hardware/AudioEngine.h"
@@ -169,7 +168,7 @@ void clearHungerState(bool resetFace) {
     emotionAutoReturnAt = 0;
     returnIdleAt = 0;
     if (!busyProcessing && !showClockScreen && !showWeatherScreen &&
-        !bannerActive && !animationIsActive() && !sleepyWakeIsActive() &&
+        !bannerActive && !sleepyWakeIsActive() &&
         !sleepyFallAsleepIsActive()) {
       setEmotion(EMOTION_IDLE);
     }
@@ -796,7 +795,7 @@ void checkHungerBehavior() {
   // Async Speech Pump (runs safely in loop with busyProcessing lock + banner fallback)
   if (s_pendingEvent != H_EVENT_NONE && !busyProcessing && !startRecording &&
       !kiwiIsOutputting() && !bannerActive && !inCircadianSleep &&
-      !manualSleep && !animationIsActive() && !sleepyWakeIsActive() &&
+      !manualSleep && !sleepyWakeIsActive() &&
       !sleepyFallAsleepIsActive()) {
     HungerEvent evt = s_pendingEvent;
     MealType meal = s_pendingMeal;
@@ -922,11 +921,11 @@ void checkHungerBehavior() {
           return;
         }
 
-        // Only trigger if awake, idle, and no active speech/timer/UI/animations
+        // Only trigger if awake, idle, and no active speech/timer/UI
         if (!busyProcessing && !startRecording && !inCircadianSleep &&
             !manualSleep && !isRobotTimerActive() && !isRobotTimerRinging() &&
             !isSpeechPlaying() && !isTonePlaying() && !showClockScreen &&
-            !showWeatherScreen && !bannerActive && !animationIsActive() &&
+            !showWeatherScreen && !bannerActive &&
             !sleepyWakeIsActive() && !sleepyFallAsleepIsActive()) {
 
           // Breakfast: 8:30 AM to 9:30 AM
@@ -985,7 +984,7 @@ void checkHungerBehavior() {
     // Cute whimper reminder every 45s if still waiting
     if (now - s_lastReminderAt >= HUNGER_REMINDER_MS && !busyProcessing &&
         !startRecording && !isSpeechPlaying() && !isTonePlaying() &&
-        !inCircadianSleep && !manualSleep && !animationIsActive()) {
+        !inCircadianSleep && !manualSleep) {
       s_lastReminderAt = now;
       if (speakerVolume > 0) {
         setEmotion(EMOTION_SAD);
@@ -999,12 +998,12 @@ void checkHungerBehavior() {
       return;
     }
 
-    // Restore cute pleading hungry face if interrupted by clock/banner/animation/tone
+    // Restore cute pleading hungry face if interrupted by clock/banner/tone
     if (currentEmotion != EMOTION_CUTE && returnIdleAt == 0 &&
         !busyProcessing && !startRecording && !isSpeechPlaying() &&
         !isTonePlaying() && !inCircadianSleep && !manualSleep &&
         !showClockScreen && !showWeatherScreen && !bannerActive &&
-        !animationIsActive() && !sleepyWakeIsActive() &&
+        !sleepyWakeIsActive() &&
         !sleepyFallAsleepIsActive()) {
       setEmotion(EMOTION_CUTE);
       emotionAutoReturnAt = 0;
@@ -1025,7 +1024,7 @@ void checkHungerBehavior() {
         !busyProcessing && !startRecording && !isSpeechPlaying() &&
         !isTonePlaying() && !inCircadianSleep && !manualSleep &&
         !showClockScreen && !showWeatherScreen && !bannerActive &&
-        !animationIsActive() && !sleepyWakeIsActive() &&
+        !sleepyWakeIsActive() &&
         !sleepyFallAsleepIsActive()) {
       setEmotion(EMOTION_ANGRY);
       emotionAutoReturnAt = 0;

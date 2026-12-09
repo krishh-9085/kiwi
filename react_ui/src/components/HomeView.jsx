@@ -159,6 +159,7 @@ function QuickModeTile({ title, on, onToggle, accent, icon, sub }) {
         gap: '5px',
         cursor: 'pointer',
         boxSizing: 'border-box',
+        touchAction: 'manipulation',
         transition: 'border-color 0.18s ease, background 0.18s ease'
       }}
     >
@@ -187,22 +188,23 @@ function QuickModeTile({ title, on, onToggle, accent, icon, sub }) {
         {sub}
       </div>
 
-      <label
+      {/* Visual-only toggle — pointer-events:none so clicks fall through to the
+          outer div's onClick. The hidden input tracks checked state for CSS :checked. */}
+      <div
         className="flux-toggle flux-toggle-sm"
-        style={{ gap: 0, flexShrink: 0, '--toggle-accent': accent }}
+        style={{ gap: 0, flexShrink: 0, '--toggle-accent': accent, pointerEvents: 'none' }}
+        aria-hidden="true"
       >
         <input
           type="checkbox"
           checked={on}
-          onChange={(e) => {
-            e.stopPropagation()
-            onToggle?.()
-          }}
-          onClick={(e) => e.stopPropagation()}
-          aria-label={title}
+          onChange={() => {}}
+          readOnly
+          tabIndex={-1}
+          style={{ pointerEvents: 'none' }}
         />
         <span className="flux-toggle-slider" />
-      </label>
+      </div>
     </div>
   )
 }
@@ -575,55 +577,70 @@ export default function HomeView({
   const handleWakeWordToggle = async (checked) => {
     setLocalWwEnabled(checked)
     const res = await onTriggerAction(`/do?ww_en=${checked ? '1' : '0'}`)
-    setLocalWwEnabled(null)
     if (!res || res.ok === false) {
+      // Revert optimistic update on failure
+      setLocalWwEnabled(!checked)
+      setTimeout(() => setLocalWwEnabled(null), 50)
       onToast('Device offline — Wake Word not changed')
       return
     }
+    // Pin confirmed value briefly so status-poll race can't flip it back
+    setLocalWwEnabled(res.ww_en ?? checked)
+    setTimeout(() => setLocalWwEnabled(null), 400)
     onToast(`Wake Word ${checked ? 'Activated' : 'Disabled'}`)
   }
 
   const handleBoredomToggle = async (checked) => {
     setLocalBoredomEnabled(checked)
     const res = await onTriggerAction(`/do?boredom=${checked ? '1' : '0'}`)
-    setLocalBoredomEnabled(null)
     if (!res || res.ok === false) {
+      setLocalBoredomEnabled(!checked)
+      setTimeout(() => setLocalBoredomEnabled(null), 50)
       onToast('Device offline — Idle Chatter not changed')
       return
     }
+    setLocalBoredomEnabled(res.boredom ?? checked)
+    setTimeout(() => setLocalBoredomEnabled(null), 400)
     onToast(`Autonomous Idle Chatter ${checked ? 'Enabled' : 'Disabled'}`)
   }
 
   const handleBoredomInterval = async (mins) => {
     setLocalBoredomMins(String(mins))
     const res = await onTriggerAction(`/do?boredom_mins=${mins}`)
-    setLocalBoredomMins(null)
     if (!res || res.ok === false) {
+      setLocalBoredomMins(null)
       onToast('Device offline — interval not updated')
       return
     }
+    setLocalBoredomMins(null)
     onToast(`Idle interval set to every ${mins} minute(s)`)
   }
 
   const handleGreetingsToggle = async (checked) => {
     setLocalGreetings(checked)
     const res = await onTriggerAction(`/do?greet_en=${checked ? '1' : '0'}`)
-    setLocalGreetings(null)
     if (!res || res.ok === false) {
+      setLocalGreetings(!checked)
+      setTimeout(() => setLocalGreetings(null), 50)
       onToast('Device offline — Greetings not changed')
       return
     }
+    setLocalGreetings(res.greet_en ?? checked)
+    setTimeout(() => setLocalGreetings(null), 400)
     onToast(`Greetings ${checked ? 'Enabled' : 'Disabled'}`)
   }
 
   const handleHungerToggle = async (checked) => {
     setLocalHungerEnabled(checked)
     const res = await onTriggerAction(`/do?hunger_en=${checked ? '1' : '0'}`)
-    setLocalHungerEnabled(null)
     if (!res || res.ok === false) {
+      setLocalHungerEnabled(!checked)
+      setTimeout(() => setLocalHungerEnabled(null), 50)
       onToast('Device offline — Hunger Routine not changed')
       return
     }
+    setLocalHungerEnabled(res.hunger_en ?? checked)
+    setTimeout(() => setLocalHungerEnabled(null), 400)
     onToast(`Meal & Hunger Routine ${checked ? 'Enabled' : 'Disabled'}`)
   }
 
@@ -1754,138 +1771,108 @@ export default function HomeView({
 
       {/* ================= DESKTOP / MOBILE EXCLUSIVE LAYOUT (via matchMedia) ================= */}
       {!isMobile ? (
-      <div className="desktop-console-layout">
+        <div className="desktop-console-layout">
 
-        {/* 3 EQUALLY DIVIDED COLUMNS GRID */}
-        <div className="desktop-3col-grid">
+          {/* 3 EQUALLY DIVIDED COLUMNS GRID */}
+          <div className="desktop-3col-grid">
 
-          {/* ================= COLUMN 1: KIWI CORE & EYES ================= */}
+            {/* ================= COLUMN 1: KIWI CORE & EYES ================= */}
 
-          <div className="flux-white-card" style={{ justifyContent: 'space-between' }}>
+            <div className="flux-white-card" style={{ justifyContent: 'space-between' }}>
 
-            <div>
+              <div>
 
-              <div className="flux-card-header">
+                <div className="flux-card-header">
 
-                <span className="flux-card-title">
+                  <span className="flux-card-title">
 
-                  <Activity size={15} />
+                    <Activity size={15} />
 
-                  <span>Kiwi Live Console</span>
+                    <span>Kiwi Live Console</span>
 
-                </span>
-
-                <span style={{
-
-                  background: isSleeping ? '#8E8E93' : 'var(--accent-lime)',
-
-                  color: '#16181D',
-
-                  fontSize: '11px',
-
-                  fontWeight: 800,
-
-                  padding: '2px 8px',
-
-                  borderRadius: '999px'
-
-                }}>
-
-                  {statusBadge}
-
-                </span>
-
-              </div>
-
-
-
-              {/* Desktop Vitals Deck (Live Hardware Telemetry) */}
-              <div style={{
-                background: 'linear-gradient(145deg, #181B24 0%, #101218 100%)',
-                borderRadius: '18px',
-                padding: '16px 18px',
-                color: '#FFFFFF',
-                border: '1px solid rgba(255, 255, 255, 0.08)',
-                boxShadow: '0 8px 24px rgba(0, 0, 0, 0.22)',
-                margin: '14px 0 16px',
-                position: 'relative',
-                overflow: 'hidden'
-              }}>
-                {/* Header */}
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', opacity: 0.9, fontWeight: 700, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                    <Cpu size={13} color="rgba(255, 255, 255, 0.72)" />
-                    <span>Vitals</span>
                   </span>
+
                   <span style={{
-                    fontSize: '9px',
+
+                    background: isSleeping ? '#8E8E93' : 'var(--accent-lime)',
+
+                    color: '#16181D',
+
+                    fontSize: '11px',
+
                     fontWeight: 800,
-                    background: vitals.hasPsram ? 'rgba(52, 211, 153, 0.18)' : 'rgba(255, 255, 255, 0.18)',
-                    color: vitals.hasPsram ? '#34D399' : '#FFFFFF',
-                    border: vitals.hasPsram ? '1px solid rgba(52, 211, 153, 0.4)' : 'none',
+
                     padding: '2px 8px',
-                    borderRadius: '999px',
-                    letterSpacing: '0.04em',
-                    whiteSpace: 'nowrap'
+
+                    borderRadius: '999px'
+
                   }}>
-                    {vitals.cpuMhz != null
-                      ? (vitals.hasPsram ? `ESP32-S3 · ${vitals.cpuMhz} MHz · +${vitals.psramTotalMb}MB` : `ESP32-S3 · ${vitals.cpuMhz} MHz`)
-                      : 'ESP32-S3 · OFFLINE'}
+
+                    {statusBadge}
+
                   </span>
+
                 </div>
 
-                {/* Stats Grid (2x2 avoids horizontal clipping on narrow laptop widths) */}
+
+
+                {/* Desktop Vitals Deck (Live Hardware Telemetry) */}
                 <div style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-                  gap: '10px 14px',
-                  marginTop: '12px',
-                  alignItems: 'center'
+                  background: 'linear-gradient(145deg, #181B24 0%, #101218 100%)',
+                  borderRadius: '18px',
+                  padding: '16px 18px',
+                  color: '#FFFFFF',
+                  border: '1px solid rgba(255, 255, 255, 0.08)',
+                  boxShadow: '0 8px 24px rgba(0, 0, 0, 0.22)',
+                  margin: '14px 0 16px',
+                  position: 'relative',
+                  overflow: 'hidden'
                 }}>
-                  {/* CPU Core Temp */}
-                  <div style={{ minWidth: 0 }}>
-                    <span style={{ fontSize: '11px', opacity: 0.8, fontWeight: 600, display: 'block' }}>CPU Temp</span>
-                    <span style={{ fontSize: '22px', fontWeight: 800, letterSpacing: '-0.02em', color: vitals.tempColor, fontVariantNumeric: 'tabular-nums' }}>
-                      {vitals.cpuTemp != null ? <>{vitals.cpuTemp}°<span style={{ fontSize: '13px', fontWeight: 600, opacity: 0.85 }}>C</span></> : '--'}
+                  {/* Header */}
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', opacity: 0.9, fontWeight: 700, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+                      <Cpu size={13} color="rgba(255, 255, 255, 0.72)" />
+                      <span>Vitals</span>
+                    </span>
+                    <span style={{
+                      fontSize: '9px',
+                      fontWeight: 800,
+                      background: vitals.hasPsram ? 'rgba(52, 211, 153, 0.18)' : 'rgba(255, 255, 255, 0.18)',
+                      color: vitals.hasPsram ? '#34D399' : '#FFFFFF',
+                      border: vitals.hasPsram ? '1px solid rgba(52, 211, 153, 0.4)' : 'none',
+                      padding: '2px 8px',
+                      borderRadius: '999px',
+                      letterSpacing: '0.04em',
+                      whiteSpace: 'nowrap'
+                    }}>
+                      {vitals.cpuMhz != null
+                        ? (vitals.hasPsram ? `ESP32-S3 · ${vitals.cpuMhz} MHz · +${vitals.psramTotalMb}MB` : `ESP32-S3 · ${vitals.cpuMhz} MHz`)
+                        : 'ESP32-S3 · OFFLINE'}
                     </span>
                   </div>
 
-                  {/* Internal SRAM Usage */}
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '3px' }}>
-                      <span style={{ fontSize: '11px', opacity: 0.8, fontWeight: 600 }}>SRAM (Heap)</span>
-                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#38BDF8', fontVariantNumeric: 'tabular-nums' }}>
-                        {vitals.freeKb != null ? <>{vitals.freeKb} KB <span style={{ opacity: 0.75, fontWeight: 500, color: '#FFFFFF' }}>free</span></> : '--'}
+                  {/* Stats Grid (2x2 avoids horizontal clipping on narrow laptop widths) */}
+                  <div style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                    gap: '10px 14px',
+                    marginTop: '12px',
+                    alignItems: 'center'
+                  }}>
+                    {/* CPU Core Temp */}
+                    <div style={{ minWidth: 0 }}>
+                      <span style={{ fontSize: '11px', opacity: 0.8, fontWeight: 600, display: 'block' }}>CPU Temp</span>
+                      <span style={{ fontSize: '22px', fontWeight: 800, letterSpacing: '-0.02em', color: vitals.tempColor, fontVariantNumeric: 'tabular-nums' }}>
+                        {vitals.cpuTemp != null ? <>{vitals.cpuTemp}°<span style={{ fontSize: '13px', fontWeight: 600, opacity: 0.85 }}>C</span></> : '--'}
                       </span>
                     </div>
-                    <div style={{
-                      width: '100%',
-                      height: '6px',
-                      borderRadius: '999px',
-                      background: 'rgba(255, 255, 255, 0.16)',
-                      overflow: 'hidden'
-                    }}>
-                      <div style={{
-                        height: '100%',
-                        width: `${Math.min(100, Math.max(0, vitals.ramUsedPct))}%`,
-                        background: vitals.ramUsedPct > 85 ? '#F43F5E' : '#38BDF8',
-                        borderRadius: '999px',
-                        transition: 'width 0.4s ease'
-                      }} />
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '3px' }}>
-                      <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.hasLiveHeap ? `${vitals.ramUsedPct}% used` : '--'}</span>
-                      <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.totalKb != null ? `${vitals.totalKb} KB total` : '--'}</span>
-                    </div>
-                  </div>
 
-                  {/* External PSRAM Usage */}
-                  {vitals.hasPsram && (
+                    {/* Internal SRAM Usage */}
                     <div style={{ minWidth: 0 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '3px' }}>
-                        <span style={{ fontSize: '11px', opacity: 0.8, fontWeight: 600, color: '#34D399' }}>2MB PSRAM</span>
-                        <span style={{ fontSize: '11px', fontWeight: 700, color: '#34D399', fontVariantNumeric: 'tabular-nums' }}>
-                          {vitals.psramFreeKb >= 1024 ? `${vitals.psramFreeMb} MB` : `${vitals.psramFreeKb} KB`} <span style={{ opacity: 0.75, fontWeight: 500, color: '#FFFFFF' }}>free</span>
+                        <span style={{ fontSize: '11px', opacity: 0.8, fontWeight: 600 }}>SRAM (Heap)</span>
+                        <span style={{ fontSize: '11px', fontWeight: 700, color: '#38BDF8', fontVariantNumeric: 'tabular-nums' }}>
+                          {vitals.freeKb != null ? <>{vitals.freeKb} KB <span style={{ opacity: 0.75, fontWeight: 500, color: '#FFFFFF' }}>free</span></> : '--'}
                         </span>
                       </div>
                       <div style={{
@@ -1897,344 +1884,446 @@ export default function HomeView({
                       }}>
                         <div style={{
                           height: '100%',
-                          width: `${Math.min(100, Math.max(0, vitals.psramPct))}%`,
-                          background: '#34D399',
+                          width: `${Math.min(100, Math.max(0, vitals.ramUsedPct))}%`,
+                          background: vitals.ramUsedPct > 85 ? '#F43F5E' : '#38BDF8',
                           borderRadius: '999px',
                           transition: 'width 0.4s ease'
                         }} />
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '3px' }}>
-                        <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.psramPct}% used ({vitals.psramUsedKb} KB)</span>
-                        <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.psramTotalMb} MB Chip</span>
+                        <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.hasLiveHeap ? `${vitals.ramUsedPct}% used` : '--'}</span>
+                        <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.totalKb != null ? `${vitals.totalKb} KB total` : '--'}</span>
                       </div>
                     </div>
-                  )}
 
-                  {/* Flash App Partition Usage */}
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '3px' }}>
-                      <span style={{ fontSize: '11px', opacity: 0.8, fontWeight: 600 }}>Flash App</span>
-                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#A78BFA', fontVariantNumeric: 'tabular-nums' }}>
-                        {vitals.flashFreeKb != null ? <>{vitals.flashFreeKb >= 1024 ? `${vitals.flashFreeMb} MB` : `${vitals.flashFreeKb} KB`} <span style={{ opacity: 0.75, fontWeight: 500, color: '#FFFFFF' }}>free</span></> : '--'}
-                      </span>
-                    </div>
-                    <div style={{
-                      width: '100%',
-                      height: '6px',
-                      borderRadius: '999px',
-                      background: 'rgba(255, 255, 255, 0.16)',
-                      overflow: 'hidden'
-                    }}>
+                    {/* External PSRAM Usage */}
+                    {vitals.hasPsram && (
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '3px' }}>
+                          <span style={{ fontSize: '11px', opacity: 0.8, fontWeight: 600, color: '#34D399' }}>2MB PSRAM</span>
+                          <span style={{ fontSize: '11px', fontWeight: 700, color: '#34D399', fontVariantNumeric: 'tabular-nums' }}>
+                            {vitals.psramFreeKb >= 1024 ? `${vitals.psramFreeMb} MB` : `${vitals.psramFreeKb} KB`} <span style={{ opacity: 0.75, fontWeight: 500, color: '#FFFFFF' }}>free</span>
+                          </span>
+                        </div>
+                        <div style={{
+                          width: '100%',
+                          height: '6px',
+                          borderRadius: '999px',
+                          background: 'rgba(255, 255, 255, 0.16)',
+                          overflow: 'hidden'
+                        }}>
+                          <div style={{
+                            height: '100%',
+                            width: `${Math.min(100, Math.max(0, vitals.psramPct))}%`,
+                            background: '#34D399',
+                            borderRadius: '999px',
+                            transition: 'width 0.4s ease'
+                          }} />
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '3px' }}>
+                          <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.psramPct}% used ({vitals.psramUsedKb} KB)</span>
+                          <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.psramTotalMb} MB Chip</span>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Flash App Partition Usage */}
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '3px' }}>
+                        <span style={{ fontSize: '11px', opacity: 0.8, fontWeight: 600 }}>Flash App</span>
+                        <span style={{ fontSize: '11px', fontWeight: 700, color: '#A78BFA', fontVariantNumeric: 'tabular-nums' }}>
+                          {vitals.flashFreeKb != null ? <>{vitals.flashFreeKb >= 1024 ? `${vitals.flashFreeMb} MB` : `${vitals.flashFreeKb} KB`} <span style={{ opacity: 0.75, fontWeight: 500, color: '#FFFFFF' }}>free</span></> : '--'}
+                        </span>
+                      </div>
                       <div style={{
-                        height: '100%',
-                        width: `${Math.min(100, Math.max(0, vitals.flashPct))}%`,
-                        background: vitals.flashPct > 90 ? '#F43F5E' : '#A78BFA',
+                        width: '100%',
+                        height: '6px',
                         borderRadius: '999px',
-                        transition: 'width 0.4s ease'
-                      }} />
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '3px' }}>
-                      <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.hasLiveFlash ? `${vitals.flashPct}% (${vitals.flashUsedMb}M)` : '--'}</span>
-                      <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.flashTotalMb != null ? `${vitals.flashTotalMb}M App` : '--'}</span>
+                        background: 'rgba(255, 255, 255, 0.16)',
+                        overflow: 'hidden'
+                      }}>
+                        <div style={{
+                          height: '100%',
+                          width: `${Math.min(100, Math.max(0, vitals.flashPct))}%`,
+                          background: vitals.flashPct > 90 ? '#F43F5E' : '#A78BFA',
+                          borderRadius: '999px',
+                          transition: 'width 0.4s ease'
+                        }} />
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '3px' }}>
+                        <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.hasLiveFlash ? `${vitals.flashPct}% (${vitals.flashUsedMb}M)` : '--'}</span>
+                        <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.flashTotalMb != null ? `${vitals.flashTotalMb}M App` : '--'}</span>
+                      </div>
                     </div>
                   </div>
                 </div>
-              </div>
 
 
 
-              {/* Personality Quick Switcher */}
-              {renderPersonalityStrip(false)}
+                {/* Personality Quick Switcher */}
+                {renderPersonalityStrip(false)}
 
-              {/* Prompt Box + Glowing Mic */}
-              <form onSubmit={(e) => { e.preventDefault(); handleSendPrompt(); }} style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
-                <input
-                  type="text"
-                  aria-label="Ask Kiwi anything"
-                  maxLength={500}
-                  value={promptText}
-                  onChange={(e) => setPromptText(e.target.value)}
-                  placeholder={isListening ? 'Listening...' : 'Ask Kiwi anything...'}
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    height: '44px',
-                    boxSizing: 'border-box',
-                    padding: '0 16px',
-                    borderRadius: '999px',
-                    background: 'var(--card-muted)',
-                    border: `1px solid ${isListening ? 'rgba(16, 185, 129, 0.5)' : 'var(--border-light)'}`,
-                    color: 'var(--text-dark)',
-                    fontSize: '13px'
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={handleMicToggle}
-                  aria-label={isListening ? 'Stop voice listening' : 'Start voice listening'}
-                  title={isListening ? 'Stop listening' : 'Tap to speak'}
-                  style={{
-                    width: '44px',
-                    height: '44px',
-                    padding: 0,
-                    borderRadius: '50%',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0,
-                    cursor: 'pointer',
-                    background: isListening ? 'rgba(239, 68, 68, 0.14)' : 'var(--card-muted)',
-                    border: `1px solid ${isListening ? 'rgba(239, 68, 68, 0.45)' : 'var(--border-light)'}`,
-                    color: isListening ? '#EF4444' : '#0EA5E9',
-                    boxShadow: isListening ? '0 0 12px rgba(239, 68, 68, 0.28)' : 'none',
-                    transition: 'all 0.16s ease'
-                  }}
-                >
-                  {isListening ? <MicOff size={15} /> : <Mic size={15} />}
-                </button>
-                <button
-                  type="submit"
-                  disabled={sendingPrompt || !promptText.trim()}
-                  className="flux-btn"
-                  aria-label="Send prompt"
-                  style={{
-                    width: '44px',
-                    height: '44px',
-                    padding: 0,
-                    borderRadius: '50%',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0
-                  }}
-                >
-                  <Send size={14} />
-                </button>
-              </form>
-
-
-
-              {/* Last Conversation Bubble */}
-              {renderLastChatCard({ marginBottom: '14px' })}
-
-              {/* Desktop WS2812 RGB LED (Pin 48) HeroUI ColorPicker */}
-              <div style={{ marginTop: '14px', marginBottom: '8px' }}>
-                <RgbControlCard
-                  onColorChange={(hex) => onTriggerAction(`/do?rgb_color=${encodeURIComponent(hex.replace('#', ''))}`)}
-                  onClearOverride={() => onTriggerAction('/do?rgb_clear=1')}
-                  onToggleRgb={handleRgbToggle}
-                  initialColor={status?.rgbLed?.color || '#38BDF8'}
-                  rgbOverride={Boolean(status?.rgbLed?.override)}
-                  currentEmotion={status?.emotion}
-                  rgbEnabled={status?.rgbLed?.enabled ?? true}
-                  showTitle={false}
-                  showHex={false}
-                />
-              </div>
-
-            </div>
+                {/* Prompt Box + Glowing Mic */}
+                <form onSubmit={(e) => { e.preventDefault(); handleSendPrompt(); }} style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
+                  <input
+                    type="text"
+                    aria-label="Ask Kiwi anything"
+                    maxLength={500}
+                    value={promptText}
+                    onChange={(e) => setPromptText(e.target.value)}
+                    placeholder={isListening ? 'Listening...' : 'Ask Kiwi anything...'}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      height: '44px',
+                      boxSizing: 'border-box',
+                      padding: '0 16px',
+                      borderRadius: '999px',
+                      background: 'var(--card-muted)',
+                      border: `1px solid ${isListening ? 'rgba(16, 185, 129, 0.5)' : 'var(--border-light)'}`,
+                      color: 'var(--text-dark)',
+                      fontSize: '13px'
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleMicToggle}
+                    aria-label={isListening ? 'Stop voice listening' : 'Start voice listening'}
+                    title={isListening ? 'Stop listening' : 'Tap to speak'}
+                    style={{
+                      width: '44px',
+                      height: '44px',
+                      padding: 0,
+                      borderRadius: '50%',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                      cursor: 'pointer',
+                      background: isListening ? 'rgba(239, 68, 68, 0.14)' : 'var(--card-muted)',
+                      border: `1px solid ${isListening ? 'rgba(239, 68, 68, 0.45)' : 'var(--border-light)'}`,
+                      color: isListening ? '#EF4444' : '#0EA5E9',
+                      boxShadow: isListening ? '0 0 12px rgba(239, 68, 68, 0.28)' : 'none',
+                      transition: 'all 0.16s ease'
+                    }}
+                  >
+                    {isListening ? <MicOff size={15} /> : <Mic size={15} />}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={sendingPrompt || !promptText.trim()}
+                    className="flux-btn"
+                    aria-label="Send prompt"
+                    style={{
+                      width: '44px',
+                      height: '44px',
+                      padding: 0,
+                      borderRadius: '50%',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0
+                    }}
+                  >
+                    <Send size={14} />
+                  </button>
+                </form>
 
 
 
-            {/* Telemetry Progress Bars */}
-            <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: '12px', marginTop: '10px' }}>
-              <div className="flux-progress-row">
-                <span className="flux-progress-val">{vitals.hasLiveHeap ? `${100 - vitals.ramUsedPct}%` : '--'}</span>
-                <div className="flux-progress-track">
-                  <div className="flux-progress-fill-purple" style={{ width: vitals.hasLiveHeap ? `${100 - vitals.ramUsedPct}%` : '0%' }} />
+                {/* Last Conversation Bubble */}
+                {renderLastChatCard({ marginBottom: '14px' })}
+
+                {/* Desktop WS2812 RGB LED (Pin 48) HeroUI ColorPicker */}
+                <div style={{ marginTop: '14px', marginBottom: '8px' }}>
+                  <RgbControlCard
+                    onColorChange={(hex) => onTriggerAction(`/do?rgb_color=${encodeURIComponent(hex.replace('#', ''))}`)}
+                    onClearOverride={() => onTriggerAction('/do?rgb_clear=1')}
+                    onToggleRgb={handleRgbToggle}
+                    initialColor={status?.rgbLed?.color || '#38BDF8'}
+                    rgbOverride={Boolean(status?.rgbLed?.override)}
+                    currentEmotion={status?.emotion}
+                    rgbEnabled={status?.rgbLed?.enabled ?? true}
+                    showTitle={false}
+                    showHex={false}
+                  />
                 </div>
-                <span className="flux-progress-label">Free Heap ({vitals.freeKb != null ? `${vitals.freeKb} KB` : '--'})</span>
+
               </div>
 
-              {vitals.hasPsram ? (
+
+
+              {/* Telemetry Progress Bars */}
+              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: '12px', marginTop: '10px' }}>
                 <div className="flux-progress-row">
-                  <span className="flux-progress-val" style={{ color: '#34d399' }}>{`${100 - vitals.psramPct}%`}</span>
+                  <span className="flux-progress-val">{vitals.hasLiveHeap ? `${100 - vitals.ramUsedPct}%` : '--'}</span>
                   <div className="flux-progress-track">
-                    <div style={{ background: '#34d399', height: '100%', borderRadius: '4px', width: `${100 - vitals.psramPct}%` }} />
+                    <div className="flux-progress-fill-purple" style={{ width: vitals.hasLiveHeap ? `${100 - vitals.ramUsedPct}%` : '0%' }} />
                   </div>
-                  <span className="flux-progress-label" style={{ color: '#34d399' }}>Free PSRAM ({vitals.psramFreeKb} KB / {vitals.psramTotalMb}MB)</span>
+                  <span className="flux-progress-label">Free Heap ({vitals.freeKb != null ? `${vitals.freeKb} KB` : '--'})</span>
                 </div>
-              ) : null}
 
-              {(() => {
-                const wifiUp = Boolean(connected && status?.wifi?.connected)
-                const wifiPct = wifiUp && status?.wifi?.pct != null ? Math.max(0, Math.min(100, status.wifi.pct)) : null
-                return (
+                {vitals.hasPsram ? (
                   <div className="flux-progress-row">
-                    <span className="flux-progress-val">{wifiPct != null ? `${wifiPct}%` : '--'}</span>
+                    <span className="flux-progress-val" style={{ color: '#34d399' }}>{`${100 - vitals.psramPct}%`}</span>
                     <div className="flux-progress-track">
-                      <div className="flux-progress-fill-dark" style={{ width: `${wifiPct ?? 0}%` }} />
+                      <div style={{ background: '#34d399', height: '100%', borderRadius: '4px', width: `${100 - vitals.psramPct}%` }} />
                     </div>
-                    <span className="flux-progress-label">{wifiUp ? 'Wi-Fi Signal' : 'Wi-Fi Off'}</span>
+                    <span className="flux-progress-label" style={{ color: '#34d399' }}>Free PSRAM ({vitals.psramFreeKb} KB / {vitals.psramTotalMb}MB)</span>
                   </div>
-                )
-              })()}
+                ) : null}
 
-              <div className="flux-progress-row">
-                <span className="flux-progress-val">{vol}%</span>
-                <div className="flux-progress-track">
-                  <div className="flux-progress-fill-lime" style={{ width: `${vol}%` }} />
+                {(() => {
+                  const wifiUp = Boolean(connected && status?.wifi?.connected)
+                  const wifiPct = wifiUp && status?.wifi?.pct != null ? Math.max(0, Math.min(100, status.wifi.pct)) : null
+                  return (
+                    <div className="flux-progress-row">
+                      <span className="flux-progress-val">{wifiPct != null ? `${wifiPct}%` : '--'}</span>
+                      <div className="flux-progress-track">
+                        <div className="flux-progress-fill-dark" style={{ width: `${wifiPct ?? 0}%` }} />
+                      </div>
+                      <span className="flux-progress-label">{wifiUp ? 'Wi-Fi Signal' : 'Wi-Fi Off'}</span>
+                    </div>
+                  )
+                })()}
+
+                <div className="flux-progress-row">
+                  <span className="flux-progress-val">{vol}%</span>
+                  <div className="flux-progress-track">
+                    <div className="flux-progress-fill-lime" style={{ width: `${vol}%` }} />
+                  </div>
+                  <span className="flux-progress-label">Volume</span>
                 </div>
-                <span className="flux-progress-label">Volume</span>
               </div>
+
             </div>
 
-          </div>
+
+
+            {/* ================= COLUMN 2: WAKE WORD, SPEAKER & LIGHTS ================= */}
+
+            <div className="flux-white-card" style={{ justifyContent: 'space-between' }}>
+
+              <div>
+
+                {/* Header: Wake Word & Audio Sensing */}
+
+                <div className="flux-card-header">
+
+                  <span className="flux-card-title">
+
+                    <Radio size={15} />
+
+                    <span>Wake Word & Sensing</span>
+
+                  </span>
+
+                  <span style={{
+
+                    background: wwEnabled ? 'rgba(52,199,89,0.15)' : 'var(--card-muted)',
+
+                    color: wwEnabled ? '#10B981' : 'var(--text-muted)',
+
+                    border: '1px solid ' + (wwEnabled ? 'rgba(16,185,129,0.28)' : 'var(--border-light)'),
+
+                    fontSize: '10px',
+
+                    fontWeight: 800,
+
+                    padding: '2px 8px',
+
+                    borderRadius: '999px'
+
+                  }}>
+
+                    {wwEnabled ? 'ACTIVE' : 'DISABLED'}
+
+                  </span>
+
+                </div>
 
 
 
-          {/* ================= COLUMN 2: WAKE WORD, SPEAKER & LIGHTS ================= */}
+                {/* Wake Word Controls Card Panel (UNTITLED UI ROUNDED DROPDOWN) */}
 
-          <div className="flux-white-card" style={{ justifyContent: 'space-between' }}>
+                <div style={{
 
-            <div>
+                  background: 'var(--card-subtle)',
 
-              {/* Header: Wake Word & Audio Sensing */}
+                  border: '1px solid var(--border-light)',
 
-              <div className="flux-card-header">
+                  borderRadius: '14px',
 
-                <span className="flux-card-title">
+                  padding: '12px 14px',
 
-                  <Radio size={15} />
-
-                  <span>Wake Word & Sensing</span>
-
-                </span>
-
-                <span style={{
-
-                  background: wwEnabled ? 'rgba(52,199,89,0.15)' : 'var(--card-muted)',
-
-                  color: wwEnabled ? '#10B981' : 'var(--text-muted)',
-
-                  border: '1px solid ' + (wwEnabled ? 'rgba(16,185,129,0.28)' : 'var(--border-light)'),
-
-                  fontSize: '10px',
-
-                  fontWeight: 800,
-
-                  padding: '2px 8px',
-
-                  borderRadius: '999px'
+                  marginBottom: '16px'
 
                 }}>
 
-                  {wwEnabled ? 'ACTIVE' : 'DISABLED'}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
 
-                </span>
+                    <label className="flux-toggle" style={{ '--toggle-accent': '#0EA5E9' }}>
 
-              </div>
+                      <input
+
+                        type="checkbox"
+
+                        checked={wwEnabled}
+
+                        onChange={(e) => handleWakeWordToggle(e.target.checked)}
+
+                      />
+
+                      <span className="flux-toggle-slider" />
+
+                      <span style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text-dark)' }}>
+
+                        Wake Word ("{currentWakeWordName}")
+
+                      </span>
+
+                    </label>
+
+                  </div>
 
 
 
-              {/* Wake Word Controls Card Panel (UNTITLED UI ROUNDED DROPDOWN) */}
-
-              <div style={{
-
-                background: 'var(--card-subtle)',
-
-                border: '1px solid var(--border-light)',
-
-                borderRadius: '14px',
-
-                padding: '12px 14px',
-
-                marginBottom: '16px'
-
-              }}>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-
-                  <label className="flux-toggle" style={{ '--toggle-accent': '#0EA5E9' }}>
-
-                    <input
-
-                      type="checkbox"
-
-                      checked={wwEnabled}
-
-                      onChange={(e) => handleWakeWordToggle(e.target.checked)}
-
-                    />
-
-                    <span className="flux-toggle-slider" />
-
-                    <span style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text-dark)' }}>
-
-                      Wake Word ("{currentWakeWordName}")
-
+                  {/* Active Wake Word Model */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', flexShrink: 0 }}>
+                      Model:
                     </span>
-
-                  </label>
-
-                </div>
-
-
-
-                {/* Active Wake Word Model */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', flexShrink: 0 }}>
-                    Model:
-                  </span>
-                  <span style={{
-                    fontSize: '11.5px',
-                    fontWeight: 700,
-                    color: 'var(--text-dark)',
-                    padding: '3px 9px',
-                    borderRadius: '999px',
-                    background: 'var(--card-muted)',
-                    border: '1px solid var(--border-light)'
-                  }}>
-                    {currentWakeWordName}
-                  </span>
-                </div>
+                    <span style={{
+                      fontSize: '11.5px',
+                      fontWeight: 700,
+                      color: 'var(--text-dark)',
+                      padding: '3px 9px',
+                      borderRadius: '999px',
+                      background: 'var(--card-muted)',
+                      border: '1px solid var(--border-light)'
+                    }}>
+                      {currentWakeWordName}
+                    </span>
+                  </div>
 
 
 
-                <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '8px', lineHeight: 1.4 }}>
+                  <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '8px', lineHeight: 1.4 }}>
 
-                  Bina touch kare <strong style={{ color: 'var(--text-dark)' }}>"{currentWakeWordName}"</strong> bol kar Kiwi ko activate karein.
+                    Bina touch kare <strong style={{ color: 'var(--text-dark)' }}>"{currentWakeWordName}"</strong> bol kar Kiwi ko activate karein.
+
+                  </div>
 
                 </div>
+
+
+
+                {/* Hardware Sliders: Volume, OLED Brightness & NeoPixel RGB */}
+                <div style={{ marginBottom: '12px' }}>
+                  {renderHardwareSliders()}
+                </div>
+
+                {renderQuickSoundboardStrip()}
 
               </div>
-
-
-
-              {/* Hardware Sliders: Volume, OLED Brightness & NeoPixel RGB */}
-              <div style={{ marginBottom: '12px' }}>
-                {renderHardwareSliders()}
-              </div>
-
-              {renderQuickSoundboardStrip()}
 
             </div>
 
-          </div>
+
+
+            {/* ================= COLUMN 3: GREETINGS, CHATTER & SKINS ================= */}
+
+            <div className="flux-white-card" style={{ justifyContent: 'space-between' }}>
+
+              <div>
+
+                <div className="flux-card-header" style={{ marginBottom: '14px' }}>
+
+                  <span className="flux-card-title">
+
+                    <MessageCircle size={15} />
+
+                    <span>Chatter & Greetings</span>
+
+                  </span>
+
+                </div>
 
 
 
-          {/* ================= COLUMN 3: GREETINGS, CHATTER & SKINS ================= */}
+                {/* Autonomous Idle Chatter (Boredom) Panel (UNTITLED UI ROUNDED DROPDOWN) */}
 
-          <div className="flux-white-card" style={{ justifyContent: 'space-between' }}>
+                <div style={{
 
-            <div>
+                  background: 'var(--card-subtle)',
 
-              <div className="flux-card-header" style={{ marginBottom: '14px' }}>
+                  border: '1px solid var(--border-light)',
 
-                <span className="flux-card-title">
+                  borderRadius: '12px',
 
-                  <MessageCircle size={15} />
+                  padding: '10px 12px',
 
-                  <span>Chatter & Greetings</span>
+                  marginBottom: '10px'
 
-                </span>
+                }}>
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+
+                    <label className="flux-toggle" style={{ '--toggle-accent': '#A855F7' }}>
+
+                      <input
+
+                        type="checkbox"
+
+                        checked={boredomEnabled}
+
+                        onChange={(e) => handleBoredomToggle(e.target.checked)}
+
+                      />
+
+                      <span className="flux-toggle-slider" />
+
+                      <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
+
+                        Autonomous Idle Chatter
+
+                      </span>
+
+                    </label>
+
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+
+                    <label htmlFor="home-boredom-int" style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', flexShrink: 0 }}>
+
+                      Interval:
+
+                    </label>
+
+                    <FluxSelect
+
+                      id="home-boredom-int"
+
+                      value={boredomMins}
+
+                      onChange={(e) => handleBoredomInterval(e.target.value)}
+
+                      options={BOREDOM_INTERVAL_OPTIONS}
+
+                    />
+
+                  </div>
+
+                </div>
 
               </div>
 
 
 
-              {/* Autonomous Idle Chatter (Boredom) Panel (UNTITLED UI ROUNDED DROPDOWN) */}
+              {/* GREETINGS TOGGLE PANEL (PROMINENT - MATCHING LEGACY HTML) */}
+
+              {/* GREETINGS & SOUND-REACTIVE FACE PANEL */}
 
               <div style={{
 
@@ -2250,17 +2339,17 @@ export default function HomeView({
 
               }}>
 
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
 
-                  <label className="flux-toggle" style={{ '--toggle-accent': '#A855F7' }}>
+                  <label className="flux-toggle" style={{ '--toggle-accent': '#10B981' }}>
 
                     <input
 
                       type="checkbox"
 
-                      checked={boredomEnabled}
+                      checked={greetingsEnabled}
 
-                      onChange={(e) => handleBoredomToggle(e.target.checked)}
+                      onChange={(e) => handleGreetingsToggle(e.target.checked)}
 
                     />
 
@@ -2268,45 +2357,778 @@ export default function HomeView({
 
                     <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
 
-                      Autonomous Idle Chatter
+                      Greetings
 
                     </span>
 
                   </label>
 
+                  <span style={{
+
+                    fontSize: '10px',
+
+                    fontWeight: 800,
+
+                    padding: '2px 6px',
+
+                    borderRadius: '999px',
+
+                    background: greetingsEnabled ? 'rgba(52,199,89,0.15)' : 'var(--card-muted)',
+
+                    color: greetingsEnabled ? '#15803D' : 'var(--text-muted)'
+
+                  }}>
+
+                    {greetingsEnabled ? 'ACTIVE' : 'OFF'}
+
+                  </span>
+
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div style={{ fontSize: '11px', color: 'var(--text-muted)', lineHeight: 1.35, marginBottom: '8px' }}>
 
-                  <label htmlFor="home-boredom-int" style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', flexShrink: 0 }}>
+                  Kiwi bolega Good morning / afternoon / evening / night, har time slot mein ek baar.
 
-                    Interval:
+                </div>
+
+
+
+                {/* Sound-Reactive Face Toggle */}
+
+                <div style={{ borderTop: '1px solid var(--border-light)', paddingTop: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+
+                  <label className="flux-toggle" style={{ '--toggle-accent': '#06B6D4' }}>
+
+                    <input
+
+                      type="checkbox"
+
+                      checked={sndReactEnabled}
+
+                      onChange={(e) => handleSoundReactToggle(e.target.checked)}
+
+                    />
+
+                    <span className="flux-toggle-slider" />
+
+                    <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
+
+                      Sound-Reactive Face
+
+                    </span>
 
                   </label>
 
-                  <FluxSelect
+                  <span style={{
 
-                    id="home-boredom-int"
+                    fontSize: '9px',
 
-                    value={boredomMins}
+                    fontWeight: 800,
 
-                    onChange={(e) => handleBoredomInterval(e.target.value)}
+                    padding: '2px 6px',
 
-                    options={BOREDOM_INTERVAL_OPTIONS}
+                    borderRadius: '999px',
 
-                  />
+                    background: sndReactEnabled ? 'rgba(52,199,89,0.15)' : 'var(--card-muted)',
+
+                    color: sndReactEnabled ? '#15803D' : 'var(--text-muted)'
+
+                  }}>
+
+                    {sndReactEnabled ? 'ACTIVE' : 'OFF'}
+
+                  </span>
 
                 </div>
 
               </div>
 
+
+
+              {/* MEAL & HUNGER PANEL */}
+              {renderHungerPanel(true)}
+
+              {/* ROBOT TIMER PANEL */}
+              {renderTimerPanel(true)}
+
+              {/* PUT TO SLEEP / SCHEDULE PANEL */}
+              {renderSleepSchedulePanel(true)}
+
             </div>
 
+          </div>
+
+        </div>
+      ) : (
+        <div className="mobile-console-layout">
+          {/* Hero Greeting: Welcome back, {ownerName} */}
+
+          <div className="mobile-greeting-section" style={{ marginBottom: '16px' }}>
+
+            <h1 className="mobile-greeting-title">
+
+              Welcome<br />back, {ownerName}
+
+            </h1>
+
+          </div>
 
 
-            {/* GREETINGS TOGGLE PANEL (PROMINENT - MATCHING LEGACY HTML) */}
 
-            {/* GREETINGS & SOUND-REACTIVE FACE PANEL */}
+          {/* Bento 2-Column Grid (Top Left: Vitals, Top Right: Online | Bottom Left: Color, Bottom Right: Suggestions) */}
+          <div className="mobile-bento-grid">
+            {/* Left Column: Vitals (Top) + Color Picker (Bottom) */}
+            <div className="mobile-bento-col">
+              {/* Card 1: Live Hardware Telemetry (RAM, Flash & CPU Temp) */}
+              <div style={{
+                background: 'var(--card-white)',
+                border: '1px solid var(--border-light)',
+                borderRadius: '22px',
+                padding: '12px 12px',
+                color: 'var(--text-dark)',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+                gap: '9px',
+                boxShadow: 'var(--shadow-card)',
+                position: 'relative',
+                boxSizing: 'border-box'
+              }}>
+                {/* Header */}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', width: '100%' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '10.5px', fontWeight: 800, color: 'var(--text-dark)', letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+                    <Cpu size={12} color="var(--text-muted)" />
+                    <span>Vitals</span>
+                  </span>
+                  <span style={{
+                    fontSize: '8.5px',
+                    fontWeight: 800,
+                    background: 'rgba(16, 185, 129, 0.14)',
+                    color: '#10B981',
+                    border: '1px solid rgba(16, 185, 129, 0.28)',
+                    padding: '2px 7px',
+                    borderRadius: '999px',
+                    letterSpacing: '0.03em',
+                    whiteSpace: 'nowrap'
+                  }}>
+                    ESP32-S3
+                  </span>
+                </div>
+
+                {/* CPU Core Clock & Thermal Pill */}
+                <div style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '6px',
+                  background: 'var(--card-muted)',
+                  border: '1px solid var(--border-light)',
+                  padding: '5px 8px',
+                  borderRadius: '10px'
+                }}>
+                  <span style={{
+                    fontSize: '9.5px',
+                    color: 'var(--text-muted)',
+                    fontWeight: 700,
+                    fontVariantNumeric: 'tabular-nums'
+                  }}>
+                    {vitals.cpuMhz != null ? `CPU · ${vitals.cpuMhz} MHz` : 'CPU · --'}
+                  </span>
+                  <span style={{
+                    fontSize: '10.5px',
+                    fontWeight: 800,
+                    fontVariantNumeric: 'tabular-nums',
+                    padding: '1px 6px',
+                    borderRadius: '999px',
+                    background: vitals.cpuTemp != null ? `${vitals.tempColor}22` : 'var(--card-white)',
+                    color: vitals.tempColor
+                  }}>
+                    {vitals.cpuTemp != null ? `${vitals.cpuTemp}°C` : '--'}
+                  </span>
+                </div>
+
+                {/* Memory & Storage Meters */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {[
+                    {
+                      key: 'sram',
+                      label: 'SRAM',
+                      labelColor: 'var(--text-dark)',
+                      freeText: vitals.freeKb != null ? `${vitals.freeKb} KB` : '--',
+                      freeColor: '#38BDF8',
+                      pct: vitals.ramUsedPct,
+                      barColor: vitals.ramUsedPct > 85 ? '#EF4444' : '#0EA5E9',
+                      leftSub: vitals.hasLiveHeap ? `${vitals.ramUsedPct}% used` : '--',
+                      rightSub: vitals.totalKb != null ? `${vitals.totalKb} KB` : '--'
+                    },
+                    ...(vitals.hasPsram ? [{
+                      key: 'psram',
+                      label: `${vitals.psramTotalMb}MB PSRAM`,
+                      labelColor: '#10B981',
+                      freeText: vitals.psramFreeKb >= 1024 ? `${vitals.psramFreeMb} MB` : `${vitals.psramFreeKb} KB`,
+                      freeColor: '#10B981',
+                      pct: vitals.psramPct,
+                      barColor: '#10B981',
+                      leftSub: `${vitals.psramPct}% (${vitals.psramUsedKb} KB)`,
+                      rightSub: `${vitals.psramTotalMb} MB`
+                    }] : []),
+                    {
+                      key: 'flash',
+                      label: 'App Flash',
+                      labelColor: 'var(--text-dark)',
+                      freeText: vitals.flashFreeKb != null ? (vitals.flashFreeKb >= 1024 ? `${vitals.flashFreeMb} MB` : `${vitals.flashFreeKb} KB`) : '--',
+                      freeColor: '#A78BFA',
+                      pct: vitals.flashPct,
+                      barColor: vitals.flashPct > 90 ? '#EF4444' : '#8B5CF6',
+                      leftSub: vitals.hasLiveFlash ? `${vitals.flashPct}% (${vitals.flashUsedMb}M)` : '--',
+                      rightSub: vitals.flashTotalMb != null ? `${vitals.flashTotalMb}M App` : '--'
+                    }
+                  ].map((m) => (
+                    <div key={m.key}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '4px', gap: '4px' }}>
+                        <span style={{ fontSize: '10px', color: m.labelColor, fontWeight: 700, whiteSpace: 'nowrap' }}>{m.label}</span>
+                        <span style={{ fontSize: '10px', fontWeight: 800, color: m.freeColor, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
+                          {m.freeText}{m.freeText !== '--' && <span style={{ opacity: 0.65, fontWeight: 500, color: 'var(--text-muted)' }}> free</span>}
+                        </span>
+                      </div>
+                      <div style={{
+                        width: '100%',
+                        height: '6px',
+                        borderRadius: '999px',
+                        background: 'var(--card-muted)',
+                        overflow: 'hidden'
+                      }}>
+                        <div style={{
+                          height: '100%',
+                          width: `${Math.min(100, Math.max(0, m.pct))}%`,
+                          background: m.barColor,
+                          borderRadius: '999px',
+                          transition: 'width 0.4s ease'
+                        }} />
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '3px', fontVariantNumeric: 'tabular-nums' }}>
+                        <span style={{ fontSize: '8.5px', color: 'var(--text-muted)' }}>{m.leftSub}</span>
+                        <span style={{ fontSize: '8.5px', color: 'var(--text-muted)' }}>{m.rightSub}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Card 2: Bottom Left - ESP32-S3 Pin 48 RGB LED Mood Light */}
+              <RgbControlCard
+                onColorChange={(hex) => onTriggerAction(`/do?rgb_color=${encodeURIComponent(hex.replace('#', ''))}`)}
+                onClearOverride={() => onTriggerAction('/do?rgb_clear=1')}
+                onToggleRgb={handleRgbToggle}
+                initialColor={status?.rgbLed?.color || '#38BDF8'}
+                rgbOverride={Boolean(status?.rgbLed?.override)}
+                currentEmotion={status?.emotion}
+                rgbEnabled={status?.rgbLed?.enabled ?? true}
+                showTitle={false}
+                showHex={false}
+                style={{ flex: 1, minHeight: '92px', boxSizing: 'border-box' }}
+              />
+            </div>
+
+            {/* Right Column: Online Link (Top) + Suggestions (Bottom) */}
+            <div className="mobile-bento-col">
+              {/* Card 3: Top Right - Online / Offline Link Status */}
+              <button
+                type="button"
+                aria-label="Refresh connection telemetry"
+                onClick={() => {
+                  setLinkRefreshing(true)
+                  Promise.resolve(onRefresh?.()).finally(() => {
+                    if (linkRefreshingTimerRef.current) clearTimeout(linkRefreshingTimerRef.current)
+                    linkRefreshingTimerRef.current = setTimeout(() => {
+                      setLinkRefreshing(false)
+                      linkRefreshingTimerRef.current = null
+                    }, 450)
+                  })
+                }}
+                style={{
+                  width: '100%',
+                  textAlign: 'left',
+                  fontFamily: 'inherit',
+                  background: 'var(--card-white)',
+                  backgroundImage: connected
+                    ? 'radial-gradient(circle at top right, rgba(16, 185, 129, 0.16), transparent 72%)'
+                    : 'radial-gradient(circle at top right, rgba(239, 68, 68, 0.18), transparent 72%)',
+                  borderRadius: '22px',
+                  padding: '12px 12px',
+                  color: 'var(--text-dark)',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                  boxShadow: 'var(--shadow-card)',
+                  border: '1px solid ' + (connected ? 'rgba(16, 185, 129, 0.30)' : 'rgba(239, 68, 68, 0.34)'),
+                  position: 'relative',
+                  overflow: 'hidden',
+                  boxSizing: 'border-box',
+                  transition: 'all 0.2s cubic-bezier(0.16, 1, 0.3, 1)'
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0 }}>
+                    <div style={{
+                      width: '26px',
+                      height: '26px',
+                      borderRadius: '9px',
+                      background: connected ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
+                      border: '1px solid ' + (connected ? 'rgba(16, 185, 129, 0.32)' : 'rgba(239, 68, 68, 0.32)'),
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0
+                    }}>
+                      {connected
+                        ? <Wifi size={13} color="#10B981" />
+                        : <WifiOff size={13} color="#EF4444" />}
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '5px'
+                      }}>
+                        <span style={{
+                          width: '6px',
+                          height: '6px',
+                          borderRadius: '50%',
+                          background: connected ? '#10B981' : '#EF4444',
+                          boxShadow: connected ? '0 0 8px rgba(16, 185, 129, 0.7)' : '0 0 8px rgba(239, 68, 68, 0.6)',
+                          flexShrink: 0
+                        }} />
+                        <span style={{
+                          fontSize: '11.5px',
+                          fontWeight: 800,
+                          letterSpacing: '0.03em',
+                          color: connected ? '#10B981' : '#EF4444'
+                        }}>
+                          {connected ? 'ONLINE' : 'OFFLINE'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <span style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    width: '22px',
+                    height: '22px',
+                    borderRadius: '8px',
+                    background: 'var(--card-muted)',
+                    border: '1px solid var(--border-light)',
+                    color: 'var(--text-muted)',
+                    flexShrink: 0
+                  }}>
+                    <RotateCw size={11} className={linkRefreshing ? 'spin-anim' : ''} />
+                  </span>
+                </div>
+
+                <div style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '6px',
+                  background: 'var(--card-muted)',
+                  border: '1px solid var(--border-light)',
+                  borderRadius: '9px',
+                  padding: '4px 8px'
+                }}>
+                  <span style={{
+                    fontSize: '9.5px',
+                    fontWeight: 600,
+                    color: 'var(--text-muted)',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    minWidth: 0
+                  }}>
+                    {hostName}
+                  </span>
+                  <span style={{
+                    fontSize: '9px',
+                    fontWeight: 800,
+                    color: 'var(--text-dark)',
+                    fontVariantNumeric: 'tabular-nums',
+                    flexShrink: 0
+                  }}>
+                    {connected && status?.power?.cpuMhz ? `${status.power.cpuMhz} MHz` : (status?.version || 'v2.0')}
+                  </span>
+                </div>
+              </button>
+
+              {/* Card 4: Bottom Right - Quick Auto Controls */}
+              <div style={{
+                background: 'var(--card-white)',
+                border: '1px solid var(--border-light)',
+                borderRadius: '22px',
+                padding: '11px 11px',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+                gap: '6px',
+                boxShadow: 'var(--shadow-card)',
+                width: '100%',
+                flex: 1,
+                boxSizing: 'border-box'
+              }}>
+                {/* Header */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '2px' }}>
+                  <span style={{ fontSize: '10.5px', fontWeight: 800, color: 'var(--text-dark)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                    Quick Modes
+                  </span>
+                  {(() => {
+                    const activeCount = [greetingsEnabled, wwEnabled, boredomEnabled, vol > 0].filter(Boolean).length
+                    return (
+                      <span style={{
+                        fontSize: '9px',
+                        fontWeight: 800,
+                        padding: '2px 7px',
+                        borderRadius: '999px',
+                        background: activeCount > 0 ? 'rgba(16, 185, 129, 0.14)' : 'var(--card-muted)',
+                        color: activeCount > 0 ? '#10B981' : 'var(--text-muted)',
+                        border: '1px solid ' + (activeCount > 0 ? 'rgba(16, 185, 129, 0.25)' : 'var(--border-light)')
+                      }}>
+                        {activeCount}/4 ON
+                      </span>
+                    )
+                  })()}
+                </div>
+
+                <QuickModeTile
+                  title="Greetings"
+                  on={greetingsEnabled}
+                  onToggle={() => handleGreetingsToggle(!greetingsEnabled)}
+                  accent="#10B981"
+                  icon={<Sun size={11} color="var(--text-muted)" />}
+                  sub={(
+                    <div style={{
+                      fontSize: '9px',
+                      color: greetingsEnabled ? '#10B981' : 'var(--text-muted)',
+                      fontWeight: greetingsEnabled ? 700 : 500,
+                      marginTop: '1px',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis'
+                    }}>
+                      {greetingsEnabled ? 'Daily active' : 'Off'}
+                    </div>
+                  )}
+                />
+                <QuickModeTile
+                  title="Wake Word"
+                  on={wwEnabled}
+                  onToggle={() => handleWakeWordToggle(!wwEnabled)}
+                  accent="#0EA5E9"
+                  icon={<Radio size={11} color="var(--text-muted)" />}
+                  sub={(
+                    <div
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '5px',
+                        marginTop: '2px',
+                        maxWidth: '100%'
+                      }}
+                    >
+                      <span style={{
+                        fontSize: '10.5px',
+                        fontWeight: 600,
+                        color: 'var(--text-muted)',
+                        opacity: wwEnabled ? 1 : 0.55
+                      }}>
+                        {currentWakeWordName}
+                      </span>
+                      <output
+                        title={wwEnabled ? (status?.wakeWord?.listening ? 'Listening Live' : 'Paused') : 'Off'}
+                        style={{
+                          display: 'inline-block',
+                          width: '6px',
+                          height: '6px',
+                          borderRadius: '999px',
+                          flexShrink: 0,
+                          background: wwEnabled ? (status?.wakeWord?.listening ? '#38BDF8' : '#F59E0B') : 'var(--text-muted)'
+                        }}
+                      >
+                        <span className="flux-sr-only">
+                          {wwEnabled ? (status?.wakeWord?.listening ? 'Wake word listening live' : 'Wake word paused') : 'Wake word off'}
+                        </span>
+                      </output>
+                    </div>
+                  )}
+                />
+                <QuickModeTile
+                  title="Idle Chatter"
+                  on={boredomEnabled}
+                  onToggle={() => handleBoredomToggle(!boredomEnabled)}
+                  accent="#A855F7"
+                  icon={<MessageCircle size={11} color="var(--text-muted)" />}
+                  sub={(
+                    <div
+                      role="presentation"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                      style={{
+                        display: 'inline-block',
+                        minWidth: '58px',
+                        marginTop: '2px',
+                        opacity: boredomEnabled ? 1 : 0.55,
+                        transition: 'opacity 0.15s ease'
+                      }}
+                    >
+                      <FluxSelect
+                        micro={true}
+                        value={boredomMins}
+                        onChange={(e) => handleBoredomInterval(e.target.value)}
+                        options={MOBILE_BOREDOM_OPTIONS}
+                      />
+                    </div>
+                  )}
+                />
+                <QuickModeTile
+                  title="Speaker"
+                  on={vol > 0}
+                  onToggle={() => handleToggleMute()}
+                  accent="#65A30D"
+                  icon={vol > 0
+                    ? <Volume2 size={11} color="var(--text-muted)" />
+                    : <VolumeX size={11} color="#F43F5E" />}
+                  sub={(
+                    <div style={{
+                      fontSize: '9px',
+                      color: vol > 0 ? '#10B981' : '#F43F5E',
+                      fontWeight: 700,
+                      marginTop: '1px',
+                      fontVariantNumeric: 'tabular-nums'
+                    }}>
+                      {vol > 0 ? `On · ${vol}%` : 'Muted'}
+                    </div>
+                  )}
+                />
+              </div>
+            </div>
+          </div>
+
+
+          {/* Mobile Meal & Hunger Routine Card */}
+          <div className="flux-white-card" style={{ padding: '14px 16px' }}>
+            {renderHungerPanel(false)}
+          </div>
+
+          {/* Mobile Robot Timer Card */}
+          <div className="flux-white-card" style={{ padding: '14px 16px' }}>
+            {renderTimerPanel(false)}
+          </div>
+
+          {/* Voice & Text Prompt Box for Mobile */}
+          {(() => {
+            const canSend = Boolean(promptText.trim()) && !sendingPrompt
+            const quickPrompts = [
+              { label: 'Tell a joke', prompt: 'Tell me a short funny joke' },
+              { label: 'Fun fact', prompt: 'Tell me one surprising fun fact' },
+              { label: 'How are you?', prompt: 'How are you feeling today?' }
+            ]
+            return (
+              <div className="flux-white-card" style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div className="flux-card-header" style={{ marginBottom: 0 }}>
+                  <span className="flux-card-title">
+                    <MessageCircle size={15} />
+                    <span>Ask Kiwi</span>
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    {(isListening || sendingPrompt) && (
+                      <span
+                        style={{
+                          fontSize: '9px',
+                          fontWeight: 800,
+                          letterSpacing: '0.05em',
+                          padding: '2px 7px',
+                          borderRadius: '999px',
+                          color: sendingPrompt ? '#0284C7' : '#059669',
+                          background: sendingPrompt ? 'rgba(14, 165, 233, 0.12)' : 'rgba(16, 185, 129, 0.12)',
+                          border: `1px solid ${sendingPrompt ? 'rgba(14, 165, 233, 0.28)' : 'rgba(16, 185, 129, 0.28)'}`
+                        }}
+                      >
+                        {sendingPrompt ? 'SENDING' : 'LISTENING'}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="flux-hit-btn"
+                      onClick={handleMicToggle}
+                      aria-label={isListening ? 'Stop listening' : 'Start voice input'}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '5px',
+                        height: '26px',
+                        padding: '0 10px',
+                        borderRadius: '999px',
+                        cursor: 'pointer',
+                        fontSize: '10.5px',
+                        fontWeight: 700,
+                        fontFamily: 'inherit',
+                        color: isListening ? '#EF4444' : 'var(--text-dark)',
+                        background: isListening ? 'rgba(239, 68, 68, 0.12)' : 'var(--card-muted)',
+                        border: `1px solid ${isListening ? 'rgba(239, 68, 68, 0.35)' : 'var(--border-light)'}`,
+                        transition: 'all 0.15s ease'
+                      }}
+                    >
+                      {isListening ? <MicOff size={12} color="#EF4444" /> : <Mic size={12} color="var(--text-muted)" />}
+                      <span>{isListening ? 'Stop' : 'Voice'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={(e) => { e.preventDefault(); handleSendPrompt(); }}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    padding: '4px 4px 4px 14px',
+                    borderRadius: '999px',
+                    background: 'var(--card-muted)',
+                    border: `1px solid ${isListening ? 'rgba(16, 185, 129, 0.42)' : 'var(--border-light)'}`
+                  }}
+                >
+                  <input
+                    type="text"
+                    aria-label="Ask Kiwi anything"
+                    maxLength={500}
+                    value={promptText}
+                    onChange={(e) => setPromptText(e.target.value)}
+                    placeholder={isListening ? 'Listening to you...' : 'Ask Kiwi anything...'}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      height: '40px',
+                      background: 'transparent',
+                      border: 'none',
+                      color: 'var(--text-dark)',
+                      fontSize: '13px',
+                      fontFamily: 'inherit'
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    disabled={!canSend}
+                    aria-label="Send prompt"
+                    style={{
+                      background: canSend
+                        ? 'linear-gradient(135deg, #0EA5E9 0%, #0284C7 100%)'
+                        : 'var(--card-white)',
+                      color: canSend ? '#FFFFFF' : 'var(--text-muted)',
+                      border: canSend ? 'none' : '1px solid var(--border-light)',
+                      boxShadow: canSend ? '0 2px 10px rgba(14, 165, 233, 0.28)' : 'none',
+                      cursor: canSend ? 'pointer' : 'not-allowed',
+                      padding: 0,
+                      borderRadius: '50%',
+                      width: '44px',
+                      height: '44px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                      transition: 'all 0.16s ease'
+                    }}
+                  >
+                    <Send size={15} />
+                  </button>
+                </form>
+
+                {renderPersonalityStrip(true)}
+
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                  {quickPrompts.map((chip) => (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      disabled={sendingPrompt}
+                      onClick={() => handleSendPrompt(chip.prompt)}
+                      style={{
+                        minHeight: '44px',
+                        padding: '6px 12px',
+                        borderRadius: '999px',
+                        background: 'var(--card-subtle)',
+                        border: '1px solid var(--border-light)',
+                        color: 'var(--text-muted)',
+                        fontSize: '11px',
+                        fontWeight: 600,
+                        fontFamily: 'inherit',
+                        cursor: sendingPrompt ? 'default' : 'pointer',
+                        opacity: sendingPrompt ? 0.55 : 1,
+                        transition: 'background 0.15s ease, color 0.15s ease'
+                      }}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+
+                {renderLastChatCard()}
+              </div>
+            )
+          })()}
+
+
+
+          {/* Hardware Sliders: Volume, Brightness & NeoPixel RGB */}
+          <div className="flux-white-card" style={{ padding: '16px' }}>
+            <div className="flux-card-header" style={{ marginBottom: '12px' }}>
+              <span className="flux-card-title">
+                <SlidersHorizontal size={15} />
+                <span>Hardware Controls</span>
+              </span>
+              <span style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                fontSize: '10px',
+                fontWeight: 800,
+                padding: '2px 8px',
+                borderRadius: '999px',
+                background: connected ? 'rgba(52, 199, 89, 0.14)' : 'var(--card-muted)',
+                color: connected ? '#15803D' : 'var(--text-muted)'
+              }}>
+                <span style={{
+                  width: '6px',
+                  height: '6px',
+                  borderRadius: '50%',
+                  background: connected ? '#22C55E' : 'var(--text-muted)'
+                }} />
+                <span>{connected ? 'LIVE' : 'OFFLINE'}</span>
+              </span>
+            </div>
+
+            {renderHardwareSliders()}
+
+            <div style={{ marginTop: '12px' }}>
+              {renderQuickSoundboardStrip()}
+            </div>
+          </div>
+
+
+
+          {/* Sleep Engine & Night Schedule for Mobile (Matches Desktop) */}
+          <div className="flux-white-card" style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div className="flux-card-header" style={{ marginBottom: '0' }}>
+              <span className="flux-card-title">
+                <Moon size={16} color="var(--text-dark)" />
+                <span>Sleep &amp; Night Schedule</span>
+              </span>
+            </div>
+
+            {renderSleepSchedulePanel(false)}
+
+
+
+            {/* Sound-Reactive Face Toggle Panel */}
 
             <div style={{
 
@@ -2314,71 +3136,13 @@ export default function HomeView({
 
               border: '1px solid var(--border-light)',
 
-              borderRadius: '12px',
+              borderRadius: '14px',
 
-              padding: '10px 12px',
-
-              marginBottom: '10px'
+              padding: '12px 14px'
 
             }}>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-
-                <label className="flux-toggle" style={{ '--toggle-accent': '#10B981' }}>
-
-                  <input
-
-                    type="checkbox"
-
-                    checked={greetingsEnabled}
-
-                    onChange={(e) => handleGreetingsToggle(e.target.checked)}
-
-                  />
-
-                  <span className="flux-toggle-slider" />
-
-                  <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
-
-                    Greetings
-
-                  </span>
-
-                </label>
-
-                <span style={{
-
-                  fontSize: '10px',
-
-                  fontWeight: 800,
-
-                  padding: '2px 6px',
-
-                  borderRadius: '999px',
-
-                  background: greetingsEnabled ? 'rgba(52,199,89,0.15)' : 'var(--card-muted)',
-
-                  color: greetingsEnabled ? '#15803D' : 'var(--text-muted)'
-
-                }}>
-
-                  {greetingsEnabled ? 'ACTIVE' : 'OFF'}
-
-                </span>
-
-              </div>
-
-              <div style={{ fontSize: '11px', color: 'var(--text-muted)', lineHeight: 1.35, marginBottom: '8px' }}>
-
-                Kiwi bolega Good morning / afternoon / evening / night, har time slot mein ek baar.
-
-              </div>
-
-
-
-              {/* Sound-Reactive Face Toggle */}
-
-              <div style={{ borderTop: '1px solid var(--border-light)', paddingTop: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
 
                 <label className="flux-toggle" style={{ '--toggle-accent': '#06B6D4' }}>
 
@@ -2404,17 +3168,11 @@ export default function HomeView({
 
                 <span style={{
 
-                  fontSize: '9px',
+                  fontSize: '9px', fontWeight: 800, padding: '2px 6px', borderRadius: '999px',
 
-                  fontWeight: 800,
+                  background: sndReactEnabled ? 'rgba(6, 182, 212, 0.14)' : 'var(--card-muted)',
 
-                  padding: '2px 6px',
-
-                  borderRadius: '999px',
-
-                  background: sndReactEnabled ? 'rgba(52,199,89,0.15)' : 'var(--card-muted)',
-
-                  color: sndReactEnabled ? '#15803D' : 'var(--text-muted)'
+                  color: sndReactEnabled ? '#22D3EE' : 'var(--text-muted)'
 
                 }}>
 
@@ -2428,752 +3186,11 @@ export default function HomeView({
 
 
 
-            {/* MEAL & HUNGER PANEL */}
-            {renderHungerPanel(true)}
-
-            {/* ROBOT TIMER PANEL */}
-            {renderTimerPanel(true)}
-
-            {/* PUT TO SLEEP / SCHEDULE PANEL */}
-            {renderSleepSchedulePanel(true)}
-
-          </div>
-
-        </div>
-
-      </div>
-      ) : (
-      <div className="mobile-console-layout">
-        {/* Hero Greeting: Welcome back, {ownerName} */}
-
-        <div className="mobile-greeting-section" style={{ marginBottom: '16px' }}>
-
-          <h1 className="mobile-greeting-title">
-
-            Welcome<br />back, {ownerName}
-
-          </h1>
-
-        </div>
-
-
-
-        {/* Bento 2-Column Grid (Top Left: Vitals, Top Right: Online | Bottom Left: Color, Bottom Right: Suggestions) */}
-        <div className="mobile-bento-grid">
-          {/* Left Column: Vitals (Top) + Color Picker (Bottom) */}
-          <div className="mobile-bento-col">
-            {/* Card 1: Live Hardware Telemetry (RAM, Flash & CPU Temp) */}
-            <div style={{
-              background: 'var(--card-white)',
-              border: '1px solid var(--border-light)',
-              borderRadius: '22px',
-              padding: '12px 12px',
-              color: 'var(--text-dark)',
-              display: 'flex',
-              flexDirection: 'column',
-              justifyContent: 'space-between',
-              gap: '9px',
-              boxShadow: 'var(--shadow-card)',
-              position: 'relative',
-              boxSizing: 'border-box'
-            }}>
-              {/* Header */}
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', width: '100%' }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '10.5px', fontWeight: 800, color: 'var(--text-dark)', letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                  <Cpu size={12} color="var(--text-muted)" />
-                  <span>Vitals</span>
-                </span>
-                <span style={{
-                  fontSize: '8.5px',
-                  fontWeight: 800,
-                  background: 'rgba(16, 185, 129, 0.14)',
-                  color: '#10B981',
-                  border: '1px solid rgba(16, 185, 129, 0.28)',
-                  padding: '2px 7px',
-                  borderRadius: '999px',
-                  letterSpacing: '0.03em',
-                  whiteSpace: 'nowrap'
-                }}>
-                  ESP32-S3
-                </span>
-              </div>
-
-              {/* CPU Core Clock & Thermal Pill */}
-              <div style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: '6px',
-                background: 'var(--card-muted)',
-                border: '1px solid var(--border-light)',
-                padding: '5px 8px',
-                borderRadius: '10px'
-              }}>
-                <span style={{
-                  fontSize: '9.5px',
-                  color: 'var(--text-muted)',
-                  fontWeight: 700,
-                  fontVariantNumeric: 'tabular-nums'
-                }}>
-                  {vitals.cpuMhz != null ? `CPU · ${vitals.cpuMhz} MHz` : 'CPU · --'}
-                </span>
-                <span style={{
-                  fontSize: '10.5px',
-                  fontWeight: 800,
-                  fontVariantNumeric: 'tabular-nums',
-                  padding: '1px 6px',
-                  borderRadius: '999px',
-                  background: vitals.cpuTemp != null ? `${vitals.tempColor}22` : 'var(--card-white)',
-                  color: vitals.tempColor
-                }}>
-                  {vitals.cpuTemp != null ? `${vitals.cpuTemp}°C` : '--'}
-                </span>
-              </div>
-
-              {/* Memory & Storage Meters */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                {[
-                  {
-                    key: 'sram',
-                    label: 'SRAM',
-                    labelColor: 'var(--text-dark)',
-                    freeText: vitals.freeKb != null ? `${vitals.freeKb} KB` : '--',
-                    freeColor: '#38BDF8',
-                    pct: vitals.ramUsedPct,
-                    barColor: vitals.ramUsedPct > 85 ? '#EF4444' : '#0EA5E9',
-                    leftSub: vitals.hasLiveHeap ? `${vitals.ramUsedPct}% used` : '--',
-                    rightSub: vitals.totalKb != null ? `${vitals.totalKb} KB` : '--'
-                  },
-                  ...(vitals.hasPsram ? [{
-                    key: 'psram',
-                    label: `${vitals.psramTotalMb}MB PSRAM`,
-                    labelColor: '#10B981',
-                    freeText: vitals.psramFreeKb >= 1024 ? `${vitals.psramFreeMb} MB` : `${vitals.psramFreeKb} KB`,
-                    freeColor: '#10B981',
-                    pct: vitals.psramPct,
-                    barColor: '#10B981',
-                    leftSub: `${vitals.psramPct}% (${vitals.psramUsedKb} KB)`,
-                    rightSub: `${vitals.psramTotalMb} MB`
-                  }] : []),
-                  {
-                    key: 'flash',
-                    label: 'App Flash',
-                    labelColor: 'var(--text-dark)',
-                    freeText: vitals.flashFreeKb != null ? (vitals.flashFreeKb >= 1024 ? `${vitals.flashFreeMb} MB` : `${vitals.flashFreeKb} KB`) : '--',
-                    freeColor: '#A78BFA',
-                    pct: vitals.flashPct,
-                    barColor: vitals.flashPct > 90 ? '#EF4444' : '#8B5CF6',
-                    leftSub: vitals.hasLiveFlash ? `${vitals.flashPct}% (${vitals.flashUsedMb}M)` : '--',
-                    rightSub: vitals.flashTotalMb != null ? `${vitals.flashTotalMb}M App` : '--'
-                  }
-                ].map((m) => (
-                  <div key={m.key}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '4px', gap: '4px' }}>
-                      <span style={{ fontSize: '10px', color: m.labelColor, fontWeight: 700, whiteSpace: 'nowrap' }}>{m.label}</span>
-                      <span style={{ fontSize: '10px', fontWeight: 800, color: m.freeColor, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
-                        {m.freeText}{m.freeText !== '--' && <span style={{ opacity: 0.65, fontWeight: 500, color: 'var(--text-muted)' }}> free</span>}
-                      </span>
-                    </div>
-                    <div style={{
-                      width: '100%',
-                      height: '6px',
-                      borderRadius: '999px',
-                      background: 'var(--card-muted)',
-                      overflow: 'hidden'
-                    }}>
-                      <div style={{
-                        height: '100%',
-                        width: `${Math.min(100, Math.max(0, m.pct))}%`,
-                        background: m.barColor,
-                        borderRadius: '999px',
-                        transition: 'width 0.4s ease'
-                      }} />
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '3px', fontVariantNumeric: 'tabular-nums' }}>
-                      <span style={{ fontSize: '8.5px', color: 'var(--text-muted)' }}>{m.leftSub}</span>
-                      <span style={{ fontSize: '8.5px', color: 'var(--text-muted)' }}>{m.rightSub}</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Card 2: Bottom Left - ESP32-S3 Pin 48 RGB LED Mood Light */}
-            <RgbControlCard
-              onColorChange={(hex) => onTriggerAction(`/do?rgb_color=${encodeURIComponent(hex.replace('#', ''))}`)}
-              onClearOverride={() => onTriggerAction('/do?rgb_clear=1')}
-              onToggleRgb={handleRgbToggle}
-              initialColor={status?.rgbLed?.color || '#38BDF8'}
-              rgbOverride={Boolean(status?.rgbLed?.override)}
-              currentEmotion={status?.emotion}
-              rgbEnabled={status?.rgbLed?.enabled ?? true}
-              showTitle={false}
-              showHex={false}
-              style={{ flex: 1, minHeight: '92px', boxSizing: 'border-box' }}
-            />
-          </div>
-
-          {/* Right Column: Online Link (Top) + Suggestions (Bottom) */}
-          <div className="mobile-bento-col">
-            {/* Card 3: Top Right - Online / Offline Link Status */}
-            <button
-              type="button"
-              aria-label="Refresh connection telemetry"
-              onClick={() => {
-                setLinkRefreshing(true)
-                Promise.resolve(onRefresh?.()).finally(() => {
-                  if (linkRefreshingTimerRef.current) clearTimeout(linkRefreshingTimerRef.current)
-                  linkRefreshingTimerRef.current = setTimeout(() => {
-                    setLinkRefreshing(false)
-                    linkRefreshingTimerRef.current = null
-                  }, 450)
-                })
-              }}
-              style={{
-                width: '100%',
-                textAlign: 'left',
-                fontFamily: 'inherit',
-                background: 'var(--card-white)',
-                backgroundImage: connected
-                  ? 'radial-gradient(circle at top right, rgba(16, 185, 129, 0.16), transparent 72%)'
-                  : 'radial-gradient(circle at top right, rgba(239, 68, 68, 0.18), transparent 72%)',
-                borderRadius: '22px',
-                padding: '12px 12px',
-                color: 'var(--text-dark)',
-                cursor: 'pointer',
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'space-between',
-                gap: '8px',
-                boxShadow: 'var(--shadow-card)',
-                border: '1px solid ' + (connected ? 'rgba(16, 185, 129, 0.30)' : 'rgba(239, 68, 68, 0.34)'),
-                position: 'relative',
-                overflow: 'hidden',
-                boxSizing: 'border-box',
-                transition: 'all 0.2s cubic-bezier(0.16, 1, 0.3, 1)'
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0 }}>
-                  <div style={{
-                    width: '26px',
-                    height: '26px',
-                    borderRadius: '9px',
-                    background: connected ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
-                    border: '1px solid ' + (connected ? 'rgba(16, 185, 129, 0.32)' : 'rgba(239, 68, 68, 0.32)'),
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0
-                  }}>
-                    {connected
-                      ? <Wifi size={13} color="#10B981" />
-                      : <WifiOff size={13} color="#EF4444" />}
-                  </div>
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '5px'
-                    }}>
-                      <span style={{
-                        width: '6px',
-                        height: '6px',
-                        borderRadius: '50%',
-                        background: connected ? '#10B981' : '#EF4444',
-                        boxShadow: connected ? '0 0 8px rgba(16, 185, 129, 0.7)' : '0 0 8px rgba(239, 68, 68, 0.6)',
-                        flexShrink: 0
-                      }} />
-                      <span style={{
-                        fontSize: '11.5px',
-                        fontWeight: 800,
-                        letterSpacing: '0.03em',
-                        color: connected ? '#10B981' : '#EF4444'
-                      }}>
-                        {connected ? 'ONLINE' : 'OFFLINE'}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <span style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  width: '22px',
-                  height: '22px',
-                  borderRadius: '8px',
-                  background: 'var(--card-muted)',
-                  border: '1px solid var(--border-light)',
-                  color: 'var(--text-muted)',
-                  flexShrink: 0
-                }}>
-                  <RotateCw size={11} className={linkRefreshing ? 'spin-anim' : ''} />
-                </span>
-              </div>
-
-              <div style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '6px',
-                background: 'var(--card-muted)',
-                border: '1px solid var(--border-light)',
-                borderRadius: '9px',
-                padding: '4px 8px'
-              }}>
-                <span style={{
-                  fontSize: '9.5px',
-                  fontWeight: 600,
-                  color: 'var(--text-muted)',
-                  whiteSpace: 'nowrap',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  minWidth: 0
-                }}>
-                  {hostName}
-                </span>
-                <span style={{
-                  fontSize: '9px',
-                  fontWeight: 800,
-                  color: 'var(--text-dark)',
-                  fontVariantNumeric: 'tabular-nums',
-                  flexShrink: 0
-                }}>
-                  {connected && status?.power?.cpuMhz ? `${status.power.cpuMhz} MHz` : (status?.version || 'v2.0')}
-                </span>
-              </div>
-            </button>
-
-            {/* Card 4: Bottom Right - Quick Auto Controls */}
-            <div style={{
-              background: 'var(--card-white)',
-              border: '1px solid var(--border-light)',
-              borderRadius: '22px',
-              padding: '11px 11px',
-              display: 'flex',
-              flexDirection: 'column',
-              justifyContent: 'space-between',
-              gap: '6px',
-              boxShadow: 'var(--shadow-card)',
-              width: '100%',
-              flex: 1,
-              boxSizing: 'border-box'
-            }}>
-              {/* Header */}
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '2px' }}>
-                <span style={{ fontSize: '10.5px', fontWeight: 800, color: 'var(--text-dark)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                  Quick Modes
-                </span>
-                {(() => {
-                  const activeCount = [greetingsEnabled, wwEnabled, boredomEnabled, vol > 0].filter(Boolean).length
-                  return (
-                    <span style={{
-                      fontSize: '9px',
-                      fontWeight: 800,
-                      padding: '2px 7px',
-                      borderRadius: '999px',
-                      background: activeCount > 0 ? 'rgba(16, 185, 129, 0.14)' : 'var(--card-muted)',
-                      color: activeCount > 0 ? '#10B981' : 'var(--text-muted)',
-                      border: '1px solid ' + (activeCount > 0 ? 'rgba(16, 185, 129, 0.25)' : 'var(--border-light)')
-                    }}>
-                      {activeCount}/4 ON
-                    </span>
-                  )
-                })()}
-              </div>
-
-              <QuickModeTile
-                title="Greetings"
-                on={greetingsEnabled}
-                onToggle={() => handleGreetingsToggle(!greetingsEnabled)}
-                accent="#10B981"
-                icon={<Sun size={11} color="var(--text-muted)" />}
-                sub={(
-                  <div style={{
-                    fontSize: '9px',
-                    color: greetingsEnabled ? '#10B981' : 'var(--text-muted)',
-                    fontWeight: greetingsEnabled ? 700 : 500,
-                    marginTop: '1px',
-                    whiteSpace: 'nowrap',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis'
-                  }}>
-                    {greetingsEnabled ? 'Daily active' : 'Off'}
-                  </div>
-                )}
-              />
-              <QuickModeTile
-                title="Wake Word"
-                on={wwEnabled}
-                onToggle={() => handleWakeWordToggle(!wwEnabled)}
-                accent="#0EA5E9"
-                icon={<Radio size={11} color="var(--text-muted)" />}
-                sub={(
-                  <div
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '5px',
-                      marginTop: '2px',
-                      maxWidth: '100%'
-                    }}
-                  >
-                    <span style={{
-                      fontSize: '10.5px',
-                      fontWeight: 600,
-                      color: 'var(--text-muted)',
-                      opacity: wwEnabled ? 1 : 0.55
-                    }}>
-                      {currentWakeWordName}
-                    </span>
-                    <output
-                      title={wwEnabled ? (status?.wakeWord?.listening ? 'Listening Live' : 'Paused') : 'Off'}
-                      style={{
-                        display: 'inline-block',
-                        width: '6px',
-                        height: '6px',
-                        borderRadius: '999px',
-                        flexShrink: 0,
-                        background: wwEnabled ? (status?.wakeWord?.listening ? '#38BDF8' : '#F59E0B') : 'var(--text-muted)'
-                      }}
-                    >
-                      <span className="flux-sr-only">
-                        {wwEnabled ? (status?.wakeWord?.listening ? 'Wake word listening live' : 'Wake word paused') : 'Wake word off'}
-                      </span>
-                    </output>
-                  </div>
-                )}
-              />
-              <QuickModeTile
-                title="Idle Chatter"
-                on={boredomEnabled}
-                onToggle={() => handleBoredomToggle(!boredomEnabled)}
-                accent="#A855F7"
-                icon={<MessageCircle size={11} color="var(--text-muted)" />}
-                sub={(
-                  <div
-                    role="presentation"
-                    onClick={(e) => e.stopPropagation()}
-                    onKeyDown={(e) => e.stopPropagation()}
-                    style={{
-                      display: 'inline-block',
-                      minWidth: '58px',
-                      marginTop: '2px',
-                      opacity: boredomEnabled ? 1 : 0.55,
-                      transition: 'opacity 0.15s ease'
-                    }}
-                  >
-                    <FluxSelect
-                      micro={true}
-                      value={boredomMins}
-                      onChange={(e) => handleBoredomInterval(e.target.value)}
-                      options={MOBILE_BOREDOM_OPTIONS}
-                    />
-                  </div>
-                )}
-              />
-              <QuickModeTile
-                title="Speaker"
-                on={vol > 0}
-                onToggle={() => handleToggleMute()}
-                accent="#65A30D"
-                icon={vol > 0
-                  ? <Volume2 size={11} color="var(--text-muted)" />
-                  : <VolumeX size={11} color="#F43F5E" />}
-                sub={(
-                  <div style={{
-                    fontSize: '9px',
-                    color: vol > 0 ? '#10B981' : '#F43F5E',
-                    fontWeight: 700,
-                    marginTop: '1px',
-                    fontVariantNumeric: 'tabular-nums'
-                  }}>
-                    {vol > 0 ? `On · ${vol}%` : 'Muted'}
-                  </div>
-                )}
-              />
-            </div>
-          </div>
-        </div>
-
-
-        {/* Mobile Meal & Hunger Routine Card */}
-        <div className="flux-white-card" style={{ padding: '14px 16px' }}>
-          {renderHungerPanel(false)}
-        </div>
-
-        {/* Mobile Robot Timer Card */}
-        <div className="flux-white-card" style={{ padding: '14px 16px' }}>
-          {renderTimerPanel(false)}
-        </div>
-
-        {/* Voice & Text Prompt Box for Mobile */}
-        {(() => {
-          const canSend = Boolean(promptText.trim()) && !sendingPrompt
-          const quickPrompts = [
-            { label: 'Tell a joke', prompt: 'Tell me a short funny joke' },
-            { label: 'Fun fact', prompt: 'Tell me one surprising fun fact' },
-            { label: 'How are you?', prompt: 'How are you feeling today?' }
-          ]
-          return (
-            <div className="flux-white-card" style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <div className="flux-card-header" style={{ marginBottom: 0 }}>
-                <span className="flux-card-title">
-                  <MessageCircle size={15} />
-                  <span>Ask Kiwi</span>
-                </span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  {(isListening || sendingPrompt) && (
-                    <span
-                      style={{
-                        fontSize: '9px',
-                        fontWeight: 800,
-                        letterSpacing: '0.05em',
-                        padding: '2px 7px',
-                        borderRadius: '999px',
-                        color: sendingPrompt ? '#0284C7' : '#059669',
-                        background: sendingPrompt ? 'rgba(14, 165, 233, 0.12)' : 'rgba(16, 185, 129, 0.12)',
-                        border: `1px solid ${sendingPrompt ? 'rgba(14, 165, 233, 0.28)' : 'rgba(16, 185, 129, 0.28)'}`
-                      }}
-                    >
-                      {sendingPrompt ? 'SENDING' : 'LISTENING'}
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    className="flux-hit-btn"
-                    onClick={handleMicToggle}
-                    aria-label={isListening ? 'Stop listening' : 'Start voice input'}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '5px',
-                      height: '26px',
-                      padding: '0 10px',
-                      borderRadius: '999px',
-                      cursor: 'pointer',
-                      fontSize: '10.5px',
-                      fontWeight: 700,
-                      fontFamily: 'inherit',
-                      color: isListening ? '#EF4444' : 'var(--text-dark)',
-                      background: isListening ? 'rgba(239, 68, 68, 0.12)' : 'var(--card-muted)',
-                      border: `1px solid ${isListening ? 'rgba(239, 68, 68, 0.35)' : 'var(--border-light)'}`,
-                      transition: 'all 0.15s ease'
-                    }}
-                  >
-                    {isListening ? <MicOff size={12} color="#EF4444" /> : <Mic size={12} color="var(--text-muted)" />}
-                    <span>{isListening ? 'Stop' : 'Voice'}</span>
-                  </button>
-                </div>
-              </div>
-
-              <form
-                onSubmit={(e) => { e.preventDefault(); handleSendPrompt(); }}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '8px',
-                  padding: '4px 4px 4px 14px',
-                  borderRadius: '999px',
-                  background: 'var(--card-muted)',
-                  border: `1px solid ${isListening ? 'rgba(16, 185, 129, 0.42)' : 'var(--border-light)'}`
-                }}
-              >
-                <input
-                  type="text"
-                  aria-label="Ask Kiwi anything"
-                  maxLength={500}
-                  value={promptText}
-                  onChange={(e) => setPromptText(e.target.value)}
-                  placeholder={isListening ? 'Listening to you...' : 'Ask Kiwi anything...'}
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    height: '40px',
-                    background: 'transparent',
-                    border: 'none',
-                    color: 'var(--text-dark)',
-                    fontSize: '13px',
-                    fontFamily: 'inherit'
-                  }}
-                />
-                <button
-                  type="submit"
-                  disabled={!canSend}
-                  aria-label="Send prompt"
-                  style={{
-                    background: canSend
-                      ? 'linear-gradient(135deg, #0EA5E9 0%, #0284C7 100%)'
-                      : 'var(--card-white)',
-                    color: canSend ? '#FFFFFF' : 'var(--text-muted)',
-                    border: canSend ? 'none' : '1px solid var(--border-light)',
-                    boxShadow: canSend ? '0 2px 10px rgba(14, 165, 233, 0.28)' : 'none',
-                    cursor: canSend ? 'pointer' : 'not-allowed',
-                    padding: 0,
-                    borderRadius: '50%',
-                    width: '44px',
-                    height: '44px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0,
-                    transition: 'all 0.16s ease'
-                  }}
-                >
-                  <Send size={15} />
-                </button>
-              </form>
-
-              {renderPersonalityStrip(true)}
-
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                {quickPrompts.map((chip) => (
-                  <button
-                    key={chip.label}
-                    type="button"
-                    disabled={sendingPrompt}
-                    onClick={() => handleSendPrompt(chip.prompt)}
-                    style={{
-                      minHeight: '44px',
-                      padding: '6px 12px',
-                      borderRadius: '999px',
-                      background: 'var(--card-subtle)',
-                      border: '1px solid var(--border-light)',
-                      color: 'var(--text-muted)',
-                      fontSize: '11px',
-                      fontWeight: 600,
-                      fontFamily: 'inherit',
-                      cursor: sendingPrompt ? 'default' : 'pointer',
-                      opacity: sendingPrompt ? 0.55 : 1,
-                      transition: 'background 0.15s ease, color 0.15s ease'
-                    }}
-                  >
-                    {chip.label}
-                  </button>
-                ))}
-              </div>
-
-              {renderLastChatCard()}
-            </div>
-          )
-        })()}
-
-
-
-        {/* Hardware Sliders: Volume, Brightness & NeoPixel RGB */}
-        <div className="flux-white-card" style={{ padding: '16px' }}>
-          <div className="flux-card-header" style={{ marginBottom: '12px' }}>
-            <span className="flux-card-title">
-              <SlidersHorizontal size={15} />
-              <span>Hardware Controls</span>
-            </span>
-            <span style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '5px',
-              fontSize: '10px',
-              fontWeight: 800,
-              padding: '2px 8px',
-              borderRadius: '999px',
-              background: connected ? 'rgba(52, 199, 89, 0.14)' : 'var(--card-muted)',
-              color: connected ? '#15803D' : 'var(--text-muted)'
-            }}>
-              <span style={{
-                width: '6px',
-                height: '6px',
-                borderRadius: '50%',
-                background: connected ? '#22C55E' : 'var(--text-muted)'
-              }} />
-              <span>{connected ? 'LIVE' : 'OFFLINE'}</span>
-            </span>
-          </div>
-
-          {renderHardwareSliders()}
-
-          <div style={{ marginTop: '12px' }}>
-            {renderQuickSoundboardStrip()}
-          </div>
-        </div>
-
-
-
-        {/* Sleep Engine & Night Schedule for Mobile (Matches Desktop) */}
-        <div className="flux-white-card" style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-          <div className="flux-card-header" style={{ marginBottom: '0' }}>
-            <span className="flux-card-title">
-              <Moon size={16} color="var(--text-dark)" />
-              <span>Sleep &amp; Night Schedule</span>
-            </span>
-          </div>
-
-          {renderSleepSchedulePanel(false)}
-
-
-
-          {/* Sound-Reactive Face Toggle Panel */}
-
-          <div style={{
-
-            background: 'var(--card-subtle)',
-
-            border: '1px solid var(--border-light)',
-
-            borderRadius: '14px',
-
-            padding: '12px 14px'
-
-          }}>
-
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-
-              <label className="flux-toggle" style={{ '--toggle-accent': '#06B6D4' }}>
-
-                <input
-
-                  type="checkbox"
-
-                  checked={sndReactEnabled}
-
-                  onChange={(e) => handleSoundReactToggle(e.target.checked)}
-
-                />
-
-                <span className="flux-toggle-slider" />
-
-                <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
-
-                  Sound-Reactive Face
-
-                </span>
-
-              </label>
-
-              <span style={{
-
-                fontSize: '9px', fontWeight: 800, padding: '2px 6px', borderRadius: '999px',
-
-                background: sndReactEnabled ? 'rgba(6, 182, 212, 0.14)' : 'var(--card-muted)',
-
-                color: sndReactEnabled ? '#22D3EE' : 'var(--text-muted)'
-
-              }}>
-
-                {sndReactEnabled ? 'ACTIVE' : 'OFF'}
-
-              </span>
-
-            </div>
-
           </div>
 
 
 
         </div>
-
-
-
-      </div>
       )}
 
     </div>

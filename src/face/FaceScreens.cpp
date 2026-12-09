@@ -3,7 +3,6 @@
 #include "behavior/InteractionManager.h"
 #include "config/AppConfig.h"
 #include "core/Timing.h"
-#include "face/AnimationEngine.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceExpressions.h"
 #include "hardware/AudioEngine.h"

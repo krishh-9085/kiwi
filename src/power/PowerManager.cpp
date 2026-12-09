@@ -3,7 +3,6 @@
 #include "commands/ActionExecutor.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
-#include "face/AnimationEngine.h"
 #include "face/BootWakeAnim.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceEngine.h"
@@ -13,9 +12,7 @@
 #include "hardware/SoundLevel.h"
 #include "hardware/TouchController.h"
 #include "hardware/WakeWordEngine.h"
-#include "integrations/HyperHdrService.h"
 #include "integrations/WeatherService.h"
-#include "integrations/WledService.h"
 #include "net/WifiManager.h"
 #include "web/WebPortal.h"
 #include <DNSServer.h>
@@ -71,8 +68,7 @@ bool powerIsSleepRequested() {
     return false;
   if (otaInProgress || isOtaTaskActive())
     return false;
-  if (isWeatherFetchRunning() || isWledDiscoveryRunning() ||
-      isHyperHdrDiscoveryRunning())
+  if (isWeatherFetchRunning())
     return false;
   const esp_partition_t *running = esp_ota_get_running_partition();
   esp_ota_img_states_t otaState = ESP_OTA_IMG_UNDEFINED;
@@ -381,7 +377,7 @@ void powerUpdate() {
                       kiwiIsOutputting() || isTonePlaying() ||
                       (soundReactiveEnabled && soundLevelGet() > SOUND_REACT_ACTIVE_LEVEL) ||
                       sleepyWakeIsActive() || sleepyFallAsleepIsActive() ||
-                      animationIsActive() || showClockScreen || showWeatherScreen || bannerActive ||
+                      showClockScreen || showWeatherScreen || bannerActive ||
                       (currentEmotion != EMOTION_IDLE && currentEmotion != EMOTION_SLEEPING);
 
   if (faceActivity) {

@@ -819,66 +819,6 @@ export default function OtaUpdateView({
                 Last boot: <strong style={{ color: 'var(--text-dark)' }}>{status.system.resetReason}</strong>
               </span>
             )}
-            {status?.system?.coredump && (
-              <span
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  padding: '2px 8px',
-                  borderRadius: '999px',
-                  background: 'rgba(245, 158, 11, 0.14)',
-                  border: '1px solid rgba(245, 158, 11, 0.35)',
-                  color: '#F59E0B',
-                  fontSize: '10.5px',
-                  fontWeight: 700
-                }}
-                title={status.system.coredumpReason || 'Crash dump recorded in flash'}
-              >
-                <span>
-                  Crash dump{status.system.coredumpTask ? ` (${status.system.coredumpTask})` : ''}
-                </span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      let tok = await resolveCsrf()
-                      let res = await fetch(`${getBaseUrl()}/do?clearcoredump=1`, {
-                        method: 'POST',
-                        headers: tok ? { 'X-CSRF-Token': tok } : {},
-                        signal: AbortSignal.timeout(5000)
-                      })
-                      if (res.status === 403) {
-                        const refreshed = await resolveCsrf(true)
-                        if (refreshed && refreshed !== tok) {
-                          res = await fetch(`${getBaseUrl()}/do?clearcoredump=1`, {
-                            method: 'POST',
-                            headers: { 'X-CSRF-Token': refreshed },
-                            signal: AbortSignal.timeout(5000)
-                          })
-                        }
-                      }
-                      if (res.ok) onToast('Crash dump cleared from flash')
-                      else onToast('Failed to clear crash dump')
-                    } catch {
-                      onToast('Failed to clear crash dump')
-                    }
-                  }}
-                  style={{
-                    background: 'transparent',
-                    border: 'none',
-                    color: 'inherit',
-                    fontWeight: 800,
-                    fontSize: '10px',
-                    cursor: 'pointer',
-                    padding: 0,
-                    textDecoration: 'underline'
-                  }}
-                >
-                  Clear
-                </button>
-              </span>
-            )}
           </div>
           {status?.flash?.canRollback && (
             <button

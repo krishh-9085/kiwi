@@ -14,7 +14,6 @@
   - face/FaceEngine.h / .cpp         : OLED procedural vector face, animations &
  screens
   - integrations/WeatherService.h/.cp: Open-Meteo REST API live weather client
-  - integrations/Wled & HyperHdr     : WLED & HyperHDR ambilight control
   - memory/MemoryService.h / .cpp    : Persistent personal diary & family graph
   - behavior/                        : Circadian, Greeting, Hunger, Boredom,
  OfflineBrain
@@ -41,7 +40,6 @@
 #include "config/ConfigManager.h"
 #include "core/CoreTypes.h"
 #include "core/Timing.h"
-#include "face/AnimationEngine.h"
 #include "face/BootWakeAnim.h"
 #include "face/FaceEngine.h"
 #include "face/SleepyWakeAnim.h"
@@ -50,9 +48,7 @@
 #include "hardware/SoundLevel.h"
 #include "hardware/TouchController.h"
 #include "hardware/WakeWordEngine.h"
-#include "integrations/HyperHdrService.h"
 #include "integrations/WeatherService.h"
-#include "integrations/WledService.h"
 #include "memory/MemoryService.h"
 #include "net/WifiManager.h"
 #include "power/PowerManager.h"
@@ -61,7 +57,6 @@
 #include <ESP_TF.h>
 #include <ESPmDNS.h>
 #include <WiFi.h>
-#include <esp_core_dump.h>
 #include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
@@ -101,28 +96,6 @@ static const char *resetReasonName(esp_reset_reason_t r) {
 static void initBootDiagnostics() {
   bootResetReason = resetReasonName(esp_reset_reason());
   Serial.printf("[BOOT] Reset reason: %s\n", bootResetReason.c_str());
-
-  if (esp_core_dump_image_check() == ESP_OK) {
-    bootHasCoredump = true;
-    char panicBuf[160] = {0};
-    if (esp_core_dump_get_panic_reason(panicBuf, sizeof(panicBuf)) == ESP_OK &&
-        panicBuf[0]) {
-      bootCoredumpReason = String(panicBuf);
-    }
-    esp_core_dump_summary_t *summary =
-        (esp_core_dump_summary_t *)malloc(sizeof(esp_core_dump_summary_t));
-    if (summary) {
-      if (esp_core_dump_get_summary(summary) == ESP_OK) {
-        summary->exc_task[15] = '\0';
-        bootCoredumpTask = String(summary->exc_task);
-      }
-      free(summary);
-    }
-    Serial.printf("[COREDUMP] Crash dump present! task='%s' reason='%s'\n",
-                  bootCoredumpTask.c_str(), bootCoredumpReason.c_str());
-  } else {
-    bootHasCoredump = false;
-  }
 }
 
 static bool isCrashResetReason(esp_reset_reason_t r) {
@@ -248,8 +221,6 @@ void setup() {
     bootStartAt = millis();
     bootWakeStart();
   }
-
-  initAnimations();
 
   initTouch();
   resetBoredomInterval();
@@ -466,7 +437,7 @@ static void checkBootGreeting() {
   }
   if (busyProcessing || startRecording || inCircadianSleep || manualSleep ||
       sleepyWakeIsActive() || sleepyFallAsleepIsActive() ||
-      animationIsActive() || showClockScreen || showWeatherScreen ||
+      showClockScreen || showWeatherScreen ||
       bannerActive || isRobotTimerActive() || isRobotTimerRinging())
     return;
 

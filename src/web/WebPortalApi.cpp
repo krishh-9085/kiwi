@@ -1,4 +1,3 @@
-#include "face/AnimationEngine.h"
 #include "behavior/CircadianEngine.h"
 #include "behavior/InteractionManager.h"
 #include "commands/ActionExecutor.h"
@@ -366,10 +365,7 @@ void handleStatus() {
        ",\"slot\":\"" + escJson(String(slotLabel)) +
        "\",\"canRollback\":" + String(canRollback ? "true" : "false") +
        ",\"pendingVerify\":" + String(pendingVerify ? "true" : "false") + "}";
-  j += ",\"system\":{\"resetReason\":\"" + escJson(bootResetReason) +
-       "\",\"coredump\":" + String(bootHasCoredump ? "true" : "false") +
-       ",\"coredumpTask\":\"" + escJson(bootCoredumpTask) +
-       "\",\"coredumpReason\":\"" + escJson(bootCoredumpReason) + "\"}";
+  j += ",\"system\":{\"resetReason\":\"" + escJson(bootResetReason) + "\"}";
   String owner = getOwnerName();
   if (owner.length() > 0) {
     j += ",\"owner\":\"" + escJson(owner) + "\"";
@@ -385,19 +381,6 @@ void handleStatus() {
   server.sendHeader("Pragma", "no-cache");
   server.sendHeader("Expires", "0");
   server.send(200, "application/json", j);
-}
-
-void handleLogs() {
-  notifyWebRequest();
-  if (!verifyPortalSameOrigin()) {
-    sendPortalRejectOrigin();
-    return;
-  }
-  server.sendHeader("Connection", "close");
-  server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-  server.sendHeader("Pragma", "no-cache");
-  server.sendHeader("Expires", "0");
-  server.send(200, "application/json", getTerminalJson());
 }
 
 void handleConfigApi() {

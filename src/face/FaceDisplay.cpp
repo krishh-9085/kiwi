@@ -1,6 +1,7 @@
 #include "face/FaceDisplay.h"
 #include "commands/ActionExecutor.h"
 #include "config/AppConfig.h"
+#include "core/PsramUtils.h"
 #include "web/WebPortal.h"
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -19,31 +20,50 @@
 #define FACE_I2C_CLK_AFTER FACE_I2C_CLK_DURING
 #endif
 
-// SSD1306 oscillator / clock divide (0xF0 = fastest refresh, 0x80 = library
-// default). A faster internal refresh reduces flicker and motion shimmer.
+// Oscillator / clock divide (0xA0 = flicker-free crisp SH1106, 0xF0 = fast SSD1306).
 #ifndef FACE_OLED_OSC
+#if OLED_DRIVER_SH1106
+#define FACE_OLED_OSC 0xA0
+#else
 #define FACE_OLED_OSC 0xF0
 #endif
+#endif
 
-// Perceptual gamma for the brightness -> contrast mapping. ~2.2 matches typical
-// perceived luminance. Raise it if low levels still look too bright.
+// Perceptual gamma for the brightness -> contrast mapping. SH1106 segment
+// current tracks closer to ~1.45f perceptually, whereas SSD1306 uses ~2.2f.
 #ifndef FACE_BRIGHTNESS_GAMMA
+#if OLED_DRIVER_SH1106
+#define FACE_BRIGHTNESS_GAMMA 1.45f
+#else
 #define FACE_BRIGHTNESS_GAMMA 2.2f
+#endif
 #endif
 
 // Lowest non-zero contrast so pixels remain visible at very low brightness.
 #ifndef FACE_CONTRAST_MIN
+#if OLED_DRIVER_SH1106
+#define FACE_CONTRAST_MIN 4
+#else
 #define FACE_CONTRAST_MIN 2
 #endif
-
-// VCOMH deselect level (0xDB). Higher = brighter, more usable contrast range.
-#ifndef FACE_OLED_VCOMH
-#define FACE_OLED_VCOMH 0x30
 #endif
 
-// Pre-charge period (0xD9). 0xF1 is recommended with the internal charge pump.
+// VCOMH deselect level (0xDB).
+#ifndef FACE_OLED_VCOMH
+#if OLED_DRIVER_SH1106
+#define FACE_OLED_VCOMH 0x35
+#else
+#define FACE_OLED_VCOMH 0x30
+#endif
+#endif
+
+// Pre-charge period (0xD9).
 #ifndef FACE_OLED_PRECHARGE
+#if OLED_DRIVER_SH1106
 #define FACE_OLED_PRECHARGE 0xF1
+#else
+#define FACE_OLED_PRECHARGE 0xF1
+#endif
 #endif
 
 // Brightness used by setOledDim(true).
@@ -77,11 +97,130 @@ static std::atomic<int> s_pendingPower{-1};       // -1=none, 0=off, 1=on
 static std::atomic<int> s_pendingBrightness{-1};  // -1=none, 0..100
 static std::atomic<bool> s_pendingDim{false};
 static std::atomic<bool> s_pendingModeSync{false};
+static portMUX_TYPE s_oledMirrorMux = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t *s_oledMirrorBuf = nullptr;
+static uint32_t s_oledMirrorGen = 1;
+static constexpr size_t kOledMirrorBytes =
+    ((size_t)SCREEN_WIDTH * (size_t)SCREEN_HEIGHT) / 8;
+static uint8_t *s_transOldBuf = nullptr;
+static bool s_transActive = false;
+static uint32_t s_transStartAt = 0;
+static constexpr uint32_t kScreenTransMs = 180UL;
 
 static void recoverI2cBus();
 static void setDisplayPowerLocked(bool on);
 static void setDisplayBrightnessLocked(uint8_t percent);
 static void updateDisplayBrightnessModeLocked();
+
+#if OLED_DRIVER_SH1106
+static uint8_t s_sh1106ShadowBuf[kOledMirrorBytes];
+static bool s_sh1106ShadowValid = false;
+
+static bool sh1106WriteCmdList(const uint8_t *cmds, size_t len) {
+  Wire.setClock(s_activeI2cClockHz);
+  size_t off = 0;
+  while (off < len) {
+    size_t chunk = len - off;
+    if (chunk > 30)
+      chunk = 30;
+    Wire.beginTransmission(OLED_ADDR);
+    Wire.write((uint8_t)0x00); // Co=0, D/C#=0 (command stream)
+    Wire.write(cmds + off, chunk);
+    if (Wire.endTransmission() != 0)
+      return false;
+    off += chunk;
+  }
+  return true;
+}
+
+static bool clearSh1106Gdram() {
+  uint8_t zeros[66];
+  memset(zeros, 0, sizeof(zeros));
+  for (uint8_t page = 0; page < 8; page++) {
+    const uint8_t posCmds[3] = {(uint8_t)(0xB0 | page), 0x00, 0x10};
+    if (!sh1106WriteCmdList(posCmds, sizeof(posCmds)))
+      return false;
+    for (int half = 0; half < 2; half++) {
+      Wire.beginTransmission(OLED_ADDR);
+      Wire.write((uint8_t)0x40);
+      Wire.write(zeros, sizeof(zeros)); // Clear all 132 SH1106 columns
+      if (Wire.endTransmission() != 0)
+        return false;
+    }
+  }
+  s_sh1106ShadowValid = false;
+  return true;
+}
+
+static bool initSh1106Panel() {
+  const uint8_t initCmds[] = {
+      0xAE,                                // Display OFF
+      0xD5, (uint8_t)FACE_OLED_OSC,        // Display clock divide / oscillator
+      0xA8, 0x3F,                          // Multiplex ratio = 64
+      0xD3, 0x00,                          // Display offset = 0
+      0x40,                                // Display start line = 0
+      0xAD, 0x8B,                          // Internal DC-DC charge pump ON
+      0x32,                                // Charge pump VPP voltage
+      0xA1,                                // Segment remap (normal X)
+      0xC8,                                // COM scan direction (normal Y)
+      0xDA, 0x12,                          // COM pins hardware config (128x64)
+      0x81, 0xCF,                          // Default contrast
+      0xD9, (uint8_t)FACE_OLED_PRECHARGE,  // Pre-charge period
+      0xDB, (uint8_t)FACE_OLED_VCOMH,      // VCOMH deselect level
+      0xA4,                                // Resume display from RAM
+      0xA6,                                // Normal (non-inverted) display
+  };
+  if (!sh1106WriteCmdList(initCmds, sizeof(initCmds)))
+    return false;
+  if (!clearSh1106Gdram())
+    return false;
+  const uint8_t onCmd = 0xAF; // Display ON
+  return sh1106WriteCmdList(&onCmd, 1);
+}
+
+static bool pushSh1106Frame(const uint8_t *buf, bool forceFull) {
+  if (!buf)
+    return false;
+  Wire.setClock(s_activeI2cClockHz);
+  const uint8_t colLo = (uint8_t)(SH1106_COL_OFFSET & 0x0F);
+  const uint8_t colHi = (uint8_t)(0x10 | ((SH1106_COL_OFFSET >> 4) & 0x0F));
+  const uint8_t pages = (uint8_t)((SCREEN_HEIGHT + 7) / 8);
+
+  for (uint8_t page = 0; page < pages; page++) {
+    const size_t pageOffset = (size_t)page * SCREEN_WIDTH;
+    const uint8_t *row = buf + pageOffset;
+    uint8_t *shadowRow = s_sh1106ShadowBuf + pageOffset;
+    if (!forceFull && s_sh1106ShadowValid &&
+        memcmp(row, shadowRow, SCREEN_WIDTH) == 0) {
+      continue;
+    }
+
+    const uint8_t posCmds[3] = {(uint8_t)(0xB0 | page), colLo, colHi};
+    if (!sh1106WriteCmdList(posCmds, sizeof(posCmds))) {
+      s_sh1106ShadowValid = false;
+      return false;
+    }
+
+    size_t off = 0;
+    while (off < SCREEN_WIDTH) {
+      size_t chunk = SCREEN_WIDTH - off;
+      if (chunk > 64)
+        chunk = 64;
+      Wire.beginTransmission(OLED_ADDR);
+      Wire.write((uint8_t)0x40); // Co=0, D/C#=1 (RAM data stream)
+      Wire.write(row + off, chunk);
+      if (Wire.endTransmission() != 0) {
+        s_sh1106ShadowValid = false;
+        return false;
+      }
+      off += chunk;
+    }
+    memcpy(shadowRow, row, SCREEN_WIDTH);
+  }
+  s_sh1106ShadowValid = true;
+  return true;
+}
+#endif
 
 uint32_t getDisplayI2cClockHz() { return s_activeI2cClockHz; }
 
@@ -129,7 +268,12 @@ void flushPendingDisplayControlsLocked() {
 
 // ---- Frame presentation ----------------------------------------------------
 
-void markDisplayDirty() { frameHashValid = false; }
+void markDisplayDirty() {
+  frameHashValid = false;
+#if OLED_DRIVER_SH1106
+  s_sh1106ShadowValid = false;
+#endif
+}
 
 bool presentDisplay(bool force) {
   if (!oledOK)
@@ -151,6 +295,33 @@ bool presentDisplay(bool force) {
     return false;
   const size_t n = (size_t)SCREEN_WIDTH * (size_t)SCREEN_HEIGHT / 8;
 
+  if (s_transActive) {
+    uint32_t el = now - s_transStartAt;
+    if (force || bannerActive || el >= kScreenTransMs || !s_transOldBuf) {
+      s_transActive = false;
+    } else if (n == kOledMirrorBytes) {
+      float t = (float)el / (float)kScreenTransMs;
+      float e = t * t * (3.0f - 2.0f * t);
+      int splitY = (int)lroundf(e * (float)(SCREEN_HEIGHT - 1));
+      int splitPage = splitY >> 3;
+      uint8_t splitBit = (uint8_t)(splitY & 7);
+      uint8_t keepMask = (uint8_t)((1U << splitBit) - 1U);
+      uint8_t lineBit = (uint8_t)(1U << splitBit);
+      for (int p = splitPage; p < 8; p++) {
+        size_t rowOff = (size_t)p * (size_t)SCREEN_WIDTH;
+        if (p > splitPage) {
+          memcpy(buf + rowOff, s_transOldBuf + rowOff, SCREEN_WIDTH);
+        } else {
+          for (int x = 0; x < SCREEN_WIDTH; x++) {
+            size_t idx = rowOff + (size_t)x;
+            buf[idx] = (buf[idx] & keepMask) |
+                       (s_transOldBuf[idx] & (uint8_t)(~keepMask)) | lineBit;
+          }
+        }
+      }
+    }
+  }
+
   uint32_t hsh = 2166136261u; // FNV-1a
   for (size_t i = 0; i < n; i++) {
     hsh ^= buf[i];
@@ -161,6 +332,33 @@ bool presentDisplay(bool force) {
       (uint32_t)(now - lastPresentAt) < 1000)
     return false;
 
+#if OLED_DRIVER_SH1106
+  // Keep vertical start line & display offset anchored at 0 and flush via SH1106 pages
+  const uint8_t anchorCmds[3] = {0x40, 0xD3, 0x00};
+  bool fullRefresh = force || !s_sh1106ShadowValid ||
+                     (frameHashValid && hsh == lastFrameHash);
+  bool i2cOk = sh1106WriteCmdList(anchorCmds, sizeof(anchorCmds)) &&
+               pushSh1106Frame(buf, fullRefresh);
+  if (!i2cOk) {
+    s_i2cFailCount++;
+    frameHashValid = false;
+    s_sh1106ShadowValid = false;
+    Serial.printf("[OLED] SH1106 I2C frame error (streak=%u)\n",
+                  s_i2cFailCount);
+    if (s_i2cFailCount >= 3) {
+      Serial.println("[OLED] Recovering I2C bus & SH1106 panel");
+      recoverI2cBus();
+      Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
+      Wire.setTimeOut(50);
+      Wire.setClock(s_activeI2cClockHz);
+      initSh1106Panel();
+      s_i2cFailCount = 0;
+      powerKnown = false;
+      brightnessKnown = false;
+    }
+    return false;
+  }
+#else
   // Keep SSD1306 vertical start line & display offset anchored at 0 so the
   // top rows can never wrap/scroll into the bottom area of the panel.
   display.ssd1306_command(SSD1306_SETSTARTLINE | 0x00);
@@ -187,11 +385,51 @@ bool presentDisplay(bool force) {
     }
     return false;
   }
+#endif
 
   s_i2cFailCount = 0;
   lastFrameHash = hsh;
   frameHashValid = true;
   lastPresentAt = now;
+  if (s_oledMirrorBuf && n == kOledMirrorBytes) {
+    portENTER_CRITICAL(&s_oledMirrorMux);
+    if (memcmp(s_oledMirrorBuf, buf, kOledMirrorBytes) != 0) {
+      memcpy(s_oledMirrorBuf, buf, kOledMirrorBytes);
+      s_oledMirrorGen++;
+      if (s_oledMirrorGen == 0)
+        s_oledMirrorGen = 1;
+    }
+    portEXIT_CRITICAL(&s_oledMirrorMux);
+  }
+  return true;
+}
+
+bool copyOledMirrorFrame(uint8_t *dst, size_t maxLen, uint32_t *outGen,
+                         uint32_t clientGen, bool *outUnchanged) {
+  if (outUnchanged)
+    *outUnchanged = false;
+  if (!oledOK || !dst || maxLen < kOledMirrorBytes)
+    return false;
+  bool displayOn = displayPowerState.load();
+  portENTER_CRITICAL(&s_oledMirrorMux);
+  uint32_t curGen = (s_oledMirrorGen << 1) | (displayOn ? 1U : 0U);
+  if (curGen == 0)
+    curGen = 1;
+  if (outGen)
+    *outGen = curGen;
+  if (clientGen != 0 && clientGen == curGen) {
+    portEXIT_CRITICAL(&s_oledMirrorMux);
+    if (outUnchanged)
+      *outUnchanged = true;
+    return true;
+  }
+  if (!displayOn || !s_oledMirrorBuf) {
+    portEXIT_CRITICAL(&s_oledMirrorMux);
+    memset(dst, 0, kOledMirrorBytes);
+    return true;
+  }
+  memcpy(dst, s_oledMirrorBuf, kOledMirrorBytes);
+  portEXIT_CRITICAL(&s_oledMirrorMux);
   return true;
 }
 
@@ -223,7 +461,17 @@ static void setDisplayPowerLocked(bool on) {
   displayPowerState.store(on);
   powerKnown = true;
   powerSentAt = now;
+#if OLED_DRIVER_SH1106
+  if (on) {
+    const uint8_t wakeCmds[3] = {0xAD, 0x8B, 0xAF};
+    sh1106WriteCmdList(wakeCmds, sizeof(wakeCmds));
+  } else {
+    const uint8_t offCmd = 0xAE;
+    sh1106WriteCmdList(&offCmd, 1);
+  }
+#else
   display.ssd1306_command(on ? SSD1306_DISPLAYON : SSD1306_DISPLAYOFF);
+#endif
 
   if (on)
     markDisplayDirty();
@@ -267,8 +515,13 @@ static void setDisplayBrightnessLocked(uint8_t percent) {
   brightnessKnown = true;
   brightnessSentAt = now;
 
+#if OLED_DRIVER_SH1106
+  const uint8_t brCmds[2] = {0x81, percentToContrast(percent)};
+  sh1106WriteCmdList(brCmds, sizeof(brCmds));
+#else
   display.ssd1306_command(SSD1306_SETCONTRAST);
   display.ssd1306_command(percentToContrast(percent));
+#endif
 }
 
 static void updateDisplayBrightnessModeLocked() {
@@ -375,7 +628,13 @@ bool initDisplay() {
   s_activeI2cClockHz = targetClock;
   Wire.setClock(targetClock);
 
-  oledOK = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+  oledOK = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR, false, false);
+#if OLED_DRIVER_SH1106
+  if (oledOK) {
+    display.clearDisplay();
+    oledOK = initSh1106Panel();
+  }
+#else
   if (oledOK && targetClock > 400000UL) {
     // Self-test first frame at high speed
     display.clearDisplay();
@@ -385,19 +644,26 @@ bool initDisplay() {
       oledOK = false;
     }
   }
+#endif
 
   if (!oledOK && targetClock > 400000UL) {
     Serial.printf("[OLED] %lu kHz failed, falling back to 400 kHz\n",
                   targetClock / 1000UL);
     display.~Adafruit_SSD1306();
     new (&display) Adafruit_SSD1306(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1,
-                                    400000UL, FACE_I2C_CLK_AFTER);
+                                    400000UL, 400000UL);
     s_activeI2cClockHz = 400000UL;
     recoverI2cBus();
     Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
     Wire.setTimeOut(50);
     Wire.setClock(400000UL);
-    oledOK = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+    oledOK = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR, false, false);
+#if OLED_DRIVER_SH1106
+    if (oledOK) {
+      display.clearDisplay();
+      oledOK = initSh1106Panel();
+    }
+#endif
     if (oledOK) {
       Serial.println("[OLED] Fallback to 400 kHz succeeded");
     } else {
@@ -413,8 +679,18 @@ bool initDisplay() {
   brightnessKnown = false;
   powerKnown = false;
   frameHashValid = false;
+#if OLED_DRIVER_SH1106
+  s_sh1106ShadowValid = false;
+#endif
 
   if (oledOK) {
+    if (!s_oledMirrorBuf) {
+      s_oledMirrorBuf = (uint8_t *)kiwiPsramCalloc(1, kOledMirrorBytes);
+    }
+    if (!s_transOldBuf) {
+      s_transOldBuf = (uint8_t *)kiwiPsramCalloc(1, kOledMirrorBytes);
+    }
+#if !OLED_DRIVER_SH1106
     display.ssd1306_command(SSD1306_SETDISPLAYCLOCKDIV);
     display.ssd1306_command(FACE_OLED_OSC);
 
@@ -423,11 +699,33 @@ bool initDisplay() {
 
     display.ssd1306_command(SSD1306_SETVCOMDETECT);
     display.ssd1306_command(FACE_OLED_VCOMH);
+#endif
 
     updateDisplayBrightnessMode();
   }
 
   return oledOK;
+}
+
+void beginScreenTransition() {
+  if (!oledOK || !s_transOldBuf)
+    return;
+  uint8_t *buf = display.getBuffer();
+  if (!buf)
+    return;
+  memcpy(s_transOldBuf, buf, kOledMirrorBytes);
+  s_transStartAt = millis();
+  s_transActive = true;
+}
+
+bool isScreenTransitionActive() {
+  if (!s_transActive)
+    return false;
+  if ((uint32_t)(millis() - s_transStartAt) >= kScreenTransMs) {
+    s_transActive = false;
+    return false;
+  }
+  return true;
 }
 
 void setOledDim(bool dim) {

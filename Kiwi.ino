@@ -36,6 +36,7 @@
 #include "behavior/OfflineBrain.h"
 #include "commands/ActionExecutor.h"
 #include "commands/CommandHandler.h"
+#include "commands/ReminderService.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
 #include "core/CoreTypes.h"
@@ -226,6 +227,7 @@ void setup() {
   resetBoredomInterval();
   initMemory();
   initHungerEngine();
+  initReminders();
 
   Serial.printf("[LLM] %s / %s\n", llmProvider.c_str(),
                 llmProvider == "groq" ? groqModel.c_str() : llmModel.c_str());
@@ -509,6 +511,7 @@ void loop() {
   checkGreetings();
   updateTouch();
   checkRobotTimer();
+  checkReminders();
   updateOfflineBrain();
   checkAutonomousBoredom();
   checkHungerBehavior();
@@ -567,10 +570,11 @@ void loop() {
                  !isKiwiAngry()) {
         setEmotion(EMOTION_IDLE);
       }
-      resyncTouch();
       if (!bargeInListen) {
         spkEndSpeech();
+        wakeWordSuppressUntil(millis() + 1200UL);
       }
+      resyncTouch();
       busyProcessing = false;
     }
   }
@@ -642,12 +646,31 @@ void loop() {
           Serial.printf("[ROBOT] STT failed: %s\n", sttFail.c_str());
           if (sttFail == "quiet") {
             // Siri / Alexa style: user didn't speak within timeout window,
-            // smoothly return to idle
+            // smoothly return to idle and briefly suppress echo/transient re-wake
+            wakeWordSuppressUntil(millis() + 350UL);
             setEmotion(EMOTION_IDLE);
             robotStateDesc = "Ready";
           } else if (sttFail == "empty") {
             setEmotion(EMOTION_CONFUSED);
             speakText("Maine kuch suna, par samajh nahi aaya. Firse bolo?");
+            returnIdleAt = millis() + 2500;
+          } else if (sttFail == "no API key") {
+            setEmotion(EMOTION_CONFUSED);
+            speakText("Voice API key set nahi hai, settings check karo!");
+            returnIdleAt = millis() + 2500;
+          } else if (sttFail.startsWith("HTTP 429")) {
+            setEmotion(EMOTION_CONFUSED);
+            speakText("Awaaz service abhi busy hai, thodi der baad poocho!");
+            returnIdleAt = millis() + 2500;
+          } else if (sttFail == "no Wi-Fi" || sttFail == "Wi-Fi dropped" ||
+                     sttFail == "connect failed") {
+            setEmotion(EMOTION_CONFUSED);
+            speakText("Internet connect nahi ho pa raha, network check karo!");
+            returnIdleAt = millis() + 2500;
+          } else if (sttFail.startsWith("HTTP 401") ||
+                     sttFail.startsWith("HTTP 403")) {
+            setEmotion(EMOTION_CONFUSED);
+            speakText("Voice API key invalid lag rahi hai, settings check karo!");
             returnIdleAt = millis() + 2500;
           } else {
             setEmotion(EMOTION_CONFUSED);
@@ -683,10 +706,11 @@ void loop() {
                    !isKiwiAngry()) {
           setEmotion(EMOTION_IDLE);
         }
-        resyncTouch();
         if (!bargeInListen) {
           spkEndSpeech();
+          wakeWordSuppressUntil(millis() + 1200UL);
         }
+        resyncTouch();
         busyProcessing = false;
       }
     }
@@ -699,9 +723,11 @@ void loop() {
           "[WATCHDOG] Inactive for >30s! Force recovering Kiwi to Ready.");
       addTerminalLog("[WATCHDOG] Request timed out (>30s inactivity). "
                      "Recovering to Ready.");
-      spkFlush();
-      spkEndSpeech();
       cancelRequest = true;
+      if (!ttsIsAsyncActive()) {
+        spkFlush();
+        spkEndSpeech();
+      }
       busyProcessing = false;
       lastProgressAt = millis();
       robotStateDesc = "Ready";

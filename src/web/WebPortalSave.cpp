@@ -3,6 +3,7 @@
 #include "behavior/HungerEngine.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
+#include "ai/AiChatHistory.h"
 #include "face/FaceDisplay.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/RgbLed.h"
@@ -442,7 +443,8 @@ void handleSave() {
   // Chat History Turns Limit
   if (in.has("chat_hist")) {
     int ch = 0;
-    if (parseStrictInt(in.arg("chat_hist"), ch) && ch >= 1 && ch <= 8) {
+    if (parseStrictInt(in.arg("chat_hist"), ch) && ch >= 1 &&
+        ch <= MAX_CHAT_HISTORY) {
       maxChatHistory = ch;
     }
   }
@@ -467,6 +469,15 @@ void handleSave() {
     if (parseStrictInt(in.arg("disp_bright"), b)) {
       displayBrightness = constrain(b, 0, 100);
     }
+  }
+  if (in.has("idle_dim")) {
+    idleDimEnabled = parsePortalBool(in.arg("idle_dim"));
+    if (!idleDimEnabled) {
+      setOledDim(false);
+    }
+  }
+  if (in.has("reduced_motion")) {
+    reducedMotionEnabled = parsePortalBool(in.arg("reduced_motion"));
   }
   if (in.has("night_mode")) {
     int nm = 0;

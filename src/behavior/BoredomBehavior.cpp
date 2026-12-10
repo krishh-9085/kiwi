@@ -16,6 +16,12 @@
 #include <WiFi.h>
 #include <time.h>
 
+#ifdef IDLE_DEBUG
+#define BOREDOM_LOG(...) Serial.printf(__VA_ARGS__)
+#else
+#define BOREDOM_LOG(...) do {} while (0)
+#endif
+
 // ============================================================
 // AUTONOMOUS DESK COMPANION: AI-POWERED DYNAMIC IDLE BANTER
 // ============================================================
@@ -27,6 +33,10 @@ static uint32_t nextBoredomInterval = 120000;
 static uint32_t s_lastBoredomTriggerAt = 0;
 static uint32_t s_lastSeenUserInteractionAt = 0;
 static uint8_t s_unansweredIdleCount = 0;
+static uint16_t s_boredomAccum = 0; // 0..65535 gradual boredom buildup
+static uint32_t s_lastBoredomAccumAt = 0;
+
+float getBoredomNormalized() { return (float)s_boredomAccum / 65535.0f; }
 
 static String s_recentIdleThoughts[MAX_RECENT_IDLE_THOUGHTS];
 static int s_recentIdleWrite = 0;
@@ -78,32 +88,36 @@ static void recordRecentIdleThought(const String &raw) {
 
 void resetBoredomInterval() {
   s_unansweredIdleCount = 0;
+  s_boredomAccum = 0;
+  s_lastBoredomAccumAt = millis();
   nextBoredomInterval = computeBoredomIntervalMs(0);
-  Serial.printf("[BOREDOM] Next idle remark interval set to ~%.1f mins (%lu ms)\n",
-                (float)nextBoredomInterval / 60000.0f,
-                (unsigned long)nextBoredomInterval);
+  BOREDOM_LOG("[IDLE] Boredom reset -> interval ~%.1f mins (%lu ms)\n",
+              (float)nextBoredomInterval / 60000.0f,
+              (unsigned long)nextBoredomInterval);
 }
 
 // ------------------------------------------------------------
 // Physical Quirks (Offline fallback, muted mode, & companion life)
 // ------------------------------------------------------------
 static void executePhysicalQuirk(bool withSound) {
-  int quirk = random(0, 4);
+  // Subtle early quirks favor calm bored/cute; deeper boredom unlocks singing/laughing
+  int poolSize = (s_unansweredIdleCount == 0 && random(0, 100) < 60) ? 2 : 4;
+  int quirk = random(0, poolSize);
   uint32_t now = millis();
   if (quirk == 0) {
     setEmotion(EMOTION_BORED);
     if (withSound) soundPetSleepy();
     returnIdleAt = now + 4000;
   } else if (quirk == 1) {
-    setEmotion(EMOTION_SINGING);
-    if (withSound) soundPetPlayful();
-    setFlourish(FL_NOTE, now);
-    returnIdleAt = now + 3500;
-  } else if (quirk == 2) {
     setEmotion(EMOTION_CUTE);
     if (withSound) soundPetSparkle();
     setFlourish(FL_SPARKLE, now);
     returnIdleAt = now + 2500;
+  } else if (quirk == 2) {
+    setEmotion(EMOTION_SINGING);
+    if (withSound) soundPetPlayful();
+    setFlourish(FL_NOTE, now);
+    returnIdleAt = now + 3500;
   } else {
     setEmotion(EMOTION_LAUGHING);
     if (withSound) soundPetGiggle();
@@ -264,7 +278,7 @@ static String buildDynamicIdlePrompt() {
     const char *hi2;
   };
   static const IdleStyleRef STYLE_REFS[] = {
-      {"bakchod",
+      {"savage",
        "- 'Still staring at the screen {n}, or actually getting stuff done today? [ACTION: emotion smug]'\n",
        "- 'Drink some water {n}, running purely on caffeine won't save this sprint! [ACTION: emotion wink]'\n",
        "- 'Abey {n}, screen ghoore ja raha hai ya kaam bhi chal raha hai? [ACTION: emotion smug]'\n",
@@ -368,31 +382,66 @@ void checkAutonomousBoredom() {
     }
   }
 
-  if (!boredomEnabled || isNightQuietTime())
-    return;
-  if (inCircadianSleep || manualSleep || busyProcessing || startRecording ||
-      otaInProgress)
-    return;
-  if (isTonePlaying() || isSpeechPlaying())
-    return;
-  if (isRobotTimerActive() || isRobotTimerRinging())
-    return;
-  if (showClockScreen || showWeatherScreen || bannerActive)
-    return;
-  if (isKiwiHungry() || isKiwiAngry())
-    return;
-  if (currentEmotion != EMOTION_IDLE)
-    return;
+  if (lastUserInteractionAt != s_lastSeenUserInteractionAt) {
+    s_lastSeenUserInteractionAt = lastUserInteractionAt;
+    s_boredomAccum = 0;
+  }
 
-  if (now - lastUserInteractionAt >= nextBoredomInterval) {
+  if (!boredomEnabled || isNightQuietTime()) {
+    s_lastBoredomAccumAt = now;
+    return;
+  }
+  if (inCircadianSleep || manualSleep || busyProcessing || startRecording ||
+      otaInProgress) {
+    s_lastBoredomAccumAt = now;
+    return;
+  }
+  if (isTonePlaying() || isSpeechPlaying()) {
+    s_lastBoredomAccumAt = now;
+    return;
+  }
+  if (isRobotTimerActive() || isRobotTimerRinging()) {
+    s_lastBoredomAccumAt = now;
+    return;
+  }
+  if (showClockScreen || showWeatherScreen || bannerActive) {
+    s_lastBoredomAccumAt = now;
+    return;
+  }
+  if (isKiwiHungry() || isKiwiAngry()) {
+    s_lastBoredomAccumAt = now;
+    return;
+  }
+  if (currentEmotion != EMOTION_IDLE) {
+    s_lastBoredomAccumAt = now;
+    return;
+  }
+
+  if (s_lastBoredomAccumAt == 0)
+    s_lastBoredomAccumAt = now;
+  uint32_t dtAccum = (uint32_t)(now - s_lastBoredomAccumAt);
+  if (dtAccum >= 1000UL) {
+    s_lastBoredomAccumAt = now;
+    uint32_t iv = (nextBoredomInterval > 1000UL) ? nextBoredomInterval : 60000UL;
+    uint32_t step = (uint32_t)(((uint64_t)dtAccum * 65535ULL) / iv);
+    if (step == 0)
+      step = 1;
+    uint32_t nextAcc = (uint32_t)s_boredomAccum + step;
+    s_boredomAccum = (nextAcc >= 65535U) ? 65535U : (uint16_t)nextAcc;
+  }
+
+  if (s_boredomAccum >= 65535U ||
+      (uint32_t)(now - lastUserInteractionAt) >= nextBoredomInterval) {
     bool userWasActiveBeforeThis =
         (lastUserInteractionAt != s_lastBoredomTriggerAt);
     if (userWasActiveBeforeThis) {
       s_unansweredIdleCount = 0;
     }
 
+    s_boredomAccum = 0;
     s_lastBoredomTriggerAt = now;
     lastUserInteractionAt = now;
+    s_lastSeenUserInteractionAt = now;
 
     // Schedule next interval with smooth backoff if user stays away
     if (s_unansweredIdleCount < 4) {
@@ -435,9 +484,9 @@ void checkAutonomousBoredom() {
       }
     }
 
-    Serial.printf("[BOREDOM] ~%d mins idle on desk! (unanswered=%u, next ~%.1f min)\n",
-                  boredomMinutes, (unsigned)s_unansweredIdleCount,
-                  (float)nextBoredomInterval / 60000.0f);
+    BOREDOM_LOG("[IDLE] Boredom %d mins (unanswered=%u, next ~%.1f min)\n",
+                boredomMinutes, (unsigned)s_unansweredIdleCount,
+                (float)nextBoredomInterval / 60000.0f);
 
     // When muted, keep idle life purely visual (no wasted LLM/TTS calls)
     if (speakerVolume <= 0) {

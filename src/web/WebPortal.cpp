@@ -1,6 +1,8 @@
 #include "web/WebPortal.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
+#include "core/PsramUtils.h"
+#include "face/FaceDisplay.h"
 #include "net/WifiManager.h"
 #include "power/PowerManager.h"
 #include "web/dashboard_html_gz.h"
@@ -17,6 +19,7 @@ volatile bool otaInProgress = false;
 volatile uint32_t lastWebRequestAt = 0;
 static bool webRoutesSet = false;
 static bool s_webServerStarted = false;
+static uint8_t *s_psramDashboardGz = nullptr;
 static String s_csrfToken = "";
 static String s_manualOtaError = "";
 static int s_manualOtaHttpCode = 500;
@@ -225,8 +228,11 @@ void handleRoot() {
 
   server.sendHeader("Connection", "close");
   server.sendHeader("Content-Encoding", "gzip");
-  server.send_P(200, "text/html; charset=utf-8",
-                (const char *)DASHBOARD_HTML_GZ, DASHBOARD_HTML_GZ_LEN);
+  const char *uiPayload = s_psramDashboardGz
+                              ? (const char *)s_psramDashboardGz
+                              : (const char *)DASHBOARD_HTML_GZ;
+  server.send_P(200, "text/html; charset=utf-8", uiPayload,
+                DASHBOARD_HTML_GZ_LEN);
 }
 
 // ============================================================
@@ -236,6 +242,13 @@ bool isWebServerStarted() { return s_webServerStarted; }
 
 void startWeb() {
   ensureCsrfToken();
+  if (!s_psramDashboardGz && psramFound()) {
+    uint8_t *buf = (uint8_t *)kiwiPsramAlloc(DASHBOARD_HTML_GZ_LEN);
+    if (buf) {
+      memcpy(buf, DASHBOARD_HTML_GZ, DASHBOARD_HTML_GZ_LEN);
+      s_psramDashboardGz = buf;
+    }
+  }
   if (!webRoutesSet) {
     const char *headers[] = {"Content-Length", "If-None-Match", "Host",
                              "Origin",         "Referer",       "X-CSRF-Token"};
@@ -296,6 +309,7 @@ void startWeb() {
 
     server.on("/status", HTTP_GET, handleStatus);
     server.on("/api/status", HTTP_GET, handleStatus);
+    server.on("/face-frame", HTTP_GET, handleFaceFrame);
     server.on("/config", HTTP_GET, handleConfigApi);
     server.on("/scan", HTTP_GET, handleScanNetworks);
 

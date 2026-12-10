@@ -4,3 +4,4 @@
 
 void resetBoredomInterval();
 void checkAutonomousBoredom();
+float getBoredomNormalized();

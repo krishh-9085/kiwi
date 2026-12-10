@@ -1,14 +1,17 @@
 #include "hardware/WakeWordEngine.h"
 #include "config/AppConfig.h"
 #include "face/FaceEngine.h"
+#include "face/SleepyWakeAnim.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
 #include "hardware/alexa_model.h"
+#include "hardware/hey_kiwi_model.h"
 #include "power/PowerManager.h"
 #include "web/WebPortal.h"
 
 #include <Preferences.h>
 #include <atomic>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -37,8 +40,8 @@ static const size_t STEP_SAMPLES =
     1000; // 160 samples (10ms)
 static const size_t MAX_SLIDING_WINDOW_SIZE = 8;
 static const uint8_t MIN_PRIME_SLICES_10MS =
-    9; // ~90ms frontend settle after reset (stride-compensated)
-static const size_t TENSOR_ARENA_SIZE = 20000;
+    36; // ~360ms frontend/PCAN settle after reset (prevents post-TTS noise spike)
+static const size_t TENSOR_ARENA_SIZE = 24576;
 static const size_t VARIABLE_ARENA_SIZE = 1024;
 
 // Multi-Model Definitions with Official Manifest Specifications
@@ -56,16 +59,18 @@ struct WakeWordModelEntry {
 
 static const WakeWordModelEntry WAKE_WORD_MODELS[] = {
     {"alexa", "Alexa", alexa_model, sizeof(alexa_model), 0.90f, 0.10f, 0.98f, 5,
-     true}};
+     true},
+    {"hey_kiwi", "Hey Kiwi", hey_kiwi_model, sizeof(hey_kiwi_model), 0.94f,
+     0.10f, 0.98f, 5, true}};
 static const size_t NUM_WAKE_WORD_MODELS =
     sizeof(WAKE_WORD_MODELS) / sizeof(WAKE_WORD_MODELS[0]);
 
 // Mutex protecting frontend state, interpreter and window buffers across cores
 static SemaphoreHandle_t s_wwMutex = nullptr;
 
-static std::atomic<uint8_t> s_activeModelIndex{WAKE_WORD_ALEXA};
+static std::atomic<uint8_t> s_activeModelIndex{WAKE_WORD_HEY_KIWI};
 static size_t s_sliding_window_size = 5;
-static std::atomic<float> s_probability_cutoff{0.90f};
+static std::atomic<float> s_probability_cutoff{0.94f};
 static std::atomic<float> s_gain{8.0f};
 static std::atomic<bool> s_enable_spike_trigger{false};
 
@@ -74,14 +79,35 @@ static FrontendConfig s_frontend_config;
 static FrontendState s_frontend_state;
 static bool s_frontend_initialized = false;
 
-// TFLite Micro Memory Arenas (16-byte aligned in fast SRAM)
-alignas(16) static uint8_t s_tensor_arena[TENSOR_ARENA_SIZE];
-alignas(16) static uint8_t s_variable_arena[VARIABLE_ARENA_SIZE];
+// TFLite Micro Memory Arenas (16-byte aligned; allocated in PSRAM when available to save ~21KB internal SRAM)
+static uint8_t *s_tensor_arena = nullptr;
+static uint8_t *s_variable_arena = nullptr;
+
+static uint8_t *allocAlignedArena(size_t bytes) {
+  if (psramFound()) {
+    void *p = heap_caps_aligned_alloc(16, bytes,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p)
+      return (uint8_t *)p;
+  }
+  return (uint8_t *)heap_caps_aligned_alloc(16, bytes,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+static bool ensureWakeWordArenas() {
+  if (!s_tensor_arena) {
+    s_tensor_arena = allocAlignedArena(TENSOR_ARENA_SIZE);
+  }
+  if (!s_variable_arena) {
+    s_variable_arena = allocAlignedArena(VARIABLE_ARENA_SIZE);
+  }
+  return s_tensor_arena != nullptr && s_variable_arena != nullptr;
+}
 
 // ============================================================
 // PRE-WAKE AUDIO RING-BUFFER IN PSRAM
 // ============================================================
-static const size_t PRE_WAKE_RING_SAMPLES = 24000; // 1.5s @ 16kHz (48KB)
+static const size_t PRE_WAKE_RING_SAMPLES = 48000; // 3.0s @ 16kHz (96KB)
 static int16_t *s_preWakeRingBuf = nullptr;
 static size_t s_preWakeCap = 0;
 static size_t s_preWakeHead = 0;
@@ -275,6 +301,23 @@ static std::atomic<uint32_t> s_suppressWakeWordUntil{0};
 // High-pass DC offset filter state for audio input
 static float s_prevIn = 0.0f;
 static float s_prevOut = 0.0f;
+static bool s_dcPrimed = false;
+// Pre-gain DC-clean voice energy envelopes (prevents silent-hum/static triggers)
+static float s_voicePeakEnv = 0.0f;
+static float s_voiceMeanEnv = 0.0f;
+
+static inline float applyDcFilterSample(float x) {
+  if (!s_dcPrimed) {
+    s_prevIn = x;
+    s_prevOut = 0.0f;
+    s_dcPrimed = true;
+    return 0.0f;
+  }
+  float y = x - s_prevIn + 0.995f * s_prevOut;
+  s_prevIn = x;
+  s_prevOut = y;
+  return y;
+}
 
 // Forward declarations
 static void wakeWordTask(void *params);
@@ -326,8 +369,14 @@ static void wakeWordCleanupResources() {
   }
   s_micro_resource_vars = nullptr;
   s_micro_allocator = nullptr;
-  memset(s_variable_arena, 0, sizeof(s_variable_arena));
-  memset(s_tensor_arena, 0, sizeof(s_tensor_arena));
+  if (s_variable_arena) {
+    heap_caps_free(s_variable_arena);
+    s_variable_arena = nullptr;
+  }
+  if (s_tensor_arena) {
+    heap_caps_free(s_tensor_arena);
+    s_tensor_arena = nullptr;
+  }
   if (s_op_resolver) {
     delete s_op_resolver;
     s_op_resolver = nullptr;
@@ -389,8 +438,10 @@ static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff,
     }
     s_micro_resource_vars = nullptr;
     s_micro_allocator = nullptr;
-    memset(s_variable_arena, 0, sizeof(s_variable_arena));
-    memset(s_tensor_arena, 0, sizeof(s_tensor_arena));
+    if (s_variable_arena)
+      memset(s_variable_arena, 0, VARIABLE_ARENA_SIZE);
+    if (s_tensor_arena)
+      memset(s_tensor_arena, 0, TENSOR_ARENA_SIZE);
     if (allowRollback && hadPrevInterpreter && modelIndex != prevIndex &&
         prevIndex < NUM_WAKE_WORD_MODELS) {
       Serial.printf("[WAKEWORD] Rolling back to '%s'...\n",
@@ -405,9 +456,13 @@ static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff,
     s_interpreter = nullptr;
   }
 
-  // Clear arenas for fresh tensor placement
-  memset(s_variable_arena, 0, sizeof(s_variable_arena));
-  memset(s_tensor_arena, 0, sizeof(s_tensor_arena));
+  // Allocate & clear arenas for fresh tensor placement
+  if (!ensureWakeWordArenas()) {
+    Serial.println("[WAKEWORD] ERROR: Failed to allocate TFLite arenas!");
+    return cleanupAndRollback();
+  }
+  memset(s_variable_arena, 0, VARIABLE_ARENA_SIZE);
+  memset(s_tensor_arena, 0, TENSOR_ARENA_SIZE);
 
   s_micro_allocator =
       tflite::MicroAllocator::Create(s_variable_arena, VARIABLE_ARENA_SIZE);
@@ -573,6 +628,9 @@ bool wakeWordInit() {
     }
   }
 
+  // Ignore initial boot chimes & RX DC-filter settle transient before listening
+  s_suppressWakeWordUntil.store(millis() + 1800UL);
+
   Serial.printf("[WAKEWORD] Active listener '%s' initialized on Core 0 "
                 "(cutoff=%.2f, gain=%.1fx, micSlot=%d%s, running=%s)\n",
                 wakeWordGetModelName(), s_probability_cutoff.load(), s_gain.load(),
@@ -603,8 +661,14 @@ static void wakeWordResetLocked() {
   s_ignore_windows = -minInfers;
   s_prevIn = 0.0f;
   s_prevOut = 0.0f;
+  s_dcPrimed = false;
+  s_voicePeakEnv = 0.0f;
+  s_voiceMeanEnv = 0.0f;
   if (s_frontend_initialized) {
     FrontendReset(&s_frontend_state);
+  }
+  if (s_interpreter) {
+    s_interpreter->Reset();
   }
 }
 
@@ -628,7 +692,12 @@ void wakeWordStop() {
 }
 
 void wakeWordSuppressUntil(uint32_t untilMs) {
-  s_suppressWakeWordUntil.store(untilMs);
+  uint32_t now = millis();
+  uint32_t cur = s_suppressWakeWordUntil.load();
+  // Never let a short chime tail overwrite a longer active suppression window
+  if (cur == 0 || (int32_t)(cur - now) < 0 || (int32_t)(untilMs - cur) > 0) {
+    s_suppressWakeWordUntil.store(untilMs);
+  }
   wakeWordReset();
   preWakeReset();
 }
@@ -706,6 +775,11 @@ bool wakeWordParseModelIndex(const String &arg, uint8_t &outIdx) {
   s.toLowerCase();
   if (s == "0" || s == "alexa") {
     outIdx = WAKE_WORD_ALEXA;
+    return true;
+  }
+  if (s == "1" || s == "hey_kiwi" || s == "hey kiwi" || s == "heykiwi" ||
+      s == "kiwi") {
+    outIdx = WAKE_WORD_HEY_KIWI;
     return true;
   }
   return false;
@@ -857,7 +931,7 @@ void wakeWordProcessSerialCommand(const String &cmd) {
     uint8_t mIdx = WAKE_WORD_ALEXA;
     if (!wakeWordParseModelIndex(c.substring(c.indexOf(' ', 3) + 1), mIdx)) {
       Serial.println(
-          "[WAKEWORD] Invalid model! Only 0 (Alexa) is available.");
+          "[WAKEWORD] Invalid model! Available: 0 (Alexa), 1 (Hey Kiwi).");
       return;
     }
     if (wakeWordSetModel(mIdx)) {
@@ -913,7 +987,7 @@ void wakeWordProcessSerialCommand(const String &cmd) {
     Serial.println("  ww status");
     Serial.println("  ww gain <float>       (e.g. ww gain 1.0 or ww gain 8.0)");
     Serial.println("  ww cutoff <float>     (e.g. ww cutoff 0.95)");
-    Serial.println("  ww model <0>          (0=Alexa)");
+    Serial.println("  ww model <0|1>        (0=Alexa, 1=Hey Kiwi)");
     Serial.println(
         "  ww spike <0|1>        (0=disable spike trigger, 1=enable)");
     Serial.println("  ww mic <0|1>          (0=Left, 1=Right)");
@@ -972,7 +1046,7 @@ static void wakeWordTask(void *params) {
     // connects)
     // -------------------------------------------------------------------
     if (s_preWakeBridgeActive.load(std::memory_order_seq_cst)) {
-      if (millis() - s_bridgeStartAt.load() > 2500) {
+      if (millis() - s_bridgeStartAt.load() > 4000) {
         preWakeStopBridge();
       } else {
         s_bridgeInRead.store(true, std::memory_order_seq_cst);
@@ -1002,9 +1076,7 @@ static void wakeWordTask(void *params) {
                 int32_t s32 =
                     (currentSlot == 1) ? raw_i2s[i * 2 + 1] : raw_i2s[i * 2];
                 float x = (float)(s32 >> 8) / 256.0f;
-                float y = x - s_prevIn + 0.995f * s_prevOut;
-                s_prevIn = x;
-                s_prevOut = y;
+                float y = applyDcFilterSample(x);
                 pre_samples[i] = shapeSttSample(y);
               }
               if (preWakeLock(50)) {
@@ -1031,13 +1103,17 @@ static void wakeWordTask(void *params) {
     bool isSuppressed = (suppressUntil != 0 &&
                          (int32_t)(millis() - suppressUntil) < 0);
 
-    // Listen only when robot is idle, awake, and not suppressed/busy
+    // Listen only when robot is boot-settled, idle, awake, and not suppressed/busy
     bool canListen = s_wakeWordRunning.load() && wakeWordEnabled.load() &&
-                     (s_interpreter != nullptr) && !isSpeakingOrBusy &&
-                     !isSuppressed &&
+                     bootCompleted.load() && (s_interpreter != nullptr) &&
+                     !isSpeakingOrBusy && !isSuppressed &&
                      !s_sttMicYield.load(std::memory_order_seq_cst) &&
                      !powerIsHardwareSleeping() && !manualSleep &&
-                     !inCircadianSleep && !otaInProgress && rxHandle != nullptr;
+                     !inCircadianSleep && !sleepyFallAsleepIsActive() &&
+                     !sleepyWakeIsActive() && !otaInProgress &&
+                     currentEmotion != EMOTION_LISTENING &&
+                     currentEmotion != EMOTION_THINKING &&
+                     rxHandle != nullptr;
 
     if (!canListen) {
       if (s_isListening.load()) {
@@ -1104,6 +1180,8 @@ static void wakeWordTask(void *params) {
     // Measure energy on both slots and extract mono PCM samples
     int32_t peakL = 0;
     int32_t peakR = 0;
+    float frameMaxAbs = 0.0f;
+    float frameSumAbs = 0.0f;
     int currentSlot = getMicSlot();
     const float gainVal = s_gain.load();
     const bool feedReactive = soundReactiveEnabled;
@@ -1126,9 +1204,11 @@ static void wakeWordTask(void *params) {
 
       int32_t s32 = (currentSlot == 1) ? s32R : s32L;
       float x = (float)(s32 >> 8) / 256.0f;
-      float y = x - s_prevIn + 0.995f * s_prevOut;
-      s_prevIn = x;
-      s_prevOut = y;
+      float y = applyDcFilterSample(x);
+      float absY = fabsf(y);
+      if (absY > frameMaxAbs)
+        frameMaxAbs = absY;
+      frameSumAbs += absY;
       if (feedReactive) {
         pre_samples[i] = shapeSttSample(y);
       }
@@ -1175,6 +1255,10 @@ static void wakeWordTask(void *params) {
     int16_t currentPeak = (int16_t)((getMicSlot() == 1) ? peakR : peakL);
     if (currentPeak > maxPeakDiag)
       maxPeakDiag = currentPeak;
+
+    float frameMeanAbs = (frames > 0) ? (frameSumAbs / (float)frames) : 0.0f;
+    s_voicePeakEnv = fmaxf(s_voicePeakEnv * 0.985f, frameMaxAbs);
+    s_voiceMeanEnv = fmaxf(s_voiceMeanEnv * 0.980f, frameMeanAbs);
 
     if (feedReactive) {
       soundLevelFeedSamples(pre_samples, frames);
@@ -1310,6 +1394,20 @@ static void wakeWordTask(void *params) {
                 }
 
                 if (triggered) {
+                  // Reject electronic static / sub-noise hallucination triggers
+                  // when pre-gain voice energy never reached a soft speech floor.
+                  if (s_voicePeakEnv < 95.0f || s_voiceMeanEnv < 18.0f) {
+                    static uint32_t lastLowEWarnAt = 0;
+                    uint32_t nowMs = millis();
+                    if (nowMs - lastLowEWarnAt >= 2000UL) {
+                      lastLowEWarnAt = nowMs;
+                      Serial.printf("[WAKEWORD] Ignored low-energy trigger "
+                                    "(avg=%.3f, peak=%.0f, mean=%.0f)\n",
+                                    avg_prob, s_voicePeakEnv, s_voiceMeanEnv);
+                    }
+                    wakeWordResetLocked();
+                    break;
+                  }
                   logDetected = true;
                   detModelName = activeEntry.name;
                   detAvgProb = avg_prob;

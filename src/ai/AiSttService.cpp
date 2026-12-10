@@ -145,8 +145,26 @@ static void buildSttMultipartParts(const SttCfg &cfg, const String &boundary,
   ending = "--" + boundary + "--\r\n";
 }
 
+struct SttTlsSession {
+  WiFiClientSecure client;
+  String host;
+  uint32_t lastUsedAt = 0;
+
+  void reset() {
+    client.stop();
+    host = "";
+    lastUsedAt = 0;
+  }
+};
+
+static SttTlsSession s_sttTls;
+
 static int readSttHttpResponse(WiFiClientSecure &client, const char *logTag,
-                               String &responseOut, String &retryAfterOut) {
+                               String &responseOut, String &retryAfterOut,
+                               bool keepAliveRequested = false,
+                               bool *outKeptAlive = nullptr) {
+  if (outKeptAlive)
+    *outKeptAlive = false;
   retryAfterOut = "";
   uint32_t waitStart = millis();
   while (!client.available() && client.connected() &&
@@ -170,6 +188,8 @@ static int readSttHttpResponse(WiFiClientSecure &client, const char *logTag,
   int hdrEndIdx = -1;
   long expectedContentLen = -1;
   bool isChunkedResp = false;
+  bool serverClosed = false;
+  bool completeBody = false;
   while ((client.connected() || client.available()) &&
          millis() - readStart < 10000 && responseOut.length() < 6000) {
     if (cancelRequest)
@@ -192,6 +212,11 @@ static int readSttHttpResponse(WiFiClientSecure &client, const char *logTag,
         if (hdrLower.indexOf("transfer-encoding:") >= 0 &&
             hdrLower.indexOf("chunked") >= 0) {
           isChunkedResp = true;
+        }
+        if (hdrLower.indexOf("connection:") >= 0 &&
+            hdrLower.indexOf("close") >= 0 &&
+            hdrLower.indexOf("keep-alive") < 0) {
+          serverClosed = true;
         }
         int clPos = hdrLower.indexOf("content-length:");
         if (clPos >= 0) {
@@ -216,21 +241,21 @@ static int readSttHttpResponse(WiFiClientSecure &client, const char *logTag,
       size_t bodyOff = (size_t)hdrEndIdx + 4;
       if (expectedContentLen >= 0 &&
           responseOut.length() >= bodyOff + (size_t)expectedContentLen) {
+        completeBody =
+            (responseOut.length() == bodyOff + (size_t)expectedContentLen);
         break;
       }
       if (isChunkedResp &&
           (responseOut.indexOf("\r\n0\r\n\r\n", hdrEndIdx) >= 0 ||
            responseOut.startsWith("0\r\n\r\n", bodyOff))) {
+        completeBody = responseOut.endsWith("\r\n0\r\n\r\n") ||
+                       responseOut.endsWith("0\r\n\r\n");
         break;
       }
     }
     serviceUi();
     yield();
   }
-  client.stop();
-  if (cancelRequest)
-    return -2;
-
   int nlIdx = responseOut.indexOf("\r\n");
   String statusLine = (nlIdx > 0) ? responseOut.substring(0, nlIdx) : responseOut;
   int statusCode = 0;
@@ -239,6 +264,16 @@ static int readSttHttpResponse(WiFiClientSecure &client, const char *logTag,
     if (sp > 0)
       statusCode = statusLine.substring(sp + 1, sp + 4).toInt();
   }
+  bool keepOpen = keepAliveRequested && completeBody && !serverClosed &&
+                  statusCode == 200 && !cancelRequest && psramFound() &&
+                  client.connected() && client.available() == 0;
+  if (!keepOpen) {
+    client.stop();
+  }
+  if (outKeptAlive)
+    *outKeptAlive = keepOpen;
+  if (cancelRequest)
+    return -2;
   Serial.printf("[%s] HTTP %d\n", logTag, statusCode);
   int body = responseOut.indexOf("\r\n\r\n");
   if (body >= 0)
@@ -416,7 +451,7 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   // Finish listening chime / any active prompt tone while easing face into
   // listening pose
   uint32_t toneWaitStart = millis();
-  while (isTonePlaying() && (millis() - toneWaitStart < 250)) {
+  while (isTonePlaying() && (millis() - toneWaitStart < 180)) {
     updateTonePlayer();
     serviceUi();
     yield();
@@ -424,16 +459,24 @@ String recordAndTranscribe(uint32_t recordSeconds) {
 
   bool apWasUp = suspendLocalNet();
   serviceUi(); // Keep face alive after network suspend
-  WiFiClientSecure client;
+  bool useKeepAlive = psramFound();
+  if (!useKeepAlive || s_sttTls.host != host ||
+      (s_sttTls.lastUsedAt != 0 &&
+       (uint32_t)(millis() - s_sttTls.lastUsedAt) > 25000UL) ||
+      !s_sttTls.client.connected() || s_sttTls.client.available() > 0) {
+    s_sttTls.reset();
+  }
+  WiFiClientSecure &client = s_sttTls.client;
   client.setCACert(kKiwiTrustedRootCas);
   client.setTimeout(8000);
   client.setHandshakeTimeout(8);
+  client.setNoDelay(true);
 
   auto bail = [&](const char *why) -> String {
     Serial.printf("[STT] FAIL: %s\n", why);
     sttFail = why;
     soundLevelResetListening();
-    client.stop();
+    s_sttTls.reset();
     restoreWebAndAP(apWasUp);
     return String("");
   };
@@ -450,15 +493,22 @@ String recordAndTranscribe(uint32_t recordSeconds) {
       return bail("Wi-Fi dropped");
   }
   serviceUi();
+  bool reusedPrimary = false;
   bool connectedOk = ensureDns(host);
   if (connectedOk) {
     pumpUI();
-    connectedOk = tlsConnect(client, host, "STT");
+    if (client.connected()) {
+      reusedPrimary = true;
+    } else {
+      connectedOk = tlsConnect(client, host, "STT");
+    }
   }
   if (!connectedOk && altAvailable) {
     Serial.printf("[STT] Primary %s unreachable -> falling back to %s\n",
                   cfg.sarvam ? "sarvam" : "groq",
                   altCfg.sarvam ? "sarvam" : "groq");
+    s_sttTls.reset();
+    reusedPrimary = false;
     cfg = altCfg;
     host = altHost;
     path = altPath;
@@ -477,7 +527,7 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   const String boundary = "----MyRobotBoundary9A7F";
   const uint32_t recordSamples = SAMPLE_RATE * recordSeconds;
   SttReplayBuf replayBuf;
-  if (altAvailable && psramFound()) {
+  if (psramFound()) {
     replayBuf.init(recordSamples);
   }
 
@@ -492,17 +542,32 @@ String recordAndTranscribe(uint32_t recordSeconds) {
                        : ("Authorization: Bearer " + cfg.key + "\r\n")) +
            "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n" +
            "Transfer-Encoding: chunked\r\n" +
-           "Connection: close\r\n\r\n";
-  if (!clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()))
-    return bail("upload failed");
-
-  if (!writeChunk(client, (const uint8_t *)part1.c_str(), part1.length()))
-    return bail("upload failed");
+           "Connection: " + String(useKeepAlive ? "keep-alive" : "close") +
+           "\r\n\r\n";
 
   static uint8_t wav[44];
   makeWavHeader(wav, 0xFFFFFFFF);
-  if (!writeChunk(client, wav, 44))
-    return bail("upload failed");
+  auto sendPreMicHeader = [&]() -> bool {
+    return clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) &&
+           writeChunk(client, (const uint8_t *)part1.c_str(), part1.length()) &&
+           writeChunk(client, wav, 44);
+  };
+  if (!sendPreMicHeader()) {
+    if (reusedPrimary) {
+      s_sttTls.reset();
+      reusedPrimary = false;
+      client.setCACert(kKiwiTrustedRootCas);
+      client.setTimeout(8000);
+      client.setHandshakeTimeout(8);
+      client.setNoDelay(true);
+      if (!ensureDns(host) || !tlsConnect(client, host, "STT") ||
+          !sendPreMicHeader()) {
+        return bail("upload failed");
+      }
+    } else {
+      return bail("upload failed");
+    }
+  }
 
   struct SttMicGuard {
     bool acquired = false;
@@ -743,8 +808,17 @@ String recordAndTranscribe(uint32_t recordSeconds) {
         // ENDPOINTING CUTOFF ONLY APPLIES TO LIVE MIC AUDIO, NEVER TO PRE-WAKE
         // DRAIN!
         if (!inPreWake && speechSamples >= MIN_SPEECH_SAMPLES) {
-          // Normal snappy cutoff: TRAILING_SILENCE_SAMPLES after min speech
-          if (silenceSamples >= TRAILING_SILENCE_SAMPLES) {
+          // Snappier cutoff once strong clear speech (>=550ms) has been heard
+          const uint32_t CLEAR_SPEECH_SAMPLES = (SAMPLE_RATE * 55) / 100;
+          uint32_t activeTailSamples = TRAILING_SILENCE_SAMPLES;
+          if (sttTrailingMs >= 380 && sttTrailingMs <= 650 &&
+              speechSamples >= CLEAR_SPEECH_SAMPLES &&
+              peakSpeechEnergy >= max(1100.0f, noiseFloor * 3.5f)) {
+            activeTailSamples =
+                (uint32_t)(((uint64_t)SAMPLE_RATE * ((uint32_t)sttTrailingMs * 3UL / 4UL)) /
+                           1000UL);
+          }
+          if (silenceSamples >= activeTailSamples) {
             captureStopped = true;
             Serial.printf(
                 "[STT] Endpoint at %.2fs (speech %.2fs, trailing_sil %lums, "
@@ -768,15 +842,17 @@ String recordAndTranscribe(uint32_t recordSeconds) {
     }
   };
 
+  bool uploadBroken = false;
+
   // Stream pre-wake audio from PSRAM ring buffer cleanly without locking permanent buffers!
   if (hasPreWake) {
     size_t capSamples = 0;
     int16_t *drainBuf = nullptr;
     if (psramFound()) {
       drainBuf = (int16_t *)heap_caps_malloc(
-          24000 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+          48000 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
       if (drainBuf) {
-        capSamples = 24000;
+        capSamples = 48000;
       }
     }
     if (!drainBuf) {
@@ -839,9 +915,17 @@ String recordAndTranscribe(uint32_t recordSeconds) {
         out[outPos++] = (pcm >> 8) & 0xff;
         sent++;
         if (outPos >= (int)OUT_BYTES) {
-          if (!writeChunk(client, out, outPos)) {
-            heap_caps_free(drainBuf);
-            return bail("upload failed");
+          if (!uploadBroken && !writeChunk(client, out, outPos)) {
+            if (replayBuf.pcm != nullptr) {
+              uploadBroken = true;
+              client.stop();
+              s_sttTls.reset();
+              Serial.println("[STT] Socket write error during pre-wake -> "
+                             "buffering to PSRAM");
+            } else {
+              heap_caps_free(drainBuf);
+              return bail("upload failed");
+            }
           }
           outPos = 0;
         }
@@ -948,8 +1032,17 @@ String recordAndTranscribe(uint32_t recordSeconds) {
       out[outPos++] = (pcm >> 8) & 0xff;
       sent++;
       if (outPos >= (int)OUT_BYTES) {
-        if (!writeChunk(client, out, outPos))
-          return bail("upload failed");
+        if (!uploadBroken && !writeChunk(client, out, outPos)) {
+          if (replayBuf.pcm != nullptr) {
+            uploadBroken = true;
+            client.stop();
+            s_sttTls.reset();
+            Serial.println(
+                "[STT] Socket write error mid-stream -> buffering to PSRAM");
+          } else {
+            return bail("upload failed");
+          }
+        }
         outPos = 0;
       }
     }
@@ -987,8 +1080,15 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   robotStateDesc = "Transcribing...";
 
   if (outPos > 0) {
-    if (!writeChunk(client, out, outPos))
-      return bail("upload failed");
+    if (!uploadBroken && !writeChunk(client, out, outPos)) {
+      if (replayBuf.pcm != nullptr) {
+        uploadBroken = true;
+        client.stop();
+        s_sttTls.reset();
+      } else {
+        return bail("upload failed");
+      }
+    }
     outPos = 0;
   }
 
@@ -1012,18 +1112,37 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   if (!speechStarted)
     return bail("quiet");
 
-  if (!writeChunk(client, (const uint8_t *)part2.c_str(), part2.length()))
-    return bail("upload failed");
-  if (!writeChunk(client, (const uint8_t *)ending.c_str(), ending.length()))
-    return bail("upload failed");
-
-  // Send HTTP/1.1 chunked transfer stream terminator (0\r\n\r\n)
-  static const char chunkTerminator[] = "0\r\n\r\n";
-  if (!clientWriteAll(client, (const uint8_t *)chunkTerminator, 5))
-    return bail("upload failed");
-  client.flush();
+  if (!uploadBroken) {
+    if (!writeChunk(client, (const uint8_t *)part2.c_str(), part2.length()) ||
+        !writeChunk(client, (const uint8_t *)ending.c_str(), ending.length())) {
+      if (replayBuf.pcm != nullptr) {
+        uploadBroken = true;
+        client.stop();
+        s_sttTls.reset();
+      } else {
+        return bail("upload failed");
+      }
+    } else {
+      // Send HTTP/1.1 chunked transfer stream terminator (0\r\n\r\n)
+      static const char chunkTerminator[] = "0\r\n\r\n";
+      if (!clientWriteAll(client, (const uint8_t *)chunkTerminator, 5)) {
+        if (replayBuf.pcm != nullptr) {
+          uploadBroken = true;
+          client.stop();
+          s_sttTls.reset();
+        } else {
+          return bail("upload failed");
+        }
+      } else {
+        client.flush();
+      }
+    }
+  }
   workBufs.release();
-  Serial.println("[STT] Upload complete. Waiting for response...");
+  Serial.printf("[STT] %s. Waiting for response...\n",
+                uploadBroken
+                    ? "Stream buffered in PSRAM; replaying on fresh TLS"
+                    : "Upload complete");
   setEmotion(EMOTION_THINKING);
 
   // Speculatively pre-resolve DNS for active LLM & TTS hosts while waiting for
@@ -1051,10 +1170,38 @@ String recordAndTranscribe(uint32_t recordSeconds) {
 
   String response;
   String retryAfterVal;
-  int statusCode =
-      readSttHttpResponse(client, "STT", response, retryAfterVal);
+  bool keptAlive = false;
+  int statusCode = 0;
+  if (uploadBroken) {
+    client.stop();
+    s_sttTls.reset();
+    if (!cancelRequest && replayBuf.count > 0) {
+      statusCode = uploadSttReplay(cfg, host, path, replayBuf.pcm,
+                                   replayBuf.count, response, retryAfterVal);
+    }
+  } else {
+    statusCode = readSttHttpResponse(client, "STT", response, retryAfterVal,
+                                     useKeepAlive, &keptAlive);
+    if (keptAlive) {
+      s_sttTls.host = host;
+      s_sttTls.lastUsedAt = millis();
+    } else {
+      s_sttTls.reset();
+    }
+  }
   if (statusCode == -2 || cancelRequest) {
     return bail("cancelled");
+  }
+
+  // If a kept-alive TLS socket quietly dropped mid-upload, replay seamlessly on fresh primary TLS
+  if (!uploadBroken && statusCode == 0 && reusedPrimary && !cancelRequest &&
+      replayBuf.count > 0) {
+    Serial.println("[STT] Kept-alive connection dropped -> retrying primary from PSRAM buffer");
+    statusCode = uploadSttReplay(cfg, host, path, replayBuf.pcm,
+                                 replayBuf.count, response, retryAfterVal);
+    if (statusCode == -2 || cancelRequest) {
+      return bail("cancelled");
+    }
   }
 
   if ((statusCode == 0 || statusCode == 429 || statusCode >= 500) &&

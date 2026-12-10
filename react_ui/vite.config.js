@@ -59,6 +59,7 @@ export default defineConfig(async ({ command }) => {
       port: 5173,
       proxy: {
         '/status': kiwiProxy(),
+        '/face-frame': kiwiProxy(),
         '/logs': kiwiProxy(),
         '/config': kiwiProxy(),
         '/csrf': kiwiProxy(),

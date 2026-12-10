@@ -1,6 +1,7 @@
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
 #include "config/RootCaBundle.h"
+#include "core/PsramUtils.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceScreens.h"
 #include "web/WebPortal.h"
@@ -391,7 +392,8 @@ static void otaDownloadTask(void *param) {
   s_otaState = OTA_DOWNLOADING;
   portEXIT_CRITICAL(&s_otaStateMux);
 
-  uint8_t *buff = (uint8_t *)malloc(kOtaStreamBufSize);
+  size_t streamBufSize = psramFound() ? 4096 : kOtaStreamBufSize;
+  uint8_t *buff = (uint8_t *)kiwiPsramAlloc(streamBufSize);
   if (!buff) {
     setOtaStatus(OTA_ERROR, -1,
                  "Out of memory allocating network stream buffer");
@@ -416,7 +418,7 @@ static void otaDownloadTask(void *param) {
     size_t avail = stream->available();
     if (avail > 0) {
       size_t remaining = (size_t)totalLen - bytesReadTotal;
-      size_t want = avail > kOtaStreamBufSize ? kOtaStreamBufSize : avail;
+      size_t want = avail > streamBufSize ? streamBufSize : avail;
       if (want > remaining) {
         want = remaining;
       }
@@ -507,7 +509,7 @@ static void otaDownloadTask(void *param) {
     }
   }
 
-  free(buff);
+  kiwiPsramFree(buff);
   http.end();
   client.stop();
 

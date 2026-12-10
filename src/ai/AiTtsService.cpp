@@ -3,14 +3,19 @@
 #include "ai/AiTextTools.h"
 #include "config/AppConfig.h"
 #include "config/RootCaBundle.h"
+#include "core/PsramUtils.h"
 #include "core/Timing.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/WakeWordEngine.h"
 #include "face/FaceEngine.h"
 #include "net/WifiManager.h"
+#include "power/PowerManager.h"
 #include "web/WebPortal.h"
 #include "behavior/InteractionManager.h"
 #include <WiFiClientSecure.h>
+#include <atomic>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 // Unified shared audio buffers with PSRAM dynamic scaling (zero idle internal SRAM waste)
 static int16_t *ttsPrebuf = nullptr;
@@ -18,26 +23,182 @@ static uint8_t *ttsRbuf = nullptr;
 static size_t ttsPrebufMax = 0;
 static size_t ttsRbufMax = 0;
 
+// PSRAM 0ms Last-Reply Audio Replay
+static constexpr size_t kMaxReplaySamples = 240000; // 15s @ 16kHz = 480 KB PSRAM
+static int16_t *s_replayPcm = nullptr;
+static std::atomic<size_t> s_replaySamples{0};
+static size_t s_replayWrite = 0;
+static bool s_replayCapturing = false;
+
+// PSRAM Async PCM Ring Buffer + Keep-Alive TLS Session (0ms inter-chunk gap)
+static constexpr size_t kPcmRingSamples = 327680; // ~20.5s @ 16kHz = 640 KB PSRAM
+static int16_t *s_pcmRing = nullptr;
+static std::atomic<size_t> s_ringHead{0};
+static std::atomic<size_t> s_ringTail{0};
+static std::atomic<bool> s_ringEof{false};
+static std::atomic<bool> s_asyncActive{false};
+static TaskHandle_t s_asyncTask = nullptr;
+static uint32_t s_asyncPrevFaceMs = FACE_FRAME_MS_ACTIVE;
+
+struct TtsTlsSession {
+  WiFiClientSecure client;
+  String host;
+  uint32_t lastUsedAt = 0;
+
+  void reset() {
+    client.stop();
+    host = "";
+    lastUsedAt = 0;
+  }
+};
+static TtsTlsSession s_ttsTls;
+
+static inline size_t ttsRingUsed() {
+  size_t h = s_ringHead.load(std::memory_order_acquire);
+  size_t t = s_ringTail.load(std::memory_order_acquire);
+  return (h >= t) ? (h - t) : (kPcmRingSamples - t + h);
+}
+
+bool ttsIsAsyncActive() {
+  return s_asyncActive.load(std::memory_order_acquire);
+}
+
+static void ttsRingPushSample(int16_t s) {
+  while (!cancelRequest && s_asyncActive.load(std::memory_order_acquire)) {
+    size_t h = s_ringHead.load(std::memory_order_relaxed);
+    size_t nextH = (h + 1 == kPcmRingSamples) ? 0 : (h + 1);
+    size_t t = s_ringTail.load(std::memory_order_acquire);
+    if (nextH != t) {
+      s_pcmRing[h] = s;
+      s_ringHead.store(nextH, std::memory_order_release);
+      return;
+    }
+    serviceUi();
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+}
+
+static void pcmRingPlayerTask(void *) {
+  static constexpr size_t kMinStartSamples = 4000; // 250ms @ 16kHz
+  while (!cancelRequest) {
+    if (ttsRingUsed() >= kMinStartSamples ||
+        s_ringEof.load(std::memory_order_acquire)) {
+      break;
+    }
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+
+  bool didPlay = false;
+  if (!cancelRequest && ttsRingUsed() > 0) {
+    didPlay = true;
+    spkBeginSpeech();
+    while (!cancelRequest) {
+      size_t t = s_ringTail.load(std::memory_order_relaxed);
+      size_t h = s_ringHead.load(std::memory_order_acquire);
+      if (t == h) {
+        if (s_ringEof.load(std::memory_order_acquire))
+          break;
+        vTaskDelay(pdMS_TO_TICKS(2));
+        continue;
+      }
+      size_t batch = 0;
+      while (t != h && batch < 256 && !cancelRequest) {
+        int16_t sample = s_pcmRing[t];
+        if (s_replayCapturing && s_replayPcm &&
+            s_replayWrite < kMaxReplaySamples) {
+          s_replayPcm[s_replayWrite++] = sample;
+        }
+        spkPushSample(sample);
+        t = (t + 1 == kPcmRingSamples) ? 0 : (t + 1);
+        batch++;
+      }
+      s_ringTail.store(t, std::memory_order_release);
+      lastProgressAt = millis();
+    }
+  }
+
+  if (didPlay) {
+    if (cancelRequest) {
+      spkAbortSpeech();
+    } else {
+      spkEndSpeech();
+    }
+  }
+  s_asyncTask = nullptr;
+  s_asyncActive.store(false, std::memory_order_release);
+  vTaskDelete(nullptr);
+}
+
+static bool ttsAsyncBeginSession() {
+  if (!psramFound())
+    return false;
+  if (ttsIsAsyncActive())
+    return true;
+  if (!s_pcmRing) {
+    size_t needBytes = kPcmRingSamples * sizeof(int16_t);
+    if (ESP.getFreePsram() < needBytes + 96000)
+      return false;
+    s_pcmRing = (int16_t *)kiwiPsramAlloc(needBytes);
+    if (!s_pcmRing)
+      return false;
+  }
+  s_ringHead.store(0, std::memory_order_relaxed);
+  s_ringTail.store(0, std::memory_order_relaxed);
+  s_ringEof.store(false, std::memory_order_relaxed);
+  s_asyncActive.store(true, std::memory_order_release);
+  s_asyncPrevFaceMs = gFaceFrameMs.load();
+  gFaceFrameMs = FACE_FRAME_MS_ACTIVE;
+  powerNotifyActivity();
+  BaseType_t ok = xTaskCreatePinnedToCore(pcmRingPlayerTask, "tts_pcm", 3072,
+                                          nullptr, 3, &s_asyncTask, 0);
+  if (ok != pdPASS) {
+    gFaceFrameMs = s_asyncPrevFaceMs;
+    s_asyncTask = nullptr;
+    s_asyncActive.store(false, std::memory_order_release);
+    return false;
+  }
+  return true;
+}
+
+static void ttsAsyncWaitPrefetchWindow() {
+  while (ttsIsAsyncActive() && ttsRingUsed() > 128000 && !cancelRequest) {
+    lastProgressAt = millis();
+    pumpUI();
+    serviceUi();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+static void ttsAsyncEndSession() {
+  if (!ttsIsAsyncActive())
+    return;
+  s_ringEof.store(true, std::memory_order_release);
+  while (s_asyncActive.load(std::memory_order_acquire)) {
+    pumpUI();
+    serviceUi();
+    vTaskDelay(pdMS_TO_TICKS(8));
+  }
+  gFaceFrameMs = s_asyncPrevFaceMs;
+}
+
 void initTtsBuffers() {
   if (ttsPrebuf && ttsRbuf)
     return;
   if (psramFound()) {
     if (!ttsPrebuf) {
       // 4000 samples = 250ms jitter cushion @ 16kHz in PSRAM
-      int16_t *p = (int16_t *)heap_caps_malloc(4000 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      int16_t *p = (int16_t *)kiwiPsramAlloc(4000 * sizeof(int16_t));
       if (p) {
         ttsPrebuf = p;
         ttsPrebufMax = 4000;
-        Serial.println("[TTS] Allocated 250ms jitter buffer in PSRAM");
       }
     }
     if (!ttsRbuf) {
-      // 8KB read chunk in PSRAM consumes full TLS records
-      uint8_t *r = (uint8_t *)heap_caps_malloc(8192, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      // 16KB read chunk in PSRAM consumes large TLS bursts cleanly
+      uint8_t *r = (uint8_t *)kiwiPsramAlloc(16384);
       if (r) {
         ttsRbuf = r;
-        ttsRbufMax = 8192;
-        Serial.println("[TTS] Allocated 8KB TLS read buffer in PSRAM");
+        ttsRbufMax = 16384;
       }
     }
   }
@@ -54,11 +215,116 @@ void initTtsBuffers() {
 }
 
 // ============================================================
+// PSRAM 0MS AUDIO REPLAY ENGINE
+// ============================================================
+void ttsReplayBeginTurn() {
+  if (!psramFound()) {
+    s_replayCapturing = false;
+    return;
+  }
+  if (!s_replayPcm) {
+    s_replayPcm = (int16_t *)kiwiPsramAlloc(kMaxReplaySamples * sizeof(int16_t));
+  }
+  if (s_replayPcm) {
+    s_replayWrite = 0;
+    s_replaySamples.store(0);
+    s_replayCapturing = true;
+  } else {
+    s_replayCapturing = false;
+  }
+}
+
+void ttsReplayEndTurn() {
+  if (s_replayCapturing && s_replayWrite >= 1600) {
+    s_replaySamples.store(s_replayWrite);
+  }
+  s_replayCapturing = false;
+}
+
+bool hasLastTtsReplay() {
+  return s_replayPcm != nullptr && s_replaySamples.load() >= 1600;
+}
+
+bool playLastTtsReplay() {
+  size_t total = s_replaySamples.load();
+  if (!txHandle || !s_replayPcm || total < 1600)
+    return false;
+
+  bool prevCapture = s_replayCapturing;
+  s_replayCapturing = false;
+
+  if (currentEmotion == EMOTION_IDLE || currentEmotion == EMOTION_THINKING) {
+    setEmotion(EMOTION_SPEAKING);
+  }
+  uint32_t prevFaceMs = gFaceFrameMs.load();
+  gFaceFrameMs = FACE_FRAME_MS_ACTIVE;
+  uint32_t lastUiPump = 0;
+
+  spkBeginSpeech();
+  for (size_t i = 0; i < total; i++) {
+    if (cancelRequest || startRecording)
+      break;
+    spkPushSample(s_replayPcm[i]);
+    if ((i & 255U) == 0) {
+      lastProgressAt = millis();
+      serviceUi();
+      uint32_t now = millis();
+      if (now - lastUiPump >= 25UL) {
+        pumpUI();
+        lastUiPump = now;
+      }
+      yield();
+    }
+  }
+  if (cancelRequest || startRecording) {
+    spkAbortSpeech();
+  } else {
+    spkEndSpeech();
+  }
+  gFaceFrameMs = prevFaceMs;
+  if (!cancelRequest) {
+    audioDrainRxDmaOnly();
+    wakeWordSuppressUntil(millis() + 2000UL);
+  }
+  if (currentEmotion == EMOTION_SPEAKING) {
+    setEmotion(EMOTION_IDLE);
+  }
+  s_replayCapturing = prevCapture;
+  return !cancelRequest && !startRecording;
+}
+
+// ============================================================
+static int speakTtsChunk(const String &chunk, bool isFish) {
+  lastProgressAt = millis();
+  int res = 0;
+  if (isFish) {
+    res = ttsFishAudio(chunk);
+    if (res != 1 && !cancelRequest && ttsKey.length() > 0) {
+      String fallbackTxt = stripAudioCues(chunk);
+      fallbackTxt.trim();
+      if (fallbackTxt.length() > 0) {
+        Serial.println("[TTS] Fish Audio failed -> falling back to Sarvam TTS");
+        addTerminalLog("[TTS] Fish failed -> falling back to Sarvam");
+        res = ttsSarvam(fallbackTxt);
+      }
+    }
+  } else {
+    res = ttsSarvam(chunk);
+    if (res != 1 && !cancelRequest && fishKey.length() > 0 && chunk.length() > 0) {
+      Serial.println("[TTS] Sarvam TTS failed -> falling back to Fish Audio");
+      addTerminalLog("[TTS] Sarvam failed -> falling back to Fish Audio");
+      res = ttsFishAudio(chunk);
+    }
+  }
+  return res;
+}
+
 bool speakText(const String &text, bool alreadyCleaned) {
   initTtsBuffers();
   bool isFish = (ttsProvider == "fish" || ttsProvider == "fishaudio");
-  String toSpeak =
-      alreadyCleaned ? text : cleanForSpeechForProvider(text, false, isFish);
+  String toSpeak = alreadyCleaned
+                       ? text
+                       : cleanForSpeechForProvider(text, false, isFish, 0);
   Serial.printf("[TTS] speakText() prov='%s' len=%d heap=%u txHandle=%s\n",
                 ttsProvider.c_str(), (int)toSpeak.length(), (unsigned)ESP.getFreeHeap(),
                 txHandle ? "OK" : "NULL");
@@ -73,39 +339,44 @@ bool speakText(const String &text, bool alreadyCleaned) {
     return false;
   }
 
-  int res = 0;
-  if (isFish) {
-    res = ttsFishAudio(toSpeak);
-    if (res != 1 && !cancelRequest && ttsKey.length() > 0) {
-      String fallbackTxt = cleanForSpeechForProvider(text, false, false);
-      if (fallbackTxt.length() > 0) {
-        Serial.println("[TTS] Fish Audio failed -> falling back to Sarvam TTS");
-        addTerminalLog("[TTS] Fish failed -> falling back to Sarvam");
-        res = ttsSarvam(fallbackTxt);
-      }
+  bool useAsync = ttsAsyncBeginSession();
+  static constexpr int kSafeTtsChunkChars = 420;
+  bool anyOk = false;
+  size_t offset = 0;
+  int chunkIdx = 0;
+  String chunk;
+  while (!cancelRequest &&
+         nextSpeechChunk(toSpeak, offset, kSafeTtsChunkChars, chunk)) {
+    if (!chunk.length())
+      continue;
+    if (chunkIdx > 0 && useAsync) {
+      ttsAsyncWaitPrefetchWindow();
+      if (cancelRequest)
+        break;
     }
-  } else {
-    res = ttsSarvam(toSpeak);
-    if (res != 1 && !cancelRequest && fishKey.length() > 0) {
-      String fallbackTxt = cleanForSpeechForProvider(text, false, true);
-      if (fallbackTxt.length() > 0) {
-        Serial.println("[TTS] Sarvam TTS failed -> falling back to Fish Audio");
-        addTerminalLog("[TTS] Sarvam failed -> falling back to Fish Audio");
-        res = ttsFishAudio(fallbackTxt);
-      }
+    int res = speakTtsChunk(chunk, isFish);
+    if (res == 1) {
+      anyOk = true;
+      chunkIdx++;
+    } else {
+      break;
     }
   }
 
-  spkEndSpeech();
+  if (useAsync) {
+    ttsAsyncEndSession();
+  } else {
+    spkEndSpeech();
+  }
   if (!cancelRequest) {
     audioDrainRxDmaOnly();
-    wakeWordSuppressUntil(millis() + 600UL);
+    wakeWordSuppressUntil(millis() + 2000UL);
   }
   if (currentEmotion == EMOTION_SPEAKING) {
     setEmotion(EMOTION_IDLE);
   }
-  Serial.printf("[TTS] speakText() returned %d\n", res);
-  return res == 1;
+  Serial.printf("[TTS] speakText() returned %d\n", anyOk ? 1 : 0);
+  return anyOk;
 }
 
 // ============================================================
@@ -132,23 +403,36 @@ struct TtsNetGuard {
 struct TtsPrebuf {
   size_t count = 0;
   bool done = false;
+  bool asyncDirect = false;
+  void emitOut(int16_t s) {
+    if (s_replayCapturing && s_replayPcm && s_replayWrite < kMaxReplaySamples) {
+      s_replayPcm[s_replayWrite++] = s;
+    }
+    spkPushSample(s);
+  }
   void push(int16_t s) {
+    if (asyncDirect) {
+      ttsRingPushSample(s);
+      return;
+    }
     if (!done) {
       ttsPrebuf[count++] = s;
       if (count >= ttsPrebufMax) {
         for (size_t k = 0; k < count; k++)
-          spkPushSample(ttsPrebuf[k]);
+          emitOut(ttsPrebuf[k]);
         count = 0;
         done = true;
       }
     } else {
-      spkPushSample(s);
+      emitOut(s);
     }
   }
   void flushRemaining() {
+    if (asyncDirect)
+      return;
     if (!done && count > 0) {
       for (size_t k = 0; k < count; k++)
-        spkPushSample(ttsPrebuf[k]);
+        emitOut(ttsPrebuf[k]);
       count = 0;
       done = true;
     }
@@ -157,9 +441,11 @@ struct TtsPrebuf {
 
 static bool prepareTtsConnection(const char *tag, const String &url,
                                  const String &key, String &host, String &path,
-                                 TtsNetGuard &net, WiFiClientSecure &client,
-                                 uint32_t timeoutMs, int handshakeSec,
-                                 bool logDetail) {
+                                 TtsNetGuard &net, uint32_t timeoutMs,
+                                 int handshakeSec, bool logDetail,
+                                 bool *outReused) {
+  if (outReused)
+    *outReused = false;
   if (!key.length()) {
     Serial.printf("[%s] No API key.\n", tag);
     if (logDetail)
@@ -225,19 +511,37 @@ static bool prepareTtsConnection(const char *tag, const String &url,
     return false;
   }
 
-  client.setCACert(kKiwiTrustedRootCas);
-  client.setTimeout(timeoutMs);
-  client.setHandshakeTimeout(handshakeSec);
-  if (!tlsConnect(client, host, tag)) {
-    client.stop();
-    return false;
+  bool canReuse = psramFound() && s_ttsTls.host == host &&
+                  s_ttsTls.lastUsedAt != 0 &&
+                  (uint32_t)(millis() - s_ttsTls.lastUsedAt) <= 40000UL &&
+                  s_ttsTls.client.connected() &&
+                  s_ttsTls.client.available() == 0;
+  if (!canReuse) {
+    s_ttsTls.reset();
+    s_ttsTls.client.setCACert(kKiwiTrustedRootCas);
+    s_ttsTls.client.setTimeout(timeoutMs);
+    s_ttsTls.client.setHandshakeTimeout(handshakeSec);
+    s_ttsTls.client.setNoDelay(true);
+    if (!tlsConnect(s_ttsTls.client, host, tag)) {
+      s_ttsTls.reset();
+      return false;
+    }
+    s_ttsTls.host = host;
+  } else {
+    s_ttsTls.client.setTimeout(timeoutMs);
+    if (outReused)
+      *outReused = true;
   }
+  lastProgressAt = millis();
   return true;
 }
 
 static bool readTtsHttpResponse(const char *tag, WiFiClientSecure &client,
                                 HttpStream &hs, bool logChunked,
-                                bool logTerminalErr) {
+                                bool logTerminalErr,
+                                bool *outServerClosed = nullptr) {
+  if (outServerClosed)
+    *outServerClosed = false;
   String line;
   if (!httpReadLine(client, line, 20000)) {
     client.stop();
@@ -258,6 +562,9 @@ static bool readTtsHttpResponse(const char *tag, WiFiClientSecure &client,
       hs.chunked = true;
     if (l.startsWith("content-length:"))
       hs.contentLeft = l.substring(15).toInt();
+    if (l.startsWith("connection:") && l.indexOf("close") >= 0 &&
+        l.indexOf("keep-alive") < 0 && outServerClosed)
+      *outServerClosed = true;
   }
   if (!gotBlank) {
     client.stop();
@@ -286,15 +593,22 @@ static bool readTtsHttpResponse(const char *tag, WiFiClientSecure &client,
   return true;
 }
 
+static void finishTtsTlsUse(const String &host, const HttpStream &hs,
+                            bool aborted, bool serverClosed) {
+  if (psramFound() && !cancelRequest && !aborted && !serverClosed &&
+      hs.finished && (hs.chunked || hs.contentLeft == 0) &&
+      s_ttsTls.client.connected() && s_ttsTls.client.available() == 0) {
+    s_ttsTls.host = host;
+    s_ttsTls.lastUsedAt = millis();
+  } else {
+    s_ttsTls.reset();
+  }
+}
+
 int ttsSarvam(const String &text) {
   String key = ttsKey;
   String host, path;
   TtsNetGuard net;
-  WiFiClientSecure client;
-  if (!prepareTtsConnection("TTS/Sarvam", ttsEndpoint, key, host, path, net,
-                            client, 8000, 8, true)) {
-    return 0;
-  }
 
   // Sarvam bulbul:v3 handles Hindi and Hinglish natively with hi-IN, and English with en-IN
   String langCode = "hi-IN";
@@ -337,24 +651,46 @@ int ttsSarvam(const String &text) {
   body += "\"loudness\":1.15,";
   body += "\"speech_sample_rate\":16000,\"enable_preprocessing\":false}";
 
-  String reqHdr;
-  reqHdr.reserve(256);
-  reqHdr = "POST " + path + " HTTP/1.1\r\n" +
-           "Host: " + host + "\r\n" +
-           "api-subscription-key: " + key + "\r\n" +
-           "Content-Type: application/json\r\n" +
-           "Content-Length: " + String((unsigned)body.length()) + "\r\n" +
-           "Connection: close\r\n\r\n";
-  if (!clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) ||
-      !clientWriteAll(client, (const uint8_t *)body.c_str(), body.length())) {
-    client.stop();
-    return 0;
-  }
-
   HttpStream hs;
-  if (!readTtsHttpResponse("TTS/Sarvam", client, hs, true, true)) {
-    return 0;
+  bool serverClosed = false;
+  bool gotResponse = false;
+  for (int attempt = 0; attempt < 2 && !cancelRequest; attempt++) {
+    bool reused = false;
+    if (!prepareTtsConnection("TTS/Sarvam", ttsEndpoint, key, host, path, net,
+                              8000, 8, attempt == 0, &reused)) {
+      return 0;
+    }
+    WiFiClientSecure &client = s_ttsTls.client;
+    String reqHdr;
+    reqHdr.reserve(256);
+    reqHdr = "POST " + path + " HTTP/1.1\r\n" +
+             "Host: " + host + "\r\n" +
+             "api-subscription-key: " + key + "\r\n" +
+             "Content-Type: application/json\r\n" +
+             "Content-Length: " + String((unsigned)body.length()) + "\r\n" +
+             "Connection: " + String(psramFound() ? "keep-alive" : "close") +
+             "\r\n\r\n";
+    if (!clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) ||
+        !clientWriteAll(client, (const uint8_t *)body.c_str(), body.length())) {
+      s_ttsTls.reset();
+      if (reused)
+        continue;
+      return 0;
+    }
+    hs = HttpStream();
+    serverClosed = false;
+    if (!readTtsHttpResponse("TTS/Sarvam", client, hs, true, !reused,
+                             &serverClosed)) {
+      s_ttsTls.reset();
+      if (reused)
+        continue;
+      return 0;
+    }
+    gotResponse = true;
+    break;
   }
+  if (!gotResponse)
+    return 0;
 
   enum ScanState { S_KEY, S_BRACKET, S_OPEN_Q, S_DECODE, S_DONE };
   ScanState st = S_KEY;
@@ -380,6 +716,7 @@ int ttsSarvam(const String &text) {
   uint32_t prevFaceMs = gFaceFrameMs.load();
   // Jitter Pre-Buffer (dynamic 160ms - 600ms): Prevents Wi-Fi packet latency from causing audio gaps
   TtsPrebuf prebuf;
+  prebuf.asyncDirect = ttsIsAsyncActive();
 
   auto emitSample = [&](int16_t s) {
     if (chIdx == 0)
@@ -515,6 +852,7 @@ int ttsSarvam(const String &text) {
       continue;
     }
     readStart = millis();
+    lastProgressAt = readStart;
     for (int i = 0; i < n && st != S_DONE; i++) {
       char c = (char)rbuf[i];
       if (st == S_KEY) {
@@ -566,15 +904,32 @@ int ttsSarvam(const String &text) {
       lastUiPump = millis();
     }
   }
-  client.stop();
+  // Drain trailing JSON closing bytes and chunk terminator for clean TLS keep-alive
+  if (psramFound() && !aborted && !cancelRequest && !serverClosed &&
+      !hs.finished) {
+    uint32_t drainEnd = millis() + 120;
+    while (!hs.finished && millis() < drainEnd && !cancelRequest) {
+      int dr = httpReadBlock(hs, rbuf, ttsRbufMax);
+      if (dr < 0)
+        break;
+      if (dr == 0)
+        yield();
+    }
+  }
+  finishTtsTlsUse(host, hs, aborted, serverClosed);
+
   bool audioPlayed = false;
   if (!cancelRequest && playing) {
-    prebuf.flushRemaining();
-    spkFlush();
+    if (!prebuf.asyncDirect) {
+      prebuf.flushRemaining();
+      spkFlush();
+    }
     audioPlayed = true;
   }
-  spkEndSpeech();
-  gFaceFrameMs = prevFaceMs;
+  if (!prebuf.asyncDirect) {
+    spkEndSpeech();
+    gFaceFrameMs = prevFaceMs;
+  }
   net.leave();
   return audioPlayed ? 1 : 0;
 }
@@ -582,11 +937,6 @@ int ttsSarvam(const String &text) {
 int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
   String host, path;
   TtsNetGuard net;
-  WiFiClientSecure client;
-  if (!prepareTtsConnection("TTS/FishAudio", fishEndpoint, fishKey, host, path,
-                            net, client, 15000, 12, false)) {
-    return 0;
-  }
 
   String body = "{\"text\":\"" + jsonEscape(text) +
                 "\",\"format\":\"pcm\",\"sample_rate\":16000";
@@ -595,27 +945,50 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
   }
   body += "}";
 
-  String reqHdr;
-  reqHdr.reserve(256);
-  reqHdr = "POST " + path + " HTTP/1.1\r\n" +
-           "Host: " + host + "\r\n" +
-           "Authorization: Bearer " + fishKey + "\r\n";
-  if (fishModel.length() > 0) {
-    reqHdr += "model: " + fishModel + "\r\n";
-  }
-  reqHdr += "Content-Type: application/json\r\n";
-  reqHdr += "Content-Length: " + String((unsigned)body.length()) + "\r\n";
-  reqHdr += "Connection: close\r\n\r\n";
-  if (!clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) ||
-      !clientWriteAll(client, (const uint8_t *)body.c_str(), body.length())) {
-    client.stop();
-    return 0;
-  }
-
   HttpStream hs;
-  if (!readTtsHttpResponse("TTS/FishAudio", client, hs, false, true)) {
-    return 0;
+  bool serverClosed = false;
+  bool gotResponse = false;
+  for (int attempt = 0; attempt < 2 && !cancelRequest; attempt++) {
+    bool reused = false;
+    if (!prepareTtsConnection("TTS/FishAudio", fishEndpoint, fishKey, host, path,
+                              net, 15000, 12, false, &reused)) {
+      return 0;
+    }
+    WiFiClientSecure &client = s_ttsTls.client;
+    String reqHdr;
+    reqHdr.reserve(256);
+    reqHdr = "POST " + path + " HTTP/1.1\r\n" +
+             "Host: " + host + "\r\n" +
+             "Authorization: Bearer " + fishKey + "\r\n";
+    if (fishModel.length() > 0) {
+      reqHdr += "model: " + fishModel + "\r\n";
+    }
+    reqHdr += "Content-Type: application/json\r\n";
+    reqHdr += "Content-Length: " + String((unsigned)body.length()) + "\r\n";
+    reqHdr += "Connection: " +
+              String(psramFound() && maxPlayMs == 0 ? "keep-alive" : "close") +
+              "\r\n\r\n";
+    if (!clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) ||
+        !clientWriteAll(client, (const uint8_t *)body.c_str(), body.length())) {
+      s_ttsTls.reset();
+      if (reused)
+        continue;
+      return 0;
+    }
+    hs = HttpStream();
+    serverClosed = false;
+    if (!readTtsHttpResponse("TTS/FishAudio", client, hs, false, !reused,
+                             &serverClosed)) {
+      s_ttsTls.reset();
+      if (reused)
+        continue;
+      return 0;
+    }
+    gotResponse = true;
+    break;
   }
+  if (!gotResponse)
+    return 0;
   if (currentEmotion == EMOTION_IDLE || currentEmotion == EMOTION_THINKING) {
     setEmotion(EMOTION_SPEAKING);
   }
@@ -629,6 +1002,7 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
   uint32_t playStartedAt = 0;
 
   TtsPrebuf prebuf;
+  prebuf.asyncDirect = (maxPlayMs == 0) && ttsIsAsyncActive();
 
   uint32_t lastUiPump = 0;
   bool hitMaxPlay = false;
@@ -650,6 +1024,7 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
       continue;
     }
     readStart = millis();
+    lastProgressAt = readStart;
     for (int i = 0; i < n; i++) {
       if (!haveLo) {
         lo = rbuf[i];
@@ -669,26 +1044,33 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
       lastUiPump = millis();
     }
   }
-  client.stop();
+  finishTtsTlsUse(host, hs, hitMaxPlay, serverClosed || (maxPlayMs > 0));
   bool audioPlayed = false;
   if (!cancelRequest && playing) {
-    if (!hitMaxPlay) {
-      prebuf.flushRemaining();
-      audioPlayed = true;
-    } else if (prebuf.done) {
+    if (!prebuf.asyncDirect) {
+      if (!hitMaxPlay) {
+        prebuf.flushRemaining();
+        audioPlayed = true;
+      } else if (prebuf.done) {
+        audioPlayed = true;
+      }
+      spkFlush();
+    } else {
       audioPlayed = true;
     }
-    spkFlush();
   }
-  spkEndSpeech();
-  gFaceFrameMs = prevFaceMs;
+  if (!prebuf.asyncDirect) {
+    spkEndSpeech();
+    gFaceFrameMs = prevFaceMs;
+  }
   net.leave();
   return audioPlayed ? 1 : 0;
 }
 
 bool speakFishAudio(const String &text, uint32_t maxPlayMs) {
   initTtsBuffers();
-  String toSpeak = cleanForSpeechForProvider(text, false, true);
+  String toSpeak = cleanForSpeechForProvider(
+      text, false, true, (maxPlayMs > 0) ? TTS_MAX_CHARS : 0);
   Serial.printf("[TTS] speakFishAudio() model='%s' len=%d keyLen=%d heap=%u txHandle=%s\n",
                 fishModel.c_str(), (int)toSpeak.length(), (int)fishKey.length(),
                 (unsigned)ESP.getFreeHeap(), txHandle ? "OK" : "NULL");
@@ -698,15 +1080,45 @@ bool speakFishAudio(const String &text, uint32_t maxPlayMs) {
     return false;
   }
 
-  int res = ttsFishAudio(toSpeak, maxPlayMs);
-  spkEndSpeech();
+  bool anyOk = false;
+  bool useAsync = false;
+  if (maxPlayMs > 0) {
+    anyOk = (ttsFishAudio(toSpeak, maxPlayMs) == 1);
+  } else {
+    useAsync = ttsAsyncBeginSession();
+    static constexpr int kSafeTtsChunkChars = 420;
+    size_t offset = 0;
+    int chunkIdx = 0;
+    String chunk;
+    while (!cancelRequest &&
+           nextSpeechChunk(toSpeak, offset, kSafeTtsChunkChars, chunk)) {
+      if (!chunk.length())
+        continue;
+      if (chunkIdx > 0 && useAsync) {
+        ttsAsyncWaitPrefetchWindow();
+        if (cancelRequest)
+          break;
+      }
+      if (ttsFishAudio(chunk, 0) == 1) {
+        anyOk = true;
+        chunkIdx++;
+      } else {
+        break;
+      }
+    }
+  }
+  if (useAsync) {
+    ttsAsyncEndSession();
+  } else {
+    spkEndSpeech();
+  }
   if (!cancelRequest) {
     audioDrainRxDmaOnly();
-    wakeWordSuppressUntil(millis() + 600UL);
+    wakeWordSuppressUntil(millis() + 2000UL);
   }
   if (currentEmotion == EMOTION_SPEAKING) {
     setEmotion(EMOTION_IDLE);
   }
-  Serial.printf("[TTS] speakFishAudio() returned %d\n", res);
-  return res == 1;
+  Serial.printf("[TTS] speakFishAudio() returned %d\n", anyOk ? 1 : 0);
+  return anyOk;
 }

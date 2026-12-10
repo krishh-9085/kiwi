@@ -72,6 +72,10 @@ int httpReadBlock(HttpStream &s, uint8_t *buf, size_t maxLen) {
     } while (line.length() == 0);
     s.chunkLeft = strtol(line.c_str(), NULL, 16);
     if (s.chunkLeft <= 0) {
+      // Drain trailing CRLF / optional trailers after "0\r\n" for clean keep-alive reuse
+      String trailer;
+      while (httpReadLine(*s.c, trailer, 60) && trailer.length() > 0) {
+      }
       s.finished = true;
       return -1;
     }

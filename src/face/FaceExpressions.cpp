@@ -12,6 +12,14 @@
 
 FaceState faceNow, faceTgt;
 std::atomic<uint32_t> emotionStartedAt{0};
+std::atomic<ThinkMood> thinkMood{THINK_QUIZZICAL_RIGHT};
+
+static ThinkMood pickNextThinkMoodUnlocked() {
+  uint8_t cur = (uint8_t)thinkMood.load();
+  uint8_t pick = (uint8_t)((cur + 1 + (uint8_t)random(0, THINK_MOOD_COUNT - 1)) %
+                           THINK_MOOD_COUNT);
+  return (ThinkMood)pick;
+}
 extern volatile int8_t pendingSound;
 
 static portMUX_TYPE s_faceStateMux = portMUX_INITIALIZER_UNLOCKED;
@@ -24,6 +32,7 @@ void faceStateSnapshot(FaceRenderState &out) {
   out.tgt = faceTgt;
   out.emotion = currentEmotion.load();
   out.petMood = petMood.load();
+  out.thinkMood = thinkMood.load();
   out.flourish = flourish.load();
   out.emotionStartedAt = emotionStartedAt.load();
   out.petMoodT0 = petMoodT0.load();
@@ -84,8 +93,7 @@ void setFace(float w, float h, float gap, float y, float r, float lidIn,
 // Emotions whose entrance should "pop" instead of being hidden by a blink
 static bool emotionSkipsTransitionBlink(Emotion e) {
   return e == EMOTION_SLEEPING || e == EMOTION_ERROR ||
-         e == EMOTION_SURPRISED || e == EMOTION_SHOCKED ||
-         e == EMOTION_SCARED || e == EMOTION_DEAD;
+         e == EMOTION_SURPRISED || e == EMOTION_SCARED || e == EMOTION_DEAD;
 }
 
 void setEmotion(Emotion e) {
@@ -102,6 +110,9 @@ void setEmotion(Emotion e) {
     prev = currentEmotion.load();
     if (e != prev) {
       lastEmotionChangeAt = now;
+      if (e == EMOTION_THINKING) {
+        thinkMood = pickNextThinkMoodUnlocked();
+      }
     }
     currentEmotion = e;
     emotionStartedAt = now;
@@ -154,21 +165,90 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.mouthW = 0;
     break;
   case EMOTION_THINKING:
-    // Pensive, quizzical look: Left eye wide & alert, Right eye narrowed &
-    // relaxed with asymmetric brow and slight head tilt
-    setFace(34, 32, 28, 28, 6, 2, 1);
-    faceTgt.wR = 0.82f;
-    faceTgt.hR = 0.58f;
-    faceTgt.lidInR = 6.0f;
-    faceTgt.lidOutR = 4.0f;
-    faceTgt.cheekR = 2.0f;
-    faceTgt.headTilt = 2.0f;
-    faceTgt.mouthW = 14;
-    faceTgt.mouthH = 2;
-    faceTgt.mouthCurve = 0.25f;
-    faceTgt.mouthStyle = MOUTH_SMIRK;
-    faceTgt.mouthY = 1;
-    faceTgt.pupilScale = 0.92f;
+    switch (thinkMood.load()) {
+    case THINK_CURIOUS_LEFT:
+      // Mirrored quizzical look: Left eye squinted, Right eye wide & curious
+      setFace(29, 20, 29, 28, 6, 5, 3, 2);
+      faceTgt.wR = 1.17f;
+      faceTgt.hR = 1.60f;
+      faceTgt.lidInR = 1.0f;
+      faceTgt.lidOutR = 1.0f;
+      faceTgt.cheekR = 0.0f;
+      faceTgt.headTilt = -2.2f;
+      faceTgt.mouthW = 15;
+      faceTgt.mouthH = 2;
+      faceTgt.mouthCurve = -0.15f;
+      faceTgt.mouthStyle = MOUTH_WAVY;
+      faceTgt.mouthY = 1;
+      faceTgt.pupilScale = 1.06f;
+      break;
+    case THINK_DEEP_CALCULATE:
+      // Focused data-crunching squint scanning side-to-side
+      setFace(34, 21, 30, 29, 6, 4, 2, 2);
+      faceTgt.headTilt = 0.6f;
+      faceTgt.mouthW = 12;
+      faceTgt.mouthH = 2;
+      faceTgt.mouthCurve = 0.0f;
+      faceTgt.mouthStyle = MOUTH_NORMAL;
+      faceTgt.mouthY = 1;
+      faceTgt.pupilScale = 0.86f;
+      break;
+    case THINK_RECALL_SKY:
+      // Wide-eyed upward memory recall with contemplative ':3' mouth
+      setFace(34, 34, 30, 28, 7, 0, 0);
+      faceTgt.glint = 1;
+      faceTgt.headTilt = -1.6f;
+      faceTgt.mouthW = 14;
+      faceTgt.mouthH = 2;
+      faceTgt.mouthCurve = 0.2f;
+      faceTgt.mouthStyle = MOUTH_CAT;
+      faceTgt.mouthY = 1;
+      faceTgt.pupilScale = 1.14f;
+      break;
+    case THINK_PUZZLED_TILT:
+      // Head-tilted wonder with asymmetric brows & wavy mouth
+      setFace(34, 33, 30, 28, 6, 0, 3);
+      faceTgt.hR = 0.68f;
+      faceTgt.lidInR = 5.0f;
+      faceTgt.lidOutR = 1.0f;
+      faceTgt.headTilt = -2.6f;
+      faceTgt.mouthW = 16;
+      faceTgt.mouthH = 2;
+      faceTgt.mouthCurve = -0.25f;
+      faceTgt.mouthStyle = MOUTH_WAVY;
+      faceTgt.mouthY = 1;
+      faceTgt.pupilScale = 1.0f;
+      break;
+    case THINK_AHA_BREW:
+      // Sly brewing-an-idea expression with glint & cheeky smirk
+      setFace(34, 24, 30, 29, 6, 5, 1, 3, 0.15f);
+      faceTgt.glint = 1;
+      faceTgt.headTilt = 1.6f;
+      faceTgt.mouthW = 18;
+      faceTgt.mouthH = 2;
+      faceTgt.mouthCurve = 0.45f;
+      faceTgt.mouthStyle = MOUTH_SMIRK;
+      faceTgt.mouthY = 1;
+      faceTgt.pupilScale = 0.88f;
+      break;
+    case THINK_QUIZZICAL_RIGHT:
+    default:
+      // Classic pensive quizzical look: Left eye wide, Right eye narrowed
+      setFace(34, 32, 28, 28, 6, 2, 1);
+      faceTgt.wR = 0.82f;
+      faceTgt.hR = 0.58f;
+      faceTgt.lidInR = 6.0f;
+      faceTgt.lidOutR = 4.0f;
+      faceTgt.cheekR = 2.0f;
+      faceTgt.headTilt = 2.0f;
+      faceTgt.mouthW = 14;
+      faceTgt.mouthH = 2;
+      faceTgt.mouthCurve = 0.25f;
+      faceTgt.mouthStyle = MOUTH_SMIRK;
+      faceTgt.mouthY = 1;
+      faceTgt.pupilScale = 0.92f;
+      break;
+    }
     break;
   case EMOTION_SPEAKING:
     setFace(34, 30, 30, 24, 6);
@@ -178,11 +258,15 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.mouthCurve = 0.35f;
     break;
   case EMOTION_HAPPY:
-    setFace(34, 30, 30, 28, 6, 0, 0, 6, 0.3f);
+    // Clean, full open gleaming eyes (no bottom cheek-slice or diagonal blush)
+    // paired with a crisp rounded open ':D' smile
+    setFace(36, 33, 30, 27, 7);
     faceTgt.glint = 1;
-    faceTgt.mouthW = 24;
-    faceTgt.mouthH = 3;
-    faceTgt.mouthCurve = 0.65f;
+    faceTgt.mouthW = 18;
+    faceTgt.mouthH = 6;
+    faceTgt.mouthCurve = 0.58f;
+    faceTgt.mouthY = -1;
+    faceTgt.pupilScale = 1.18f;
     break;
   case EMOTION_EXCITED:
     setFace(38, 38, 31, 28, 7);
@@ -245,13 +329,16 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     break;
   case EMOTION_WINK:
     setFace(34, 32, 30, 29, 6);
+    faceTgt.hR = 0.34f;
     faceTgt.cheekR = 16;
     faceTgt.headTilt = 1.5f;
-    faceTgt.mouthW = 22;
+    faceTgt.glint = 1;
+    faceTgt.blush = 0.35f;
+    faceTgt.mouthW = 20;
     faceTgt.mouthH = 2;
-    faceTgt.mouthCurve = 0.65f;
-    faceTgt.mouthStyle = MOUTH_SMIRK;
-    faceTgt.pupilScale = 1.10f;
+    faceTgt.mouthCurve = 0.70f;
+    faceTgt.mouthStyle = MOUTH_NORMAL;
+    faceTgt.pupilScale = 1.15f;
     break;
   case EMOTION_SMUG:
     setFace(34, 28, 30, 30, 6, 9, 4);
@@ -313,36 +400,20 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.mouthStyle = MOUTH_SMIRK;
     faceTgt.pupilScale = 0.76f;
     break;
-  case EMOTION_RELIEVED:
-    setFace(34, 26, 30, 30, 6, 0, 0, 8, 0.2f);
-    faceTgt.mouthW = 22;
-    faceTgt.mouthH = 2;
-    faceTgt.mouthCurve = 0.5f;
-    faceTgt.pupilScale = 1.05f;
-    break;
   case EMOTION_PROUD:
     setFace(34, 24, 30, 26, 6, 0, 0, 6);
     faceTgt.mouthW = 24;
     faceTgt.mouthH = 2;
     faceTgt.mouthCurve = 0.55f;
-    faceTgt.pupilScale = 0.95f;
+    faceTgt.pupilScale = 1.08f;
     break;
   case EMOTION_DIZZY:
-    setFace(34, 32, 30, 29, 6);
-    faceTgt.mouthW = 18;
-    faceTgt.mouthH = 3;
+    setFace(38, 36, 31, 26, 7);
+    faceTgt.mouthW = 22;
+    faceTgt.mouthH = 4;
     faceTgt.mouthCurve = -0.2f;
     faceTgt.mouthStyle = MOUTH_WAVY;
-    faceTgt.pupilScale = 1.10f;
-    break;
-  case EMOTION_LOVESTRUCK:
-    setFace(36, 36, 31, 28, 7);
-    faceTgt.glint = 1;
-    faceTgt.blush = 0.9f;
-    faceTgt.mouthW = 22;
-    faceTgt.mouthH = 3;
-    faceTgt.mouthCurve = 0.8f;
-    faceTgt.pupilScale = 1.30f;
+    faceTgt.pupilScale = 1.15f;
     break;
   case EMOTION_EVIL:
     setFace(34, 28, 30, 29, 6, 12, 1);
@@ -362,42 +433,38 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.pupilScale = 1.15f;
     break;
   case EMOTION_HEARTS:
-    setFace(38, 38, 31, 28, 8);
+    setFace(32, 30, 30, 27, 7);
     faceTgt.glint = 1;
-    faceTgt.blush = 1.0f;
-    faceTgt.mouthW = 26;
-    faceTgt.mouthH = 4;
-    faceTgt.mouthCurve = 0.9f;
-    faceTgt.pupilScale = 1.32f;
+    faceTgt.blush = 0.50f;
+    faceTgt.mouthW = 18;
+    faceTgt.mouthH = 2;
+    faceTgt.mouthCurve = 0.65f;
+    faceTgt.pupilScale = 1.25f;
     break;
   case EMOTION_DEAD:
-    setFace(34, 18, 30, 30, 4);
-    faceTgt.mouthW = 18;
-    faceTgt.mouthH = 4;
+    setFace(34, 30, 31, 27, 6);
+    faceTgt.headTilt = 1.5f;
+    faceTgt.mouthW = 22;
+    faceTgt.mouthH = 3;
     faceTgt.mouthCurve = 0.0f;
-    faceTgt.mouthY = 2;
+    faceTgt.mouthY = 1;
     break;
   case EMOTION_COOL:
-    setFace(36, 26, 30, 29, 6, 5, 5);
+    setFace(38, 26, 27, 29, 6, 5, 5);
+    faceTgt.headTilt = 1.0f;
     faceTgt.mouthW = 22;
     faceTgt.mouthH = 2;
     faceTgt.mouthCurve = 0.6f;
     faceTgt.mouthStyle = MOUTH_SMIRK;
     faceTgt.mouthY = 1;
     break;
-  case EMOTION_SHOCKED:
-    setFace(42, 44, 32, 26, 8);
+  case EMOTION_SINGING:
+    setFace(34, 32, 30, 28, 7, 0, 0, 4, 0.45f);
     faceTgt.glint = 1;
     faceTgt.mouthW = 12;
-    faceTgt.mouthH = 10;
-    faceTgt.mouthCurve = 0.0f;
-    faceTgt.pupilScale = 0.68f;
-    break;
-  case EMOTION_SINGING:
-    setFace(34, 30, 30, 28, 7, 0, 0, 16);
-    faceTgt.mouthW = 14;
-    faceTgt.mouthH = 8;
-    faceTgt.mouthCurve = 0.4f;
+    faceTgt.mouthH = 7;
+    faceTgt.mouthCurve = 0.35f;
+    faceTgt.pupilScale = 1.20f;
     break;
   case EMOTION_PARTY:
     setFace(38, 36, 31, 27, 7, 0, 0, 12, 0.7f);
@@ -406,6 +473,7 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.mouthH = 6;
     faceTgt.mouthCurve = 0.85f;
     faceTgt.mouthStyle = MOUTH_TONGUE;
+    faceTgt.pupilScale = 1.25f;
     break;
   case EMOTION_NERVOUS:
     setFace(32, 28, 30, 29, 6, 8, 4);
@@ -413,6 +481,7 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.mouthH = 3;
     faceTgt.mouthCurve = -0.3f;
     faceTgt.mouthStyle = MOUTH_WAVY;
+    faceTgt.pupilScale = 0.78f;
     break;
   case EMOTION_CUTE:
     setFace(40, 42, 31, 27, 8);
@@ -463,12 +532,14 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
       break;
     case PET_KISS:
       setFace(34, 32, 30, 29, 6, 0, 0, 0, 0.7f);
+      faceTgt.hR = 0.34f;
       faceTgt.cheekR = 14;
       faceTgt.headTilt = 1.5f;
       faceTgt.mouthW = 10;
       faceTgt.mouthH = 5;
       faceTgt.mouthCurve = 0.5f;
       faceTgt.mouthStyle = MOUTH_KISS;
+      faceTgt.pupilScale = 1.16f;
       break;
     case PET_CUDDLE:
       setFace(34, 20, 30, 31, 6, 0, 0, 0, 0.6f);
@@ -479,16 +550,18 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
       faceTgt.mouthW = 20;
       faceTgt.mouthH = 3;
       faceTgt.mouthCurve = 0.6f;
+      faceTgt.pupilScale = 1.22f;
       break;
     case PET_PLAYFUL:
       setFace(36, 30, 30, 28, 7);
-      faceTgt.hR = 0.75f;
+      faceTgt.hR = 0.36f;
       faceTgt.cheekR = 12;
       faceTgt.headTilt = -2.0f;
       faceTgt.mouthW = 26;
       faceTgt.mouthH = 5;
       faceTgt.mouthCurve = 0.85f;
       faceTgt.mouthStyle = MOUTH_TONGUE;
+      faceTgt.pupilScale = 1.18f;
       break;
     case PET_SLEEPY:
       setFace(34, 18, 30, 31, 6);
@@ -605,6 +678,10 @@ void holdFace(uint32_t ms) {
 }
 
 void showEmotionFor(Emotion e, uint32_t ms) {
+  if (e == EMOTION_THINKING && currentEmotion.load() == EMOTION_THINKING) {
+    FaceStateGuard guard;
+    thinkMood = pickNextThinkMoodUnlocked();
+  }
   setEmotion(e);
   holdFace(ms);
   if (e != EMOTION_SLEEPING) {
@@ -686,10 +763,12 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
                 {"laughing", EMOTION_LAUGHING},
                 {"scared", EMOTION_SCARED},
                 {"suspicious", EMOTION_SUSPICIOUS},
-                {"relieved", EMOTION_RELIEVED},
+                {"relieved", EMOTION_HAPPY},
+                {"calm", EMOTION_HAPPY},
                 {"proud", EMOTION_PROUD},
                 {"dizzy", EMOTION_DIZZY},
-                {"lovestruck", EMOTION_LOVESTRUCK},
+                {"lovestruck", EMOTION_HEARTS},
+                {"love", EMOTION_HEARTS},
                 {"evil", EMOTION_EVIL},
                 {"devil", EMOTION_EVIL},
                 {"crying", EMOTION_CRYING},
@@ -700,7 +779,8 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
                 {"ko", EMOTION_DEAD},
                 {"cool", EMOTION_COOL},
                 {"shades", EMOTION_COOL},
-                {"shocked", EMOTION_SHOCKED},
+                {"shocked", EMOTION_SURPRISED},
+                {"gasp", EMOTION_SURPRISED},
                 {"singing", EMOTION_SINGING},
                 {"music", EMOTION_SINGING},
                 {"party", EMOTION_PARTY},
@@ -710,6 +790,7 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
                 {"puppy", EMOTION_CUTE}};
   for (const auto &m : emotes) {
     if (e == m.n) {
+      bool wasOverlay = showClockScreen.load() || showWeatherScreen.load();
       if (showClockScreen)
         showClockScreen = false;
       if (showWeatherScreen)
@@ -720,7 +801,14 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
       } else {
         wakeKiwiFromSleep(false, CIRCADIAN_TEMP_WAKE_MS, false);
       }
+      if (m.e == EMOTION_THINKING && currentEmotion.load() == EMOTION_THINKING) {
+        FaceStateGuard guard;
+        thinkMood = pickNextThinkMoodUnlocked();
+      }
       setEmotion(m.e);
+      if (wasOverlay && m.e == EMOTION_IDLE) {
+        updateDisplayBrightnessMode();
+      }
       if (m.e == EMOTION_IDLE) {
         emotionAutoReturnAt = 0;
         returnIdleAt = 0;
@@ -750,7 +838,7 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
           soundLaughing();
         else if (m.e == EMOTION_SINGING)
           soundPetGiggle();
-        else if (m.e == EMOTION_HEARTS || m.e == EMOTION_LOVESTRUCK)
+        else if (m.e == EMOTION_HEARTS)
           soundPetLove();
         else if (m.e == EMOTION_CUTE)
           soundPetKiss();
@@ -759,9 +847,7 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
     }
   }
   int mood = -1;
-  if (e == "love")
-    mood = PET_LOVE;
-  else if (e == "giggle")
+  if (e == "giggle")
     mood = PET_GIGGLE;
   else if (e == "shy")
     mood = PET_SHY;

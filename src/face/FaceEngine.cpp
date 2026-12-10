@@ -1,4 +1,5 @@
 #include "face/FaceEngine.h"
+#include "commands/ReminderService.h"
 #include "config/AppConfig.h"
 #include "face/BootWakeAnim.h"
 #include "face/FaceDisplay.h"
@@ -107,6 +108,18 @@ void tickFace() {
     statusOverlayUntil = 0;
     markDisplayDirty();
   }
+  static uint8_t s_prevScreenMode = 0; // 0=Face, 1=Clock, 2=Weather, 3=Reminder
+  uint8_t curScreenMode =
+      showReminderScreen ? 3 : (showClockScreen ? 1 : (showWeatherScreen ? 2 : 0));
+  if (!bannerActive && !sleepyWakeIsActive() && !sleepyFallAsleepIsActive() &&
+      curScreenMode != s_prevScreenMode) {
+    s_prevScreenMode = curScreenMode;
+    if (!reducedMotionEnabled.load()) {
+      beginScreenTransition();
+    }
+  }
+
+  const bool transActive = isScreenTransitionActive();
   static uint32_t s_lastScreenDrawAt = 0;
   if (bannerActive) {
     if ((uint32_t)(now - s_lastScreenDrawAt) < 33) {
@@ -118,8 +131,18 @@ void tickFace() {
     displayUnlock();
     return;
   }
+  if (showReminderScreen) {
+    if (!transActive && (uint32_t)(now - s_lastScreenDrawAt) < 60) {
+      displayUnlock();
+      return;
+    }
+    s_lastScreenDrawAt = now;
+    drawReminderScreen();
+    displayUnlock();
+    return;
+  }
   if (showClockScreen) {
-    if ((uint32_t)(now - s_lastScreenDrawAt) < 200) {
+    if (!transActive && (uint32_t)(now - s_lastScreenDrawAt) < 200) {
       displayUnlock();
       return;
     }
@@ -129,7 +152,7 @@ void tickFace() {
     return;
   }
   if (showWeatherScreen) {
-    if ((uint32_t)(now - s_lastScreenDrawAt) < 100) {
+    if (!transActive && (uint32_t)(now - s_lastScreenDrawAt) < 100) {
       displayUnlock();
       return;
     }
@@ -141,7 +164,7 @@ void tickFace() {
 
   const uint32_t stepMs = activeFaceStepMs();
   const uint32_t targetMs = gFaceFrameMs.load();
-  if (uiTaskRunning.load()) {
+  if (!transActive && uiTaskRunning.load()) {
     // uiDisplayTask already wakes at exact stepMs via vTaskDelayUntil;
     // when idle (targetMs >= 2 * stepMs), draw every 2nd tick without jitter drops.
     static bool s_idleSkipTick = false;

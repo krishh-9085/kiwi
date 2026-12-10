@@ -358,7 +358,7 @@ bool handleEmotionCommand(const String &qIn) {
   }
   if (hasWord(q, {"shock", "shocked"}) ||
       hasAny(q, {"शॉक", "hairan", "hairat"})) {
-    showEmotionFor(EMOTION_SHOCKED);
+    showEmotionFor(EMOTION_SURPRISED);
     return true;
   }
   if (hasWord(q, {"nervous"}) || hasAny(q, {"नर्वस", "ghabra"})) {

@@ -7,6 +7,7 @@ struct FaceRenderState {
   FaceState tgt;
   Emotion emotion;
   PetMood petMood;
+  ThinkMood thinkMood;
   Flourish flourish;
   uint32_t emotionStartedAt;
   uint32_t petMoodT0;

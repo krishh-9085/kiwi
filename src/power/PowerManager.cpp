@@ -372,28 +372,40 @@ void powerUpdate() {
     }
   }
 
-  // --- PART B: Idle OLED Dimming (60 s) ---
-  bool faceActivity = ((now - lastUserInteractionAt) < 60000) ||
-                      kiwiIsOutputting() || isTonePlaying() ||
-                      (soundReactiveEnabled && soundLevelGet() > SOUND_REACT_ACTIVE_LEVEL) ||
-                      sleepyWakeIsActive() || sleepyFallAsleepIsActive() ||
-                      showClockScreen || showWeatherScreen || bannerActive ||
-                      (currentEmotion != EMOTION_IDLE && currentEmotion != EMOTION_SLEEPING);
-
-  if (faceActivity) {
+  // --- PART B: Idle OLED Dimming (60 s, toggleable via idleDimEnabled) ---
+  if (!idleDimEnabled) {
     if (isOledDimmed) {
       isOledDimmed = false;
       setOledDim(false);
       if (currentCpuFreq < 160) {
         powerSetCpuFreq(160);
       }
-      Serial.println("[POWER] Face activity resumed -> setOledDim(false)");
+      Serial.println("[POWER] Idle OLED dim disabled -> setOledDim(false)");
     }
   } else {
-    if (!isOledDimmed && !inCircadianSleep && !manualSleep) {
-      isOledDimmed = true;
-      setOledDim(true);
-      Serial.println("[POWER] Face idle for 60s -> setOledDim(true)");
+    bool faceActivity =
+        ((now - lastUserInteractionAt) < 60000) || kiwiIsOutputting() ||
+        isTonePlaying() ||
+        (soundReactiveEnabled && soundLevelGet() > SOUND_REACT_ACTIVE_LEVEL) ||
+        sleepyWakeIsActive() || sleepyFallAsleepIsActive() ||
+        showClockScreen || showWeatherScreen || bannerActive ||
+        (currentEmotion != EMOTION_IDLE && currentEmotion != EMOTION_SLEEPING);
+
+    if (faceActivity) {
+      if (isOledDimmed) {
+        isOledDimmed = false;
+        setOledDim(false);
+        if (currentCpuFreq < 160) {
+          powerSetCpuFreq(160);
+        }
+        Serial.println("[POWER] Face activity resumed -> setOledDim(false)");
+      }
+    } else {
+      if (!isOledDimmed && !inCircadianSleep && !manualSleep) {
+        isOledDimmed = true;
+        setOledDim(true);
+        Serial.println("[POWER] Face idle for 60s -> setOledDim(true)");
+      }
     }
   }
 

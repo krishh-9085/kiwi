@@ -51,9 +51,22 @@ String utf8Truncate(const String &s, int maxChars) {
   if (i >= s.length())
     return s;
   size_t cut = (lastSpace != (size_t)-1 && lastSpace > 20) ? lastSpace : i;
+  // Match Devanagari danda / double-danda ('।' / '॥') as sentence boundaries too
+  auto isSentenceTermEnd = [&](size_t endIdx) -> bool {
+    if (endIdx == 0)
+      return false;
+    char c = s[endIdx - 1];
+    if (c == '.' || c == '!' || c == '?' || c == '\n')
+      return true;
+    if (endIdx >= 3 && (uint8_t)s[endIdx - 3] == 0xE0 &&
+        (uint8_t)s[endIdx - 2] == 0xA5 &&
+        ((uint8_t)s[endIdx - 1] == 0xA4 || (uint8_t)s[endIdx - 1] == 0xA5)) {
+      return true;
+    }
+    return false;
+  };
   for (size_t p = cut; p > 20; p--) {
-    char c = s[p - 1];
-    if (c == '.' || c == '!' || c == '?' || c == '\n') {
+    if (isSentenceTermEnd(p)) {
       cut = p;
       break;
     }
@@ -359,7 +372,7 @@ String normalizeFishAudioTags(const String &text) {
 }
 
 String cleanForSpeechForProvider(const String &in, bool keepAudioCues,
-                                 bool forFishAudio) {
+                                 bool forFishAudio, int maxChars) {
   String s = in;
   int t1 = s.indexOf("<think>");
   while (t1 >= 0) {
@@ -470,7 +483,85 @@ String cleanForSpeechForProvider(const String &in, bool keepAudioCues,
     o += (char)c;
   }
   o.trim();
-  return utf8Truncate(o, TTS_MAX_CHARS);
+  return (maxChars > 0) ? utf8Truncate(o, maxChars) : o;
+}
+
+bool nextSpeechChunk(const String &s, size_t &offset, int maxChars,
+                     String &outChunk) {
+  const size_t len = s.length();
+  while (offset < len &&
+         (s[offset] == ' ' || s[offset] == '\n' || s[offset] == '\r' ||
+          s[offset] == '\t')) {
+    offset++;
+  }
+  if (offset >= len) {
+    outChunk = "";
+    return false;
+  }
+
+  size_t start = offset;
+  size_t i = start;
+  int n = 0;
+  size_t lastSentEnd = (size_t)-1;
+  size_t lastClauseEnd = (size_t)-1;
+  size_t lastSpace = (size_t)-1;
+  int lastOpenBr = -1;
+  int lastCloseBr = -1;
+
+  while (i < len && n < maxChars) {
+    unsigned char c = (unsigned char)s[i];
+    size_t step = (size_t)utf8CharLen(c);
+    if (i + step > len)
+      step = len - i;
+    size_t nextI = i + step;
+
+    if (c == '[')
+      lastOpenBr = (int)i;
+    else if (c == ']')
+      lastCloseBr = (int)i;
+
+    if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+      lastSpace = i;
+    }
+    if ((i - start) >= 20) {
+      if (c == '.' || c == '!' || c == '?' || c == '\n' ||
+          (step == 3 && c == 0xE0 && (uint8_t)s[i + 1] == 0xA5 &&
+           ((uint8_t)s[i + 2] == 0xA4 || (uint8_t)s[i + 2] == 0xA5))) {
+        if (!(c == '.' && i > start && isdigit((unsigned char)s[i - 1]))) {
+          lastSentEnd = nextI;
+        }
+      } else if (c == ',' || c == ';') {
+        lastClauseEnd = nextI;
+      }
+    }
+    i = nextI;
+    n++;
+  }
+
+  size_t cut = len;
+  if (i < len) {
+    if (lastSentEnd != (size_t)-1) {
+      cut = lastSentEnd;
+    } else if (lastClauseEnd != (size_t)-1) {
+      cut = lastClauseEnd;
+    } else if (lastSpace != (size_t)-1 && lastSpace > start + 20) {
+      cut = lastSpace;
+    } else {
+      cut = i;
+    }
+    if (lastOpenBr > lastCloseBr && (size_t)lastOpenBr > start) {
+      cut = (size_t)lastOpenBr;
+    }
+  }
+
+  if (cut <= start) {
+    cut = (i > start) ? i : len;
+  }
+
+  outChunk = s.substring(start, cut);
+  outChunk.trim();
+  offset = cut;
+  return outChunk.length() > 0 || offset < len;
 }
 
 String cleanForSpeech(const String &in, bool keepAudioCues) {

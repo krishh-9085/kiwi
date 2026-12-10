@@ -1,6 +1,7 @@
 #include "face/FaceScreens.h"
 #include "behavior/CircadianEngine.h"
 #include "behavior/InteractionManager.h"
+#include "commands/ReminderService.h"
 #include "config/AppConfig.h"
 #include "core/Timing.h"
 #include "face/FaceDisplay.h"
@@ -44,8 +45,36 @@ static void printCentered(const String &s, int y, int shiftX = 0) {
 }
 
 // ---------------------------------------------------------------------------
-// Clock
+// Clock (sleek rounded capsule digits + date + ambient footer)
 // ---------------------------------------------------------------------------
+static void drawRoundedClockDigit(int x, int y, int w, int h, uint8_t d) {
+  // Bit mask: 0=A(top), 1=B(tr), 2=C(br), 3=D(bot), 4=E(bl), 5=F(tl), 6=G(mid)
+  static const uint8_t kSegMap[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66,
+                                      0x6D, 0x7D, 0x07, 0x7F, 0x6F};
+  if (d > 9)
+    return;
+  uint8_t m = kSegMap[d];
+  const int t = (h >= 34) ? 4 : 3;
+  const int halfH = h / 2;
+  const int vTop = halfH - 3;
+  const int vBot = h - halfH - 3;
+  const int hLen = w - 4;
+  if (m & 0x01)
+    display.fillRoundRect(x + 2, y, hLen, t, 1, SSD1306_WHITE);
+  if (m & 0x40)
+    display.fillRoundRect(x + 2, y + halfH - t / 2, hLen, t, 1, SSD1306_WHITE);
+  if (m & 0x08)
+    display.fillRoundRect(x + 2, y + h - t, hLen, t, 1, SSD1306_WHITE);
+  if (m & 0x20)
+    display.fillRoundRect(x, y + 2, t, vTop, 1, SSD1306_WHITE);
+  if (m & 0x10)
+    display.fillRoundRect(x, y + halfH + 1, t, vBot, 1, SSD1306_WHITE);
+  if (m & 0x02)
+    display.fillRoundRect(x + w - t, y + 2, t, vTop, 1, SSD1306_WHITE);
+  if (m & 0x04)
+    display.fillRoundRect(x + w - t, y + halfH + 1, t, vBot, 1, SSD1306_WHITE);
+}
+
 void drawClockScreen() {
   if (!oledOK)
     return;
@@ -60,10 +89,9 @@ void drawClockScreen() {
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
     printCentered("Time not synced", 24);
-    // Animated dots so it doesn't look frozen
     int dots = (millis() / 400) % 4;
     for (int i = 0; i < dots; i++)
-      display.fillCircle(52 + i * 8, 40, 1, SSD1306_WHITE);
+      display.fillCircle(52 + i * 8, 40, 2, SSD1306_WHITE);
     presentDisplay();
     return;
   }
@@ -89,50 +117,212 @@ void drawClockScreen() {
     setDisplayBrightness((uint8_t)displayBrightness);
   }
 
-  // Anti Burn-in pixel shifting: shifts clock position by 1-2 pixels every
-  // minute
-  int8_t shiftX = (timeinfo.tm_min % 5) - 2;       // -2, -1, 0, +1, +2 px
-  int8_t shiftY = ((timeinfo.tm_min / 5) % 3) - 1; // -1, 0, +1 px
+  // Anti Burn-in pixel shifting: subtle +-1 px drift every minute
+  int8_t shiftX = (timeinfo.tm_min % 3) - 1;       // -1, 0, +1 px
+  int8_t shiftY = ((timeinfo.tm_min / 3) % 3) - 1; // -1, 0, +1 px
 
   display.clearDisplay();
+  display.setTextWrap(false);
   display.setTextColor(SSD1306_WHITE);
   int hour12 = timeinfo.tm_hour % 12;
   if (hour12 == 0)
     hour12 = 12;
-  const char *ampm = (timeinfo.tm_hour >= 12) ? "PM" : "AM";
+  bool twoDigitHr = (hour12 >= 10);
 
-  // Blinking colon (a space has the same width as ':' so nothing shifts)
+  const int dw = 22;
+  const int dh = 42;
+  const int gap = 4;
+  const int colonW = 10;
+  int totalW = (twoDigitHr ? (dw * 2 + gap) : dw) + colonW + (dw * 2 + gap);
+  int curX = (SCREEN_WIDTH - totalW) / 2 + shiftX;
+  int topY = 3 + shiftY;
+
+  if (twoDigitHr) {
+    drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(hour12 / 10));
+    curX += dw + gap;
+  }
+  drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(hour12 % 10));
+  curX += dw;
+
+  // Bold pulsing colon dots
   bool colonOn = (timeinfo.tm_sec & 1) == 0;
-  char timeStr[8];
-  snprintf(timeStr, sizeof(timeStr), colonOn ? "%d:%02d" : "%d %02d", hour12,
-           timeinfo.tm_min);
-  display.setTextSize(3);
-  printCentered(String(timeStr), 6 + shiftY, shiftX);
-  display.setTextSize(1);
-  printCentered(String(ampm), 34 + shiftY, shiftX);
+  if (colonOn) {
+    display.fillRoundRect(curX + 3, topY + 12, 4, 4, 1, SSD1306_WHITE);
+    display.fillRoundRect(curX + 3, topY + 26, 4, 4, 1, SSD1306_WHITE);
+  }
+  curX += colonW;
+
+  drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(timeinfo.tm_min / 10));
+  curX += dw + gap;
+  drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(timeinfo.tm_min % 10));
+
+  // Symmetric divider & centered footer strip (Date | Live Temp)
+  display.drawFastHLine(10 + shiftX, 48 + shiftY, 108, SSD1306_WHITE);
 
   const char *days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
   const char *months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
                           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-  char dateStr[32];
-  snprintf(dateStr, sizeof(dateStr), "%s %02d %s %04d",
+  char dateStr[20];
+  snprintf(dateStr, sizeof(dateStr), "%s %02d %s",
            days[timeinfo.tm_wday % 7], timeinfo.tm_mday,
-           months[timeinfo.tm_mon % 12], timeinfo.tm_year + 1900);
-  printCentered(String(dateStr), 50 + shiftY, shiftX);
+           months[timeinfo.tm_mon % 12]);
 
-  // Seconds bar removed as requested
+  int dateW = (int)strlen(dateStr) * 6;
+  const int sepW = 11;
+  char tempStr[8] = "";
+  int tempPx = 0;
+  bool hasTemp = hasValidWeatherData();
+  if (hasTemp) {
+    snprintf(tempStr, sizeof(tempStr), "%d", (int)lroundf(weatherTemp));
+    tempPx = (int)strlen(tempStr) * 6 + 10;
+  }
+  int footW = hasTemp ? (dateW + sepW + tempPx) : dateW;
+  int footX = (SCREEN_WIDTH - footW) / 2 + shiftX;
+  int footY = 53 + shiftY;
+  display.setTextSize(1);
+  display.setCursor(footX, footY);
+  display.print(dateStr);
+
+  if (hasTemp) {
+    display.fillCircle(footX + dateW + 5, footY + 3, 1, SSD1306_WHITE);
+    int tx = footX + dateW + sepW;
+    display.setCursor(tx, footY);
+    display.print(tempStr);
+    int tDigitsW = (int)strlen(tempStr) * 6;
+    display.drawCircle(tx + tDigitsW + 2, footY + 1, 1, SSD1306_WHITE);
+    display.setCursor(tx + tDigitsW + 5, footY);
+    display.print("C");
+  }
 
   presentDisplay();
 }
 
 // ---------------------------------------------------------------------------
-// Weather
+// Weather (animated 1-bit pixel icon + split telemetry layout)
 // ---------------------------------------------------------------------------
+static void drawCloudGlyph(int cx, int cy, bool hollow) {
+  if (hollow) {
+    display.drawCircle(cx - 5, cy + 1, 5, SSD1306_WHITE);
+    display.drawCircle(cx + 1, cy - 2, 6, SSD1306_WHITE);
+    display.drawCircle(cx + 7, cy + 2, 4, SSD1306_WHITE);
+    display.fillRect(cx - 8, cy, 18, 6, SSD1306_BLACK);
+    display.drawFastHLine(cx - 6, cy + 6, 15, SSD1306_WHITE);
+  } else {
+    display.fillCircle(cx - 6, cy + 2, 4, SSD1306_WHITE);
+    display.fillCircle(cx, cy - 2, 6, SSD1306_WHITE);
+    display.fillCircle(cx + 7, cy + 1, 5, SSD1306_WHITE);
+    display.fillRect(cx - 7, cy + 1, 16, 6, SSD1306_WHITE);
+  }
+}
+
+static void drawAnimatedWeatherIcon(int cx, int cy, int code, uint32_t now) {
+  float t = (float)(now % 3600UL) / 3600.0f;
+
+  // Clear / Mainly clear -> Rotating sun rays
+  if (code == 0 || code == 1) {
+    display.fillCircle(cx, cy, 5, SSD1306_WHITE);
+    display.drawCircle(cx, cy, 7, SSD1306_BLACK);
+    float baseAng = t * 6.283185f;
+    for (int i = 0; i < 8; i++) {
+      float a = baseAng + (float)i * 0.785398f;
+      int x1 = cx + (int)lroundf(cosf(a) * 8.0f);
+      int y1 = cy + (int)lroundf(sinf(a) * 8.0f);
+      int x2 = cx + (int)lroundf(cosf(a) * 11.5f);
+      int y2 = cy + (int)lroundf(sinf(a) * 11.5f);
+      display.drawLine(x1, y1, x2, y2, SSD1306_WHITE);
+    }
+    return;
+  }
+
+  // Partly cloudy -> Sun peeking above drifting cloud
+  if (code == 2) {
+    int sx = cx - 5;
+    int sy = cy - 6;
+    display.fillCircle(sx, sy, 4, SSD1306_WHITE);
+    float ang = t * 6.283185f;
+    for (int i = 0; i < 6; i++) {
+      float a = ang + (float)i * 1.0472f;
+      display.drawLine(sx + (int)lroundf(cosf(a) * 6.0f),
+                       sy + (int)lroundf(sinf(a) * 6.0f),
+                       sx + (int)lroundf(cosf(a) * 8.0f),
+                       sy + (int)lroundf(sinf(a) * 8.0f), SSD1306_WHITE);
+    }
+    int drift = (int)lroundf(sinf(t * 6.283185f) * 1.5f);
+    display.fillCircle(cx + 2 + drift, cy + 1, 7, SSD1306_BLACK);
+    drawCloudGlyph(cx + 2 + drift, cy + 3, false);
+    return;
+  }
+
+  // Overcast -> Softly drifting cloud
+  if (code == 3) {
+    int drift = (int)lroundf(sinf(t * 6.283185f) * 2.0f);
+    drawCloudGlyph(cx + drift, cy + 1, false);
+    return;
+  }
+
+  // Fog / Mist -> Drifting layered horizontal lines
+  if (code == 45 || code == 48) {
+    for (int row = 0; row < 4; row++) {
+      int dx = (int)lroundf(sinf(t * 6.283185f + row * 1.2f) * 2.5f);
+      int ry = cy - 7 + row * 5;
+      display.fillRoundRect(cx - 11 + dx, ry, 22, 2, 1, SSD1306_WHITE);
+    }
+    return;
+  }
+
+  // Drizzle / Rain / Showers -> Cloud + falling raindrops
+  if ((code >= 51 && code <= 65) || (code >= 80 && code <= 82)) {
+    drawCloudGlyph(cx, cy - 4, false);
+    for (int i = 0; i < 3; i++) {
+      int phase = ((now / 70UL) + (uint32_t)i * 4UL) % 10UL;
+      int rx = cx - 6 + i * 6 - (phase / 3);
+      int ry = cy + 5 + phase;
+      if (ry + 3 <= cy + 14) {
+        display.drawLine(rx, ry, rx - 1, ry + 3, SSD1306_WHITE);
+      }
+    }
+    return;
+  }
+
+  // Snow -> Cloud + twinkling falling flakes
+  if (code >= 71 && code <= 75) {
+    drawCloudGlyph(cx, cy - 4, false);
+    for (int i = 0; i < 3; i++) {
+      int phase = ((now / 120UL) + (uint32_t)i * 4UL) % 10UL;
+      int fx = cx - 7 + i * 7 + (((phase + i) & 1) ? 1 : -1);
+      int fy = cy + 5 + phase;
+      if (fy + 1 <= cy + 14) {
+        display.drawPixel(fx, fy, SSD1306_WHITE);
+        display.drawPixel(fx + 1, fy + 1, SSD1306_WHITE);
+      }
+    }
+    return;
+  }
+
+  // Thunderstorm -> Cloud + flashing lightning bolt
+  if (code >= 95 && code <= 99) {
+    drawCloudGlyph(cx, cy - 5, false);
+    if ((now % 900UL) < 600UL) {
+      display.drawLine(cx + 1, cy + 2, cx - 3, cy + 7, SSD1306_WHITE);
+      display.drawLine(cx + 2, cy + 2, cx - 2, cy + 7, SSD1306_WHITE);
+      display.drawFastHLine(cx - 3, cy + 7, 6, SSD1306_WHITE);
+      display.drawLine(cx + 2, cy + 7, cx - 2, cy + 13, SSD1306_WHITE);
+    }
+    return;
+  }
+
+  // Fallback pleasant sun
+  display.fillCircle(cx, cy, 5, SSD1306_WHITE);
+  display.drawCircle(cx, cy, 8, SSD1306_WHITE);
+}
+
 void drawWeatherScreen() {
   if (!oledOK)
     return;
   display.clearDisplay();
+  display.setTextWrap(false);
   display.setTextColor(SSD1306_WHITE);
+  uint32_t now = millis();
 
   // If weather hasn't loaded yet
   if (!hasValidWeatherData()) {
@@ -149,7 +339,7 @@ void drawWeatherScreen() {
 
     // Smooth eased ping-pong loading bar
     display.drawRoundRect(20, 48, 88, 8, 3, SSD1306_WHITE);
-    float ph = (float)(millis() % 1600) / 1600.0f;
+    float ph = (float)(now % 1600) / 1600.0f;
     float tri = (ph < 0.5f) ? ph * 2.0f : (1.0f - ph) * 2.0f;
     int bx = 22 + (int)lroundf(smooth01(tri) * 70.0f);
     display.fillRoundRect(bx, 50, 14, 4, 2, SSD1306_WHITE);
@@ -157,36 +347,148 @@ void drawWeatherScreen() {
     return;
   }
 
-  // Header: City Name
+  // Header: City left + LIVE dot right
   display.setTextSize(1);
-  printCentered(fitText(weatherCity, 124), 2);
-  display.drawFastHLine(10, 12, SCREEN_WIDTH - 20, SSD1306_WHITE);
+  display.setCursor(4, 2);
+  display.print(fitText(weatherCity, 92));
+  display.fillCircle(104, 5, 2, SSD1306_WHITE);
+  display.setCursor(109, 2);
+  display.print("NOW");
+  display.drawFastHLine(4, 11, SCREEN_WIDTH - 8, SSD1306_WHITE);
 
-  // Center: Temperature with a proper degree ring: "23" + o + "C"
+  // Left: Animated weather icon centered at (23, 31)
+  drawAnimatedWeatherIcon(23, 31, weatherCode, now);
+
+  // Right: Large temperature + condition (x = 46..126)
   char numStr[12];
-  snprintf(numStr, sizeof(numStr), "%d", (int)lroundf(weatherTemp));
-  display.setTextSize(2);
+  int roundedTemp = (int)lroundf(weatherTemp);
+  snprintf(numStr, sizeof(numStr), "%d", roundedTemp);
+  bool compactTemp = (strlen(numStr) >= 3);
+  display.setTextSize(compactTemp ? 2 : 3);
   int16_t x1, y1;
   uint16_t tw, th;
   display.getTextBounds(numStr, 0, 0, &x1, &y1, &tw, &th);
-  int totalW = (int)tw + 6 + 12; // number + ring gap + 'C' (12px at size 2)
-  int sx = (SCREEN_WIDTH - totalW) / 2;
-  display.setCursor(sx, 18);
+  int totalW = (int)tw + 6 + 12; // number + ring + 'C'
+  int sx = 46 + ((80 - totalW) > 0 ? (80 - totalW) / 2 : 0);
+  int ty = compactTemp ? 19 : 15;
+  display.setCursor(sx, ty);
   display.print(numStr);
-  display.drawCircle(sx + (int)tw + 3, 20, 2, SSD1306_WHITE);
-  display.setCursor(sx + (int)tw + 7, 18);
+  display.drawCircle(sx + (int)tw + 3, ty + 2, 2, SSD1306_WHITE);
+  display.setTextSize(2);
+  display.setCursor(sx + (int)tw + 7, compactTemp ? 19 : 21);
   display.print("C");
 
-  // Subtitle: Condition
+  // Condition centered under temperature in right column
   display.setTextSize(1);
-  printCentered(fitText(weatherDesc, 124), 38);
+  String desc = fitText(weatherDesc, 78);
+  display.getTextBounds(desc, 0, 0, &x1, &y1, &tw, &th);
+  int dx = 46 + ((80 - (int)tw) > 0 ? (80 - (int)tw) / 2 : 0);
+  display.setCursor(dx, 41);
+  display.print(desc);
 
-  // Footer: Humidity & Wind
+  // Footer divider & Humidity/Wind telemetry strip
+  display.drawFastHLine(4, 51, SCREEN_WIDTH - 8, SSD1306_WHITE);
   char footStr[32];
-  snprintf(footStr, sizeof(footStr), "H:%d%%  W:%.0fkm/h", weatherHumidity,
-           weatherWind);
-  printCentered(String(footStr), 52);
+  snprintf(footStr, sizeof(footStr), "HUM %d%%   WIND %.0fkm/h",
+           weatherHumidity, weatherWind);
+  printCentered(String(footStr), 54);
 
+  presentDisplay();
+}
+
+// ---------------------------------------------------------------------------
+// Reminder Card (animated ringing bell + wrapped label + tap dismiss footer)
+// ---------------------------------------------------------------------------
+void drawReminderScreen() {
+  if (!oledOK)
+    return;
+  display.clearDisplay();
+  display.setTextWrap(false);
+  display.setTextColor(SSD1306_WHITE);
+  uint32_t now = millis();
+
+  // Header bar: [REMINDER] badge + time
+  display.fillRoundRect(2, 1, 58, 10, 2, SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_BLACK);
+  display.setCursor(7, 2);
+  display.print("REMINDER");
+  display.setTextColor(SSD1306_WHITE);
+
+  uint8_t rh = 0, rm = 0;
+  getRingingReminderTime(rh, rm);
+  struct tm ti;
+  time_t nowT = time(nullptr);
+  localtime_r(&nowT, &ti);
+  if (ti.tm_year > (2016 - 1900)) {
+    rh = (uint8_t)ti.tm_hour;
+    rm = (uint8_t)ti.tm_min;
+  }
+  char tStr[12];
+  uint8_t h12 = rh % 12;
+  if (h12 == 0)
+    h12 = 12;
+  snprintf(tStr, sizeof(tStr), "%u:%02u %s", h12, rm, (rh >= 12) ? "PM" : "AM");
+  int tW = (int)strlen(tStr) * 6;
+  display.setCursor(SCREEN_WIDTH - tW - 3, 2);
+  display.print(tStr);
+  display.drawFastHLine(2, 12, SCREEN_WIDTH - 4, SSD1306_WHITE);
+
+  // Left: Wiggling ringing bell icon at (20, 32)
+  int wig = (int)lroundf(sinf((float)(now % 280UL) / 280.0f * 6.283185f) * 2.0f);
+  int bx = 20 + wig;
+  int by = 30;
+  display.fillCircle(bx, by - 4, 6, SSD1306_WHITE);
+  display.fillRect(bx - 6, by - 4, 12, 8, SSD1306_WHITE);
+  display.fillRoundRect(bx - 8, by + 3, 16, 3, 1, SSD1306_WHITE);
+  display.fillCircle(bx - wig / 2, by + 7, 2, SSD1306_WHITE);
+  if (((now / 200UL) & 1) == 0) {
+    display.drawLine(bx - 10, by - 6, bx - 12, by - 9, SSD1306_WHITE);
+    display.drawLine(bx + 10, by - 6, bx + 12, by - 9, SSD1306_WHITE);
+  }
+
+  // Right: Reminder label (up to 2 clean wrapped lines inside x=40..124)
+  String lbl = getRingingReminderLabel();
+  lbl.trim();
+  if (lbl.length() <= 7) {
+    display.setTextSize(2);
+    display.setCursor(40, 24);
+    display.print(lbl);
+  } else {
+    display.setTextSize(1);
+    const int maxCharsPerLine = 13;
+    String line1 = lbl;
+    String line2 = "";
+    if ((int)lbl.length() > maxCharsPerLine) {
+      int sp = lbl.lastIndexOf(' ', maxCharsPerLine);
+      int cut = (sp >= 4) ? sp : maxCharsPerLine;
+      line1 = lbl.substring(0, cut);
+      line1.trim();
+      line2 = lbl.substring(cut);
+      line2.trim();
+      if ((int)line2.length() > maxCharsPerLine) {
+        line2 = line2.substring(0, maxCharsPerLine - 2) + "..";
+      }
+    }
+    if (line2.length() > 0) {
+      display.setCursor(40, 23);
+      display.print(line1);
+      display.setCursor(40, 34);
+      display.print(line2);
+    } else {
+      display.setCursor(40, 28);
+      display.print(line1);
+    }
+  }
+
+  // Blinking bottom dismiss strip
+  display.drawFastHLine(2, 51, SCREEN_WIDTH - 4, SSD1306_WHITE);
+  if (((now / 450UL) & 1) == 0) {
+    display.setTextSize(1);
+    printCentered("TAP SENSOR TO STOP", 54);
+  }
+
+  display.setTextWrap(true);
   presentDisplay();
 }
 
@@ -212,6 +514,7 @@ void drawBannerScreen() {
     dt = 0.1f;
 
   display.clearDisplay();
+  display.setTextWrap(false);
   display.setTextColor(SSD1306_WHITE);
 
   // Marquee scrolling text only
@@ -299,31 +602,25 @@ void drawConnectingFrame(const char *targetSSID, int frame) {
   // Top Status Rail: KIWI OS . [SEARCH]
   drawStatusHeader("SEARCH", false, 84, 44, 88);
 
-  // Center Animated Wi-Fi Radar Broadcast Pulse (cx = 64, cy = 29)
+  // Center Animated Wi-Fi Radar Broadcast Pulse (cx = 64, cy = 30)
   int cx = 64;
-  int cy = 29;
+  int cy = 30;
   display.fillCircle(cx, cy, 2, SSD1306_WHITE);
 
   int phase = (frame / 2) % 4; // Cycles 0, 1, 2, 3
-  if (phase >= 1) {
-    for (int a = -45; a <= 45; a += 5) {
+  const int arcRadii[3] = {6, 11, 16};
+  const int arcAngles[3] = {45, 50, 55};
+  for (int band = 0; band < 3; band++) {
+    if (phase < band + 1)
+      continue;
+    int rad = arcRadii[band];
+    int lim = arcAngles[band];
+    for (int a = -lim; a <= lim; a += 4) {
       float r = (a - 90) * 0.0174533f;
-      display.drawPixel(cx + (int)lroundf(cosf(r) * 6),
-                        cy + (int)lroundf(sinf(r) * 6), SSD1306_WHITE);
-    }
-  }
-  if (phase >= 2) {
-    for (int a = -50; a <= 50; a += 4) {
-      float r = (a - 90) * 0.0174533f;
-      display.drawPixel(cx + (int)lroundf(cosf(r) * 11),
-                        cy + (int)lroundf(sinf(r) * 11), SSD1306_WHITE);
-    }
-  }
-  if (phase >= 3) {
-    for (int a = -55; a <= 55; a += 3) {
-      float r = (a - 90) * 0.0174533f;
-      display.drawPixel(cx + (int)lroundf(cosf(r) * 16),
-                        cy + (int)lroundf(sinf(r) * 16), SSD1306_WHITE);
+      int px = cx + (int)lroundf(cosf(r) * (float)rad);
+      int py = cy + (int)lroundf(sinf(r) * (float)rad);
+      display.drawPixel(px, py, SSD1306_WHITE);
+      display.drawPixel(px, py + 1, SSD1306_WHITE);
     }
   }
 

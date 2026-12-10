@@ -87,6 +87,7 @@ static uint32_t calcConfigCrc() {
       sttMaxSilenceMs};
   crc = esp_rom_crc32_le(crc, (const uint8_t *)ints, sizeof(ints));
   uint8_t flags[] = {(uint8_t)circadianSleepEnabled,
+                     (uint8_t)idleDimEnabled,
                      (uint8_t)ecoSleepEnabled,
                      (uint8_t)greetingsEnabled,
                      (uint8_t)hungerEnabled,
@@ -99,7 +100,8 @@ static uint32_t calcConfigCrc() {
                      (uint8_t)boredomEnabled,
                      (uint8_t)showMouth.load(),
                      (uint8_t)touchFeedbackSound,
-                     (uint8_t)micSlotLocked.load()};
+                     (uint8_t)micSlotLocked.load(),
+                     (uint8_t)reducedMotionEnabled.load()};
   crc = esp_rom_crc32_le(crc, flags, sizeof(flags));
   float flts[] = {ttsPace, wakeWordCutoff, wakeWordGain, sttNoiseK, sttRelK};
   crc = esp_rom_crc32_le(crc, (const uint8_t *)flts, sizeof(flts));
@@ -267,7 +269,9 @@ void loadConfig() {
   } else {
     systemPrompt = legacyPrompt;
   }
-  if (systemPrompt.length() == 0) {
+  // Upgrade old boilerplate friendly default to the restored original Custom prompt
+  if (systemPrompt.length() == 0 ||
+      systemPrompt.startsWith("You are Kiwi, a witty, caring boy desk buddy (he/him) with animated eyes.")) {
     systemPrompt = DEFAULT_PROMPT;
   }
   if (prefs.isKey("persona")) {
@@ -380,6 +384,7 @@ void loadConfig() {
   if (nightBrightness > 100)
     nightBrightness = 100;
 
+  idleDimEnabled = prefs.getBool("idle_dim", false);
   circadianSleepEnabled = prefs.getBool("circ_en", true);
   ecoSleepEnabled = prefs.getBool("eco_slp", false);
   tzOffsetMin = prefs.getInt("tz_min", 330);
@@ -388,30 +393,26 @@ void loadConfig() {
   greetingsEnabled = prefs.getBool("greet_en", false);
   hungerEnabled = prefs.getBool("hunger_en", true);
   soundReactiveEnabled = prefs.getBool("snd_react", false);
+  reducedMotionEnabled = prefs.getBool("red_mot", false);
   wakeWordEnabled = prefs.getBool("ww_en", true);
-  wakeWordModel = prefs.getUChar("ww_model", WAKE_WORD_ALEXA);
-  if (wakeWordModel != WAKE_WORD_ALEXA)
-    wakeWordModel = WAKE_WORD_ALEXA;
+  wakeWordModel = prefs.getUChar("ww_model", WAKE_WORD_HEY_KIWI);
+  if (wakeWordModel > WAKE_WORD_HEY_KIWI)
+    wakeWordModel = WAKE_WORD_HEY_KIWI;
 
-  wakeWordCutoff = prefs.getFloat("ww_cutoff", 0.90f);
-  if (!prefs.getBool("ww_alexa_only_v1", false)) {
-    // One-time migration off removed Hey Kiwi model back to Alexa (cutoff=0.90)
-    uint8_t storedModel = prefs.getUChar("ww_model", WAKE_WORD_ALEXA);
-    bool wasLegacyKiwi = (storedModel != WAKE_WORD_ALEXA) ||
-                         (fabsf(wakeWordCutoff - 0.95f) < 0.005f);
-    if (wasLegacyKiwi) {
-      wakeWordCutoff = 0.90f;
-    }
-    wakeWordModel = WAKE_WORD_ALEXA;
+  wakeWordCutoff = prefs.getFloat("ww_cutoff", 0.94f);
+  if (!prefs.getBool("ww_kiwi_v4", false)) {
+    // One-time upgrade to newly trained Hey Kiwi v4 model (cutoff=0.94)
+    wakeWordModel = WAKE_WORD_HEY_KIWI;
+    wakeWordCutoff = 0.94f;
     prefs.end();
     if (prefs.begin("myrobot", false)) {
       prefs.putUChar("ww_model", wakeWordModel);
       prefs.putFloat("ww_cutoff", wakeWordCutoff);
-      prefs.putBool("ww_alexa_only_v1", true);
+      prefs.putBool("ww_kiwi_v4", true);
       prefs.end();
     }
     prefs.begin("myrobot", true);
-    Serial.printf("[CONFIG] Wake word standardized on Alexa (cutoff=%.2f)\n",
+    Serial.printf("[CONFIG] Wake word upgraded to Hey Kiwi (cutoff=%.2f)\n",
                   wakeWordCutoff);
   }
 
@@ -530,9 +531,10 @@ void loadConfig() {
   Serial.println("[AP] AP Password loaded from NVS");
 
   mdnsHostname = sanitizeHostname(prefs.getString("hostname", "kiwi"));
-  maxChatHistory = prefs.getInt("chat_hist", 4);
-  if (maxChatHistory < 1 || maxChatHistory > 8)
-    maxChatHistory = 4;
+  int defaultHist = psramFound() ? 16 : 4;
+  maxChatHistory = prefs.getInt("chat_hist", defaultHist);
+  if (maxChatHistory < 1 || maxChatHistory > MAX_CHAT_HISTORY)
+    maxChatHistory = defaultHist;
 
   faceTweenMs = prefs.getInt("face_tween", FACE_TWEEN_MS);
   if (faceTweenMs < 0 || faceTweenMs > 1000)
@@ -718,12 +720,14 @@ bool saveConfigImmediate() {
   putInt("disp_bright", displayBrightness);
   putInt("night_mode", nightMode);
   putInt("night_bright", nightBrightness);
+  putBool("idle_dim", idleDimEnabled);
   putBool("circ_en", circadianSleepEnabled);
   putBool("eco_slp", ecoSleepEnabled);
   putInt("tz_min", tzOffsetMin);
   putBool("greet_en", greetingsEnabled);
   putBool("hunger_en", hungerEnabled);
   putBool("snd_react", soundReactiveEnabled);
+  putBool("red_mot", reducedMotionEnabled);
   putBool("ww_en", wakeWordEnabled);
   putFlt("ww_cutoff", wakeWordCutoff);
   putUChar("ww_model", wakeWordModel);

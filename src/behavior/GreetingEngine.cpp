@@ -303,8 +303,11 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
     lastProgressAt = millis();
     cancelRequest = false;
     robotStateDesc = "Greeting...";
-    setEmotion(EMOTION_HAPPY);
-    setFlourish(FL_STAR);
+    // Stay in EMOTION_IDLE while LLM + TTS prepare; AiTtsService flips
+    // IDLE -> SPEAKING the moment audio actually starts playing.
+    if (currentEmotion != EMOTION_IDLE) {
+      setEmotion(EMOTION_IDLE);
+    }
 
     if (canLlm) {
       greeting = generateLlmGreeting(hour, minute, wday, ownerName);
@@ -342,6 +345,7 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
     robotStateDesc = "Ready";
     if (spoken) {
       setEmotion(EMOTION_HAPPY);
+      setFlourish(FL_STAR);
       returnIdleAt = millis() + 1200;
       emotionAutoReturnAt = returnIdleAt.load();
       return true;

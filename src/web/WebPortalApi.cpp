@@ -1,6 +1,7 @@
 #include "behavior/CircadianEngine.h"
 #include "behavior/InteractionManager.h"
 #include "commands/ActionExecutor.h"
+#include "commands/ReminderService.h"
 #include "behavior/HungerEngine.h"
 #include "config/AppConfig.h"
 #include "face/FaceEngine.h"
@@ -207,20 +208,21 @@ void handleStatus() {
   }
 
   static const char *names[] = {
-      "idle",      "listening",  "thinking", "speaking", "happy", "excited",
-      "sad",       "confused",   "angry",    "sleeping", "error", "petted",
-      "surprised", "wink",       "smug",     "curious",  "bored", "laughing",
-      "scared",    "suspicious", "relieved", "proud",    "dizzy", "lovestruck",
-      "evil",      "crying",     "hearts",   "dead",     "cool",  "shocked",
-      "singing",   "party",      "nervous",  "cute"};
+      "idle",      "listening",  "thinking", "speaking", "happy",   "excited",
+      "sad",       "confused",   "angry",    "sleeping", "error",   "petted",
+      "surprised", "wink",       "smug",     "curious",  "bored",   "laughing",
+      "scared",    "suspicious", "proud",    "dizzy",    "evil",    "crying",
+      "hearts",    "dead",       "cool",     "singing",  "party",   "nervous",
+      "cute"};
+  constexpr int kEmotionCount = (int)(sizeof(names) / sizeof(names[0]));
   int idx = startRecording ? (int)EMOTION_LISTENING : (int)currentEmotion;
-  if (idx < 0 || idx > 33)
+  if (idx < 0 || idx >= kEmotionCount)
     idx = 0;
   const char *emotionName = names[idx];
   if (idx == (int)EMOTION_PETTED) {
     static const char *const petNames[] = {
-        "love",   "giggle",  "shy",       "sparkle",   "kiss",
-        "cuddle", "playful", "sleepy",    "proud_pet", "petted"};
+        "hearts", "laughing", "shy",    "excited", "kiss",
+        "happy",  "wink",     "sleepy", "proud",   "surprised"};
     int pm = (int)petMood.load();
     if (pm >= 0 && pm < PET_MOOD_COUNT) {
       emotionName = petNames[pm];
@@ -243,6 +245,7 @@ void handleStatus() {
   j += ",\"boredom_mins\":" + String(boredomMinutes);
   j += ",\"skin\":\"" + String(skinNames[skIdx]) + "\"";
   j += ",\"mouth\":" + String(showMouth ? "true" : "false");
+  j += ",\"reducedMotion\":" + String(reducedMotionEnabled ? "true" : "false");
   j += ",\"greetings\":{\"enabled\":" +
        String(greetingsEnabled ? "true" : "false") + "}";
   // Status JSON: soundReactive (snd_react)
@@ -274,6 +277,7 @@ void handleStatus() {
   j += ",\"volume\":" + String(speakerVolume);
   j += ",\"ttsPace\":" + String(ttsPace, 2);
   j += ",\"brightness\":" + String(displayBrightness);
+  j += ",\"idleDim\":" + String(idleDimEnabled ? "true" : "false");
   j += ",\"nightMode\":" + String(nightMode);
   j += ",\"nightBrightness\":" + String(nightBrightness);
   j += ",\"circadian\":" + buildCircadianJson(true);
@@ -293,6 +297,9 @@ void handleStatus() {
   j += ",\"timer_active\":" + String(isRobotTimerActive() ? "true" : "false");
   j += ",\"timer_ringing\":" + String(isRobotTimerRinging() ? "true" : "false");
   j += ",\"timer_remaining\":" + String(getRobotTimerRemainingSec());
+  j += ",\"rem_ringing\":" + String(isReminderRinging() ? "true" : "false");
+  j += ",\"rem_ring_label\":\"" + escJson(getRingingReminderLabel()) + "\"";
+  j += ",\"reminders\":" + buildRemindersJson();
   j += ",\"hunger\":\"" +
        String(isKiwiAngry() ? "angry"
                             : (isKiwiHungry() ? "hungry" : "satisfied")) +
@@ -304,6 +311,7 @@ void handleStatus() {
        escJson(startRecording ? String("Listening...") : robotStateDesc) + "\"";
   j += ",\"question\":\"" + escJson(lastTranscribedQuestion) + "\"";
   j += ",\"answer\":\"" + escJson(lastLlmAnswer) + "\"";
+  j += ",\"repeatReady\":" + String(hasLastTtsReplay() ? "true" : "false");
   j += ",\"version\":\"" + String(FIRMWARE_VER) + "\"";
   bool wifiUp = (WiFi.status() == WL_CONNECTED);
   int wifiRssi = wifiUp ? WiFi.RSSI() : -100;
@@ -383,6 +391,36 @@ void handleStatus() {
   server.send(200, "application/json", j);
 }
 
+void handleFaceFrame() {
+  notifyWebRequest();
+  if (!verifyPortalSameOrigin()) {
+    sendPortalRejectOrigin();
+    return;
+  }
+  uint32_t clientGen = 0;
+  if (server.hasArg("gen")) {
+    clientGen = (uint32_t)strtoul(server.arg("gen").c_str(), nullptr, 10);
+  }
+  uint8_t frame[1024];
+  uint32_t curGen = 0;
+  bool unchanged = false;
+  if (!copyOledMirrorFrame(frame, sizeof(frame), &curGen, clientGen,
+                           &unchanged)) {
+    server.send(503, "text/plain", "OLED offline");
+    return;
+  }
+  server.sendHeader("Connection", "close");
+  server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  server.sendHeader("X-Display-On", displayPowerState.load() ? "1" : "0");
+  server.sendHeader("X-Frame-Gen", String(curGen));
+  if (unchanged) {
+    server.send(204, "text/plain", "");
+    return;
+  }
+  server.send_P(200, "application/octet-stream", (const char *)frame,
+                sizeof(frame));
+}
+
 void handleConfigApi() {
   notifyWebRequest();
   if (!verifyPortalSameOrigin()) {
@@ -433,6 +471,8 @@ void handleConfigApi() {
        escJson(personalityMode) + "\",\"prompt\":\"" + escJson(systemPrompt) +
        "\",\"customPrompt\":\"" + escJson(systemPrompt) + "\",";
   j += "\"brightness\":" + String(displayBrightness) +
+       ",\"idleDim\":" + String(idleDimEnabled ? "true" : "false") +
+       ",\"reducedMotion\":" + String(reducedMotionEnabled ? "true" : "false") +
        ",\"nightMode\":" + String(nightMode) +
        ",\"nightBrightness\":" + String(nightBrightness) + ",";
   j += "\"circadian\":" + buildCircadianJson(false) + ",";
@@ -655,6 +695,9 @@ void processPendingSound() {
     break;
   case 10:
     executeShinchanDanceAction();
+    break;
+  case 11:
+    playLastTtsReplay();
     break;
   }
 }

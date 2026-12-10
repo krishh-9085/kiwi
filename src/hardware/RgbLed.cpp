@@ -225,9 +225,13 @@ void rgbLedUpdate() {
     float w = 0.5f + 0.5f * periodicSin(now, 4189UL); // ~4.2s respiration
     breathScale = 0.25f + 0.75f * powf(w, 2.2f);
   } else {
-    // Check speech/answering state first (even if emotion hasn't caught up)
+    // Preserve expressive emotional LED tint while speaking; use emerald green
+    // only for neutral/thinking/default speech states.
     Emotion em = emSnapshot;
-    if (isSpeechPlaying() && em != EMOTION_LISTENING) {
+    const bool speaking = isSpeechPlaying();
+    if (speaking && em != EMOTION_LISTENING &&
+        (em == EMOTION_IDLE || em == EMOTION_THINKING ||
+         em == EMOTION_SPEAKING)) {
       em = EMOTION_SPEAKING;
     }
 
@@ -268,6 +272,9 @@ void rgbLedUpdate() {
       case EMOTION_HAPPY:
       case EMOTION_EXCITED:
       case EMOTION_PARTY:
+      case EMOTION_PROUD:
+      case EMOTION_SMUG:
+      case EMOTION_SINGING:
         // Sunny Warm Gold / Yellow
         targetR = 255.0f;
         targetG = 180.0f;
@@ -277,7 +284,6 @@ void rgbLedUpdate() {
 
       case EMOTION_PETTED:
       case EMOTION_HEARTS:
-      case EMOTION_LOVESTRUCK:
       case EMOTION_CUTE:
         // Sweet Rose Pink
         targetR = 255.0f;
@@ -306,6 +312,8 @@ void rgbLedUpdate() {
 
       case EMOTION_CONFUSED:
       case EMOTION_CURIOUS:
+      case EMOTION_SURPRISED:
+      case EMOTION_NERVOUS:
         // Warm Orange / Amber
         targetR = 255.0f;
         targetG = 110.0f;
@@ -329,6 +337,14 @@ void rgbLedUpdate() {
         targetB = 110.0f;
         breathScale = 0.70f + 0.30f * periodicSin(now, 2513UL);
         break;
+    }
+
+    if (speaking && em != EMOTION_SPEAKING && em != EMOTION_LISTENING &&
+        em != EMOTION_ERROR) {
+      float spk = getSpeechAmplitude();
+      float spkBoost = (spk > 0.02f) ? (spk * 2.8f) : 0.0f;
+      if (spkBoost > 0.65f) spkBoost = 0.65f;
+      breathScale = (breathScale * 0.55f) + spkBoost;
     }
   }
 

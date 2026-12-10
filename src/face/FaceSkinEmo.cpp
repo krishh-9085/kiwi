@@ -11,7 +11,7 @@ static inline float clampf(float v, float lo, float hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// Procedural solid glowing heart eye for Love / Lovestruck / Petted Love
+// Procedural solid glowing heart eye for Hearts / Petted Love
 static void drawEmoHeart(int cx, int cy, int w, int h) {
   int hr = maxI(3, w / 4);
   int circleY = cy - h / 8;
@@ -67,8 +67,8 @@ void drawEmoEyeForState(Emotion emotion, PetMood pm, int cx, int cy, int w,
     return;
   }
 
-  // 2. Love / Hearts: EMO's signature glowing heart eyes
-  if (emotion == EMOTION_HEARTS || emotion == EMOTION_LOVESTRUCK ||
+  // 2. Hearts / Petted Love: EMO's signature glowing heart eyes
+  if (emotion == EMOTION_HEARTS ||
       (emotion == EMOTION_PETTED && pm == PET_LOVE)) {
     drawEmoHeart(cx, cy, w, h);
     return;

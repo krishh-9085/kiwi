@@ -21,13 +21,15 @@ bool executeRobotAction(const String &actionCmd);
 // Maps friendly skin name to EyeSkin enum
 bool setEyeSkinByName(const String &nameIn);
 
-// Switches active personality mode ("friendly", "funny", "serious", "bakchod", "cute", "custom")
+// Switches active personality mode ("friendly", "funny", "serious", "savage", "cute", "custom")
 Emotion getPersonalityEmotion(const String &modeIn);
 bool applyPersonalityMode(const String &modeIn, bool resetHistory = true,
                           bool save = true, bool withFeedback = true);
 
 // Plays named sound effect
 void triggerSoundByName(const String &nameIn);
+void clearDeferredActionSound();
+bool playDeferredActionSound();
 
 // Performs Kiwi's Shinchan "Balle Balle Te Shava Shava" dance choreography
 bool executeShinchanDanceAction();

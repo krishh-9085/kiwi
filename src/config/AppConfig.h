@@ -65,8 +65,22 @@ extern uint32_t bootSetupEnterAt;
 #define SCREEN_HEIGHT 64
 #define OLED_ADDR 0x3C
 
+// 1 = 1.3" SH1106 I2C OLED (page addressing + col offset 2), 0 = 0.96" SSD1306 OLED
+#ifndef OLED_DRIVER_SH1106
+#define OLED_DRIVER_SH1106 1
+#endif
+
+// Standard 1.3" SH1106 maps 128 visible columns inside 132-col GDRAM starting at col 2
+#ifndef SH1106_COL_OFFSET
+#define SH1106_COL_OFFSET 2
+#endif
+
 #ifndef FACE_I2C_CLK_DURING
+#if OLED_DRIVER_SH1106
+#define FACE_I2C_CLK_DURING 400000UL
+#else
 #define FACE_I2C_CLK_DURING 800000UL
+#endif
 #endif
 
 #define FACE_TWEEN_MS 220
@@ -83,7 +97,7 @@ extern const char *NTP_SERVER_2;
 #define MIC_SLOT_OFFSET 0
 #define MIC_GAIN 4.5f
 #define UPLOAD_BATCH 1024
-#define LLM_MAX_TOKENS 800
+#define LLM_MAX_TOKENS 4096
 #define TTS_MAX_CHARS 600
 #define NOISE_GATE_THRESHOLD 60
 #define SOUND_REACT_ACTIVE_LEVEL 0.05f
@@ -92,7 +106,7 @@ extern const char *NTP_SERVER_2;
 
 // ---------- Streaming TTS & Latency Optimization ----------
 #ifndef LLM_STREAM_TTS
-#define LLM_STREAM_TTS 0 // 0 = Full-turn fluent natural speech (no choppy sentence gaps or multi-second pauses)
+#define LLM_STREAM_TTS 0 // 0 = Full-turn fluent natural speech (avoids mid-turn stream stops/gaps)
 #endif
 #ifndef STREAM_TTS_MIN_MAX_ALLOC
 #define STREAM_TTS_MIN_MAX_ALLOC 16000 // ESP32-S3 dual-core optimized (was 45000)
@@ -211,18 +225,21 @@ enum NightMode { NIGHT_SAME_AS_DAY = 0, NIGHT_DIM = 1, NIGHT_SCREEN_OFF = 2 };
 extern int displayBrightness; // Daytime display brightness (0-100%, default 80)
 extern int nightMode;       // 0: Same as day, 1: Dim, 2: Screen off (default 1)
 extern int nightBrightness; // Night display brightness (0-100%, default 10)
+extern bool idleDimEnabled; // NVS: idle_dim (false = stay bright on direct power, true = dim after 60s idle)
 extern bool circadianSleepEnabled;
 extern bool ecoSleepEnabled;       // NVS: eco_slp (false = Desk Mode, true = Hardware Light/Deep Sleep)
 extern int tzOffsetMin;            // NVS: tz_min (minutes from UTC, default 330 = IST +05:30)
 extern bool greetingsEnabled;
 extern bool hungerEnabled;         // NVS: hunger_en (default true)
 extern std::atomic<bool> soundReactiveEnabled; // NVS: snd_react
+extern std::atomic<bool> reducedMotionEnabled; // NVS: red_mot (disable sigh/yawn/tilt, slow blinks)
 enum WakeWordModelType : uint8_t {
-    WAKE_WORD_ALEXA = 0
+    WAKE_WORD_ALEXA = 0,
+    WAKE_WORD_HEY_KIWI = 1
 };
 extern std::atomic<bool> wakeWordEnabled; // NVS: ww_en (default true)
-extern float wakeWordCutoff;      // NVS: ww_cutoff (default 0.90 for Alexa)
-extern uint8_t wakeWordModel;     // NVS: ww_model (0=Alexa)
+extern float wakeWordCutoff;      // NVS: ww_cutoff (default 0.94 for Hey Kiwi)
+extern uint8_t wakeWordModel;     // NVS: ww_model (0=Alexa, 1=Hey Kiwi)
 extern float wakeWordGain;        // NVS: ww_gain (default 8.0f)
 extern bool wakeWordSpikeTrigger; // NVS: ww_spike (default false)
 extern std::atomic<bool> rgbLedEnabled;        // NVS: rgb_en (default true)

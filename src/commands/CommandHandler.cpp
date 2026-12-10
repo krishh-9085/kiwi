@@ -236,9 +236,10 @@ bool handleWeatherCommand(const String &qIn) {
   if (!isWeather) {
     if (hasWord(q, {"temp", "temperature", "taapmaan", "barish", "rain",
                     "garmi", "thand"}) ||
-        hasAny(q, {"तापमान"})) {
+        hasAny(q, {"तापमान", "बारिश", "गर्मी", "ठंड", "ठंडी"})) {
       if (hasWord(q, {"outside", "today", "aaj", "bahar", "current", "now",
                       "city", "forecast", "degree", "here"}) ||
+          hasAny(q, {"आज", "अभी", "बाहर", "शहर", "डिग्री"}) ||
           q.length() <= 25) {
         isWeather = true;
       }
@@ -550,9 +551,9 @@ bool handlePersonalityCommand(const String &qIn) {
     const char *enReply;
   };
   static const ModeEntry MODES[] = {
-      {"bakchod",
-       "Lo bhai, full bakchod mode chalu! Ab bata kiski class lagani hai?",
-       "Bakchod roast mode activated! Watch out, no mercy now!"},
+      {"savage",
+       "Savage mode on! Ab dekh bhai, seedha unfiltered roast aur banter chalega!",
+       "Savage roast mode activated! Watch out, no mercy now!"},
       {"funny",
        "Haha comedy mode on! Ab har baat pe hasne ko taiyaar raho!",
        "Funny mode on! Ready with jokes and punchlines!"},
@@ -567,10 +568,11 @@ bool handlePersonalityCommand(const String &qIn) {
        "Friendly mode restored! How can I help?"}};
 
   String target = "";
-  if (hasWord(q, {"bakchod", "backchod", "bakchodi", "bakchodh", "bachod",
-                  "bhakchod", "roast", "savage", "tapori", "dank"}) ||
-      hasAny(q, {"बकचोद", "रोस्ट"})) {
-    target = "bakchod";
+  if (hasWord(q, {"savage", "roast", "roaster", "bakchod", "backchod",
+                  "bakchodi", "bakchodh", "bachod", "bhakchod", "tapori",
+                  "dank", "bindaas"}) ||
+      hasAny(q, {"सैवेज", "रोस्ट", "बकचोद"})) {
+    target = "savage";
   } else if (hasWord(q, {"funny", "comedy", "comedian", "meme", "mazakiya", "hasao"}) ||
              hasAny(q, {"फनी", "कॉमेडी", "मजाकिया"})) {
     target = "funny";
@@ -625,5 +627,29 @@ bool handleNewTopicCommand(const String &qIn) {
                    !hasAny(q, {"naya", "bhool", "jao"}));
   speakText(preferEn ? "Alright, starting fresh! Ask me anything new."
                      : "Theek hai, sab bhool gaya. Naya sawal poocho!");
+  return true;
+}
+
+// ============================================================
+// COMMAND: 0MS REPEAT LAST REPLY FROM PSRAM
+// ============================================================
+bool handleRepeatCommand(const String &qIn) {
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
+
+  if (!hasAny(q, {"repeat", "repeat that", "say that again", "say again",
+                  "firse bolo", "phirse bolo", "fir se bolo", "phir se bolo",
+                  "dobara bolo", "ek baar aur", "kya bola", "kya kaha",
+                  "फिर से बोलो", "दोबारा बोलो", "रिपीट"})) {
+    return false;
+  }
+
+  if (playLastTtsReplay()) {
+    return true;
+  }
+  bool preferEn = (replyLang == "en") ||
+                  (sttLang == "en" && !containsDevanagari(qIn) &&
+                   !hasAny(q, {"firse", "phirse", "dobara", "bolo", "kya"}));
+  speakText(preferEn ? "Nothing recent to repeat yet."
+                     : "Abhi repeat karne ke liye koi pichhla jawab nahi hai.");
   return true;
 }

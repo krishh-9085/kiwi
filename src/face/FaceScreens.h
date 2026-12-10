@@ -3,6 +3,7 @@
 
 void drawClockScreen();
 void drawWeatherScreen();
+void drawReminderScreen();
 void drawBannerScreen();
 void showErrorFace(uint32_t ms);
 void drawMessage(const char *l1, const char *l2 = "");

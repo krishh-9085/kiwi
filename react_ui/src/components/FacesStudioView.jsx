@@ -249,6 +249,7 @@ export default function FacesStudioView({
   const currentEmotion = status?.emotion || 'idle'
   const currentSkin = status?.skin || 'kiwi'
   const showMouth = status?.mouth ?? true
+  const reducedMotion = status?.reducedMotion ?? false
   const activeSkinObj = useMemo(
     () => ALL_SKINS.find((s) => s.id.toLowerCase() === currentSkin.toLowerCase()),
     [currentSkin]
@@ -289,6 +290,17 @@ export default function FacesStudioView({
     const nextVal = showMouth ? '0' : '1'
     const res = await onTriggerAction(`/do?mouth=${nextVal}`)
     notifyAction(res, showMouth ? 'Mouth hidden (speaking only)' : 'Mouth & Lips visible on OLED')
+  }
+
+  const handleToggleReducedMotion = async () => {
+    const nextVal = reducedMotion ? '0' : '1'
+    const res = await onTriggerAction(`/do?reduced_motion=${nextVal}`)
+    notifyAction(
+      res,
+      reducedMotion
+        ? 'Full lively idle motion restored'
+        : 'Reduced Motion enabled (no sigh/yawn/head tilt)'
+    )
   }
 
   const handleScreenToggle = async (mode, label, toastMsg) => {
@@ -650,32 +662,62 @@ export default function FacesStudioView({
             </span>
           </div>
 
-          <div
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '8px',
-              padding: '4px 6px 4px 10px',
-              borderRadius: '999px',
-              background: 'var(--card-subtle)',
-              border: '1px solid var(--border-light)',
-              flexShrink: 0
-            }}
-          >
-            <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--text-muted)' }}>
-              Mouth
-            </span>
-            <Tooltip title={showMouth ? 'Disable OLED animated mouth' : 'Enable OLED animated mouth'}>
-              <label className="flux-toggle flux-toggle-sm" style={{ margin: 0, gap: 0, cursor: 'pointer', '--toggle-accent': '#06B6D4' }}>
-                <input
-                  type="checkbox"
-                  checked={Boolean(showMouth)}
-                  onChange={handleToggleMouth}
-                />
-                <span className="flux-sr-only">Toggle animated OLED mouth</span>
-                <span className="flux-toggle-slider" />
-              </label>
-            </Tooltip>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <div
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '4px 6px 4px 10px',
+                borderRadius: '999px',
+                background: 'var(--card-subtle)',
+                border: '1px solid var(--border-light)',
+                flexShrink: 0
+              }}
+            >
+              <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--text-muted)' }}>
+                Mouth
+              </span>
+              <Tooltip title={showMouth ? 'Disable OLED animated mouth' : 'Enable OLED animated mouth'}>
+                <label className="flux-toggle flux-toggle-sm" style={{ margin: 0, gap: 0, cursor: 'pointer', '--toggle-accent': '#06B6D4' }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(showMouth)}
+                    onChange={handleToggleMouth}
+                  />
+                  <span className="flux-toggle-slider" />
+                  <span className="flux-sr-only">Toggle animated OLED mouth</span>
+                </label>
+              </Tooltip>
+            </div>
+
+            <div
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '4px 6px 4px 10px',
+                borderRadius: '999px',
+                background: 'var(--card-subtle)',
+                border: '1px solid var(--border-light)',
+                flexShrink: 0
+              }}
+            >
+              <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--text-muted)' }}>
+                Reduced Motion
+              </span>
+              <Tooltip title={reducedMotion ? 'Restore sigh, yawn, head tilt & normal blinks' : 'Disable sigh, yawn, head tilt & lower blink rate'}>
+                <label className="flux-toggle flux-toggle-sm" style={{ margin: 0, gap: 0, cursor: 'pointer', '--toggle-accent': '#8B5CF6' }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(reducedMotion)}
+                    onChange={handleToggleReducedMotion}
+                  />
+                  <span className="flux-toggle-slider" />
+                  <span className="flux-sr-only">Toggle reduced idle motion</span>
+                </label>
+              </Tooltip>
+            </div>
           </div>
         </div>
 

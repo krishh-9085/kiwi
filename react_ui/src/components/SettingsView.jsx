@@ -40,10 +40,24 @@ const MIC_MODE_OPTIONS = [
   { val: '1', lbl: 'Right Mic (Ch 1)' }
 ]
 
+const WAKE_WORD_MODEL_OPTIONS = [
+  { val: '1', lbl: 'Hey Kiwi (Custom v4 · 0.94)' },
+  { val: '0', lbl: 'Alexa (0.90)' }
+]
+
 const REPLY_LANG_OPTIONS = [
   { val: '', lbl: 'Auto (Match User Language)' },
   { val: 'hi', lbl: 'Hindi / Hinglish' },
   { val: 'en', lbl: 'English Only' }
+]
+
+const CHAT_HIST_OPTIONS = [
+  { val: '4', lbl: '4 Turns (Compact)' },
+  { val: '8', lbl: '8 Turns' },
+  { val: '12', lbl: '12 Turns' },
+  { val: '16', lbl: '16 Turns (PSRAM Default)' },
+  { val: '20', lbl: '20 Turns (Long)' },
+  { val: '24', lbl: '24 Turns (Max PSRAM)' }
 ]
 
 const TOUCH_ACTION_OPTIONS = [
@@ -240,13 +254,14 @@ export default function SettingsView({
     stt_noise_k: 2.2,
     stt_rel_k: 0.20,
     stt_max_sil: 1200,
-    ww_model: '0',
-    ww_cutoff: 0.90,
+    ww_model: '1',
+    ww_cutoff: 0.94,
     ww_gain: 8.0,
     ww_spike: '0',
     mic_mode: 'auto',
     llmprovider: 'gemini',
     replang: '',
+    chat_hist: '16',
     llmmodel: 'gemini-2.5-flash',
     llmurl: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
     groqmodel: 'openai/gpt-oss-120b',
@@ -342,13 +357,14 @@ export default function SettingsView({
         stt_noise_k: config.sttVad?.noiseK ?? prev.stt_noise_k,
         stt_rel_k: config.sttVad?.relK ?? prev.stt_rel_k,
         stt_max_sil: config.sttVad?.maxSilenceMs ?? prev.stt_max_sil,
-        ww_model: '0',
+        ww_model: config.wakeWord?.model != null ? String(config.wakeWord.model) : prev.ww_model,
         ww_cutoff: config.wakeWord?.cutoff ?? prev.ww_cutoff,
         ww_gain: config.wakeWord?.gain ?? prev.ww_gain,
         ww_spike: config.wakeWord?.spike != null ? (config.wakeWord.spike ? '1' : '0') : prev.ww_spike,
         mic_mode: config.mic ? (config.mic.locked ? String(config.mic.slot ?? 0) : 'auto') : prev.mic_mode,
         llmprovider: config.llm?.provider || config.llmProvider || prev.llmprovider,
         replang: config.replyLang ?? prev.replang,
+        chat_hist: config.maxChatHistory != null ? String(config.maxChatHistory) : prev.chat_hist,
         llmmodel: loadedLlmModel,
         llmurl: loadedLlmUrl,
         groqmodel: config.llm?.groqModel || config.groqModel || prev.groqmodel,
@@ -414,7 +430,7 @@ export default function SettingsView({
         dirtyFieldsRef.current.add('llmurl')
       }
       if (name === 'ww_model') {
-        updated.ww_cutoff = 0.90
+        updated.ww_cutoff = val === '1' ? 0.94 : 0.90
         dirtyFieldsRef.current.add('ww_cutoff')
       }
       return updated
@@ -427,7 +443,7 @@ export default function SettingsView({
       customPromptDraftRef.current = formData.prompt
     }
     const nextPrompt = modeId === 'custom'
-      ? (customPromptDraftRef.current || formData.prompt)
+      ? (customPromptDraftRef.current || meta.prompt || formData.prompt)
       : (meta.prompt || formData.prompt)
 
     dirtyFieldsRef.current.add('personality')
@@ -1068,19 +1084,9 @@ export default function SettingsView({
             <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '12px' }}>
               Microphone &amp; Wake-Word Sensitivity
             </h3>
-            <div style={{ marginBottom: '12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-              <span style={{ ...fieldLabelStyle, marginBottom: 0, fontWeight: 600 }}>Wake Word Model</span>
-              <span style={{
-                fontSize: '11.5px',
-                fontWeight: 700,
-                color: 'var(--text-dark)',
-                padding: '4px 10px',
-                borderRadius: '999px',
-                background: 'var(--card-muted)',
-                border: '1px solid var(--border-light)'
-              }}>
-                Alexa (Active)
-              </span>
+            <div style={{ marginBottom: '12px' }}>
+              <label htmlFor="cfg-ww_model" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Wake Word Model (ww_model)</label>
+              <FluxSelect id="cfg-ww_model" name="ww_model" value={formData.ww_model} onChange={handleChange} options={WAKE_WORD_MODEL_OPTIONS} />
             </div>
             <div className="flux-grid-2" style={{ gap: '14px', marginBottom: '12px' }}>
               <div>
@@ -1261,6 +1267,17 @@ export default function SettingsView({
                 value={formData.replang}
                 onChange={handleChange}
                 options={REPLY_LANG_OPTIONS}
+              />
+            </div>
+
+            <div style={{ gridColumn: '1 / -1' }}>
+              <label htmlFor="cfg-chat-hist" style={fieldLabelStyle}>CONVERSATION MEMORY TURNS (2MB PSRAM)</label>
+              <FluxSelect
+                id="cfg-chat-hist"
+                name="chat_hist"
+                value={String(formData.chat_hist)}
+                onChange={handleChange}
+                options={CHAT_HIST_OPTIONS}
               />
             </div>
           </div>
@@ -1805,7 +1822,7 @@ export default function SettingsView({
                 style={{ borderRadius: '14px', resize: 'vertical', lineHeight: 1.5, minHeight: '116px' }}
               />
               <small style={{ display: 'block', marginTop: '6px', color: 'var(--text-muted)', fontSize: '12px' }}>
-                Switch live above or by voice (&quot;Kiwi bakchod mode on&quot;, &quot;serious mode me aao&quot;). Editing text switches to Custom.
+                Switch live above or by voice (&quot;Kiwi savage mode on&quot;, &quot;serious mode me aao&quot;). Editing text switches to Custom.
               </small>
             </div>
           </div>

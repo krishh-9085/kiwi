@@ -41,7 +41,24 @@ void pumpUI() {
 void triggerPetReaction() {
   if (busyProcessing)
     return;
-  PetMood pm = (PetMood)random(0, PET_MOOD_COUNT - 1); // Exclude PET_SURPRISED
+  // Escalate affection across consecutive pets within a 10-second bonding window.
+  static uint8_t s_petStreak = 0;
+  static uint32_t s_lastPetAt = 0;
+  uint32_t now = millis();
+  if (s_lastPetAt != 0 && (uint32_t)(now - s_lastPetAt) <= 10000UL) {
+    if (s_petStreak < 3) s_petStreak++;
+  } else {
+    s_petStreak = 1;
+  }
+  s_lastPetAt = now;
+
+  static const PetMood kStage1[] = {PET_SPARKLE, PET_PROUD, PET_PLAYFUL};
+  static const PetMood kStage2[] = {PET_GIGGLE, PET_SHY, PET_PLAYFUL};
+  static const PetMood kStage3[] = {PET_CUDDLE, PET_LOVE, PET_KISS};
+  const PetMood *pool = (s_petStreak == 1) ? kStage1
+                        : (s_petStreak == 2) ? kStage2
+                                             : kStage3;
+  PetMood pm = pool[random(0, 3)];
   Flourish fl = FL_SPARKLE;
   switch (pm) {
   case PET_LOVE:
@@ -65,7 +82,6 @@ void triggerPetReaction() {
     break;
   }
 
-  uint32_t now = millis();
   {
     FaceStateGuard guard;
     petMood = pm;
@@ -151,7 +167,7 @@ Emotion detectVocalEmotion(const String &text) {
       {"satisfied", 5, EMOTION_HAPPY},      {"cheerful", 5, EMOTION_HAPPY},
       {"joyful", 5, EMOTION_HAPPY},         {"glad", 5, EMOTION_HAPPY},
       // 7. Shocked / Surprised
-      {"shocked", 6, EMOTION_SHOCKED},
+      {"shocked", 6, EMOTION_SURPRISED},
       {"surprised", 7, EMOTION_SURPRISED},  {"amazed", 7, EMOTION_SURPRISED},
       {"astonished", 7, EMOTION_SURPRISED}, {"gasp", 7, EMOTION_SURPRISED},
       {"gasps", 7, EMOTION_SURPRISED},
@@ -167,13 +183,13 @@ Emotion detectVocalEmotion(const String &text) {
       {"whisper", 10, EMOTION_CUTE},        {"whispers", 10, EMOTION_CUTE},
       {"whispering", 10, EMOTION_CUTE},     {"soft", 10, EMOTION_CUTE},
       {"breathy", 10, EMOTION_CUTE},        {"gentle", 10, EMOTION_CUTE},
-      // 11. Relieved / Calm / Sigh
-      {"calm", 11, EMOTION_RELIEVED},       {"relieved", 11, EMOTION_RELIEVED},
-      {"peaceful", 11, EMOTION_RELIEVED},   {"relaxed", 11, EMOTION_RELIEVED},
-      {"sigh", 11, EMOTION_RELIEVED},       {"sighs", 11, EMOTION_RELIEVED},
-      {"sighing", 11, EMOTION_RELIEVED},    {"groan", 11, EMOTION_RELIEVED},
-      {"groaning", 11, EMOTION_RELIEVED},   {"pant", 11, EMOTION_RELIEVED},
-      {"panting", 11, EMOTION_RELIEVED},
+      // 11. Relieved / Calm / Sigh -> Happy smile
+      {"calm", 11, EMOTION_HAPPY},          {"relieved", 11, EMOTION_HAPPY},
+      {"peaceful", 11, EMOTION_HAPPY},      {"relaxed", 11, EMOTION_HAPPY},
+      {"sigh", 11, EMOTION_HAPPY},          {"sighs", 11, EMOTION_HAPPY},
+      {"sighing", 11, EMOTION_HAPPY},       {"groan", 11, EMOTION_HAPPY},
+      {"groaning", 11, EMOTION_HAPPY},      {"pant", 11, EMOTION_HAPPY},
+      {"panting", 11, EMOTION_HAPPY},
       // 12. Proud
       {"proud", 12, EMOTION_PROUD},         {"confident", 12, EMOTION_PROUD},
       {"assertive", 12, EMOTION_PROUD},
@@ -425,8 +441,9 @@ static bool speakExpressiveSegments(const String &rawText,
       if (useFish) {
         canMerge = (combinedLen <= 450);
       } else {
-        canMerge =
-            (segs[i].emo == segs[mergedCount - 1].emo) || (combinedLen <= 240);
+        int maxSarvamMerge = psramFound() ? 650 : 280;
+        canMerge = (segs[i].emo == segs[mergedCount - 1].emo) ||
+                   (combinedLen <= maxSarvamMerge);
       }
     }
 
@@ -714,6 +731,8 @@ void handleQuestion(const String &qIn) {
   String qCmd = q;
   qCmd.toLowerCase();
   qCmd.trim();
+  if (handleReminderCommand(qCmd))
+    return;
   if (handleTimerCommand(qCmd))
     return;
   if (handleTimeCommand(qCmd))
@@ -736,6 +755,8 @@ void handleQuestion(const String &qIn) {
     return;
   if (handleNewTopicCommand(qCmd))
     return;
+  if (handleRepeatCommand(qCmd))
+    return;
 
   setEmotion(EMOTION_THINKING);
   if (cancelRequest)
@@ -756,12 +777,17 @@ void handleQuestion(const String &qIn) {
   SentenceCallback streamCb = nullptr;
 #endif
 
+  clearDeferredActionSound();
+  ttsReplayBeginTurn();
   String answer = askLLM(q, streamCb);
 #if LLM_STREAM_TTS
   streamSpk.streamActive = false;
 #endif
-  if (cancelRequest)
+  if (cancelRequest) {
+    clearDeferredActionSound();
+    ttsReplayEndTurn();
     return;
+  }
   if (!answer.length()) {
 #if LLM_STREAM_TTS
     if (!cancelRequest && streamSpk.pending.length() > 0) {
@@ -776,6 +802,7 @@ void handleQuestion(const String &qIn) {
       streamSpk.pending = "";
     }
     if (streamSpk.anySpoken) {
+      ttsReplayEndTurn();
       robotStateDesc = "Ready";
       addTerminalLog("[ROBOT] Turn completed. Ready.");
       setEmotion(EMOTION_IDLE);
@@ -784,7 +811,13 @@ void handleQuestion(const String &qIn) {
       return;
     }
 #endif
+    ttsReplayEndTurn();
     if (lastActionsExecuted > 0) {
+      if (!cancelRequest && !startRecording) {
+        playDeferredActionSound();
+      } else {
+        clearDeferredActionSound();
+      }
       robotStateDesc = "Ready";
       addTerminalLog("[ROBOT] Action completed.");
       // Preserve timed emotions triggered by [ACTION: emotion/sound ...]
@@ -856,8 +889,10 @@ void handleQuestion(const String &qIn) {
       }
     }
 
-    if (cancelRequest)
+    if (cancelRequest) {
+      ttsReplayEndTurn();
       return;
+    }
 
 #if LLM_STREAM_TTS
     // Allow LwIP to finalize and free the LLM TCP socket buffers before
@@ -883,8 +918,11 @@ void handleQuestion(const String &qIn) {
       streamSpk.pending = "";
     }
 
-    if (cancelRequest)
+    if (cancelRequest) {
+      clearDeferredActionSound();
+      ttsReplayEndTurn();
       return;
+    }
 
     //    - Do NOT speakText(answer) again if anything was already spoken
     //      (anySpoken == true). Only fall back to speaking the whole answer if
@@ -894,9 +932,14 @@ void handleQuestion(const String &qIn) {
       bool anySegSpoken = false;
       bool ok = speakExpressiveSegments(answer, actionHeldEmotion, nullptr,
                                         &anySegSpoken);
-      if (cancelRequest)
+      if (cancelRequest) {
+        clearDeferredActionSound();
+        ttsReplayEndTurn();
         return;
+      }
       if (!ok && !anySegSpoken) {
+        clearDeferredActionSound();
+        ttsReplayEndTurn();
         robotStateDesc = "TTS Failed";
         addTerminalLog("[TTS] Playback error or offline");
         Serial.println("[ROBOT] TTS failed");
@@ -910,9 +953,14 @@ void handleQuestion(const String &qIn) {
     bool anySegSpoken = false;
     bool ok = speakExpressiveSegments(answer, actionHeldEmotion, nullptr,
                                       &anySegSpoken);
-    if (cancelRequest)
+    if (cancelRequest) {
+      clearDeferredActionSound();
+      ttsReplayEndTurn();
       return;
+    }
     if (!ok && !anySegSpoken) {
+      clearDeferredActionSound();
+      ttsReplayEndTurn();
       robotStateDesc = "TTS Failed";
       addTerminalLog("[TTS] Playback error or offline");
       Serial.println("[ROBOT] TTS failed");
@@ -921,6 +969,13 @@ void handleQuestion(const String &qIn) {
       return;
     }
 #endif
+    ttsReplayEndTurn();
+
+    if (!pendingSleepAction && !cancelRequest && !startRecording) {
+      playDeferredActionSound();
+    } else if (pendingSleepAction || cancelRequest || startRecording) {
+      clearDeferredActionSound();
+    }
 
     // If sleep action is pending, trigger fall-asleep animation immediately
     // after speech ends!

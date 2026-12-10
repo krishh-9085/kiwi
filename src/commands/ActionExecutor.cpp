@@ -1,5 +1,6 @@
 #include "commands/ActionExecutor.h"
 #include "commands/CommandHandler.h"
+#include "commands/ReminderService.h"
 #include "behavior/InteractionManager.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
@@ -229,8 +230,8 @@ void checkRobotTimer() {
         } else {
           alertMsg = isCustom
                          ? "Time is up for " + robotTimerLabel +
-                               "! Tap any sensor to dismiss!"
-                         : "Time is up! Tap any sensor to dismiss the alarm!";
+                               "! Tap sensor to dismiss!"
+                         : "Time is up! Tap sensor to dismiss the alarm!";
         }
       }
 
@@ -347,10 +348,34 @@ void triggerSoundByName(const String &nameIn) {
     soundPetShy();
   else if (s == "error" || s == "alert")
     soundError();
+  else if (s == "fart")
+    soundFart();
+  else if (s == "laser" || s == "pew")
+    soundLaser();
+  else if (s == "coin")
+    soundCoin();
+  else if (s == "violin" || s == "sad")
+    soundSadViolin();
+  else if (s == "applause" || s == "tada")
+    soundFanfare();
   else if (s == "dance" || s == "shinchan" || s == "balle" || s == "shava")
     executeShinchanDanceAction();
   else
     soundPetSparkle();
+}
+
+static bool s_deferSoundActions = false;
+static String s_deferredActionSound = "";
+
+void clearDeferredActionSound() { s_deferredActionSound = ""; }
+
+bool playDeferredActionSound() {
+  if (!s_deferredActionSound.length())
+    return false;
+  String param = s_deferredActionSound;
+  s_deferredActionSound = "";
+  triggerSoundByName(param);
+  return true;
 }
 
 namespace {
@@ -455,7 +480,7 @@ Emotion getPersonalityEmotion(const String &modeIn) {
     return EMOTION_LAUGHING;
   if (norm == "serious")
     return EMOTION_COOL;
-  if (norm == "bakchod")
+  if (norm == "savage")
     return EMOTION_SMUG;
   if (norm == "cute")
     return EMOTION_CUTE;
@@ -521,7 +546,8 @@ bool executeRobotAction(const String &actionCmd) {
       v = 100;
     speakerVolume = (int)v;
     saveVolumeNvsOnly();
-    soundPetSparkle();
+    if (!s_deferSoundActions)
+      soundPetSparkle();
     addTerminalLog("[ACTION] Volume set to " + String((int)v) + "%");
     return true;
   }
@@ -530,7 +556,8 @@ bool executeRobotAction(const String &actionCmd) {
   if (actionType == "skin" || actionType == "eyes" || actionType == "theme") {
     if (setEyeSkinByName(param)) {
       saveConfig();
-      soundPetSparkle();
+      if (!s_deferSoundActions)
+        soundPetSparkle();
       addTerminalLog("[ACTION] Eye skin switched to: " + param);
       return true;
     }
@@ -539,7 +566,7 @@ bool executeRobotAction(const String &actionCmd) {
 
   // 3. FACIAL EMOTION CHANGE
   if (actionType == "emotion" || actionType == "face" || actionType == "mood") {
-    if (triggerEmotionByName(param, 4000, true)) {
+    if (triggerEmotionByName(param, 4000, !s_deferSoundActions)) {
       addTerminalLog("[ACTION] Facial emotion set to: " + param);
       return true;
     }
@@ -572,6 +599,46 @@ bool executeRobotAction(const String &actionCmd) {
     return true;
   }
 
+  // 4b. VOICE REMINDER ACTION ([ACTION: reminder HH:MM LABEL] or [+SECS LABEL] or cancel)
+  if (actionType == "reminder" || actionType == "remind") {
+    if (param == "cancel" || param == "stop" || param == "clear" ||
+        param == "dismiss") {
+      cancelAllReminders();
+      return true;
+    }
+    int pSpace = param.indexOf(' ');
+    String timeTok = (pSpace > 0) ? param.substring(0, pSpace) : param;
+    String lbl = (pSpace > 0) ? param.substring(pSpace + 1) : String("Reminder");
+    timeTok.trim();
+    lbl.trim();
+    if (!lbl.length())
+      lbl = "Reminder";
+    if (timeTok.startsWith("+") || timeTok.startsWith("*")) {
+      bool recurring = timeTok.startsWith("*");
+      long sec = 0;
+      if (parseStrictActionInt(timeTok.substring(1), sec, false) && sec > 0) {
+        addReminderInSeconds((uint32_t)sec, lbl, recurring ? (uint32_t)sec : 0);
+        addTerminalLog("[ACTION] Reminder " + timeTok + "s: " + lbl);
+        return true;
+      }
+      return false;
+    }
+    int colon = timeTok.indexOf(':');
+    if (colon > 0) {
+      long hh = -1, mm = -1;
+      if (parseStrictActionInt(timeTok.substring(0, colon), hh, true) &&
+          parseStrictActionInt(timeTok.substring(colon + 1), mm, true) &&
+          hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        bool ok = addReminderAtClockTime((uint8_t)hh, (uint8_t)mm, lbl);
+        if (ok) {
+          addTerminalLog("[ACTION] Reminder set " + timeTok + ": " + lbl);
+        }
+        return ok;
+      }
+    }
+    return false;
+  }
+
   // 5. MARQUEE / BANNER SCROLL
   if (actionType == "marquee" || actionType == "banner" ||
       actionType == "text") {
@@ -586,7 +653,8 @@ bool executeRobotAction(const String &actionCmd) {
         bannerLoops = 0;
         bannerActive = true;
       }
-      soundPetSparkle();
+      if (!s_deferSoundActions)
+        soundPetSparkle();
       addTerminalLog("[ACTION] Marquee banner: \"" + cleanBanner + "\"");
       return true;
     }
@@ -619,7 +687,8 @@ bool executeRobotAction(const String &actionCmd) {
     if (shouldRefreshWeather(15UL * 60UL * 1000UL)) {
       fetchWeatherAsync();
     }
-    soundWeather();
+    if (!s_deferSoundActions)
+      soundWeather();
     addTerminalLog("[ACTION] Displayed weather");
     return true;
   }
@@ -631,15 +700,21 @@ bool executeRobotAction(const String &actionCmd) {
     if (!timeSynced && WiFi.status() == WL_CONNECTED) {
       startNtpAsync();
     }
-    soundClock();
+    if (!s_deferSoundActions)
+      soundClock();
     addTerminalLog("[ACTION] Displayed clock");
     return true;
   }
 
   // 10. SOUND FX
   if (actionType == "sound" || actionType == "sfx") {
-    triggerSoundByName(param);
-    addTerminalLog("[ACTION] Played sound: " + param);
+    if (s_deferSoundActions) {
+      s_deferredActionSound = param;
+      addTerminalLog("[ACTION] Queued sound after speech: " + param);
+    } else {
+      triggerSoundByName(param);
+      addTerminalLog("[ACTION] Played sound: " + param);
+    }
     return true;
   }
 
@@ -675,7 +750,7 @@ int lastActionsExecuted = 0;
 // SCAN, EXECUTE AND STRIP [ACTION: ...] TAGS FROM LLM
 // ============================================================
 int parseAndExecuteActions(String &text) {
-  int actionCount = 0;
+  String queuedCmds[kMaxActionsPerTurn];
   int tagsProcessed = 0;
   while (true) {
     int start = -1;
@@ -703,16 +778,26 @@ int parseAndExecuteActions(String &text) {
         String actionCmd = text.substring(colon + 1, end);
         actionCmd.trim();
         if (actionCmd.length() > 0) {
-          tagsProcessed++;
-          if (executeRobotAction(actionCmd)) {
-            actionCount++;
-          }
+          queuedCmds[tagsProcessed++] = actionCmd;
         }
       }
     }
     text.remove(start, (end - start) + 1);
   }
   text.trim();
+
+  // Defer [ACTION: sound ...] until after TTS completes if spoken text accompanies it
+  String remainingSpeech = stripAudioCues(stripRobotTags(text));
+  remainingSpeech.trim();
+  s_deferSoundActions = (remainingSpeech.length() > 0);
+  int actionCount = 0;
+  for (int i = 0; i < tagsProcessed; i++) {
+    if (executeRobotAction(queuedCmds[i])) {
+      actionCount++;
+    }
+  }
+  s_deferSoundActions = false;
+
   lastActionsExecuted = actionCount;
   return actionCount;
 }

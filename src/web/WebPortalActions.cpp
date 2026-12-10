@@ -1,4 +1,5 @@
 #include "commands/ActionExecutor.h"
+#include "commands/ReminderService.h"
 #include "behavior/HungerEngine.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
@@ -68,8 +69,10 @@ void handleDoAction() {
       setEmotion(EMOTION_IDLE);
       robotStateDesc = "Ready";
       toneStop();
-      spkAbortSpeech();
-      spkEndSpeech();
+      if (!ttsIsAsyncActive()) {
+        spkAbortSpeech();
+        spkEndSpeech();
+      }
       invalidateStatusCache();
       addTerminalLog("[WEB] Mic stop/cancel requested");
       server.send(200, "application/json", "{\"ok\":true,\"cancelled\":true}");
@@ -81,8 +84,10 @@ void handleDoAction() {
       setEmotion(EMOTION_IDLE);
       robotStateDesc = "Ready";
       toneStop();
-      spkAbortSpeech();
-      spkEndSpeech();
+      if (!ttsIsAsyncActive()) {
+        spkAbortSpeech();
+        spkEndSpeech();
+      }
       invalidateStatusCache();
       addTerminalLog(
           "[WEB] Mic clicked while busy -> Cancel request / Interrupt");
@@ -176,6 +181,103 @@ void handleDoAction() {
     return;
   }
 
+  // Reminders & Water Reminder Control
+  if (server.hasArg("rem")) {
+    String rCmd = server.arg("rem");
+    rCmd.trim();
+    String lbl = server.hasArg("lbl") ? server.arg("lbl") : String("Reminder");
+    lbl.trim();
+    if (!lbl.length())
+      lbl = "Reminder";
+    bool rep = server.hasArg("repeat") &&
+               (server.arg("repeat") == "1" || server.arg("repeat") == "true");
+
+    if (rCmd == "stop" || rCmd == "dismiss") {
+      stopReminderAlarm();
+      invalidateStatusCache();
+      server.send(200, "application/json", "{\"ok\":true}");
+      return;
+    }
+    if (rCmd == "cancel" || rCmd == "clear") {
+      int n = cancelAllReminders();
+      invalidateStatusCache();
+      server.send(200, "application/json",
+                  "{\"ok\":true,\"cleared\":" + String(n) + "}");
+      return;
+    }
+    if (rCmd.startsWith("del:")) {
+      int idx = -1;
+      if (!parseStrictInt(rCmd.substring(4), idx) ||
+          !cancelReminderBySlot(idx)) {
+        server.send(400, "application/json",
+                    "{\"ok\":false,\"error\":\"Invalid reminder slot\"}");
+        return;
+      }
+      invalidateStatusCache();
+      server.send(200, "application/json", "{\"ok\":true}");
+      return;
+    }
+    if (rCmd.startsWith("water:")) {
+      String wArg = rCmd.substring(6);
+      wArg.trim();
+      if (wArg == "off" || wArg == "stop" || wArg == "0") {
+        cancelRemindersMatching("paani");
+        cancelRemindersMatching("water");
+        invalidateStatusCache();
+        server.send(200, "application/json", "{\"ok\":true,\"water\":false}");
+        return;
+      }
+      int sec = 0;
+      if (!parseStrictInt(wArg, sec) || sec < 60 || sec > 86400) {
+        server.send(400, "application/json",
+                    "{\"ok\":false,\"error\":\"Interval must be 60..86400s\"}");
+        return;
+      }
+      addReminderInSeconds((uint32_t)sec, "Paani peena", (uint32_t)sec);
+      invalidateStatusCache();
+      server.send(200, "application/json",
+                  "{\"ok\":true,\"water\":true,\"sec\":" + String(sec) + "}");
+      return;
+    }
+    if (rCmd.startsWith("in:")) {
+      int sec = 0;
+      if (!parseStrictInt(rCmd.substring(3), sec) || sec < 30 || sec > 604800) {
+        server.send(400, "application/json",
+                    "{\"ok\":false,\"error\":\"Delay must be 30..604800s\"}");
+        return;
+      }
+      addReminderInSeconds((uint32_t)sec, lbl, rep ? (uint32_t)sec : 0);
+      invalidateStatusCache();
+      server.send(200, "application/json", "{\"ok\":true}");
+      return;
+    }
+    if (rCmd.startsWith("at:")) {
+      String hhmm = rCmd.substring(3);
+      int col = hhmm.indexOf(':');
+      int hh = -1, mm = -1;
+      if (col <= 0 || !parseStrictInt(hhmm.substring(0, col), hh) ||
+          !parseStrictInt(hhmm.substring(col + 1), mm) || hh < 0 || hh > 23 ||
+          mm < 0 || mm > 59) {
+        server.send(400, "application/json",
+                    "{\"ok\":false,\"error\":\"Time must be HH:MM\"}");
+        return;
+      }
+      bool ok = addReminderAtClockTime((uint8_t)hh, (uint8_t)mm, lbl, 0,
+                                       rep ? 86400UL : 0);
+      invalidateStatusCache();
+      if (!ok) {
+        server.send(400, "application/json",
+                    "{\"ok\":false,\"error\":\"Clock time not synced yet\"}");
+        return;
+      }
+      server.send(200, "application/json", "{\"ok\":true}");
+      return;
+    }
+    server.send(400, "application/json",
+                "{\"ok\":false,\"error\":\"Unknown reminder command\"}");
+    return;
+  }
+
   // Soundboard FX
   if (server.hasArg("sound")) {
     String s = server.arg("sound");
@@ -245,6 +347,17 @@ void handleDoAction() {
     pendingSound = 10;
     addTerminalLog("[WEB] Shinchan Balle Balle Dance queued!");
     server.send(200, "application/json", "{\"ok\":true,\"sound\":\"dance\"}");
+    return;
+  }
+  if (server.hasArg("repeat")) {
+    if (!hasLastTtsReplay()) {
+      server.send(200, "application/json",
+                  "{\"ok\":false,\"reason\":\"empty\"}");
+      return;
+    }
+    pendingSound = 11;
+    server.send(200, "application/json",
+                "{\"ok\":true,\"replaying\":true}");
     return;
   }
 
@@ -543,7 +656,7 @@ void handleDoAction() {
     return;
   }
 
-  // Live Wake-Word Model Switch (0=Alexa)
+  // Live Wake-Word Model Switch (0=Alexa, 1=Hey Kiwi)
   if (server.hasArg("ww_model")) {
     uint8_t mIdx = WAKE_WORD_ALEXA;
     if (!wakeWordParseModelIndex(server.arg("ww_model"), mIdx)) {
@@ -732,9 +845,21 @@ void handleDoAction() {
   if (server.hasArg("mouth")) {
     showMouth = parsePortalBool(server.arg("mouth"));
     saveConfig();
+    invalidateStatusCache();
     server.send(
         200, "application/json",
         "{\"ok\":true,\"mouth\":" + String(showMouth ? "true" : "false") + "}");
+    return;
+  }
+
+  // Live Toggle Reduced Motion (calm idle: no sigh/yawn/head tilt, lower blink rate)
+  if (server.hasArg("reduced_motion")) {
+    reducedMotionEnabled = parsePortalBool(server.arg("reduced_motion"));
+    saveConfig();
+    invalidateStatusCache();
+    server.send(200, "application/json",
+                "{\"ok\":true,\"reducedMotion\":" +
+                    String(reducedMotionEnabled ? "true" : "false") + "}");
     return;
   }
 
@@ -746,6 +871,7 @@ void handleDoAction() {
     if (b > 100)
       b = 100;
     displayBrightness = b;
+    lastUserInteractionAt = millis();
     saveConfig();
     updateDisplayBrightnessMode();
     Serial.printf("[PORTAL] Day Brightness live set to: %d%%\n",
@@ -786,6 +912,20 @@ void handleDoAction() {
                   "{\"ok\":true,\"night_mode\":" + String(nightMode) + "}");
       return;
     }
+  }
+
+  // Live Idle OLED Auto-Dim Toggle (60s idle dimming)
+  if (server.hasArg("idle_dim")) {
+    idleDimEnabled = parsePortalBool(server.arg("idle_dim"));
+    saveConfig();
+    if (!idleDimEnabled) {
+      setOledDim(false);
+    }
+    Serial.printf("[PORTAL] Idle OLED Auto-Dim set to: %d\n", idleDimEnabled);
+    server.send(200, "application/json",
+                "{\"ok\":true,\"idle_dim\":" +
+                    String(idleDimEnabled ? "true" : "false") + "}");
+    return;
   }
 
   // Live Speaker Volume Action
@@ -838,7 +978,7 @@ void handleDoAction() {
     return;
   }
 
-  // Live Personality Mode Switch ("friendly", "funny", "serious", "bakchod", "cute", "custom")
+  // Live Personality Mode Switch ("friendly", "funny", "serious", "savage", "cute", "custom")
   if (server.hasArg("personality")) {
     String p = server.arg("personality");
     bool changed = (personalityMode != normalizePersonalityMode(p));

@@ -124,6 +124,18 @@ struct SpeechBiquad {
     a2 = (1.0f - alpha / A) / a0;
   }
 
+  void setLpf(float freqHz, float fs) {
+    const float w = 2.0f * (float)M_PI * freqHz / fs;
+    const float cs = cosf(w), sn = sinf(w);
+    const float alpha = sn / (2.0f * 0.70710678f);
+    const float a0 = 1.0f + alpha;
+    b0 = (1.0f - cs) * 0.5f / a0;
+    b1 = (1.0f - cs) / a0;
+    b2 = b0;
+    a1 = -2.0f * cs / a0;
+    a2 = (1.0f - alpha) / a0;
+  }
+
   inline float process(float x) {
     float y = b0 * x + z1;
     z1 = b1 * x - a1 * y + z2;
@@ -139,6 +151,7 @@ struct SpeechBiquad {
 static SpeechBiquad s_coinHpf;
 static SpeechBiquad s_coinDeMud;
 static SpeechBiquad s_coinPresence;
+static SpeechBiquad s_coinLpf;
 static float s_inAgcEnv = 0.0f;
 static float s_outAgcEnv = 0.0f;
 static bool s_coinDspReady = false;
@@ -155,6 +168,9 @@ static void initSpeechDsp() {
   s_coinDeMud.setPeaking(450.0f, 0.90f, -4.5f, fs);
   // +5.5 dB presence & consonant crispness @ 3.2 kHz
   s_coinPresence.setPeaking(3200.0f, 0.75f, 5.5f, fs);
+  // 6.2 kHz 2nd-order Butterworth LPF softens metallic sibilance/aliasing on
+  // tiny coin speakers
+  s_coinLpf.setLpf(6200.0f, fs);
 
   s_coinDspReady = true;
 }
@@ -164,17 +180,19 @@ static inline void resetSpeechDsp() {
   s_coinHpf.reset();
   s_coinDeMud.reset();
   s_coinPresence.reset();
+  s_coinLpf.reset();
   s_inAgcEnv = 0.0f;
   s_outAgcEnv = 0.0f;
 }
 
 static inline float processSpeechDsp(float x) {
-  return s_coinPresence.process(s_coinDeMud.process(s_coinHpf.process(x)));
+  return s_coinLpf.process(
+      s_coinPresence.process(s_coinDeMud.process(s_coinHpf.process(x))));
 }
 
-// Crisp speech leveler + clean limiter tuned for MAX98357A GAIN->GND (+15 dB):
-// Keeps quiet speech clear without clipping the 5V Class-D amp on bass
-// transients.
+// Crisp speech leveler + noise gate + clean limiter tuned for MAX98357A
+// GAIN->GND (+15 dB): keeps quiet speech clear, suppresses pause hiss, and
+// prevents clipping the 5V Class-D amp on transients.
 static inline float levelAndLimitSpeechSample(float dspSample, float volGain) {
   if (volGain <= 0.0f)
     return 0.0f;
@@ -184,6 +202,16 @@ static inline float levelAndLimitSpeechSample(float dspSample, float volGain) {
     s_inAgcEnv += (inMag - s_inAgcEnv) * 0.020f;
   } else {
     s_inAgcEnv += (inMag - s_inAgcEnv) * 0.0005f;
+  }
+
+  // Smooth downward noise gate suppresses low-level cloud TTS compression hiss
+  float noiseGateMul = 1.0f;
+  if (s_inAgcEnv < 0.012f) {
+    if (s_inAgcEnv <= 0.003f) {
+      noiseGateMul = 0.15f;
+    } else {
+      noiseGateMul = 0.15f + 0.85f * ((s_inAgcEnv - 0.003f) / 0.009f);
+    }
   }
 
   float effectiveGain = volGain;
@@ -201,7 +229,7 @@ static inline float levelAndLimitSpeechSample(float dspSample, float volGain) {
     }
   }
 
-  float boosted = dspSample * effectiveGain;
+  float boosted = dspSample * (effectiveGain * noiseGateMul);
   float outMag = fabsf(boosted) * (1.0f / 32768.0f);
   if (outMag > s_outAgcEnv) {
     s_outAgcEnv += (outMag - s_outAgcEnv) *
@@ -331,7 +359,9 @@ struct LipSyncFrame {
   float amp;
   float bright;
 };
-static LipSyncFrame s_lipRing[16];
+static constexpr int kLipRingSize = 32;
+static LipSyncFrame s_lipRing[kLipRingSize];
+static std::atomic<int> s_lipDelayActive{0};
 static int s_lipWrite = 0;
 static int s_lipCount = 0;
 static int s_blkSamples = 0;
@@ -346,6 +376,7 @@ static float s_envBright = 0.25f;
 static void resetLipSyncState() {
   s_speechAmplitude = 0.0f;
   s_speechBrightness = 0.25f;
+  s_lipDelayActive.store(0, std::memory_order_relaxed);
   s_lipWrite = 0;
   s_lipCount = 0;
   s_blkSamples = 0;
@@ -387,7 +418,7 @@ void updateTonePlayer() {
       spkOwner.store(SPK_NONE);
       s_toneMouthAmplitude.store(0.0f);
       if (!busyProcessing && !startRecording) {
-        wakeWordSuppressUntil(now + 180UL);
+        wakeWordSuppressUntil(now + 500UL);
       }
     }
     return;
@@ -448,7 +479,7 @@ void updateTonePlayer() {
         spkOwner.store(SPK_NONE);
         s_toneMouthAmplitude.store(0.0f);
         if (!busyProcessing && !startRecording) {
-          wakeWordSuppressUntil(millis() + 180UL);
+          wakeWordSuppressUntil(millis() + 500UL);
         }
       } else {
         toneTailUntilMs = millis() + remainMs;
@@ -616,10 +647,17 @@ void updateTonePlayer() {
       }
 
 #if SPEAKER_COIN_8OHM_1W
-      // Low notes (< 220 Hz) rely on 2nd/3rd harmonics to stay audible on small
-      // coin speakers
+      // Shift low notes (< 220 Hz) cleanly onto 2nd/3rd harmonics without
+      // exceeding unity peak so small coin speakers stay loud and buzz-free
       if (needSubHarm) {
-        raw = raw * 0.72f + s2 * 0.28f + s3 * 0.12f;
+        raw = raw * 0.42f + s2 * 0.40f + s3 * 0.18f;
+      }
+      // Gently soften piercing >950 Hz chimes on 8-ohm coin speakers
+      if (instFreq > 950.0f) {
+        float trim = (instFreq - 950.0f) / 2200.0f;
+        if (trim > 0.28f)
+          trim = 0.28f;
+        raw *= (1.0f - trim);
       }
 #endif
 
@@ -1337,7 +1375,38 @@ void spkEndSpeech() {
     txPos = 0;
   }
   if (hadSpeech) {
+    int remSlots = s_lipDelayActive.load(std::memory_order_relaxed) - 1;
     spkWriteRampToZero();
+    if (remSlots >= 0 && !cancelRequest && !startRecording && txHandle &&
+        spkOwner.load() == SPK_SPEECH) {
+      constexpr size_t kTailFrames = 256;
+      const size_t tailBytes = kTailFrames * 2 * sizeof(int32_t);
+      memset(txBuf, 0, tailBytes);
+      const uint8_t *zPtr = (const uint8_t *)txBuf;
+      const bool onUiCore = (xTaskGetCurrentTaskHandle() == loopTaskHandle);
+      for (int s = remSlots; s >= 0; s--) {
+        if (cancelRequest || startRecording)
+          break;
+        int remIdx = (s_lipWrite - 1 - s + kLipRingSize) & (kLipRingSize - 1);
+        s_speechAmplitude = s_lipRing[remIdx].amp;
+        s_speechBrightness = s_lipRing[remIdx].bright;
+        size_t off = 0;
+        int stalls = 0;
+        while (off < tailBytes && !cancelRequest && !startRecording) {
+          size_t w = 0;
+          esp_err_t e =
+              i2s_channel_write(txHandle, zPtr + off, tailBytes - off, &w, 25);
+          if (e != ESP_OK && e != ESP_ERR_TIMEOUT)
+            break;
+          off += w;
+          if (w == 0 && ++stalls > 2)
+            break;
+        }
+        if (onUiCore) {
+          serviceUi();
+        }
+      }
+    }
   }
   resetLipSyncState();
   s_speechFadeInIdx = 0;
@@ -1346,7 +1415,7 @@ void spkEndSpeech() {
     spkOwner.store(SPK_NONE);
   }
   if (hadSpeech) {
-    wakeWordSuppressUntil(millis() + 600UL);
+    wakeWordSuppressUntil(millis() + 1200UL);
   }
 }
 
@@ -1372,7 +1441,7 @@ void spkAbortSpeech() {
   s_lastSpeechOut = 0.0f;
   spkOwner.store(SPK_NONE);
   if (hadSpeech) {
-    wakeWordSuppressUntil(millis() + 600UL);
+    wakeWordSuppressUntil(millis() + 900UL);
   }
 }
 
@@ -1495,14 +1564,16 @@ void spkPushSample(int16_t s) {
 
     s_lipRing[s_lipWrite].amp = s_envAmp;
     s_lipRing[s_lipWrite].bright = s_envBright;
-    s_lipWrite = (s_lipWrite + 1) & 15;
-    if (s_lipCount < 16)
+    s_lipWrite = (s_lipWrite + 1) & (kLipRingSize - 1);
+    if (s_lipCount < kLipRingSize)
       s_lipCount++;
 
-    int delaySlots = psramFound() ? 6 : 4;
+    int delaySlots = psramFound() ? 15 : 5;
     if (delaySlots >= s_lipCount)
       delaySlots = s_lipCount - 1;
-    int readIdx = (s_lipWrite - 1 - delaySlots + 16) & 15;
+    s_lipDelayActive.store(delaySlots, std::memory_order_relaxed);
+    int readIdx =
+        (s_lipWrite - 1 - delaySlots + kLipRingSize) & (kLipRingSize - 1);
     s_speechAmplitude = s_lipRing[readIdx].amp;
     s_speechBrightness = s_lipRing[readIdx].bright;
 
@@ -1682,7 +1753,7 @@ bool playAdpcmClip(const uint8_t *data, size_t byteLen, uint32_t sampleRate,
   }
   s_adpcmActive.store(false);
   audioDrainRxDmaOnly();
-  wakeWordSuppressUntil(millis() + 250UL);
+  wakeWordSuppressUntil(millis() + 1200UL);
   return !aborted && !cancelRequest && !startRecording;
 }
 

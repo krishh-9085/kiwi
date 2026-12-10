@@ -10,17 +10,10 @@ const MOOD_COLOR_MAP = {
   excited: '#F59E0B',     // Warm Sunny Gold
   party: '#F59E0B',       // Warm Sunny Gold
   petted: '#EC4899',      // Sweet Rose Pink
-  love: '#EC4899',        // Pet Mood Love
-  giggle: '#EC4899',      // Pet Mood Giggle
   shy: '#EC4899',         // Pet Mood Shy
-  sparkle: '#EC4899',     // Pet Mood Sparkle
   kiss: '#EC4899',        // Pet Mood Kiss
-  cuddle: '#EC4899',      // Pet Mood Cuddle
-  playful: '#EC4899',     // Pet Mood Playful
   sleepy: '#EC4899',      // Pet Mood Sleepy
-  proud_pet: '#EC4899',   // Pet Mood Proud
   hearts: '#EC4899',      // Sweet Rose Pink
-  lovestruck: '#EC4899',  // Sweet Rose Pink
   cute: '#EC4899',        // Sweet Rose Pink
   angry: '#EF4444',       // Fiery Crimson Red
   evil: '#EF4444',        // Fiery Crimson Red

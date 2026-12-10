@@ -7,7 +7,8 @@ import {
   Moon, Volume2, VolumeX, Sun,
   Mic, MicOff, Send, SlidersHorizontal,
   Radio, Clock, RotateCw, RotateCcw,
-  Cpu, Wifi, WifiOff, Utensils, Heart, Timer, Sparkles
+  Cpu, Wifi, WifiOff, Utensils, Heart, Timer, Sparkles,
+  Bell, Droplets, Plus, X
 } from 'lucide-react'
 
 import FluxSelect from './FluxSelect'
@@ -209,6 +210,151 @@ function QuickModeTile({ title, on, onToggle, accent, icon, sub }) {
   )
 }
 
+function OledMirrorPanel({ connected, getBaseUrl, compact = false }) {
+  const [live, setLive] = useState(false)
+  const canvasRef = useRef(null)
+
+  useEffect(() => {
+    if (!live || !connected) return
+    let active = true
+    let inFlight = false
+    let timer = null
+    let ctrl = null
+
+    const drawFrame = (bytes) => {
+      const canvas = canvasRef.current
+      if (!canvas || !bytes || bytes.length < 1024) return
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      const img = ctx.createImageData(128, 64)
+      const data = img.data
+      for (let y = 0; y < 64; y++) {
+        const pageOffset = (y >> 3) * 128
+        const bitMask = 1 << (y & 7)
+        for (let x = 0; x < 128; x++) {
+          const on = (bytes[pageOffset + x] & bitMask) !== 0
+          const idx = (y * 128 + x) * 4
+          if (on) {
+            data[idx] = 224
+            data[idx + 1] = 247
+            data[idx + 2] = 255
+            data[idx + 3] = 255
+          } else {
+            data[idx] = 7
+            data[idx + 1] = 10
+            data[idx + 2] = 16
+            data[idx + 3] = 255
+          }
+        }
+      }
+      ctx.putImageData(img, 0, 0)
+    }
+
+    let lastGen = 0
+
+    const poll = async () => {
+      if (!active || inFlight || document.hidden) {
+        if (active) timer = setTimeout(poll, 220)
+        return
+      }
+      inFlight = true
+      ctrl = new AbortController()
+      const timeoutId = setTimeout(() => ctrl?.abort(), 1400)
+      try {
+        const base = typeof getBaseUrl === 'function' ? getBaseUrl() : ''
+        const qs = lastGen ? `?gen=${lastGen}` : ''
+        const res = await fetch(`${base}/face-frame${qs}`, {
+          signal: ctrl.signal,
+          cache: 'no-store'
+        })
+        const nextGen = Number(res.headers.get('X-Frame-Gen') || 0)
+        if (Number.isFinite(nextGen) && nextGen > 0) {
+          lastGen = nextGen
+        }
+        if (res.status === 204) return
+        if (res.ok && active) {
+          const buf = new Uint8Array(await res.arrayBuffer())
+          drawFrame(buf)
+        }
+      } catch {
+        // ignore transient polling errors
+      } finally {
+        clearTimeout(timeoutId)
+        inFlight = false
+        if (active) timer = setTimeout(poll, 200)
+      }
+    }
+
+    poll()
+    return () => {
+      active = false
+      if (timer) clearTimeout(timer)
+      if (ctrl) ctrl.abort()
+    }
+  }, [live, connected, getBaseUrl])
+
+  return (
+    <div style={{
+      background: 'var(--card-subtle)',
+      border: '1px solid var(--border-light)',
+      borderRadius: '14px',
+      padding: compact ? '10px 12px' : '10px 14px',
+      marginBottom: compact ? '0' : '12px'
+    }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', fontWeight: 700, color: 'var(--text-dark)' }}>
+          <Sparkles size={12} color="#38BDF8" />
+          <span>Live OLED Mirror (PSRAM)</span>
+        </span>
+        <button
+          type="button"
+          className="flux-hit-btn"
+          disabled={!connected}
+          onClick={() => setLive((v) => !v)}
+          style={{
+            padding: '4px 10px',
+            borderRadius: '999px',
+            border: `1px solid ${live && connected ? 'rgba(56, 189, 248, 0.45)' : 'var(--border-light)'}`,
+            background: live && connected ? 'rgba(56, 189, 248, 0.14)' : 'var(--card-white)',
+            color: live && connected ? '#0284C7' : 'var(--text-muted)',
+            fontSize: '10px',
+            fontWeight: 800,
+            fontFamily: 'inherit',
+            cursor: connected ? 'pointer' : 'not-allowed'
+          }}
+        >
+          {live && connected ? 'LIVE · ON' : 'Preview'}
+        </button>
+      </div>
+      {live && (
+        <div style={{
+          marginTop: '8px',
+          background: '#070A10',
+          borderRadius: '10px',
+          padding: '8px',
+          border: '1px solid rgba(56, 189, 248, 0.28)',
+          display: 'flex',
+          justifyContent: 'center'
+        }}>
+          <canvas
+            ref={canvasRef}
+            width={128}
+            height={64}
+            style={{
+              width: '100%',
+              maxWidth: '256px',
+              aspectRatio: '2 / 1',
+              imageRendering: 'pixelated',
+              borderRadius: '4px',
+              display: 'block'
+            }}
+          />
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function HomeView({
 
   status,
@@ -225,7 +371,9 @@ export default function HomeView({
 
   onToast,
 
-  onRefresh
+  onRefresh,
+
+  getBaseUrl
 
 }) {
 
@@ -407,6 +555,7 @@ export default function HomeView({
   const [localGreetings, setLocalGreetings] = useState(null)
   const [localHungerEnabled, setLocalHungerEnabled] = useState(null)
   const [localWwEnabled, setLocalWwEnabled] = useState(null)
+  const [localWwModel, setLocalWwModel] = useState(null)
   const [localBoredomEnabled, setLocalBoredomEnabled] = useState(null)
   const [localBoredomMins, setLocalBoredomMins] = useState(null)
   const [localPersonality, setLocalPersonality] = useState(null)
@@ -431,7 +580,11 @@ export default function HomeView({
 
   // Wake Word state
   const wwEnabled = localWwEnabled ?? status?.wakeWord?.enabled ?? config?.wakeWord?.enabled ?? true
-  const currentWakeWordName = 'Alexa'
+  const serverWwModel = status?.wakeWord?.model ?? config?.wakeWord?.model ?? 1
+  const wwModel = localWwModel !== null ? Number(localWwModel) : Number(serverWwModel)
+  const currentWakeWordName = localWwModel !== null
+    ? (wwModel === 1 ? 'Hey Kiwi' : 'Alexa')
+    : (status?.wakeWord?.name || config?.wakeWord?.name || (wwModel === 1 ? 'Hey Kiwi' : 'Alexa'))
 
   // Boredom state
   const boredomEnabled = localBoredomEnabled ?? status?.boredom ?? config?.boredom?.enabled ?? true
@@ -451,6 +604,22 @@ export default function HomeView({
   const timerRinging = Boolean(status?.timer_ringing)
   const timerSec = Math.max(0, Number(status?.timer_remaining ?? 0))
   const timerRemainStr = `${String(Math.floor(timerSec / 60)).padStart(2, '0')}:${String(timerSec % 60).padStart(2, '0')}`
+
+  const remRinging = Boolean(status?.rem_ringing)
+  const remRingLabel = status?.rem_ring_label || 'Reminder'
+  const remindersList = Array.isArray(status?.reminders) ? status.reminders : []
+  const waterReminder = remindersList.find((r) => {
+    const l = String(r?.label || '').toLowerCase()
+    return Number(r?.repeatSec) > 0 && (l.includes('paani') || l.includes('water'))
+  })
+
+  const [remComposerOpen, setRemComposerOpen] = useState(false)
+  const [remMode, setRemMode] = useState('in')
+  const [remLabel, setRemLabel] = useState('')
+  const [remMins, setRemMins] = useState('15')
+  const [remTimeVal, setRemTimeVal] = useState('08:00')
+  const [remRepeat, setRemRepeat] = useState(false)
+  const [remBusy, setRemBusy] = useState(false)
 
   // Circadian & Timezone state
   const circEnabled = status?.circadian?.enabled ?? config?.circadian?.enabled ?? true
@@ -490,8 +659,9 @@ export default function HomeView({
     return [{ val: tzMin, lbl: `UTC${sign}${ah}:${String(am).padStart(2, '0')}` }, ...TZ_OPTIONS]
   }, [tzMin])
 
-  // Night Mode state (0: Same, 1: Dim, 2: Screen off)
+  // Night Mode state (0: Same, 1: Dim, 2: Screen off) & Idle Auto-Dim
   const nightMode = status?.nightMode ?? config?.nightMode ?? 1
+  const idleDimEnabled = status?.idleDim ?? config?.idleDim ?? false
 
 
 
@@ -588,6 +758,23 @@ export default function HomeView({
     setLocalWwEnabled(res.ww_en ?? checked)
     setTimeout(() => setLocalWwEnabled(null), 400)
     onToast(`Wake Word ${checked ? 'Activated' : 'Disabled'}`)
+  }
+
+  const handleWakeWordModelChange = async (nextModel) => {
+    const numModel = Number(nextModel)
+    if (numModel === wwModel) return
+    setLocalWwModel(numModel)
+    const res = await onTriggerAction(`/do?ww_model=${numModel}`)
+    if (!res || res.ok === false) {
+      setLocalWwModel(null)
+      onToast('Device offline — Wake Word model not changed')
+      return
+    }
+    setLocalWwModel(res.ww_model != null ? Number(res.ww_model) : numModel)
+    setTimeout(() => setLocalWwModel(null), 500)
+    const label = res.name || (numModel === 1 ? 'Hey Kiwi' : 'Alexa')
+    const co = res.cutoff != null ? ` (cutoff ${Number(res.cutoff).toFixed(2)})` : ''
+    onToast(`Wake Word switched to "${label}"${co}`)
   }
 
   const handleBoredomToggle = async (checked) => {
@@ -706,6 +893,63 @@ export default function HomeView({
     onToast(timerRinging ? 'Timer alarm silenced!' : 'Timer cancelled.')
   }
 
+  const handleSetWaterReminder = async (sec) => {
+    setRemBusy(true)
+    const isOff = sec <= 0
+    const res = await onTriggerAction(`/do?rem=${isOff ? 'water:off' : `water:${sec}`}`)
+    setRemBusy(false)
+    if (!res || res.ok === false) {
+      onToast(res?.error || 'Could not update water reminder')
+      return
+    }
+    onToast(isOff ? 'Water reminder stopped.' : `Water reminder set (every ${Math.round(sec / 60)}m)!`)
+  }
+
+  const handleDismissReminder = async () => {
+    const res = await onTriggerAction('/do?rem=stop')
+    if (!res || res.ok === false) {
+      onToast('Could not dismiss reminder')
+      return
+    }
+    onToast('Reminder dismissed!')
+  }
+
+  const handleDeleteReminderSlot = async (slot) => {
+    const res = await onTriggerAction(`/do?rem=del:${slot}`)
+    if (!res || res.ok === false) {
+      onToast('Could not delete reminder')
+      return
+    }
+    onToast('Reminder removed.')
+  }
+
+  const handleAddCustomReminder = async (e) => {
+    e?.preventDefault?.()
+    const cleanLbl = remLabel.trim() || 'Reminder'
+    let cmd = ''
+    if (remMode === 'at') {
+      if (!/^\d{2}:\d{2}$/.test(remTimeVal)) {
+        onToast('Pick a valid time')
+        return
+      }
+      cmd = `at:${remTimeVal}`
+    } else {
+      const m = Math.max(1, Math.min(10080, Number(remMins) || 15))
+      cmd = `in:${Math.round(m * 60)}`
+    }
+    setRemBusy(true)
+    const url = `/do?rem=${encodeURIComponent(cmd)}&lbl=${encodeURIComponent(cleanLbl)}&repeat=${remRepeat ? '1' : '0'}`
+    const res = await onTriggerAction(url)
+    setRemBusy(false)
+    if (!res || res.ok === false) {
+      onToast(res?.error || 'Could not add reminder')
+      return
+    }
+    setRemLabel('')
+    setRemComposerOpen(false)
+    onToast(`Reminder set: ${cleanLbl}!`)
+  }
+
   const currentPersonality = localPersonality || status?.personality || config?.personality || 'friendly'
 
   const handlePersonalitySelect = async (modeId) => {
@@ -791,6 +1035,15 @@ export default function HomeView({
     onToast('Started a fresh topic!')
   }
 
+  const handleRepeatReply = async () => {
+    const res = await onTriggerAction('/do?repeat=1')
+    if (!res || res.ok === false) {
+      onToast(res?.reason === 'empty' ? 'No cached reply to repeat yet' : 'Device offline — cannot replay')
+      return
+    }
+    onToast('Replaying last reply from PSRAM!')
+  }
+
   const handleCircadianToggle = async (checked) => {
     const res = await onTriggerAction(`/do?circ_en=${checked ? '1' : '0'}`)
     if (!res || res.ok === false) {
@@ -864,6 +1117,15 @@ export default function HomeView({
       return
     }
     onToast(`Night Mode set to ${mode === 0 ? 'Same' : (mode === 1 ? 'Dim' : 'Screen Off')}`)
+  }
+
+  const handleIdleDimToggle = async (checked) => {
+    const res = await onTriggerAction(`/do?idle_dim=${checked ? '1' : '0'}`)
+    if (!res || res.ok === false) {
+      onToast('Device offline — Auto Dim not changed')
+      return
+    }
+    onToast(checked ? 'Auto Dim enabled (dims after 60s idle)' : 'Auto Dim OFF (always stays bright)')
   }
 
   const handleRgbToggle = async (checked) => {
@@ -1121,6 +1383,30 @@ export default function HomeView({
             }}
             ariaLabel="OLED Brightness"
           />
+          <div style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '8px',
+            marginTop: '10px',
+            paddingTop: '8px',
+            borderTop: '1px solid var(--border-light)'
+          }}>
+            <label className="flux-toggle" style={{ '--toggle-accent': '#0EA5E9' }}>
+              <input
+                type="checkbox"
+                checked={idleDimEnabled}
+                onChange={(e) => handleIdleDimToggle(e.target.checked)}
+              />
+              <span className="flux-toggle-slider" />
+              <span style={{ fontSize: '11.5px', fontWeight: 700, color: 'var(--text-dark)' }}>
+                Auto Dim (60s Idle)
+              </span>
+            </label>
+            <span style={{ fontSize: '9.5px', fontWeight: 700, color: 'var(--text-muted)' }}>
+              {idleDimEnabled ? 'Eco 10% on Idle' : 'Always Bright'}
+            </span>
+          </div>
         </div>
 
         {/* NeoPixel RGB Brightness (Slider Only; toggle lives in RGB Light card) */}
@@ -1464,6 +1750,245 @@ export default function HomeView({
     )
   }
 
+  const renderRemindersPanel = (isCompact = true) => {
+    const activeCount = remindersList.length
+    const pillColor = remRinging ? '#DC2626' : (activeCount > 0 ? '#0284C7' : 'var(--text-muted)')
+    const pillBg = remRinging
+      ? 'rgba(239, 68, 68, 0.16)'
+      : (activeCount > 0 ? 'rgba(14, 165, 233, 0.14)' : 'var(--card-muted)')
+    const pillText = remRinging ? 'RINGING' : (activeCount > 0 ? `${activeCount} ACTIVE` : 'NONE')
+
+    const fmtRepeat = (sec, wallClock, dueStr) => {
+      if (!sec) return wallClock ? dueStr : `In ${dueStr}`
+      if (wallClock && sec === 86400) return `Daily ${dueStr}`
+      if (sec >= 3600 && sec % 3600 === 0) return `Every ${sec / 3600}h`
+      return `Every ${Math.max(1, Math.round(sec / 60))}m`
+    }
+
+    return (
+      <div style={{
+        background: remRinging ? 'rgba(239, 68, 68, 0.06)' : 'var(--card-subtle)',
+        border: remRinging
+          ? '1px solid rgba(239, 68, 68, 0.35)'
+          : (activeCount > 0 ? '1px solid rgba(14, 165, 233, 0.30)' : '1px solid var(--border-light)'),
+        borderRadius: '12px',
+        padding: isCompact ? '10px 12px' : '12px 14px',
+        marginBottom: isCompact ? '10px' : '0',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px'
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
+            <Bell size={13} color={remRinging ? '#EF4444' : 'var(--text-muted)'} />
+            <span>Reminders &amp; Water</span>
+          </span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            <button
+              type="button"
+              onClick={() => setRemComposerOpen((v) => !v)}
+              title="Add reminder"
+              style={{
+                display: 'inline-flex', alignItems: 'center', gap: '3px',
+                padding: '2px 7px', borderRadius: '999px',
+                border: '1px solid var(--border-light)', background: 'var(--card-white)',
+                color: 'var(--text-dark)', fontSize: '9.5px', fontWeight: 700,
+                fontFamily: 'inherit', cursor: 'pointer'
+              }}
+            >
+              <Plus size={10} />
+              <span>{remComposerOpen ? 'Close' : 'Add'}</span>
+            </button>
+            <span style={{
+              fontSize: '9.5px', fontWeight: 800, padding: '2px 8px',
+              borderRadius: '999px', background: pillBg, color: pillColor
+            }}>
+              {pillText}
+            </span>
+          </div>
+        </div>
+
+        {remRinging && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+            <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#EF4444' }}>
+              {remRingLabel}
+            </span>
+            <button
+              type="button"
+              onClick={handleDismissReminder}
+              style={{
+                padding: '4px 10px', borderRadius: '999px', border: 'none',
+                background: 'linear-gradient(135deg, #EF4444 0%, #DC2626 100%)',
+                color: '#FFFFFF', fontSize: '10.5px', fontWeight: 700,
+                fontFamily: 'inherit', cursor: 'pointer'
+              }}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* Quick Water Reminder Strip */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: waterReminder ? '#0284C7' : 'var(--text-muted)', fontWeight: waterReminder ? 700 : 500 }}>
+            <Droplets size={12} color={waterReminder ? '#0EA5E9' : 'var(--text-muted)'} />
+            <span>Water:</span>
+          </span>
+          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+            {[
+              { sec: 600, lbl: '10m' },
+              { sec: 1200, lbl: '20m' },
+              { sec: 1800, lbl: '30m' },
+              { sec: 3600, lbl: '1h' }
+            ].map((w) => {
+              const activeMatch = Number(waterReminder?.repeatSec) === w.sec
+              return (
+                <button
+                  key={w.sec}
+                  type="button"
+                  disabled={remBusy}
+                  onClick={() => handleSetWaterReminder(activeMatch ? 0 : w.sec)}
+                  style={{
+                    padding: '3px 8px', borderRadius: '999px',
+                    border: activeMatch ? '1px solid #0EA5E9' : '1px solid var(--border-light)',
+                    background: activeMatch ? 'rgba(14, 165, 233, 0.16)' : 'var(--card-white)',
+                    color: activeMatch ? '#0284C7' : 'var(--text-dark)',
+                    fontSize: '10px', fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
+                  }}
+                >
+                  {w.lbl}
+                </button>
+              )
+            })}
+            {waterReminder && (
+              <button
+                type="button"
+                disabled={remBusy}
+                onClick={() => handleSetWaterReminder(0)}
+                style={{
+                  padding: '3px 7px', borderRadius: '999px',
+                  border: '1px solid rgba(239, 68, 68, 0.35)', background: 'var(--card-white)',
+                  color: '#DC2626', fontSize: '10px', fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
+                }}
+              >
+                Off
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Inline Add Reminder Composer */}
+        {remComposerOpen && (
+          <form onSubmit={handleAddCustomReminder} style={{
+            display: 'flex', flexDirection: 'column', gap: '6px',
+            paddingTop: '6px', borderTop: '1px solid var(--border-light)'
+          }}>
+            <input
+              type="text"
+              value={remLabel}
+              maxLength={40}
+              onChange={(e) => setRemLabel(e.target.value)}
+              placeholder="Reminder (e.g. Gym, Medicine)"
+              style={{
+                width: '100%', boxSizing: 'border-box', padding: '6px 9px',
+                borderRadius: '8px', border: '1px solid var(--border-light)',
+                background: 'var(--card-white)', color: 'var(--text-dark)',
+                fontSize: '11px', fontFamily: 'inherit', outline: 'none'
+              }}
+            />
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                onClick={() => setRemMode((m) => (m === 'in' ? 'at' : 'in'))}
+                style={{
+                  padding: '4px 8px', borderRadius: '8px',
+                  border: '1px solid var(--border-light)', background: 'var(--card-white)',
+                  color: 'var(--text-dark)', fontSize: '10.5px', fontWeight: 700,
+                  fontFamily: 'inherit', cursor: 'pointer'
+                }}
+              >
+                {remMode === 'in' ? 'In (min)' : 'At Time'}
+              </button>
+              {remMode === 'in' ? (
+                <input
+                  type="number"
+                  min={1}
+                  max={10080}
+                  value={remMins}
+                  onChange={(e) => setRemMins(e.target.value)}
+                  style={{
+                    width: '62px', padding: '4px 7px', borderRadius: '8px',
+                    border: '1px solid var(--border-light)', background: 'var(--card-white)',
+                    color: 'var(--text-dark)', fontSize: '11px', fontFamily: 'inherit'
+                  }}
+                />
+              ) : (
+                <input
+                  type="time"
+                  value={remTimeVal}
+                  onChange={(e) => setRemTimeVal(e.target.value)}
+                  style={{
+                    padding: '3px 6px', borderRadius: '8px',
+                    border: '1px solid var(--border-light)', background: 'var(--card-white)',
+                    color: 'var(--text-dark)', fontSize: '11px', fontFamily: 'inherit'
+                  }}
+                />
+              )}
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '10.5px', color: 'var(--text-muted)', cursor: 'pointer' }}>
+                <input type="checkbox" checked={remRepeat} onChange={(e) => setRemRepeat(e.target.checked)} />
+                <span>{remMode === 'at' ? 'Daily' : 'Repeat'}</span>
+              </label>
+              <button
+                type="submit"
+                disabled={remBusy}
+                style={{
+                  marginLeft: 'auto', padding: '4px 10px', borderRadius: '8px', border: 'none',
+                  background: '#0284C7', color: '#FFFFFF', fontSize: '10.5px',
+                  fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
+                }}
+              >
+                Save
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* Active Reminders List */}
+        {activeCount > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', paddingTop: '2px' }}>
+            {remindersList.map((r) => (
+              <div key={r.slot} style={{
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px',
+                padding: '4px 8px', borderRadius: '8px',
+                background: 'var(--card-white)', border: '1px solid var(--border-light)'
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                  <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--text-dark)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {r.label}
+                  </span>
+                  <span style={{ fontSize: '9.5px', fontWeight: 700, color: '#0284C7', background: 'rgba(14, 165, 233, 0.12)', padding: '1px 6px', borderRadius: '999px', flexShrink: 0 }}>
+                    {fmtRepeat(Number(r.repeatSec || 0), Boolean(r.wallClock), r.dueStr)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteReminderSlot(r.slot)}
+                  title="Remove reminder"
+                  style={{
+                    border: 'none', background: 'transparent', padding: '2px',
+                    cursor: 'pointer', display: 'inline-flex', color: 'var(--text-muted)'
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    )
+  }
+
   const renderSleepSchedulePanel = (isCompact = true) => (
     <div style={{ display: 'flex', flexDirection: 'column', gap: isCompact ? '8px' : '10px' }}>
       {/* Live Clock Sync & Power State Row */}
@@ -1738,22 +2263,43 @@ export default function HomeView({
           <span style={{ fontSize: '10px', fontWeight: 800, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
             Last Chat{status?.history ? ` · ${status.history} turns` : ''}
           </span>
-          <button
-            type="button"
-            className="flux-hit-btn"
-            onClick={handleClearConversation}
-            style={{
-              display: 'inline-flex', alignItems: 'center', gap: '4px',
-              padding: '4px 10px', borderRadius: '999px',
-              border: '1px solid var(--border-light)',
-              background: 'var(--card-white)',
-              color: 'var(--text-muted)',
-              fontSize: '10px', fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
-            }}
-          >
-            <RotateCcw size={10} />
-            <span>New Topic</span>
-          </button>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            {status?.repeatReady && (
+              <button
+                type="button"
+                className="flux-hit-btn"
+                onClick={handleRepeatReply}
+                title="Replay last audio instantly from PSRAM"
+                style={{
+                  display: 'inline-flex', alignItems: 'center', gap: '4px',
+                  padding: '4px 10px', borderRadius: '999px',
+                  border: '1px solid rgba(16, 185, 129, 0.35)',
+                  background: 'rgba(16, 185, 129, 0.12)',
+                  color: '#059669',
+                  fontSize: '10px', fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
+                }}
+              >
+                <Volume2 size={10} />
+                <span>Repeat</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="flux-hit-btn"
+              onClick={handleClearConversation}
+              style={{
+                display: 'inline-flex', alignItems: 'center', gap: '4px',
+                padding: '4px 10px', borderRadius: '999px',
+                border: '1px solid var(--border-light)',
+                background: 'var(--card-white)',
+                color: 'var(--text-muted)',
+                fontSize: '10px', fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
+              }}
+            >
+              <RotateCcw size={10} />
+              <span>New Topic</span>
+            </button>
+          </div>
         </div>
         {status?.question && (
           <div><strong style={{ color: 'var(--text-muted)' }}>You:</strong> {status.question}</div>
@@ -2032,7 +2578,10 @@ export default function HomeView({
 
 
                 {/* Last Conversation Bubble */}
-                {renderLastChatCard({ marginBottom: '14px' })}
+                {renderLastChatCard({ marginBottom: '12px' })}
+
+                {/* Live OLED Face Mirror (1KB PSRAM Snapshot) */}
+                <OledMirrorPanel connected={connected} getBaseUrl={getBaseUrl} />
 
                 {/* Desktop WS2812 RGB LED (Pin 48) HeroUI ColorPicker */}
                 <div style={{ marginTop: '14px', marginBottom: '8px' }}>
@@ -2189,21 +2738,38 @@ export default function HomeView({
 
 
                   {/* Active Wake Word Model */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                     <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', flexShrink: 0 }}>
                       Model:
                     </span>
-                    <span style={{
-                      fontSize: '11.5px',
-                      fontWeight: 700,
-                      color: 'var(--text-dark)',
-                      padding: '3px 9px',
-                      borderRadius: '999px',
-                      background: 'var(--card-muted)',
-                      border: '1px solid var(--border-light)'
-                    }}>
-                      {currentWakeWordName}
-                    </span>
+                    <div style={{ display: 'inline-flex', gap: '6px' }}>
+                      {[
+                        { id: 1, label: 'Hey Kiwi' },
+                        { id: 0, label: 'Alexa' }
+                      ].map((m) => {
+                        const active = wwModel === m.id
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => handleWakeWordModelChange(m.id)}
+                            style={{
+                              fontSize: '11.5px',
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                              padding: '3px 10px',
+                              borderRadius: '999px',
+                              border: active ? '1px solid #0EA5E9' : '1px solid var(--border-light)',
+                              background: active ? 'rgba(14, 165, 233, 0.16)' : 'var(--card-muted)',
+                              color: active ? '#0EA5E9' : 'var(--text-muted)',
+                              transition: 'all 0.15s ease'
+                            }}
+                          >
+                            {m.label}
+                          </button>
+                        )
+                      })}
+                    </div>
                   </div>
 
 
@@ -2450,6 +3016,9 @@ export default function HomeView({
 
               {/* ROBOT TIMER PANEL */}
               {renderTimerPanel(true)}
+
+              {/* REMINDERS & WATER PANEL */}
+              {renderRemindersPanel(true)}
 
               {/* PUT TO SLEEP / SCHEDULE PANEL */}
               {renderSleepSchedulePanel(true)}
@@ -2925,6 +3494,11 @@ export default function HomeView({
             {renderTimerPanel(false)}
           </div>
 
+          {/* Mobile Reminders & Water Card */}
+          <div className="flux-white-card" style={{ padding: '14px 16px' }}>
+            {renderRemindersPanel(false)}
+          </div>
+
           {/* Voice & Text Prompt Box for Mobile */}
           {(() => {
             const canSend = Boolean(promptText.trim()) && !sendingPrompt
@@ -3072,6 +3646,8 @@ export default function HomeView({
                 </div>
 
                 {renderLastChatCard()}
+
+                <OledMirrorPanel connected={connected} getBaseUrl={getBaseUrl} compact />
               </div>
             )
           })()}

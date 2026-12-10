@@ -9,10 +9,58 @@
 static std::atomic<float> s_smoothedLevel{0.0f};
 static float s_prevIn = 0.0f;
 static float s_prevOut = 0.0f;
+static float s_ambientFloor = 100.0f;
 static std::atomic<uint32_t> s_lastOutputAt{0};
 
 static std::atomic<float> s_listenLevel{0.0f};
 static std::atomic<bool> s_listenSpeechLocked{false};
+
+static void updateSoundReactiveSample(float scaledAbs, uint32_t now) {
+  bool outputting = kiwiIsOutputting();
+  if (outputting) {
+    s_lastOutputAt.store(now, std::memory_order_relaxed);
+  }
+  if (!soundReactiveEnabled || outputting ||
+      (now - s_lastOutputAt.load(std::memory_order_relaxed) < 400)) {
+    s_smoothedLevel.store(0.0f, std::memory_order_relaxed);
+    return;
+  }
+
+  // Adaptive room ambient baseline tracker (tracks steady fan/AC hum cleanly)
+  if (scaledAbs < s_ambientFloor) {
+    s_ambientFloor += 0.06f * (scaledAbs - s_ambientFloor);
+  } else if (scaledAbs < s_ambientFloor * 1.9f) {
+    s_ambientFloor += 0.004f * (scaledAbs - s_ambientFloor);
+  }
+  if (s_ambientFloor < 70.0f) {
+    s_ambientFloor = 70.0f;
+  } else if (s_ambientFloor > 450.0f) {
+    s_ambientFloor = 450.0f;
+  }
+
+  float gate = s_ambientFloor * 1.45f + (float)NOISE_GATE_THRESHOLD;
+  float net = scaledAbs - gate;
+  if (net < 0.0f)
+    net = 0.0f;
+
+  // Perceptual VU curve so normal room voices/music and claps both animate clearly
+  float lin = net / 3200.0f;
+  if (lin > 1.0f)
+    lin = 1.0f;
+  float rawLevel = (lin > 0.0f) ? powf(lin, 0.65f) : 0.0f;
+
+  // Snappy attack (0.58) & smooth musical release (0.14)
+  float smoothed = s_smoothedLevel.load(std::memory_order_relaxed);
+  if (rawLevel > smoothed) {
+    smoothed += 0.58f * (rawLevel - smoothed);
+  } else {
+    smoothed += 0.14f * (rawLevel - smoothed);
+  }
+  if (smoothed < 0.002f) {
+    smoothed = 0.0f;
+  }
+  s_smoothedLevel.store(smoothed, std::memory_order_relaxed);
+}
 
 void soundLevelResetListening() {
   s_listenLevel.store(0.0f, std::memory_order_relaxed);
@@ -106,34 +154,7 @@ void soundLevelTick() {
 
   float meanAbs = sumAbs / (float)frames;
   float scaled = meanAbs * MIC_GAIN * SOUND_REACT_GAIN;
-
-  // Subtract noise floor
-  float net = scaled - (float)NOISE_GATE_THRESHOLD;
-  if (net < 0.0f) {
-    net = 0.0f;
-  }
-
-  // Normalize against fixed full-scale reference (16000.0f) and clamp 0.0..1.0
-  float rawLevel = net / 16000.0f;
-  if (rawLevel < 0.0f) {
-    rawLevel = 0.0f;
-  } else if (rawLevel > 1.0f) {
-    rawLevel = 1.0f;
-  }
-
-  // Smooth with attack and release: rise quickly (alpha 0.5) and fall slowly
-  // (alpha 0.08)
-  float smoothed = s_smoothedLevel.load(std::memory_order_relaxed);
-  if (rawLevel > smoothed) {
-    smoothed += 0.5f * (rawLevel - smoothed);
-  } else {
-    smoothed += 0.08f * (rawLevel - smoothed);
-  }
-
-  if (smoothed < 0.001f) {
-    smoothed = 0.0f;
-  }
-  s_smoothedLevel.store(smoothed, std::memory_order_relaxed);
+  updateSoundReactiveSample(scaled, now);
 }
 
 void soundLevelFeedSamples(const int16_t *pcm, int count) {
@@ -141,39 +162,11 @@ void soundLevelFeedSamples(const int16_t *pcm, int count) {
     return;
   }
   uint32_t now = millis();
-  bool outputting = kiwiIsOutputting();
-  if (outputting) {
-    s_lastOutputAt.store(now, std::memory_order_relaxed);
-  }
-  if (outputting ||
-      (now - s_lastOutputAt.load(std::memory_order_relaxed) < 400)) {
-    s_smoothedLevel.store(0.0f, std::memory_order_relaxed);
-    return;
-  }
-
   float sumAbs = 0.0f;
   for (int i = 0; i < count; i++) {
     sumAbs += fabsf((float)pcm[i]);
   }
   float meanAbs = sumAbs / (float)count;
   float scaled = meanAbs * SOUND_REACT_GAIN;
-  float net = scaled - (float)NOISE_GATE_THRESHOLD;
-  if (net < 0.0f)
-    net = 0.0f;
-  float rawLevel = net / 16000.0f;
-  if (rawLevel < 0.0f)
-    rawLevel = 0.0f;
-  else if (rawLevel > 1.0f)
-    rawLevel = 1.0f;
-
-  float smoothed = s_smoothedLevel.load(std::memory_order_relaxed);
-  if (rawLevel > smoothed) {
-    smoothed += 0.5f * (rawLevel - smoothed);
-  } else {
-    smoothed += 0.08f * (rawLevel - smoothed);
-  }
-  if (smoothed < 0.001f) {
-    smoothed = 0.0f;
-  }
-  s_smoothedLevel.store(smoothed, std::memory_order_relaxed);
+  updateSoundReactiveSample(scaled, now);
 }

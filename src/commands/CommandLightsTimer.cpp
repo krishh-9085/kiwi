@@ -1,10 +1,318 @@
 #include "commands/CommandHandler.h"
 #include "commands/ActionExecutor.h"
+#include "commands/ReminderService.h"
 #include "config/AppConfig.h"
 #include "face/FaceEngine.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/RgbLed.h"
 #include "ai/AiService.h"
+
+// ============================================================
+// COMMAND: VOICE REMINDERS & TIME ALARMS (NVS SAVED)
+// ============================================================
+static String extractReminderLabel(String txt) {
+  static const char *const kStripWords[] = {
+      "hey kiwi",  "kiwi",      "please",    "mujhe",    "mujhko",  "mere",
+      "mera",      "meri",      "remind",    "reminder", "reminders",
+      "yaad",      "dilana",    "dila",      "dena",     "lagao",   "laga",
+      "baja",      "baje",      "baj",       "clock",    "oclock",  "alarm",
+      "subah",     "morning",   "dopahar",   "afternoon","shaam",   "sham",
+      "evening",   "raat",      "night",     "kal",      "tomorrow","aaj",
+      "today",     "hour",      "hours",     "hr",       "hrs",     "ghanta",
+      "ghante",    "minute",    "minutes",   "min",      "mins",    "minto",
+      "minut",     "second",    "seconds",   "sec",      "secs",    "am",
+      "pm",        "baad",      "after",     "in",       "at",      "on",
+      "for",       "to",        "ka",        "ki",       "ke",      "ko",
+      "me",        "mein",      "pe",        "par",      "se",      "ek",
+      "karo",      "karna",     "kar",       "dena",     "do",      "de",
+      "set",       "a",         "an",        "the",      "that",    "karne",
+      "har",       "every",     "each",      "daily",    "roj",     "roz",
+      "baar",      "bar",       "always",    "chalu",    "start"};
+
+  // Remove standalone numeric tokens (times/durations like 8:30, 20, 7.30)
+  String noNums;
+  noNums.reserve(txt.length());
+  for (int i = 0; i < (int)txt.length(); i++) {
+    char c = txt[i];
+    if (isdigit((unsigned char)c)) {
+      while (i < (int)txt.length() &&
+             (isdigit((unsigned char)txt[i]) || txt[i] == ':' || txt[i] == '.')) {
+        i++;
+      }
+      i--;
+      noNums += ' ';
+    } else if (c == ':' || c == ',' || c == '?' || c == '!') {
+      noNums += ' ';
+    } else {
+      noNums += c;
+    }
+  }
+
+  String out;
+  int start = 0;
+  int n = (int)noNums.length();
+  while (start < n) {
+    while (start < n && noNums[start] == ' ')
+      start++;
+    if (start >= n)
+      break;
+    int end = noNums.indexOf(' ', start);
+    if (end < 0)
+      end = n;
+    String tok = noNums.substring(start, end);
+    start = end + 1;
+    bool skip = false;
+    for (size_t k = 0; k < sizeof(kStripWords) / sizeof(kStripWords[0]); k++) {
+      if (tok == kStripWords[k]) {
+        skip = true;
+        break;
+      }
+    }
+    if (!skip && tok.length() > 0) {
+      if (out.length() > 0)
+        out += ' ';
+      out += tok;
+    }
+  }
+  out.trim();
+  if (out.length() == 0)
+    return "Reminder";
+  if (out[0] >= 'a' && out[0] <= 'z')
+    out.setCharAt(0, (char)(out[0] - 32));
+  return out;
+}
+
+bool handleReminderCommand(const String &qIn) {
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
+
+  bool hasWallAlarm =
+      hasWord(q, {"alarm"}) &&
+      (hasWord(q, {"baje", "am", "pm", "subah", "shaam", "raat", "morning",
+                   "evening", "night"}) ||
+       q.indexOf(':') > 0);
+  bool hasRemTrigger =
+      hasWord(q, {"remind", "reminder", "reminders"}) ||
+      hasAny(q, {"yaad dila", "yaad rakh", "याद दिला", "रिमाइंडर"}) ||
+      hasWallAlarm;
+  if (!hasRemTrigger) {
+    return false;
+  }
+
+  if (hasAny(q, {"what is a reminder", "how does reminder", "explain"})) {
+    return false;
+  }
+
+  bool isHi = (sttLang == "hi") || containsDevanagari(qIn) ||
+              hasAny(q, {"baje", "yaad", "hatao", "batao", "mujhe", "kaun", "har", "paani"});
+  bool isRecurring =
+      hasWord(q, {"every", "each", "har", "daily", "roj", "roz", "always"}) ||
+      hasAny(q, {"har ", "baar baar", "bar bar", "हर ", "रोज"});
+
+  // 1. Cancel / Stop Reminders
+  if (hasWord(q, {"stop", "cancel", "clear", "delete", "remove", "dismiss", "off"}) ||
+      hasAny(q, {"band", "hata", "hatao", "mitao", "बंद", "हटाओ", "कैंसिल"})) {
+    if (isReminderRinging()) {
+      stopReminderAlarm();
+      speakText(isHi ? "Reminder band kar diya!" : "Reminder dismissed!");
+      return true;
+    }
+    int nCleared = 0;
+    if (hasWord(q, {"water", "paani", "pani"}) || hasAny(q, {"पानी"})) {
+      nCleared = cancelRemindersMatching("paani") + cancelRemindersMatching("water");
+    } else {
+      nCleared = cancelAllReminders();
+    }
+    if (nCleared > 0) {
+      speakText(isHi ? ("Reminder hata diya (" + String(nCleared) + ")!")
+                     : ("Cleared " + String(nCleared) + " reminder(s)!"));
+    } else {
+      speakText(isHi ? "Koi reminder set nahi tha." : "No active reminders to cancel.");
+    }
+    return true;
+  }
+
+  // 2. Check if wall-clock time OR relative duration is present
+  bool hasRelUnit =
+      hasWord(q, {"minute", "minutes", "min", "mins", "minto", "minut",
+                  "second", "seconds", "sec", "secs", "hour", "hours", "hr",
+                  "hrs"}) ||
+      hasAny(q, {"ghanta", "ghante", "baad", "after", "मिनट", "घंटा", "सेकंड"});
+  bool hasClockHint =
+      hasWord(q, {"baje", "am", "pm", "oclock", "subah", "morning", "dopahar",
+                  "afternoon", "shaam", "sham", "evening", "raat", "night"}) ||
+      hasAny(q, {"बजे"}) || q.indexOf(':') > 0;
+
+  // List / recall reminders if user asks without specifying a new time/duration
+  if (!hasRelUnit && !hasClockHint &&
+      (hasWord(q, {"list", "show", "check", "kya", "kaun", "kaunse", "kitne",
+                   "active", "hai", "remember", "tell", "read", "save", "saved"}) ||
+       hasAny(q, {"yaad hai", "yaad h", "set hai", "laga hai", "chalu hai",
+                  "koi reminder", "any reminder", "what reminder", "batao",
+                  "bata", "dikhao", "कौन", "क्या", "बताओ", "याद है"}))) {
+    speakText(getRemindersSummary(isHi));
+    return true;
+  }
+
+  // 3. Relative duration reminder ("20 minute me paani peene ka reminder")
+  if (hasRelUnit && !hasClockHint) {
+    uint32_t delaySec = 0;
+    for (int i = 0; i < (int)q.length(); i++) {
+      if (isdigit((unsigned char)q[i])) {
+        uint32_t val = 0;
+        while (i < (int)q.length() && isdigit((unsigned char)q[i])) {
+          val = val * 10UL + (uint32_t)(q[i] - '0');
+          i++;
+        }
+        if (val > 0) {
+          if (hasWord(q, {"hour", "hours", "hr", "hrs"}) ||
+              hasAny(q, {"ghanta", "ghante", "घंटा", "घंटे"})) {
+            delaySec = val * 3600UL;
+          } else if (hasWord(q, {"second", "seconds", "sec", "secs"}) ||
+                     hasAny(q, {"सेकंड", "सेकेंड"})) {
+            delaySec = val;
+          } else {
+            delaySec = val * 60UL;
+          }
+          break;
+        }
+      }
+    }
+    if (delaySec == 0) {
+      if (hasAny(q, {"aadha ghanta", "half hour", "half an hour", "आधा घंटा"}))
+        delaySec = 1800;
+      else if (hasAny(q, {"ek ghanta", "one hour", "1 hour", "एक घंटा"}))
+        delaySec = 3600;
+      else if (hasAny(q, {"ek minute", "one minute", "a minute"}))
+        delaySec = 60;
+      else if (hasAny(q, {"paanch minute", "panch minute", "five minute", "five minutes"}))
+        delaySec = 300;
+      else if (hasAny(q, {"das minute", "ten minute", "ten minutes"}))
+        delaySec = 600;
+      else if (hasAny(q, {"pandrah minute", "fifteen minute", "fifteen minutes"}))
+        delaySec = 900;
+      else if (hasAny(q, {"bees minute", "twenty minute", "twenty minutes"}))
+        delaySec = 1200;
+      else if (hasAny(q, {"tees minute", "thirty minute", "thirty minutes"}))
+        delaySec = 1800;
+    }
+    if (delaySec > 0) {
+      String lbl = extractReminderLabel(q);
+      uint8_t rh = 0, rm = 0;
+      uint32_t repSec = isRecurring ? delaySec : 0;
+      addReminderInSeconds(delaySec, lbl, repSec, &rh, &rm);
+      uint32_t mins = delaySec / 60;
+      String dur = (delaySec >= 3600 && delaySec % 3600 == 0)
+                       ? (String(delaySec / 3600) + (isHi ? " ghante" : " hour"))
+                       : ((mins > 0) ? (String(mins) + " min")
+                                     : (String(delaySec) + " sec"));
+      if (isRecurring) {
+        speakText(isHi ? ("Har " + dur + " me '" + lbl + "' ka reminder laga diya hai!")
+                       : ("Got it! I will remind you to " + lbl + " every " + dur + "."));
+      } else {
+        speakText(isHi ? (dur + " me '" + lbl + "' ka reminder laga diya hai!")
+                       : ("Got it! I will remind you to " + lbl + " in " + dur + "."));
+      }
+      return true;
+    }
+  }
+
+  // 4. Wall-clock time reminder ("8 baje gym yaad dilana" / "subah 7:30 medicine")
+  int parsedH = -1;
+  int parsedM = 0;
+  for (int i = 0; i < (int)q.length(); i++) {
+    if (isdigit((unsigned char)q[i])) {
+      int v1 = 0;
+      while (i < (int)q.length() && isdigit((unsigned char)q[i])) {
+        v1 = v1 * 10 + (q[i] - '0');
+        i++;
+      }
+      if (i < (int)q.length() && (q[i] == ':' || q[i] == '.') &&
+          i + 1 < (int)q.length() && isdigit((unsigned char)q[i + 1])) {
+        i++;
+        int v2 = 0;
+        while (i < (int)q.length() && isdigit((unsigned char)q[i])) {
+          v2 = v2 * 10 + (q[i] - '0');
+          i++;
+        }
+        if (v1 >= 0 && v1 <= 23 && v2 >= 0 && v2 <= 59) {
+          parsedH = v1;
+          parsedM = v2;
+          break;
+        }
+      } else if (v1 >= 0 && v1 <= 23) {
+        parsedH = v1;
+        parsedM = 0;
+        break;
+      }
+    }
+  }
+
+  if (parsedH >= 0) {
+    bool isPm = hasWord(q, {"pm", "shaam", "sham", "evening", "raat", "night",
+                            "dopahar", "afternoon"});
+    bool isAm = hasWord(q, {"am", "subah", "morning"});
+    int dayOff = (hasWord(q, {"kal", "tomorrow"})) ? 1 : 0;
+
+    if (parsedH <= 12) {
+      if (isPm && parsedH < 12) {
+        parsedH += 12;
+      } else if (isAm && parsedH == 12) {
+        parsedH = 0;
+      } else if (!isPm && !isAm && parsedH >= 1 && parsedH <= 12) {
+        // Smart upcoming AM/PM inference from current time
+        time_t nowT = time(nullptr);
+        if (nowT > 1500000000LL) {
+          struct tm curTm;
+          localtime_r(&nowT, &curTm);
+          int nowMin = curTm.tm_hour * 60 + curTm.tm_min;
+          if (parsedH == 12) {
+            parsedH = (nowMin < 12 * 60) ? 12 : 0;
+          } else if (dayOff == 0) {
+            int candAm = parsedH * 60 + parsedM;
+            int candPm = (parsedH + 12) * 60 + parsedM;
+            if (nowMin >= candAm && nowMin < candPm) {
+              parsedH += 12;
+            }
+          }
+        }
+      }
+    }
+
+    String lbl = extractReminderLabel(q);
+    uint32_t repSec = isRecurring ? 86400UL : 0;
+    if (addReminderAtClockTime((uint8_t)parsedH, (uint8_t)parsedM, lbl, dayOff,
+                               repSec)) {
+      char tBuf[14];
+      uint8_t h12 = (uint8_t)(parsedH % 12);
+      if (h12 == 0)
+        h12 = 12;
+      snprintf(tBuf, sizeof(tBuf), "%u:%02u %s", h12, (unsigned)parsedM,
+               (parsedH >= 12) ? "PM" : "AM");
+      if (isRecurring) {
+        speakText(isHi ? ("Daily " + String(tBuf) + " baje '" + lbl + "' ka reminder set kar diya!")
+                       : ("Daily reminder set for " + String(tBuf) + ": " + lbl + "."));
+      } else {
+        speakText(isHi ? (String(tBuf) + " baje '" + lbl + "' ka reminder set kar diya!")
+                       : ("Reminder set for " + String(tBuf) + ": " + lbl + "."));
+      }
+    } else {
+      speakText(isHi ? "Abhi clock time sync nahi hai, isliye baje wala reminder set nahi ho paaya."
+                     : "Clock time is not synced yet, please check Wi-Fi.");
+    }
+    return true;
+  }
+
+  // 5. Quick Water Reminder preset when no specific duration/time was given
+  if (hasWord(q, {"water", "paani", "pani", "hydrate"}) || hasAny(q, {"पानी"})) {
+    String lbl = isHi ? "Paani peena" : "Drink water";
+    addReminderInSeconds(1800UL, lbl, 1800UL);
+    speakText(isHi ? "Har 30 min me 'Paani peena' ka reminder chalu kar diya hai!"
+                   : "Water reminder set for every 30 minutes!");
+    return true;
+  }
+
+  return false;
+}
 
 // ============================================================
 // COMMAND: TIMER / COUNTDOWN

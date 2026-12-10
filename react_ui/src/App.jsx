@@ -410,6 +410,7 @@ export default function App() {
           if (data.night_mode != null) next.nightMode = data.night_mode
           if (data.night_bright != null) next.nightBrightness = data.night_bright
           if (data.mouth != null) next.mouth = data.mouth
+          if (data.reducedMotion != null) next.reducedMotion = data.reducedMotion
           if (data.skin != null) next.skin = data.skin
           if (data.sleeping != null) next.sleeping = data.sleeping
           if (data.boredom != null) next.boredom = data.boredom
@@ -474,14 +475,15 @@ export default function App() {
           if (data.snd_react != null) {
             next.soundReactive = { ...(next.soundReactive || {}), enabled: data.snd_react }
           }
-          if (data.ww_en != null || data.ww_model != null || data.ww_cutoff != null ||
+          const nextWwCutoff = data.ww_cutoff ?? data.cutoff
+          if (data.ww_en != null || data.ww_model != null || nextWwCutoff != null ||
             data.ww_gain != null || data.ww_spike != null) {
             next.wakeWord = {
               ...(next.wakeWord || {}),
               ...(data.ww_en != null ? { enabled: data.ww_en } : {}),
               ...(data.ww_model != null ? { model: data.ww_model } : {}),
               ...(data.name != null ? { name: data.name } : {}),
-              ...(data.ww_cutoff != null ? { cutoff: data.ww_cutoff } : {}),
+              ...(nextWwCutoff != null ? { cutoff: nextWwCutoff } : {}),
               ...(data.ww_gain != null ? { gain: data.ww_gain } : {}),
               ...(data.ww_spike != null ? { spike: data.ww_spike } : {})
             }
@@ -531,6 +533,22 @@ export default function App() {
         }
         if (data.tts_pace != null) {
           setConfig((cPrev) => (cPrev ? { ...cPrev, tts: { ...(cPrev.tts || {}), pace: data.tts_pace } } : cPrev))
+        }
+        const cfgWwCutoff = data.ww_cutoff ?? data.cutoff
+        if (data.ww_en != null || data.ww_model != null || cfgWwCutoff != null ||
+          data.ww_gain != null || data.ww_spike != null) {
+          setConfig((cPrev) => (cPrev ? {
+            ...cPrev,
+            wakeWord: {
+              ...(cPrev.wakeWord || {}),
+              ...(data.ww_en != null ? { enabled: data.ww_en } : {}),
+              ...(data.ww_model != null ? { model: data.ww_model } : {}),
+              ...(data.name != null ? { name: data.name } : {}),
+              ...(cfgWwCutoff != null ? { cutoff: cfgWwCutoff } : {}),
+              ...(data.ww_gain != null ? { gain: data.ww_gain } : {}),
+              ...(data.ww_spike != null ? { spike: data.ww_spike } : {})
+            }
+          } : cPrev))
         }
         if (params.get('banner') != null || params.get('skin') != null) {
           setActiveOledScreen(null)
@@ -771,6 +789,7 @@ export default function App() {
                   onTriggerAction={triggerAction}
                   onToast={showToast}
                   onRefresh={handleRefreshTelemetry}
+                  getBaseUrl={getBaseUrl}
                 />
               )}
 

@@ -110,17 +110,14 @@ enum Emotion {
   EMOTION_LAUGHING,
   EMOTION_SCARED,
   EMOTION_SUSPICIOUS,
-  EMOTION_RELIEVED,
   EMOTION_PROUD,
   EMOTION_DIZZY,
-  EMOTION_LOVESTRUCK,
   // New expressive emotions
   EMOTION_EVIL,
   EMOTION_CRYING,
   EMOTION_HEARTS,
   EMOTION_DEAD,
   EMOTION_COOL,
-  EMOTION_SHOCKED,
   EMOTION_SINGING,
   EMOTION_PARTY,
   EMOTION_NERVOUS,
@@ -140,6 +137,16 @@ enum PetMood {
   PET_SURPRISED
 };
 #define PET_MOOD_COUNT 10
+
+enum ThinkMood : uint8_t {
+  THINK_QUIZZICAL_RIGHT = 0, // Wide left, squinted right, upward-right thought bubbles
+  THINK_CURIOUS_LEFT,        // Mirrored squint left, wide right, top-left '?' spark
+  THINK_DEEP_CALCULATE,      // Focused half-lids scanning left-right, flat mouth, '...' dots
+  THINK_RECALL_SKY,          // Wide eyes looking up recalling memory, cat mouth, star recall
+  THINK_PUZZLED_TILT,        // Head tilted wonder, asymmetric lids, wavy mouth, '?' badge
+  THINK_AHA_BREW             // Sly focused half-lids, cheeky smirk, twinkling idea star
+};
+#define THINK_MOOD_COUNT 6
 
 enum Flourish { FL_NONE, FL_HEART, FL_SPARKLE, FL_NOTE, FL_MOON, FL_STAR };
 

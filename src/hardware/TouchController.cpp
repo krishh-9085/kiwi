@@ -1,5 +1,6 @@
 #include "hardware/TouchController.h"
 #include "commands/ActionExecutor.h"
+#include "commands/ReminderService.h"
 #include "behavior/HungerEngine.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
@@ -97,9 +98,9 @@ void triggerTickleMode() {
   soundPetGiggle();
 
   static const char *const tickleReplies[] = {
-      "Arey arey gudgudi ho rahi hai, chhodo mujhe!",
-      "Haha bas karo bhai, bohot ticklish hoon main!",
-      "Hehe haha! Sar pe itni tez gudgudi mat karo!"};
+      "Arey arey pet me gudgudi ho rahi hai, chhodo mujhe!",
+      "Haha bas karo bhai, pet pe bohot ticklish hoon main!",
+      "Hehe haha! Pet me itni tez gudgudi mat karo!"};
   int idx = random(0, 3);
   speakText(tickleReplies[idx]);
   bool wasCancelled = cancelRequest;
@@ -215,9 +216,10 @@ void executeTouchAction(TouchAction act, uint8_t pin) {
     }
   }
 
-  if (isRobotTimerRinging()) {
-    Serial.println("[TOUCH] Action -> Dismissing Timer Alarm");
+  if (isRobotTimerRinging() || isReminderRinging()) {
+    Serial.println("[TOUCH] Action -> Dismissing Timer/Reminder Alarm");
     stopRobotTimerAlarm();
+    stopReminderAlarm();
     return;
   }
 
@@ -518,7 +520,7 @@ void checkPendingMultiTap(TouchSensor &ts, uint32_t now) {
 }
 
 static void updateOneTouch(TouchSensor &ts, uint32_t now) {
-  if (now < 2500)
+  if (now < 3500)
     return;
   bool raw = digitalRead(ts.pin);
   if (raw != ts.lastRaw) {
@@ -527,6 +529,9 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
   }
   uint32_t deb =
       (touchDebounceMs > 0) ? (uint32_t)touchDebounceMs : TOUCH_DEBOUNCE;
+  if (ts.pin == PIN_TOUCH_TOP && raw && deb < 65) {
+    deb = 65; // Guard capacitive pad against brief Wi-Fi RF / amp-rail press glitches
+  }
   if (now - ts.changedAt >= deb && raw != ts.state) {
     powerNotifyActivity();
     if (raw) {
@@ -546,11 +551,12 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       Serial.printf("[TOUCH] Pin %d PRESSED (feedback=%d, busy=%d)\n", ts.pin,
                     touchFeedbackSound, (int)(bool)busyProcessing);
 
-      // Instant dismissal of repeating timer alarm on ANY sensor touch (0+ ms)
-      if (isRobotTimerRinging()) {
-        Serial.printf("[TOUCH] Pin %d touched -> Timer Alarm Dismissed!\n",
+      // Instant dismissal of repeating timer/reminder alarm on ANY sensor touch (0+ ms)
+      if (isRobotTimerRinging() || isReminderRinging()) {
+        Serial.printf("[TOUCH] Pin %d touched -> Timer/Reminder Alarm Dismissed!\n",
                       ts.pin);
         stopRobotTimerAlarm();
+        stopReminderAlarm();
         setTouchHandledFlags(ts, true, true);
         ts.tapCount = 0;
         return;
@@ -586,7 +592,8 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       static uint32_t lastTouchBlipAt = 0;
       if (!inCircadianSleep && !manualSleep) {
         if (touchFeedbackSound && !busyProcessing && !isSpeechPlaying() &&
-            !isRobotTimerRinging() && (now - lastTouchBlipAt >= 200)) {
+            !isRobotTimerRinging() && !isReminderRinging() &&
+            (now - lastTouchBlipAt >= 200)) {
           lastTouchBlipAt = now;
           soundTouchBlip();
           updateTonePlayer();
@@ -649,7 +656,9 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
     } else {
       portENTER_CRITICAL(&s_touchMux);
       ts.state = false;
-      uint32_t held = now - ts.startedAt;
+      uint32_t held = (ts.startedAt > 0 && now >= ts.startedAt)
+                          ? (now - ts.startedAt)
+                          : 0;
       portEXIT_CRITICAL(&s_touchMux);
       if (!touchL.state && !touchR.state && !touchT.state) {
         if (currentEmotion == EMOTION_IDLE || currentEmotion == EMOTION_HAPPY) {
@@ -714,8 +723,8 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
           }
         }
       } else if (ts.pin == PIN_TOUCH_TOP && !ts.holdHandled && !ts.sleepHandled &&
-                 held >= TOUCH_HOLD_TOP_MS && held < SLEEP_HOLD_MS &&
-                 !busyProcessing && !isAsleep) {
+                 bootWakeDone() && held >= TOUCH_HOLD_TOP_MS &&
+                 held < SLEEP_HOLD_MS && !busyProcessing && !isAsleep) {
         // Defer top 1.5s hold action until release so holding 7s to sleep never triggers it first
         ts.tapCount = 0;
         setTouchHandledFlags(ts, true, ts.sleepHandled);
@@ -731,7 +740,9 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       lastUserInteractionAt = now;
       extendTempWakeIfActive(CIRCADIAN_TEMP_WAKE_MS);
     }
-    uint32_t held = now - ts.startedAt;
+    uint32_t held = (ts.startedAt > 0 && now >= ts.startedAt)
+                        ? (now - ts.startedAt)
+                        : 0;
     if (held >= 400) {
       ts.tapCount = 0;
     }

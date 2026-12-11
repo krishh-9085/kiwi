@@ -58,10 +58,10 @@ struct WakeWordModelEntry {
 };
 
 static const WakeWordModelEntry WAKE_WORD_MODELS[] = {
-    {"alexa", "Alexa", alexa_model, sizeof(alexa_model), 0.90f, 0.10f, 0.98f, 5,
+    {"alexa", "Alexa", alexa_model, sizeof(alexa_model), 0.90f, 0.10f, 0.99f, 5,
      true},
-    {"hey_kiwi", "Hey Kiwi", hey_kiwi_model, sizeof(hey_kiwi_model), 0.94f,
-     0.10f, 0.98f, 5, true}};
+    {"hey_kiwi", "Hey Kiwi", hey_kiwi_model, sizeof(hey_kiwi_model), 0.96f,
+     0.10f, 0.99f, 7, true}};
 static const size_t NUM_WAKE_WORD_MODELS =
     sizeof(WAKE_WORD_MODELS) / sizeof(WAKE_WORD_MODELS[0]);
 
@@ -69,8 +69,8 @@ static const size_t NUM_WAKE_WORD_MODELS =
 static SemaphoreHandle_t s_wwMutex = nullptr;
 
 static std::atomic<uint8_t> s_activeModelIndex{WAKE_WORD_HEY_KIWI};
-static size_t s_sliding_window_size = 5;
-static std::atomic<float> s_probability_cutoff{0.94f};
+static size_t s_sliding_window_size = 7;
+static std::atomic<float> s_probability_cutoff{0.96f};
 static std::atomic<float> s_gain{8.0f};
 static std::atomic<bool> s_enable_spike_trigger{false};
 
@@ -305,6 +305,7 @@ static bool s_dcPrimed = false;
 // Pre-gain DC-clean voice energy envelopes (prevents silent-hum/static triggers)
 static float s_voicePeakEnv = 0.0f;
 static float s_voiceMeanEnv = 0.0f;
+static float s_noiseMeanEnv = 20.0f;
 
 static inline float applyDcFilterSample(float x) {
   if (!s_dcPrimed) {
@@ -664,6 +665,7 @@ static void wakeWordResetLocked() {
   s_dcPrimed = false;
   s_voicePeakEnv = 0.0f;
   s_voiceMeanEnv = 0.0f;
+  s_noiseMeanEnv = 20.0f;
   if (s_frontend_initialized) {
     FrontendReset(&s_frontend_state);
   }
@@ -730,7 +732,7 @@ void wakeWordReleaseMic() {
 
 void wakeWordSetSensitivity(float cutoff) {
   float minC = 0.10f;
-  float maxC = 0.98f;
+  float maxC = 0.99f;
   if (s_wwMutex)
     xSemaphoreTake(s_wwMutex, portMAX_DELAY);
   uint8_t idx = s_activeModelIndex.load();
@@ -789,6 +791,7 @@ bool wakeWordSetModel(uint8_t modelIndex) {
   if (modelIndex >= NUM_WAKE_WORD_MODELS)
     return false;
   if (modelIndex == s_activeModelIndex.load() && s_interpreter != nullptr) {
+    wakeWordModel = modelIndex;
     return true; // Already loaded
   }
 
@@ -1259,6 +1262,9 @@ static void wakeWordTask(void *params) {
     float frameMeanAbs = (frames > 0) ? (frameSumAbs / (float)frames) : 0.0f;
     s_voicePeakEnv = fmaxf(s_voicePeakEnv * 0.985f, frameMaxAbs);
     s_voiceMeanEnv = fmaxf(s_voiceMeanEnv * 0.980f, frameMeanAbs);
+    if (frameMeanAbs < s_noiseMeanEnv * 1.8f + 15.0f) {
+      s_noiseMeanEnv = s_noiseMeanEnv * 0.992f + frameMeanAbs * 0.008f;
+    }
 
     if (feedReactive) {
       soundLevelFeedSamples(pre_samples, frames);
@@ -1390,13 +1396,14 @@ static void wakeWordTask(void *params) {
                                 (prob_raw >= 0.45f && avg_prob >= 0.16f);
                   }
                 } else {
-                  triggered = (avg_prob >= cutoffNow);
+                  triggered = (avg_prob >= cutoffNow) &&
+                              (prob_raw >= fmaxf(0.78f, cutoffNow - 0.14f));
                 }
 
                 if (triggered) {
-                  // Reject electronic static / sub-noise hallucination triggers
-                  // when pre-gain voice energy never reached a soft speech floor.
-                  if (s_voicePeakEnv < 95.0f || s_voiceMeanEnv < 18.0f) {
+                  // Reject electronic static, steady room hum, and distant mumble triggers
+                  if (s_voicePeakEnv < 145.0f || s_voiceMeanEnv < 26.0f ||
+                      s_voicePeakEnv < (s_noiseMeanEnv * 2.1f)) {
                     static uint32_t lastLowEWarnAt = 0;
                     uint32_t nowMs = millis();
                     if (nowMs - lastLowEWarnAt >= 2000UL) {
@@ -1433,6 +1440,7 @@ static void wakeWordTask(void *params) {
                   // Trigger speech recording cleanly across cores
                   showClockScreen.store(false);
                   showWeatherScreen.store(false);
+                  showEmailScreen.store(false);
                   startRecording.store(true);
                   break; // Exit while loop for this frame block
                 }

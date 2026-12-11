@@ -6,6 +6,10 @@
 
 static Preferences memPrefs;
 MemoryProfile kiwiMemory = {"", "", {}, 0, "", 0, false};
+static bool s_memoryDirty = false;
+static uint32_t s_followUpDueEpoch = 0;
+static constexpr uint32_t kFollowUpDelaySec = 7200UL;   // 2 hours when NTP synced
+static constexpr uint32_t kFollowUpDelayMs = 1800000UL; // 30 min millis fallback without NTP
 
 static uint32_t memCrcStr(uint32_t crc, const String &s) {
   uint32_t len = (uint32_t)s.length();
@@ -99,13 +103,19 @@ void initMemory() {
   kiwiMemory.pendingFollowUp =
       sanitizeMemoryValue(memPrefs.getString("followup", ""), 160);
   kiwiMemory.followUpTriggered = memPrefs.getBool("f_done", false);
+  s_followUpDueEpoch = memPrefs.getUInt("fup_ep", 0);
+  if (kiwiMemory.pendingFollowUp.length() > 0 && !kiwiMemory.followUpTriggered &&
+      s_followUpDueEpoch == 0) {
+    kiwiMemory.followUpSetTime = millis();
+  }
   if (memPrefs.isKey("mem_crc")) {
     uint32_t storedCrc = memPrefs.getUInt("mem_crc", 0);
     uint32_t actualCrc = calcMemoryCrc();
     if (storedCrc != actualCrc) {
       Serial.printf(
-          "[MEMORY] Warning: NVS CRC mismatch (stored=0x%08lX actual=0x%08lX)\n",
+          "[MEMORY] Warning: NVS CRC mismatch (stored=0x%08lX actual=0x%08lX); re-syncing\n",
           (unsigned long)storedCrc, (unsigned long)actualCrc);
+      s_memoryDirty = true;
     }
   }
   memPrefs.end();
@@ -163,6 +173,13 @@ bool saveMemory() {
   }
   syncStrKey("followup", kiwiMemory.pendingFollowUp);
   syncBoolKey("f_done", kiwiMemory.followUpTriggered);
+  if (!memPrefs.isKey("fup_ep") ||
+      memPrefs.getUInt("fup_ep", 0) != s_followUpDueEpoch) {
+    if (memPrefs.putUInt("fup_ep", s_followUpDueEpoch) != sizeof(uint32_t)) {
+      ok = false;
+    }
+    wroteAny = true;
+  }
   uint32_t crc = calcMemoryCrc();
   if (!memPrefs.isKey("mem_crc") || memPrefs.getUInt("mem_crc", 0) != crc) {
     if (memPrefs.putUInt("mem_crc", crc) != sizeof(uint32_t)) {
@@ -174,10 +191,19 @@ bool saveMemory() {
 
   if (!ok) {
     Serial.println("[MEMORY] ERROR: Failed writing to Flash NVS!");
-  } else if (wroteAny) {
-    Serial.println("[MEMORY] Saved changes to Flash NVS");
+  } else {
+    s_memoryDirty = false;
+    if (wroteAny) {
+      Serial.println("[MEMORY] Saved changes to Flash NVS");
+    }
   }
   return ok;
+}
+
+void flushPendingMemorySave() {
+  if (s_memoryDirty) {
+    saveMemory();
+  }
 }
 
 static bool isAsciiOnlyText(const String &s) {
@@ -356,11 +382,6 @@ void addFriendOrFamilyNoSave(const String &entryIn) {
                 entry.c_str(), kiwiMemory.friendsFamily.c_str());
 }
 
-void addFriendOrFamily(const String &entry) {
-  addFriendOrFamilyNoSave(entry);
-  saveMemory();
-}
-
 String getFriendsFamily() {
   return kiwiMemory.friendsFamily;
 }
@@ -397,13 +418,6 @@ bool addMemoryFactNoSave(const String &factIn, bool stampDate) {
   kiwiMemory.memories[kiwiMemory.memoryCount++] = fact;
   Serial.printf("[MEMORY] Learned new fact: %s\n", fact.c_str());
   return true;
-}
-
-bool addMemoryFact(const String &factIn) {
-  if (addMemoryFactNoSave(factIn, true)) {
-    return saveMemory();
-  }
-  return false;
 }
 
 bool removeMemoryFact(int index) {
@@ -446,6 +460,8 @@ void clearAllMemory() {
   kiwiMemory.pendingFollowUp = "";
   kiwiMemory.followUpSetTime = 0;
   kiwiMemory.followUpTriggered = false;
+  s_followUpDueEpoch = 0;
+  s_memoryDirty = false;
   if (memPrefs.begin("kiwimem", false)) {
     memPrefs.putUInt("mem_crc", calcMemoryCrc());
     memPrefs.end();
@@ -454,54 +470,62 @@ void clearAllMemory() {
 }
 
 String getFormattedMemoryPrompt() {
-  String p = " MEMORY CONTEXT: ";
+  String p = " MEMORY: ";
   if (kiwiMemory.userName.length() > 0) {
-    p += "User's name is " + kiwiMemory.userName +
-         " (only mention if asked 'who am I' / 'mera naam kya hai'; do NOT repeatedly append their name at the end of answers). ";
+    p += "User name is " + kiwiMemory.userName + " (only say if asked, don't overuse). ";
   } else {
-    p += "You do not know the user's name yet. If they ask ('mera naam kya hai', 'who am I'), politely say you don't know yet and ask their name. ";
+    p += "User name unknown (if asked, say you don't know and ask). ";
   }
   if (kiwiMemory.friendsFamily.length() > 0) {
-    p += "User's Friends & Family List: [" + kiwiMemory.friendsFamily +
-         "]. IMPORTANT RULES FOR FRIENDS & FAMILY: "
-         "(A) You personally know each person in this list, their relationship to the user, AND any parent/spouse/family links noted inside '(relation - detail)' or in Known facts. Combine them to know who is whose parent, child, spouse, or sibling. "
-         "(B) Whenever user mentions, asks about, or jokes about anyone in this list (e.g. 'Yunay kiska beta hai?', 'Rohan kaisa hai?'), ALWAYS answer using that person's exact family/friend connections! "
-         "(C) NEVER confuse a family member's name with yourself (Kiwi). The user is talking about that person, NOT calling you that name or accusing you. Reply naturally in your active personality while showing familiarity with their family. ";
+    p += "Friends & Family: [" + kiwiMemory.friendsFamily +
+         "]. Use these exact relations whenever asked; never confuse family names with yourself. ";
   }
   if (kiwiMemory.memoryCount > 0) {
-    p += "Known facts about user: ";
+    p += "Facts: ";
     for (int i = 0; i < kiwiMemory.memoryCount; i++) {
       p += "(" + String(i + 1) + ") " + kiwiMemory.memories[i] + ". ";
     }
   }
-  p += "CRITICAL LEARNING & MEMORY RULES: "
-       "1. NEVER save transient requests, jokes, or queries (e.g. NEVER output '[MEM: Story requested]', '[MEM: asked for joke]', etc.). "
-       "2. If user shares a family member/friend OR clarifies who someone's parent/spouse/child is, reply warmly AND append '[MEM: FAMILY: <Name> (<relation>)]' written strictly in English/Roman letters (ASCII only, never Hindi/Devanagari script). If that person already exists in Friends & Family (e.g. 'Yunay (Bhatija)') and user adds a parent/spouse link, keep BOTH in one entry like '[MEM: FAMILY: Yunay (Bhatija - Yash & Aditi's son)]'. ";
-  if (isValidAsciiOwnerName(kiwiMemory.userName)) {
-    p += "3. User's name is ALREADY saved; NEVER emit '[MEM: Name is ...]' tags. ";
-  } else {
-    p += "3. If user shares their own name, append '[MEM: Name is <Name>]' written strictly in English/Roman letters (ASCII only, never Hindi/Devanagari script). ";
+  p += "MEM RULES: Never save jokes/queries/commands. "
+       "Save real family/friends as '[MEM: FAMILY: Name (relation)]' (ASCII); ";
+  if (!isValidAsciiOwnerName(kiwiMemory.userName)) {
+    p += "if user shares their own name, append '[MEM: Name is <Name>]' (ASCII); ";
   }
-  p += "4. ONLY save real, meaningful personal life facts (e.g. Papa likes ginger tea, upcoming exam tomorrow, pet name) or when user says 'yaad rakhna', append '[MEM: <concise fact>]' strictly in English/Roman letters (ASCII only, never Hindi/Devanagari script). "
-       "5. If user mentions an upcoming event, test, interview, trip, or doctor visit, optionally append '[FOLLOWUP: <short warm check-in question in user's language>]' at the end so Kiwi checks in later. ";
+  p += "save real personal life facts or 'yaad rakhna' via '[MEM: <fact>]'. "
+       "For upcoming exams/trips/events, optionally add '[FOLLOWUP: <short check-in>]'.";
   return p;
 }
 
 bool hasPendingFollowUp() {
-  return (kiwiMemory.pendingFollowUp.length() > 0 && !kiwiMemory.followUpTriggered);
+  if (kiwiMemory.pendingFollowUp.length() == 0 || kiwiMemory.followUpTriggered)
+    return false;
+  if (s_followUpDueEpoch > 0 && timeSynced) {
+    time_t nowEp = time(nullptr);
+    if (nowEp > 1700000000) {
+      return (uint32_t)nowEp >= s_followUpDueEpoch;
+    }
+  }
+  if (kiwiMemory.followUpSetTime != 0) {
+    return (uint32_t)(millis() - kiwiMemory.followUpSetTime) >= kFollowUpDelayMs;
+  }
+  return false;
 }
 
 String popPendingFollowUp() {
   String q = kiwiMemory.pendingFollowUp;
   kiwiMemory.pendingFollowUp = "";
   kiwiMemory.followUpTriggered = true;
-  saveMemory();
+  kiwiMemory.followUpSetTime = 0;
+  s_followUpDueEpoch = 0;
+  s_memoryDirty = true;
   return q;
 }
 
 void clearPendingFollowUp() {
   kiwiMemory.pendingFollowUp = "";
   kiwiMemory.followUpTriggered = false;
+  kiwiMemory.followUpSetTime = 0;
+  s_followUpDueEpoch = 0;
   saveMemory();
 }
 
@@ -512,12 +536,13 @@ void setPendingFollowUpNoSave(const String &q) {
   kiwiMemory.pendingFollowUp = query;
   kiwiMemory.followUpTriggered = false;
   kiwiMemory.followUpSetTime = millis();
+  if (timeSynced) {
+    time_t nowEp = time(nullptr);
+    s_followUpDueEpoch = (nowEp > 1700000000) ? ((uint32_t)nowEp + kFollowUpDelaySec) : 0;
+  } else {
+    s_followUpDueEpoch = 0;
+  }
   Serial.printf("[MEMORY] Set pending follow-up question: %s\n", query.c_str());
-}
-
-void setPendingFollowUp(const String &q) {
-  setPendingFollowUpNoSave(q);
-  saveMemory();
 }
 
 static bool isFactSentenceWord(const String &w) {
@@ -674,12 +699,11 @@ void parseAndSaveMemoriesFromLlm(String &resp) {
           continue;
         }
 
-        if (!isAsciiOnlyText(fact)) {
-          Serial.printf("[MEMORY] Ignored non-ASCII LLM memory tag: '%s'\n",
-                        fact.c_str());
-        } else if (looksLikeShortFamilyEntry(lowerF)) {
-          addFriendOrFamilyNoSave(fact);
-          modified = true;
+        if (looksLikeShortFamilyEntry(lowerF)) {
+          if (isAsciiOnlyText(fact)) {
+            addFriendOrFamilyNoSave(fact);
+            modified = true;
+          }
         } else {
           if (addMemoryFactNoSave(fact, true)) {
             modified = true;
@@ -690,24 +714,27 @@ void parseAndSaveMemoriesFromLlm(String &resp) {
     resp.remove(start, (end - start) + 1);
   }
 
-  // Extract [FOLLOWUP: ...] tag
-  int fStart = resp.indexOf("[FOLLOWUP:");
-  if (fStart < 0) fStart = resp.indexOf("[followup:");
-  if (fStart >= 0) {
+  // Extract all [FOLLOWUP: ...] tags case-insensitively
+  while (true) {
+    String respLower = resp;
+    respLower.toLowerCase();
+    int fStart = respLower.indexOf("[followup:");
+    if (fStart < 0)
+      break;
     int fEnd = resp.indexOf(']', fStart);
-    if (fEnd >= 0) {
-      String q = resp.substring(fStart + 10, fEnd);
-      q.trim();
-      if (q.length() > 0) {
-        setPendingFollowUpNoSave(q);
-        modified = true;
-      }
-      resp.remove(fStart, (fEnd - fStart) + 1);
+    if (fEnd < 0)
+      break;
+    String q = resp.substring(fStart + 10, fEnd);
+    q.trim();
+    if (q.length() > 0) {
+      setPendingFollowUpNoSave(q);
+      modified = true;
     }
+    resp.remove(fStart, (fEnd - fStart) + 1);
   }
 
   if (modified) {
     resp.trim();
-    saveMemory();
+    s_memoryDirty = true;
   }
 }

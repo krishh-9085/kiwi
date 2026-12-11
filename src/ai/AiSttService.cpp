@@ -11,6 +11,7 @@
 #include "hardware/WakeWordEngine.h"
 #include "memory/MemoryService.h"
 #include "net/WifiManager.h"
+#include "power/PowerManager.h"
 #include "web/WebPortal.h"
 #include <WiFiClientSecure.h>
 #include <esp_heap_caps.h>
@@ -118,7 +119,7 @@ static void buildSttMultipartParts(const SttCfg &cfg, const String &boundary,
                "Content-Disposition: form-data; name=\"language\"\r\n\r\n" +
                wl + "\r\n";
     }
-    String sttPrompt = "नमस्ते कीवी, अलेक्सा, Alexa, Kiwi, युनय, Yunay";
+    String sttPrompt = "नमस्ते कीवी, हे कीवी, Hey Kiwi, Kiwi";
     String owner = getOwnerName();
     if (owner.length() > 0) {
       sttPrompt += ", " + owner;
@@ -126,11 +127,6 @@ static void buildSttMultipartParts(const SttCfg &cfg, const String &boundary,
     String friends = getFriendsFamily();
     if (friends.length() > 0) {
       sttPrompt += ", " + friends;
-      String lowerFr = friends;
-      lowerFr.toLowerCase();
-      if (lowerFr.indexOf("yunay") >= 0 && friends.indexOf("युनय") < 0) {
-        sttPrompt += ", युनय";
-      }
     }
     sttPrompt +=
         "। क्या हाल है? सुनो कीवी, आज का मौसम कैसा है? क्या समय हुआ है? Hello Kiwi, "
@@ -162,13 +158,14 @@ static SttTlsSession s_sttTls;
 static int readSttHttpResponse(WiFiClientSecure &client, const char *logTag,
                                String &responseOut, String &retryAfterOut,
                                bool keepAliveRequested = false,
-                               bool *outKeptAlive = nullptr) {
+                               bool *outKeptAlive = nullptr,
+                               uint32_t firstByteTimeoutMs = 12000) {
   if (outKeptAlive)
     *outKeptAlive = false;
   retryAfterOut = "";
   uint32_t waitStart = millis();
   while (!client.available() && client.connected() &&
-         millis() - waitStart < 12000) {
+         millis() - waitStart < firstByteTimeoutMs) {
     if (cancelRequest) {
       client.stop();
       return -2;
@@ -251,6 +248,47 @@ static int readSttHttpResponse(WiFiClientSecure &client, const char *logTag,
         completeBody = responseOut.endsWith("\r\n0\r\n\r\n") ||
                        responseOut.endsWith("0\r\n\r\n");
         break;
+      }
+      if (!isChunkedResp && expectedContentLen < 0 &&
+          responseOut.length() > bodyOff + 2) {
+        size_t p = bodyOff;
+        while (p < responseOut.length() &&
+               (responseOut[p] == ' ' || responseOut[p] == '\r' ||
+                responseOut[p] == '\n'))
+          p++;
+        if (p < responseOut.length() && responseOut[p] == '{') {
+          int depth = 0;
+          bool inStr = false;
+          bool esc = false;
+          bool closedObj = false;
+          for (; p < responseOut.length(); p++) {
+            char ch = responseOut[p];
+            if (inStr) {
+              if (esc)
+                esc = false;
+              else if (ch == '\\')
+                esc = true;
+              else if (ch == '"')
+                inStr = false;
+            } else {
+              if (ch == '"')
+                inStr = true;
+              else if (ch == '{')
+                depth++;
+              else if (ch == '}') {
+                depth--;
+                if (depth == 0) {
+                  closedObj = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (closedObj) {
+            completeBody = true;
+            break;
+          }
+        }
       }
     }
     serviceUi();
@@ -367,8 +405,19 @@ static int uploadSttReplay(const SttCfg &cfg, const String &host,
   return readSttHttpResponse(fbClient, "STT-FB", responseOut, retryAfterOut);
 }
 
-String recordAndTranscribe(uint32_t recordSeconds) {
+String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
+                           bool silentEntry) {
+  if (initialSilenceMs < 1500UL)
+    initialSilenceMs = 1500UL;
+  else if (initialSilenceMs > 8000UL)
+    initialSilenceMs = 8000UL;
   sttFail = "";
+  lastLatRecMs = 0;
+  lastLatSttMs = 0;
+  lastLatLlmMs = 0;
+  lastLatTtsMs = 0;
+  lastLatTotalMs = 0;
+  uint32_t recTurnStartAt = millis();
   SttCfg cfg = resolveStt();
   SttCfg altCfg;
   String altHost, altPath;
@@ -444,14 +493,15 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   Serial.printf("[STT] Free heap: %u  max block: %u\n",
                 (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
   setEmotion(EMOTION_LISTENING);
-  bool hasPreWakeEntry = preWakeHasData() || preWakeIsBridgeActive();
-  if (!hasPreWakeEntry) {
+  bool hasPreWakeEntry = !silentEntry && (preWakeHasData() || preWakeIsBridgeActive());
+  if (!hasPreWakeEntry && !silentEntry) {
     soundListening();
   }
   // Finish listening chime / any active prompt tone while easing face into
   // listening pose
+  powerSetCpuFreq(240);
   uint32_t toneWaitStart = millis();
-  while (isTonePlaying() && (millis() - toneWaitStart < 180)) {
+  while (isTonePlaying() && (millis() - toneWaitStart < 130)) {
     updateTonePlayer();
     serviceUi();
     yield();
@@ -459,13 +509,10 @@ String recordAndTranscribe(uint32_t recordSeconds) {
 
   bool apWasUp = suspendLocalNet();
   serviceUi(); // Keep face alive after network suspend
-  bool useKeepAlive = psramFound();
-  if (!useKeepAlive || s_sttTls.host != host ||
-      (s_sttTls.lastUsedAt != 0 &&
-       (uint32_t)(millis() - s_sttTls.lastUsedAt) > 25000UL) ||
-      !s_sttTls.client.connected() || s_sttTls.client.available() > 0) {
-    s_sttTls.reset();
-  }
+  // Fresh TLS per STT turn connects BEFORE/DURING speech (0ms post-speech cost)
+  // and avoids 9.5s hangs on half-closed keep-alive sockets across idle turns.
+  bool useKeepAlive = false;
+  s_sttTls.reset();
   WiFiClientSecure &client = s_sttTls.client;
   client.setCACert(kKiwiTrustedRootCas);
   client.setTimeout(8000);
@@ -588,7 +635,7 @@ String recordAndTranscribe(uint32_t recordSeconds) {
     ~SttMicGuard() { release(); }
   };
 
-  bool hasPreWake = preWakeHasData();
+  bool hasPreWake = !silentEntry && preWakeHasData();
   if (hasPreWake) {
     preWakeWaitBridgeStop(60);
   }
@@ -606,7 +653,7 @@ String recordAndTranscribe(uint32_t recordSeconds) {
     detectMicSlot();
     pumpUI();
   }
-  robotStateDesc = "Listening...";
+  robotStateDesc = silentEntry ? "Follow-up listening..." : "Listening...";
   setEmotion(EMOTION_LISTENING);
   soundLevelResetListening();
   Serial.printf(
@@ -664,8 +711,9 @@ String recordAndTranscribe(uint32_t recordSeconds) {
       (uint32_t)((uint64_t)SAMPLE_RATE * (uint32_t)sttMaxSilenceMs / 1000UL);
   // Minimum speech before we look for silence
   const uint32_t MIN_SPEECH_SAMPLES = (SAMPLE_RATE * 20) / 100; // 200 ms
-  // Initial timeout before any speech (3.5 s)
-  const uint32_t INITIAL_SILENCE_TIMEOUT_SAMPLES = (SAMPLE_RATE * 35) / 10;
+  // Initial timeout before any speech (default 3.0s; 4.0s on soft follow-up)
+  const uint32_t INITIAL_SILENCE_TIMEOUT_SAMPLES =
+      (uint32_t)(((uint64_t)SAMPLE_RATE * initialSilenceMs) / 1000UL);
   // Hysteresis: re-enter speech only if 2+ consecutive blocks or big spike
   const float SPEECH_ENTRY_HYST = 1.4f; // single-block entry if avg > gate*1.4
 
@@ -702,7 +750,7 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   auto computeSilenceGate = [&]() -> float {
     if (peakSpeechEnergy > 0.0f) {
       float relThr = noiseFloor + (peakSpeechEnergy - noiseFloor) * sttRelK;
-      float absThr = noiseFloor * 1.5f;
+      float absThr = noiseFloor * 1.65f;
       return max(absThr, relThr);
     }
     return max(300.0f, computeSpeechGate() * 0.88f);
@@ -714,7 +762,7 @@ String recordAndTranscribe(uint32_t recordSeconds) {
   float noiseSum = 0;
   uint32_t noiseSamples = 0;
   float calibSumL = 0, calibSumR = 0;
-  bool calibDone = hasPreWake; // pre-wake path skips live calib window
+  bool calibDone = false; // Calibrate from pre-wake quiet blocks OR live 250ms window
 
   // ---- Inline block processor -----------------------------------------------
   // Called with the per-block average `avg` and current `sent` count.
@@ -808,15 +856,17 @@ String recordAndTranscribe(uint32_t recordSeconds) {
         // ENDPOINTING CUTOFF ONLY APPLIES TO LIVE MIC AUDIO, NEVER TO PRE-WAKE
         // DRAIN!
         if (!inPreWake && speechSamples >= MIN_SPEECH_SAMPLES) {
-          // Snappier cutoff once strong clear speech (>=550ms) has been heard
-          const uint32_t CLEAR_SPEECH_SAMPLES = (SAMPLE_RATE * 55) / 100;
+          // Snappier cutoff once clear speech (>=320ms) has been heard
+          const uint32_t CLEAR_SPEECH_SAMPLES = (SAMPLE_RATE * 32) / 100;
           uint32_t activeTailSamples = TRAILING_SILENCE_SAMPLES;
-          if (sttTrailingMs >= 380 && sttTrailingMs <= 650 &&
+          if (sttTrailingMs >= 320 && sttTrailingMs <= 650 &&
               speechSamples >= CLEAR_SPEECH_SAMPLES &&
-              peakSpeechEnergy >= max(1100.0f, noiseFloor * 3.5f)) {
+              peakSpeechEnergy >= max(900.0f, noiseFloor * 2.8f)) {
+            uint32_t fastMs = ((uint32_t)sttTrailingMs * 2UL) / 3UL;
+            if (fastMs < 240UL)
+              fastMs = 240UL;
             activeTailSamples =
-                (uint32_t)(((uint64_t)SAMPLE_RATE * ((uint32_t)sttTrailingMs * 3UL / 4UL)) /
-                           1000UL);
+                (uint32_t)(((uint64_t)SAMPLE_RATE * fastMs) / 1000UL);
           }
           if (silenceSamples >= activeTailSamples) {
             captureStopped = true;
@@ -870,6 +920,7 @@ String recordAndTranscribe(uint32_t recordSeconds) {
       // Single noise-floor calibration pass before state machine run
       float preWakeNoiseAcc = 0.0f;
       uint32_t preWakeNoiseCnt = 0;
+      float preWakeMinBlk = 1e9f;
       {
         uint32_t pN = 0;
         float pSum = 0;
@@ -877,6 +928,8 @@ String recordAndTranscribe(uint32_t recordSeconds) {
           pSum += abs((int)drainBuf[i]);
           if (++pN >= BLK) {
             float avg = pSum / (float)pN;
+            if (avg > 1.0f && avg < preWakeMinBlk)
+              preWakeMinBlk = avg;
             if (avg < computeSpeechGate()) {
               preWakeNoiseAcc += avg;
               preWakeNoiseCnt++;
@@ -893,6 +946,16 @@ String recordAndTranscribe(uint32_t recordSeconds) {
         calibDone = true;
         Serial.printf("[STT] Pre-wake noise floor %.0f -> speech gate %.0f\n",
                       noiseFloor, speechActivityGate);
+      } else if (preWakeMinBlk < 500.0f) {
+        noiseFloor = constrain(preWakeMinBlk * 1.05f, 80.0f, 400.0f);
+        speechActivityGate = computeSpeechGate();
+        calibDone = true;
+      } else {
+        // Pre-wake had continuous speech: use a slightly higher safe baseline
+        // so live audio isn't skipped by a 250ms calibration gate
+        noiseFloor = 240.0f;
+        speechActivityGate = computeSpeechGate();
+        calibDone = true;
       }
 
       uint32_t pN = 0;
@@ -986,9 +1049,8 @@ String recordAndTranscribe(uint32_t recordSeconds) {
       chunkFrames++;
 
       // ---- Calibration window (first 250 ms of live mic) ----
-      // Skipped when calibDone==true (pre-wake path sets calibDone=true)
       if (!calibDone) {
-        if (sent < SAMPLE_RATE / 4) {
+        if (noiseSamples < SAMPLE_RATE / 4) {
           calibSumL += fabsf((float)(raw[i * 2] >> 16));
           calibSumR += fabsf((float)(raw[i * 2 + 1] >> 16));
           noiseSum += a;
@@ -1145,31 +1207,10 @@ String recordAndTranscribe(uint32_t recordSeconds) {
                     : "Upload complete");
   setEmotion(EMOTION_THINKING);
 
-  // Speculatively pre-resolve DNS for active LLM & TTS hosts while waiting for
-  // STT response
-  String llmHost, llmPath;
-  if (llmProvider == "groq") {
-    if (parseUrl(groqEndpoint, llmHost, llmPath))
-      ensureDns(llmHost);
-    else
-      ensureDns("api.groq.com");
-  } else {
-    if (parseUrl(llmEndpoint, llmHost, llmPath))
-      ensureDns(llmHost);
-    else
-      ensureDns("generativelanguage.googleapis.com");
-  }
-  String ttsHost, ttsPath;
-  if (ttsProvider == "fish" || ttsProvider == "fishaudio") {
-    if (parseUrl(fishEndpoint, ttsHost, ttsPath))
-      ensureDns(ttsHost);
-  } else {
-    if (parseUrl(ttsEndpoint, ttsHost, ttsPath))
-      ensureDns(ttsHost);
-  }
-
   String response;
   String retryAfterVal;
+  uint32_t sttWaitStartAt = millis();
+  lastLatRecMs = sttWaitStartAt - recTurnStartAt;
   bool keptAlive = false;
   int statusCode = 0;
   if (uploadBroken) {
@@ -1181,7 +1222,8 @@ String recordAndTranscribe(uint32_t recordSeconds) {
     }
   } else {
     statusCode = readSttHttpResponse(client, "STT", response, retryAfterVal,
-                                     useKeepAlive, &keptAlive);
+                                     useKeepAlive, &keptAlive,
+                                     reusedPrimary ? 4000UL : 10000UL);
     if (keptAlive) {
       s_sttTls.host = host;
       s_sttTls.lastUsedAt = millis();
@@ -1226,6 +1268,7 @@ String recordAndTranscribe(uint32_t recordSeconds) {
     }
   }
   replayBuf.release();
+  lastLatSttMs = millis() - sttWaitStartAt;
 
   if (statusCode != 200) {
     Serial.print("[STT] Error body: ");

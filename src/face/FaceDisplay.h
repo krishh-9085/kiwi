@@ -28,7 +28,7 @@ void flushPendingDisplayControlsLocked();
 uint32_t getDisplayI2cClockHz();
 bool copyOledMirrorFrame(uint8_t *dst, size_t maxLen, uint32_t *outGen = nullptr,
                          uint32_t clientGen = 0, bool *outUnchanged = nullptr);
-void beginScreenTransition();
+void beginScreenTransition(int8_t dir = 1);
 bool isScreenTransitionActive();
 
 class DisplayLockGuard {

@@ -33,19 +33,19 @@ static void ensureMdnsQueryMutex() {
     vSemaphoreDelete(created);
 }
 
-bool mdnsQueryLock(uint32_t waitMs) {
+static bool mdnsQueryLock(uint32_t waitMs = 15000) {
   ensureMdnsQueryMutex();
   if (!s_mdnsQueryMutex)
     return false;
   return xSemaphoreTake(s_mdnsQueryMutex, pdMS_TO_TICKS(waitMs)) == pdTRUE;
 }
 
-void mdnsQueryUnlock() {
+static void mdnsQueryUnlock() {
   if (s_mdnsQueryMutex)
     xSemaphoreGive(s_mdnsQueryMutex);
 }
 
-static const wifi_power_t WIFI_TX = WIFI_POWER_8_5dBm;
+static const wifi_power_t WIFI_TX = WIFI_POWER_15dBm;
 static bool wifiConnecting = false;
 static uint32_t wifiConnectStartAt = 0;
 static int netSuspendDepth = 0;
@@ -208,11 +208,6 @@ void finalizeWifiOffline() {
   }
 }
 
-bool connectHome() {
-  startConnectHomeAsync();
-  return (WiFi.status() == WL_CONNECTED);
-}
-
 void maintainWiFi() {
   static bool wasConnected = false;
 
@@ -269,7 +264,8 @@ void maintainWiFi() {
     static uint32_t lastWeatherAttempt = 0;
     uint32_t weatherRetryMs =
         (showWeatherScreen && !hasValidWeatherData()) ? 10000UL : 60000UL;
-    if (bootCompleted && shouldRefreshWeather(30UL * 60UL * 1000UL) &&
+    if (bootCompleted && !busyProcessing && !startRecording &&
+        shouldRefreshWeather(30UL * 60UL * 1000UL) &&
         (lastWeatherAttempt == 0 ||
          (uint32_t)(millis() - lastWeatherAttempt) > weatherRetryMs)) {
       if (millis() > 8000) {
@@ -348,14 +344,6 @@ bool checkNtpSync() {
     timeSynced = true;
     timeApproxFromRtc = false;
     ntpNeedsRefresh = false;
-    Serial.printf("[NTP] Synced: %02d:%02d:%02d %02d/%02d/%04d\n",
-                  timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec,
-                  timeinfo.tm_mday, timeinfo.tm_mon + 1,
-                  timeinfo.tm_year + 1900);
-    return true;
-  }
-  if (!timeApproxFromRtc && getLocalTime(&timeinfo, 10)) {
-    timeSynced = true;
     Serial.printf("[NTP] Synced: %02d:%02d:%02d %02d/%02d/%04d\n",
                   timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec,
                   timeinfo.tm_mday, timeinfo.tm_mon + 1,

@@ -3,6 +3,7 @@
 #include "face/FaceDisplay.h"
 #include "face/FaceExpressions.h"
 #include "face/FaceSkinEmo.h"
+#include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -20,6 +21,8 @@ static inline float getDynamicPupilScale(float lo, float hi) {
     s += 0.10f;
   if (currentEmotion.load() == EMOTION_LISTENING && soundLevelIsSpeechLocked())
     s += 0.10f;
+  if (isSpeechPlaying())
+    s += getSpeechStress() * 0.14f;
   return clampf(s, lo, hi);
 }
 
@@ -224,14 +227,9 @@ static void drawSkinHeartEye(int cx, int cy, int w, int h, bool pixelated) {
 
 static void drawKiwiStyleEye(int cx, int cy, int x0, int x1, int top, int bot,
                              int w, int h, int r, int lidIn, int lidOut,
-                             int cheek, bool isLeft, bool glint,
-                             bool isHeartMood) {
+                             int cheek, bool isLeft, bool glint) {
   if (h <= 3) {
     display.fillRoundRect(x0, cy - 1, w, maxI(2, h), 1, SSD1306_WHITE);
-    return;
-  }
-  if (isHeartMood) {
-    drawSkinHeartEye(cx, cy, w, h, false);
     return;
   }
 
@@ -248,16 +246,16 @@ static void drawKiwiStyleEye(int cx, int cy, int x0, int x1, int top, int bot,
   // parallax; skip during high cheek closure so maskCheek never slices pupil)
   if (cheek * 3 <= h) {
     float pScale = getDynamicPupilScale(0.65f, 1.45f);
-    int pw = (int)lroundf(w * 0.44f * pScale);
+    int pw = (int)lroundf(w * 0.48f * pScale);
     if (pw < 5)
       pw = 5;
     if (pw > w - 4)
       pw = w - 4;
-    int ph = (int)lroundf(h * 0.58f * pScale);
+    int ph = (int)lroundf(h * 0.70f * pScale);
     if (ph < 4)
       ph = 4;
-    if (ph > h - 2)
-      ph = h - 2;
+    if (ph > h - 4)
+      ph = maxI(4, h - 4);
     int pr = minI(4, maxI(2, pw / 4));
 
     // 3D Parallax shift: pupil moves faster than sclera for 3D depth illusion
@@ -272,8 +270,8 @@ static void drawKiwiStyleEye(int cx, int cy, int x0, int x1, int top, int bot,
     int py = top + pupilShiftY;
     if (py < top)
       py = top;
-    if (py + ph > bot - 2)
-      py = bot - 2 - ph;
+    if (py + ph > bot - 3)
+      py = maxI(top, bot - 3 - ph);
 
     display.fillRect(px, py, pw, ph - pr, SSD1306_BLACK);
     display.fillRoundRect(px, py + ph - pr * 2, pw, pr * 2, pr, SSD1306_BLACK);
@@ -291,7 +289,10 @@ static void drawKiwiStyleEye(int cx, int cy, int x0, int x1, int top, int bot,
   }
 
   maskLids(x0, x1, top, lidIn, lidOut, isLeft);
-  maskCheek(cx, bot, w, cheek);
+  if (cheek > 1) {
+    // Flat rectangular lower-cheek rise matching Kiwi's rectangular eye DNA
+    display.fillRect(x0 - 1, bot - cheek, w + 2, cheek + 2, SSD1306_BLACK);
+  }
 }
 
 void drawEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
@@ -312,10 +313,15 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
       (h > 6) && (emotion == EMOTION_HEARTS ||
                   (emotion == EMOTION_PETTED && pm == PET_LOVE));
 
-  // Crisp happy/wink crescent arch across all 6 skins once the cheek closes
-  // the lower eye (avoids pupil cutouts slicing into the wink line).
+  // Crisp happy/wink closure once the cheek closes the lower eye:
+  // Kiwi skin uses a solid rectangular bar; other skins use a curved arch.
   if (!isHeartMood && h > 3 &&
       ((cheek >= 11 && cheek >= (h * 38) / 100) || (cheek >= 9 && h <= 16))) {
+    if (skin == SKIN_KIWI) {
+      int barH = (h <= 16) ? 4 : 5;
+      display.fillRoundRect(x0, cy - barH / 2 - 1, w, barH, 1, SSD1306_WHITE);
+      return;
+    }
     drawHappyWinkArch(cx, cy, w, h, skin == SKIN_PIXEL);
     return;
   }
@@ -328,7 +334,7 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
   // 1. KIWI EYES (Desk Buddy)
   if (skin == SKIN_KIWI) {
     drawKiwiStyleEye(cx, cy, x0, x1, top, bot, w, h, r, lidIn, lidOut, cheek,
-                     isLeft, glint, false);
+                     isLeft, glint);
     return;
   }
 
@@ -336,10 +342,6 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
   if (skin == SKIN_PIXEL) {
     if (h <= 3) {
       display.fillRect(x0, cy - 1, w, maxI(2, h), SSD1306_WHITE);
-      return;
-    }
-    if (isHeartMood) {
-      drawSkinHeartEye(cx, cy, w, h, true);
       return;
     }
     int step = (w >= 22) ? 4 : 2;
@@ -392,10 +394,6 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
   if (skin == SKIN_LUMINA_SPARK) {
     if (h <= 3) {
       display.fillRoundRect(x0, cy - 1, w, maxI(2, h), 1, SSD1306_WHITE);
-      return;
-    }
-    if (isHeartMood) {
-      drawSkinHeartEye(cx, cy, w, h, false);
       return;
     }
 
@@ -457,13 +455,12 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
       display.fillRoundRect(x0, cy - 1, w, maxI(2, h), 1, SSD1306_WHITE);
       return;
     }
-    if (isHeartMood) {
-      drawSkinHeartEye(cx, cy, w, h, false);
-      return;
-    }
 
     int extraTop = 0;
     if (h > 8) {
+#if OLED_DRIVER_SH1106
+      extraTop = minI(4, maxI(0, top - 8));
+#else
       extraTop = (h * 32) / 100;
       if (h < 18) {
         extraTop = (extraTop * (h - 8)) / 10;
@@ -473,6 +470,7 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
         maxUp = 0;
       if (extraTop > maxUp)
         extraTop = maxUp;
+#endif
     }
     top -= extraTop;
     h = bot - top;
@@ -493,16 +491,16 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
     // Inner floating tall rounded rectangular pupil (scaled with emotional
     // pupil dilation & physics)
     float pScale = getDynamicPupilScale(0.65f, 1.40f);
-    int pw = (int)lroundf(w * 0.40f * pScale);
-    int ph = (int)lroundf(h * 0.60f * pScale);
+    int pw = (int)lroundf(w * 0.44f * pScale);
+    int ph = (int)lroundf(h * 0.68f * pScale);
     if (pw < 6)
       pw = 6;
     if (ph < 6)
       ph = 6;
     if (pw > w - 6)
       pw = w - 6;
-    if (ph > h - 6)
-      ph = h - 6;
+    if (ph > h - 5)
+      ph = maxI(4, h - 5);
 
     // Smooth micro-rounded pupil corners (distinctly tall rectangular with
     // soft corners)
@@ -613,10 +611,6 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
       display.fillRoundRect(x0, cy - 1, w, maxI(2, h), 1, SSD1306_WHITE);
       return;
     }
-    if (isHeartMood) {
-      drawSkinHeartEye(cx, cy, w, h, false);
-      return;
-    }
 
     // Gentle upward expansion for plush fullness when open
     int extraTop = 0;
@@ -644,8 +638,8 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
 
     // Oversized plush rounded iris tucked cleanly 1-2px below upper rim
     float pScale = getDynamicPupilScale(0.65f, 1.42f);
-    int pw = maxI(6, minI((int)lroundf(w * 0.54f * pScale), w - 6));
-    int ph = maxI(5, minI((int)lroundf(h * 0.62f * pScale), h - 4));
+    int pw = maxI(6, minI((int)lroundf(w * 0.56f * pScale), w - 6));
+    int ph = maxI(5, minI((int)lroundf(h * 0.72f * pScale), maxI(5, h - 5)));
     int prTop = maxI(2, minI(5, pw / 4));
     int prBot = maxI(prTop, minI(8, (minI(pw, ph) * 45) / 100));
     if (prBot * 2 > ph)
@@ -709,5 +703,5 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
 
   // DEFAULT FALLBACK: Reuse shared Kiwi eye renderer
   drawKiwiStyleEye(cx, cy, x0, x1, top, bot, w, h, r, lidIn, lidOut, cheek,
-                   isLeft, glint, isHeartMood);
+                   isLeft, glint);
 }

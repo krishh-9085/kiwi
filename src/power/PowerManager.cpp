@@ -1,6 +1,7 @@
 #include "power/PowerManager.h"
 #include "behavior/CircadianEngine.h"
 #include "commands/ActionExecutor.h"
+#include "commands/ReminderService.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
 #include "face/BootWakeAnim.h"
@@ -64,7 +65,7 @@ bool powerIsSleepRequested() {
     return false;
   if (busyProcessing || startRecording)
     return false;
-  if (isRobotTimerActive() || isRobotTimerRinging())
+  if (isRobotTimerActive() || isRobotTimerRinging() || isReminderRinging())
     return false;
   if (otaInProgress || isOtaTaskActive())
     return false;
@@ -81,7 +82,8 @@ bool powerIsSleepRequested() {
     return false;
   if (sleepyFallAsleepIsActive() || sleepyWakeIsActive())
     return false;
-  if (showClockScreen || showWeatherScreen || bannerActive)
+  if (showClockScreen || showWeatherScreen || showEmailScreen ||
+      showReminderScreen || bannerActive)
     return false;
   if (isCircadianTempWakeActive())
     return false;
@@ -388,7 +390,9 @@ void powerUpdate() {
         isTonePlaying() ||
         (soundReactiveEnabled && soundLevelGet() > SOUND_REACT_ACTIVE_LEVEL) ||
         sleepyWakeIsActive() || sleepyFallAsleepIsActive() ||
-        showClockScreen || showWeatherScreen || bannerActive ||
+        showClockScreen || showWeatherScreen || showEmailScreen ||
+        showReminderScreen || isReminderRinging() || isRobotTimerRinging() ||
+        bannerActive ||
         (currentEmotion != EMOTION_IDLE && currentEmotion != EMOTION_SLEEPING);
 
     if (faceActivity) {
@@ -414,12 +418,13 @@ void powerUpdate() {
                    isSpeechPlaying() || otaInProgress;
   bool sleepQuiet = (inCircadianSleep || manualSleep) &&
                     !sleepyFallAsleepIsActive() && !sleepyWakeIsActive() &&
-                    !showClockScreen && !showWeatherScreen;
+                    !showClockScreen && !showWeatherScreen &&
+                    !showEmailScreen && !showReminderScreen;
   bool canDropTo80 = (!displayPowerState || isOledDimmed || sleepQuiet) &&
-                     !wakeWordIsListening() &&
                      !kiwiIsOutputting() && !isTonePlaying() &&
-                     !busyProcessing && (now - lastWebRequestAt >= 2000) &&
-                     !isRobotTimerRinging() &&
+                     !busyProcessing && !startRecording &&
+                     (now - lastWebRequestAt >= 2000) &&
+                     !isRobotTimerRinging() && !isReminderRinging() &&
                      (now - lastActivityAt >= 10000);
 
   if (needTurbo) {

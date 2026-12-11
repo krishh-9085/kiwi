@@ -1,5 +1,7 @@
 #include "face/FaceIdle.h"
 #include "behavior/BoredomBehavior.h"
+#include "behavior/HungerEngine.h"
+#include "commands/ReminderService.h"
 #include "config/AppConfig.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceExpressions.h"
@@ -35,7 +37,6 @@ static inline float idleApproach(float cur, float tgt, float rate, float dt) {
 }
 
 
-int eyeOpenPct = 100;
 float eyeOpenAmt = 1.0f;
 float eyeOpenAmtL = 1.0f;
 float eyeOpenAmtR = 1.0f;
@@ -87,6 +88,34 @@ float idleSleepyDroop = 0.0f;
 static uint32_t nextIdleYawnAt = 0;
 static uint32_t idleYawnStartAt = 0;
 static const uint32_t YAWN_DURATION = 2400; // 2.4s cute idle yawn
+
+std::atomic<uint8_t> idleCameoType{CAMEO_NONE};
+std::atomic<uint32_t> idleCameoStartAt{0};
+float idleCameoWeight = 0.0f;
+static float s_rawCameoWeight = 0.0f;
+static uint32_t nextIdleCameoAt = 0;
+static uint8_t s_lastAutonomousCameo = CAMEO_NONE;
+
+uint32_t getIdleCameoDurationMs(IdleCameoType t) {
+  switch (t) {
+  case CAMEO_CHAI:
+    return 7500UL;
+  case CAMEO_COOKIE:
+    return 7200UL;
+  case CAMEO_SNEEZE:
+    return 4200UL;
+  case CAMEO_BUBBLE:
+    return 6400UL;
+  case CAMEO_BOOK:
+    return 8000UL;
+  case CAMEO_LOFI:
+    return 8500UL;
+  case CAMEO_STRETCH:
+    return 4500UL;
+  default:
+    return 0;
+  }
+}
 
 static bool emotionSuppressesBlink(Emotion e) {
   return e == EMOTION_SLEEPING || e == EMOTION_DEAD || e == EMOTION_COOL ||
@@ -187,7 +216,6 @@ void eyesInit(uint32_t now) {
   msTimerAt = now + 900;
   nextDriftAt = now + 450;
   s_lastEyeAnimAt = now;
-  eyeOpenPct = 100;
   eyeOpenAmt = eyeOpenAmtL = eyeOpenAmtR = 1.0f;
   eyeBlinking = false;
   eyeDoubleBlinkPending = false;
@@ -212,7 +240,6 @@ void eyesUpdateAnim(uint32_t now) {
   if (emotionSuppressesBlink(currentEmotion)) {
     eyeBlinking = false;
     eyeOpenAmt = eyeOpenAmtL = eyeOpenAmtR = 1.0f;
-    eyeOpenPct = 100;
   } else {
     if (!eyeBlinking && (int32_t)(now - eyeNextBlink) >= 0) {
       bool inRefractory =
@@ -221,9 +248,11 @@ void eyesUpdateAnim(uint32_t now) {
       bool rightAfterGaze =
           (!eyeDoubleBlinkPending && lastGazeShiftAt != 0 &&
            (uint32_t)(now - lastGazeShiftAt) < BLINK_REFRACTORY_MS);
-      if (idleYawnStartAt != 0 || inRefractory || rightAfterGaze) {
-        // Yield to active yawn/refractory window instead of colliding
-        eyeNextBlink = now + 180UL;
+      bool midWordSpeech = (isSpeechPlaying() && getSpeechAmplitude() >= 0.025f);
+      if (idleYawnStartAt != 0 || inRefractory || rightAfterGaze ||
+          midWordSpeech) {
+        // Yield to active yawn/refractory/word-speaking window instead of colliding
+        eyeNextBlink = now + (midWordSpeech ? 120UL : 180UL);
       } else {
         startBlinkCycle(now);
       }
@@ -235,7 +264,6 @@ void eyesUpdateAnim(uint32_t now) {
                          (int32_t)blinkLagMs;
       if (elapsed >= totalEnd) {
         eyeOpenAmt = eyeOpenAmtL = eyeOpenAmtR = 1.0f;
-        eyeOpenPct = 100;
         eyeBlinking = false;
         lastBlinkEndAt = now;
         scheduleNextBlink(now);
@@ -245,11 +273,9 @@ void eyesUpdateAnim(uint32_t now) {
         eyeOpenAmtL = evalBlinkCurve(tL, blinkOpenMs);
         eyeOpenAmtR = evalBlinkCurve(tR, blinkOpenMs);
         eyeOpenAmt = 0.5f * (eyeOpenAmtL + eyeOpenAmtR);
-        eyeOpenPct = (int)(eyeOpenAmt * 100.0f + 0.5f);
       }
     } else {
       eyeOpenAmt = eyeOpenAmtL = eyeOpenAmtR = 1.0f;
-      eyeOpenPct = 100;
     }
   }
 
@@ -447,6 +473,104 @@ bool isTriggeringIdleMood() { return s_triggeringIdleMood; }
 
 void resetIdleMoodTimer() { nextIdleMoodAt = 0; }
 
+bool triggerIdleCameo(IdleCameoType type, bool withSound) {
+  if (type <= CAMEO_NONE || type >= CAMEO_COUNT)
+    return false;
+  if (manualSleep || inCircadianSleep || isKiwiAngry())
+    return false;
+  uint32_t now = millis();
+  if (now == 0)
+    now = 1;
+  showClockScreen = false;
+  showWeatherScreen = false;
+  showEmailScreen = false;
+  idleSqueezeEnd = 0;
+  deskSighStartAt = 0;
+  idleYawnStartAt = 0;
+  returnIdleAt = 0;
+  emotionAutoReturnAt = 0;
+  setEmotion(EMOTION_IDLE);
+  {
+    FaceStateGuard g;
+    faceTgt.lidIn = 0;
+    faceTgt.lidOut = 0;
+    faceTgt.lidInR = 0;
+    faceTgt.lidOutR = 0;
+    faceTgt.hR = 1.0f;
+    faceTgt.headTilt = 0.0f;
+    if (type == CAMEO_CHAI || type == CAMEO_COOKIE) {
+      gazeTgtX = 4.2f;
+      gazeTgtY = 2.6f;
+    } else if (type == CAMEO_BOOK || type == CAMEO_BUBBLE) {
+      gazeTgtX = 0.0f;
+      gazeTgtY = 3.2f;
+    } else {
+      gazeTgtX = 0.0f;
+      gazeTgtY = 0.0f;
+    }
+  }
+  idleCameoType.store((uint8_t)type);
+  idleCameoStartAt.store(now);
+  s_rawCameoWeight = 1.0f;
+  s_idleEffectWeight = fmaxf(s_idleEffectWeight, 0.65f);
+  idleCameoWeight = fmaxf(idleCameoWeight, 0.65f);
+  nextIdleCameoAt = now + sampleExpMs(65000UL, 50000UL, 160000UL);
+  if (withSound) {
+    switch (type) {
+    case CAMEO_CHAI:
+      soundChaiSip();
+      break;
+    case CAMEO_COOKIE:
+      soundCookieMunch();
+      break;
+    case CAMEO_SNEEZE:
+      soundSneeze();
+      break;
+    case CAMEO_BUBBLE:
+      soundBubblePop();
+      break;
+    case CAMEO_BOOK:
+      soundBookPage();
+      break;
+    case CAMEO_LOFI:
+      soundLofiVibe();
+      break;
+    case CAMEO_STRETCH:
+      soundStretch();
+      break;
+    default:
+      break;
+    }
+  }
+  return true;
+}
+
+bool triggerChaiSipScene(bool withSound) {
+  return triggerIdleCameo(CAMEO_CHAI, withSound);
+}
+
+bool tryTriggerCameoByName(const String &name, bool withSound) {
+  String s = name;
+  s.trim();
+  s.toLowerCase();
+  if (s == "chai" || s == "tea" || s == "coffee" || s == "sip")
+    return triggerIdleCameo(CAMEO_CHAI, withSound);
+  if (s == "cookie" || s == "biscuit" || s == "snack" || s == "munch")
+    return triggerIdleCameo(CAMEO_COOKIE, withSound);
+  if (s == "sneeze" || s == "achoo" || s == "chhink")
+    return triggerIdleCameo(CAMEO_SNEEZE, withSound);
+  if (s == "bubble" || s == "bubblegum" || s == "pop")
+    return triggerIdleCameo(CAMEO_BUBBLE, withSound);
+  if (s == "book" || s == "read" || s == "study" || s == "coding")
+    return triggerIdleCameo(CAMEO_BOOK, withSound);
+  if (s == "lofi" || s == "lo-fi" || s == "headphone" || s == "headphones" ||
+      s == "chill")
+    return triggerIdleCameo(CAMEO_LOFI, withSound);
+  if (s == "stretch" || s == "angdai" || s == "yoga")
+    return triggerIdleCameo(CAMEO_STRETCH, withSound);
+  return false;
+}
+
 void updateIdleVariety() {
   uint32_t now = millis();
   float dt = (s_lastVarietyAt == 0) ? 0.033f
@@ -457,10 +581,16 @@ void updateIdleVariety() {
 
   uint32_t infoUntil = bootInfoUntil.load();
   bool bootBlocking = (infoUntil != 0 && (int32_t)(now - infoUntil) < 0);
-  bool allowIdle = (currentEmotion == EMOTION_IDLE) && !busyProcessing &&
-                   !inCircadianSleep && !showWeatherScreen &&
-                   !showClockScreen && !isSpeechPlaying() && !isTonePlaying() &&
-                   !bootBlocking;
+  uint32_t cameoStarted = idleCameoStartAt.load();
+  bool toneOkDuringCameo = (cameoStarted != 0) || !isTonePlaying();
+  bool cameoDuringBusy =
+      (cameoStarted != 0) && (idleCameoType.load() == CAMEO_COOKIE);
+  bool allowIdle = (currentEmotion == EMOTION_IDLE) &&
+                   (!busyProcessing || cameoDuringBusy) &&
+                   !manualSleep && !inCircadianSleep && !showWeatherScreen &&
+                   !showClockScreen && !showEmailScreen &&
+                   !showReminderScreen && !isSpeechPlaying() &&
+                   toneOkDuringCameo && !bootBlocking;
 
   if (!allowIdle) {
     // Smooth 0.2s blend-out when speech, interaction, or screen interrupts idle
@@ -470,15 +600,19 @@ void updateIdleVariety() {
       idleSqueezeEnd = 0;
       deskSighStartAt = 0;
       idleYawnStartAt = 0;
+      idleCameoStartAt.store(0);
+      idleCameoType.store(CAMEO_NONE);
       rawSighY = rawSighLid = 0.0f;
       rawYawnMouth = rawYawnLid = 0.0f;
       rawSleepyDroop = 0.0f;
+      s_rawCameoWeight = 0.0f;
     }
     idleSighY = rawSighY * s_idleEffectWeight;
     idleSighLid = rawSighLid * s_idleEffectWeight;
     idleYawnMouth = rawYawnMouth * s_idleEffectWeight;
     idleYawnLid = rawYawnLid * s_idleEffectWeight;
     idleSleepyDroop = rawSleepyDroop * s_idleEffectWeight;
+    idleCameoWeight = s_rawCameoWeight * s_idleEffectWeight;
     return;
   }
 
@@ -539,7 +673,8 @@ void updateIdleVariety() {
   if (nextIdleSqueezeAt == 0) {
     nextIdleSqueezeAt = now + sampleExpMs(2500UL, 3000UL, 9000UL);
   } else if ((int32_t)(now - nextIdleSqueezeAt) >= 0 && idleSqueezeEnd == 0 &&
-             idleYawnStartAt == 0 && deskSighStartAt == 0) {
+             idleYawnStartAt == 0 && deskSighStartAt == 0 &&
+             idleCameoStartAt.load() == 0) {
     int sqType = redMot ? 0 : random(0, 4);
     float tiltRand = (random(0, 2) == 0) ? -2.0f : 2.0f;
     {
@@ -578,7 +713,8 @@ void updateIdleVariety() {
   if (nextIdleMoodAt == 0) {
     nextIdleMoodAt = now + sampleExpMs(16000UL, 14000UL, 40000UL);
   } else if ((int32_t)(now - nextIdleMoodAt) >= 0 && !eyeBlinking &&
-             idleSqueezeEnd == 0 && deskSighStartAt == 0 && idleYawnStartAt == 0) {
+             idleSqueezeEnd == 0 && deskSighStartAt == 0 &&
+             idleYawnStartAt == 0 && idleCameoStartAt.load() == 0) {
     int idx = pickWeightedIdleMood();
     s_recentMoodRing[s_recentMoodHead] = IDLE_MOOD_POOL[idx].emotion;
     s_recentMoodHead = (s_recentMoodHead + 1) % 3;
@@ -598,7 +734,7 @@ void updateIdleVariety() {
   }
 
   // 3. Natural eye gaze shifts + live soundLevel curiosity boost (no raw audio stored)
-  if ((int32_t)(now - nextIdleLookAt) >= 0) {
+  if ((int32_t)(now - nextIdleLookAt) >= 0 && idleCameoStartAt.load() == 0) {
     float oldX = gazeTgtX;
     float newX = 0.0f;
     float newY = 0.0f;
@@ -654,7 +790,8 @@ void updateIdleVariety() {
       nextDeskSighAt = now + sampleExpMs(12000UL, 10000UL, 30000UL);
     }
     if (deskSighStartAt == 0 && (int32_t)(now - nextDeskSighAt) >= 0 &&
-        !eyeBlinking && idleSqueezeEnd == 0 && idleYawnStartAt == 0) {
+        !eyeBlinking && idleSqueezeEnd == 0 && idleYawnStartAt == 0 &&
+        idleCameoStartAt.load() == 0) {
       deskSighStartAt = now ? now : 1;
       uint32_t sighMean = (getBoredomNormalized() > 0.35f) ? 8000UL : 12000UL;
       nextDeskSighAt = now + sampleExpMs(14000UL, sighMean, 34000UL);
@@ -704,7 +841,8 @@ void updateIdleVariety() {
         nextIdleYawnAt = 1;
     }
     if (idleYawnStartAt == 0 && (int32_t)(now - nextIdleYawnAt) >= 0 &&
-        !eyeBlinking && idleSqueezeEnd == 0 && deskSighStartAt == 0) {
+        !eyeBlinking && idleSqueezeEnd == 0 && deskSighStartAt == 0 &&
+        idleCameoStartAt.load() == 0) {
       idleYawnStartAt = now ? now : 1;
       nextIdleYawnAt = now + sampleExpMs(36000UL, 25000UL, 80000UL);
       if (nextIdleYawnAt == 0)
@@ -740,9 +878,60 @@ void updateIdleVariety() {
     }
   }
 
+  // 6. Living-Pet Idle Cameo Rotation (Chai, Cookie, Sneeze, Bubble, Book, Lo-Fi, Stretch)
+  if (redMot || isKiwiAngry() || isKiwiHungry()) {
+    idleCameoStartAt.store(0);
+    idleCameoType.store(CAMEO_NONE);
+    s_rawCameoWeight = 0.0f;
+  } else {
+    if (nextIdleCameoAt == 0) {
+      nextIdleCameoAt = now + sampleExpMs(38000UL, 32000UL, 90000UL);
+      if (nextIdleCameoAt == 0)
+        nextIdleCameoAt = 1;
+    }
+    uint32_t cameoT0 = idleCameoStartAt.load();
+    if (cameoT0 == 0 && (int32_t)(now - nextIdleCameoAt) >= 0 && !eyeBlinking &&
+        idleSqueezeEnd == 0 && deskSighStartAt == 0 && idleYawnStartAt == 0) {
+      uint8_t nextT = (uint8_t)random((int)CAMEO_CHAI, (int)CAMEO_COUNT);
+      if ((CAMEO_COUNT - 1) > 1 && nextT == s_lastAutonomousCameo) {
+        nextT = (uint8_t)(CAMEO_CHAI +
+                          ((nextT - CAMEO_CHAI + 1 +
+                            random(0, (int)CAMEO_COUNT - 2)) %
+                           ((int)CAMEO_COUNT - 1)));
+      }
+      s_lastAutonomousCameo = nextT;
+      idleCameoType.store(nextT);
+      idleCameoStartAt.store(now ? now : 1);
+      nextIdleCameoAt = now + sampleExpMs(55000UL, 45000UL, 140000UL);
+      if (nextIdleCameoAt == 0)
+        nextIdleCameoAt = 1;
+    }
+    cameoT0 = idleCameoStartAt.load();
+    IdleCameoType curType = (IdleCameoType)idleCameoType.load();
+    uint32_t dur = getIdleCameoDurationMs(curType);
+    if (cameoT0 != 0 && dur > 0) {
+      uint32_t elapsed = (uint32_t)(now - cameoT0);
+      if (elapsed < dur) {
+        s_rawCameoWeight = 1.0f;
+      } else {
+        idleCameoStartAt.store(0);
+        idleCameoType.store(CAMEO_NONE);
+        s_rawCameoWeight = 0.0f;
+        FaceStateGuard g;
+        gazeTgtX = 0.0f;
+        gazeTgtY = 0.0f;
+      }
+    } else {
+      idleCameoStartAt.store(0);
+      idleCameoType.store(CAMEO_NONE);
+      s_rawCameoWeight = 0.0f;
+    }
+  }
+
   idleSighY = rawSighY * s_idleEffectWeight;
   idleSighLid = rawSighLid * s_idleEffectWeight;
   idleYawnMouth = rawYawnMouth * s_idleEffectWeight;
   idleYawnLid = rawYawnLid * s_idleEffectWeight;
   idleSleepyDroop = rawSleepyDroop * s_idleEffectWeight;
+  idleCameoWeight = s_rawCameoWeight * s_idleEffectWeight;
 }

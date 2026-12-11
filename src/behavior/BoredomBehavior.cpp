@@ -417,6 +417,10 @@ void checkAutonomousBoredom() {
     return;
   }
 
+  if (showClockScreen || showWeatherScreen || isRobotTimerRinging()) {
+    s_lastBoredomAccumAt = now;
+    return;
+  }
   if (s_lastBoredomAccumAt == 0)
     s_lastBoredomAccumAt = now;
   uint32_t dtAccum = (uint32_t)(now - s_lastBoredomAccumAt);
@@ -430,8 +434,7 @@ void checkAutonomousBoredom() {
     s_boredomAccum = (nextAcc >= 65535U) ? 65535U : (uint16_t)nextAcc;
   }
 
-  if (s_boredomAccum >= 65535U ||
-      (uint32_t)(now - lastUserInteractionAt) >= nextBoredomInterval) {
+  if (s_boredomAccum >= 65535U) {
     bool userWasActiveBeforeThis =
         (lastUserInteractionAt != s_lastBoredomTriggerAt);
     if (userWasActiveBeforeThis) {
@@ -440,8 +443,8 @@ void checkAutonomousBoredom() {
 
     s_boredomAccum = 0;
     s_lastBoredomTriggerAt = now;
-    lastUserInteractionAt = now;
-    s_lastSeenUserInteractionAt = now;
+    // Keep lastUserInteractionAt tied to real user touch/speech so 10-min sleepy droop works
+    s_lastSeenUserInteractionAt = lastUserInteractionAt.load();
 
     // Schedule next interval with smooth backoff if user stays away
     if (s_unansweredIdleCount < 4) {
@@ -450,11 +453,7 @@ void checkAutonomousBoredom() {
     nextBoredomInterval = computeBoredomIntervalMs(s_unansweredIdleCount);
 
     // Prioritize pending life follow-up question when online & TTS-ready
-    bool useFish = (ttsProvider == "fish" || ttsProvider == "fishaudio");
-    bool ttsReady = useFish
-                        ? (fishKey.length() > 0)
-                        : (ttsKey.length() > 0 || sttKey.length() > 0 ||
-                           llmKey.length() > 0);
+    bool ttsReady = isTtsKeyConfigured(false);
     if (hasPendingFollowUp()) {
       if (WiFi.status() == WL_CONNECTED && speakerVolume > 0 && ttsReady) {
         String q = kiwiMemory.pendingFollowUp;

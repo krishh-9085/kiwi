@@ -28,15 +28,6 @@ int utf8CharLen(unsigned char c) {
   return 1;
 }
 
-int utf8Count(const String &s) {
-  int n = 0;
-  for (size_t i = 0; i < s.length();) {
-    i += utf8CharLen((unsigned char)s[i]);
-    n++;
-  }
-  return n;
-}
-
 String utf8Truncate(const String &s, int maxChars) {
   int n = 0;
   size_t i = 0;
@@ -605,9 +596,8 @@ String whisperSttLangCode() {
     return "en";
   if (sttLang == "hi")
     return "hi";
-  // Default to Hindi so Whisper never hallucinates Welsh/Spanish/Indonesian on
-  // short clips
-  return "hi";
+  // Empty omits language parameter so Whisper auto-detects Hindi/Hinglish/English accurately
+  return "";
 }
 
 // ============================================================
@@ -800,29 +790,27 @@ String cleanTranscribedQuestion(const String &rawQ) {
     }
   }
 
-  // 2. Family & Friends phonetic auto-correction
-  // Whisper Hindi often mis-transcribes the name "Yunay" into "यू न" ("you na"),
-  // "यून", "युने", "युनै" Automatically correct these phonetic splits so the LLM and
-  // memory system properly identify Yunay
-  q.replace("यू न ", "युनय ");
-  q.replace("यू न,", "युनय,");
-  q.replace("यू न?", "युनय?");
-  q.replace("यू न!", "युनय!");
-  q.replace("यू न।", "युनय।");
-  q.replace("यून ", "युनय ");
-  q.replace("यून,", "युनय,");
-  q.replace("यून?", "युनय?");
-  q.replace("युनै ", "युनय ");
-  q.replace("युने ", "युनय ");
-  q.replace("युनै", "युनय");
-  q.replace("युने", "युनय");
-  q.replace("you na ", "Yunay ");
-  q.replace("you na,", "Yunay,");
-  q.replace("you na?", "Yunay?");
-  q.replace("you na!", "Yunay!");
+  String ffLower = getFriendsFamily();
+  ffLower.toLowerCase();
+  if (ffLower.indexOf("yunay") >= 0) {
+    q.replace("यू न ", "युनय ");
+    q.replace("यू न,", "युनय,");
+    q.replace("यू न?", "युनय?");
+    q.replace("यू न!", "युनय!");
+    q.replace("यू न।", "युनय।");
+    q.replace("यून ", "युनय ");
+    q.replace("यून,", "युनय,");
+    q.replace("यून?", "युनय?");
+    q.replace("युनै ", "युनय ");
+    q.replace("युने ", "युनय ");
+    q.replace("युनै", "युनय");
+    q.replace("युने", "युनय");
+    q.replace("you na ", "Yunay ");
+    q.replace("you na,", "Yunay,");
+    q.replace("you na?", "Yunay?");
+    q.replace("you na!", "Yunay!");
+  }
 
   q.trim();
   return q;
 }
-
-// NETWORK TRANSPORT HELPERS

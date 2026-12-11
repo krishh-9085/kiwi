@@ -8,6 +8,7 @@
 #include "face/FaceDisplay.h"
 #include "face/FaceEngine.h"
 #include "face/FaceExpressions.h"
+#include "face/FaceIdle.h"
 #include "face/SleepyWakeAnim.h"
 #include "behavior/CircadianEngine.h"
 #include "hardware/AudioEngine.h"
@@ -73,12 +74,16 @@ float getTopTouchHoldProgress() {
   }
   if (held < 350)
     return 0.0f;
-  if (!tHold && held < TOUCH_HOLD_TOP_MS) {
-    return (float)(held - 350) / (float)(TOUCH_HOLD_TOP_MS - 350);
+  // Continuous single progress fill: 0 -> 35% up to 1.5s (Listen cue), then
+  // seamlessly continues 35% -> 100% until SLEEP_HOLD_MS (4s) without resetting.
+  if (held < TOUCH_HOLD_TOP_MS) {
+    if (tHold)
+      return 0.0f;
+    return 0.35f * (float)(held - 350) / (float)(TOUCH_HOLD_TOP_MS - 350);
   }
-  if (held >= TOUCH_HOLD_TOP_MS && held < SLEEP_HOLD_MS) {
-    return (float)(held - TOUCH_HOLD_TOP_MS) /
-           (float)(SLEEP_HOLD_MS - TOUCH_HOLD_TOP_MS);
+  if (held < SLEEP_HOLD_MS) {
+    return 0.35f + 0.65f * (float)(held - TOUCH_HOLD_TOP_MS) /
+                       (float)(SLEEP_HOLD_MS - TOUCH_HOLD_TOP_MS);
   }
   return 0.0f;
 }
@@ -176,20 +181,24 @@ static bool s_topHoldCuePlayed = false;
 TouchAction getSingleTapAction(uint8_t pin) {
   if (pin == PIN_TOUCH_TOP)
     return touchActTopTap;
+#if ENABLE_CHEEK_SENSORS
   if (pin == PIN_TOUCH_LEFT)
     return touchActLeftTap;
   if (pin == PIN_TOUCH_RIGHT)
     return touchActRightTap;
+#endif
   return TOUCH_ACT_NONE;
 }
 
 TouchAction getDoubleTapAction(uint8_t pin) {
   if (pin == PIN_TOUCH_TOP)
     return touchActTopDbl;
+#if ENABLE_CHEEK_SENSORS
   if (pin == PIN_TOUCH_LEFT)
     return touchActLeftDbl;
   if (pin == PIN_TOUCH_RIGHT)
     return touchActRightDbl;
+#endif
   return TOUCH_ACT_NONE;
 }
 
@@ -248,9 +257,10 @@ void executeTouchAction(TouchAction act, uint8_t pin) {
   }
 
   if (act != TOUCH_ACT_CLOCK && act != TOUCH_ACT_WEATHER) {
-    if (showClockScreen || showWeatherScreen) {
+    if (showClockScreen || showWeatherScreen || showEmailScreen) {
       showClockScreen = false;
       showWeatherScreen = false;
+      showEmailScreen = false;
       updateDisplayBrightnessMode();
       setEmotion(EMOTION_IDLE);
       returnIdleAt = 0;
@@ -407,6 +417,15 @@ void executeTouchAction(TouchAction act, uint8_t pin) {
     Serial.printf("[TOUCH] Action VOL_DOWN -> %d%%\n", speakerVolume);
     break;
 
+  case TOUCH_ACT_CAMEO: {
+    static uint8_t s_touchCameoIdx = 0;
+    IdleCameoType t = (IdleCameoType)(CAMEO_CHAI + s_touchCameoIdx);
+    s_touchCameoIdx = (s_touchCameoIdx + 1) % (CAMEO_COUNT - 1);
+    triggerIdleCameo(t, true);
+    Serial.printf("[TOUCH] Action CAMEO -> Triggered %d offline!\n", (int)t);
+    break;
+  }
+
   case TOUCH_ACT_DISMISS:
     if (pin != PIN_TOUCH_TOP && (busyProcessing || isSpeechPlaying() || s_inTickleSpeech)) {
       Serial.printf("[TOUCH] Cheek pin %d touched during busy/speech -> Dismiss ignored to protect speech\n", pin);
@@ -431,6 +450,9 @@ void executeTouchAction(TouchAction act, uint8_t pin) {
       updateDisplayBrightnessMode();
     } else if (showWeatherScreen) {
       showWeatherScreen = false;
+      updateDisplayBrightnessMode();
+    } else if (showEmailScreen) {
+      showEmailScreen = false;
       updateDisplayBrightnessMode();
     } else if (currentEmotion != EMOTION_IDLE && !busyProcessing) {
       setEmotion(EMOTION_IDLE);
@@ -562,12 +584,13 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
         return;
       }
 
-      // Instant dismissal of Clock or Weather screen on ANY sensor touch
-      if (showClockScreen || showWeatherScreen) {
-        Serial.printf("[TOUCH] Pin %d touched -> Clock/Weather Dismissed!\n",
+      // Instant dismissal of Clock, Weather, or Email screen on ANY sensor touch
+      if (showClockScreen || showWeatherScreen || showEmailScreen) {
+        Serial.printf("[TOUCH] Pin %d touched -> Overlay Screen Dismissed!\n",
                       ts.pin);
         showClockScreen = false;
         showWeatherScreen = false;
+        showEmailScreen = false;
         updateDisplayBrightnessMode();
         setTouchHandledFlags(ts, true, true);
         ts.tapCount = 0;
@@ -783,6 +806,7 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       }
     }
 
+#if ENABLE_CHEEK_SENSORS
     if (ts.pin == PIN_TOUCH_LEFT && held >= TOUCH_HOLD_MS && !ts.holdHandled &&
         !busyProcessing && !isSpeechPlaying() && !isKiwiAngry()) {
       setTouchHandledFlags(ts, true, ts.sleepHandled);
@@ -793,6 +817,7 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       setTouchHandledFlags(ts, true, ts.sleepHandled);
       executeTouchAction(touchActRightHold, ts.pin);
     }
+#endif
 
     // Single-sensor Top Hold (1.2s) feeds Hungry Kiwi or reconciles Angry Kiwi
     if (ts.pin == PIN_TOUCH_TOP && (isKiwiHungry() || isKiwiAngry()) &&
@@ -810,7 +835,7 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       return;
     }
 
-    // Gentle blip cue when Top hold crosses 1.5s ("release now for Listen, or keep holding 7s for Sleep")
+    // Gentle blip cue when Top hold crosses 1.5s ("release now for Listen, or keep holding 4s for Sleep")
     if (ts.pin == PIN_TOUCH_TOP && held >= TOUCH_HOLD_TOP_MS &&
         !ts.holdHandled && !ts.sleepHandled && !s_topHoldCuePlayed &&
         !busyProcessing && !inCircadianSleep && !manualSleep &&
@@ -820,8 +845,8 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       updateTonePlayer();
     }
 
-    // Hold 2s while asleep (or 7s while awake) on Top -> Sleep Mode Toggle!
-    // (1.5s Listen/Hold fires on release between 1.5s and 7s so sleep-hold never triggers it first.)
+    // Hold 2s while asleep (or 4s while awake) on Top -> Sleep Mode Toggle!
+    // (1.5s Listen/Hold fires on release between 1.5s and 4s so sleep-hold never triggers it first.)
     uint32_t sleepHoldRequired =
         (inCircadianSleep || manualSleep || sleepyFallAsleepIsActive())
             ? 2000
@@ -833,6 +858,7 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       sleepyFallAsleepCancel();
       showClockScreen = false;
       showWeatherScreen = false;
+      showEmailScreen = false;
       updateDisplayBrightnessMode();
       if (!inCircadianSleep && !manualSleep && !sleepyFallAsleepIsActive()) {
         startManualSleep();

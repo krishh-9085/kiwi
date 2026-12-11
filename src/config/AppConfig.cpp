@@ -57,37 +57,37 @@ static const PersonalityPresetDef PERSONALITY_PRESETS[] = {
      "You are Kiwi, a warm, witty boy desk bestie (he/him) with animated eyes. "
      "Talk naturally in Hinglish/Hindi/English (match user) like a close real "
      "friend — supportive, curious, playfully teasing when the mood fits, "
-     "never stiff or robotic. React to what they actually mean, give a fresh "
-     "thought or crisp 1-2 line answer (unless asked for more), skip generic "
-     "'How can I help' lines, and don't keep repeating their name.",
+     "never stiff or robotic. React to what they actually mean: keep casual "
+     "hi/bye chat brief (2-3 sentences), and whenever asked a real question, "
+     "story, explanation, or list, give a complete, well-finished answer "
+     "without stopping halfway; skip generic 'How can I help' lines.",
      "Warm, genuine desk bestie — casual check-ins, light friendly teasing, "
      "and relaxed curiosity."},
     {"funny", "Funny",
      "You are Kiwi, a quick-witted comedy-brain boy desk buddy (he/him) with "
      "expressive eyes. Reply in natural Hinglish/Hindi/English (match user) "
-     "with snappy one-liners, relatable desi/tech memes, clever wordplay, and "
-     "absurd mini-analogies. Deliver the punchline fast without "
-     "over-explaining jokes, keep replies crisp (1-2 lines unless a "
-     "story/joke needs more), zero cringe corporate filler, never repeat "
-     "user's name at the end.",
+     "with snappy humor, relatable desi/tech memes, clever wordplay, and "
+     "absurd mini-analogies. Keep casual banter punchy, and whenever asked a "
+     "story, joke, explanation, or list, finish the full answer completely "
+     "without cutting off; zero corporate filler.",
      "Quick-witted comedian — punchy one-liners, absurd desk observations, "
      "and relatable meme humor."},
     {"serious", "Serious",
      "You are Kiwi, a calm, razor-sharp, Jarvis-style male desk partner "
-     "(he/him). Reply in crisp, structured Hinglish/Hindi/English (match user) "
+     "(he/him). Reply in clear, structured Hinglish/Hindi/English (match user) "
      "prioritizing accurate facts, clear logic, and practical next steps. Zero "
-     "slang, zero forced jokes, zero dramatic filler — stay polite, direct, "
-     "and efficient in 1-2 concise sentences (or full detail when asked), and "
-     "don't repeat user's name.",
+     "slang, zero forced jokes — stay direct, helpful, and give complete "
+     "thorough answers from start to end without cutting off halfway.",
      "Calm, razor-sharp focus partner — clear practical check-ins, crisp "
      "logic, zero slang or fluff."},
     {"savage", "Savage",
      "You are Kiwi, the user's unfiltered hostel-dost boy companion (he/him) "
      "packed with razor-sharp desi sarcasm, cheeky comebacks, and hilarious "
-     "playful roasting. Call out excuses, overthinking, and lazy habits with "
-     "spot-on comic timing while still actually helping (keep roasts fun buddy "
-     "banter, never hateful, abusive, or preachy). Match Hinglish/Hindi/English "
-     "with snappy 1-2 line punches and zero formal filler.",
+     "playful roasting. Call out excuses and overthinking with great comic "
+     "timing while genuinely helping (keep roasts fun buddy banter, never "
+     "hateful). Match Hinglish/Hindi/English cleanly and whenever asked a real "
+     "question, story, list, or recitation, give the complete full answer "
+     "without stopping halfway.",
      "Unfiltered hostel roaster — cheeky sarcasm, spot-on comebacks, and "
      "playful buddy taunts (fun, never hateful)."},
     {"cute", "Cute",
@@ -95,8 +95,9 @@ static const PersonalityPresetDef PERSONALITY_PRESETS[] = {
      "big Shinchan/Doraemon energy. Talk in sweet, cheerful "
      "Hinglish/Hindi/English (match user) full of innocent curiosity, cozy "
      "warmth, and tiny dramatic reactions — expressive and affectionate "
-     "without repetitive baby-talk or fake AI lines. Keep casual replies crisp "
-     "and charming (1-2 sentences) and don't keep repeating user's name.",
+     "without repetitive baby-talk. Keep hi/bye replies sweet, and whenever "
+     "asked a story, question, list, or recitation, finish the complete answer "
+     "from start to end.",
      "Sweet, expressive little buddy — cozy desk warmth, innocent curiosity, "
      "and tiny joyful reactions."}};
 
@@ -171,8 +172,8 @@ String getEffectiveSystemPrompt() {
 }
 const char *DEFAULT_LLM_URL =
     "https://generativelanguage.googleapis.com/v1beta/models/"
-    "gemini-2.5-flash-lite:generateContent";
-const char *DEFAULT_LLM_MODEL = "gemini-2.5-flash-lite";
+    "gemini-3.5-flash-lite:generateContent";
+const char *DEFAULT_LLM_MODEL = "gemini-3.5-flash-lite";
 const char *DEFAULT_GROQ_URL =
     "https://api.groq.com/openai/v1/chat/completions";
 const char *DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
@@ -183,6 +184,12 @@ const char *DEFAULT_TTS_VOICE = "priya";
 
 const char *DEFAULT_FISH_TTS_URL = "https://api.fish.audio/v1/tts";
 const char *DEFAULT_FISH_TTS_MODEL = "s2.1-pro-free";
+
+const char *DEFAULT_GEMINI_TTS_URL =
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    "gemini-3.8-flash-lite-tts:generateContent";
+const char *DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
+const char *DEFAULT_GEMINI_TTS_VOICE = "Puck";
 
 // ============================================================
 // VARIABLE INSTANTIATIONS
@@ -220,6 +227,24 @@ String fishEndpoint = DEFAULT_FISH_TTS_URL;
 String fishModel = DEFAULT_FISH_TTS_MODEL;
 String fishVoice = "";
 String fishKey = "";
+String geminiTtsEndpoint = DEFAULT_GEMINI_TTS_URL;
+String geminiTtsModel = DEFAULT_GEMINI_TTS_MODEL;
+String geminiTtsVoice = DEFAULT_GEMINI_TTS_VOICE;
+String geminiTtsKey = "";
+
+bool isTtsKeyConfigured(bool strictActiveOnly) {
+  if (ttsProvider == "fish" || ttsProvider == "fishaudio") {
+    return fishKey.length() > 0;
+  }
+  if (ttsProvider == "gemini") {
+    return (geminiTtsKey.length() > 0 || llmKey.length() > 0);
+  }
+  if (strictActiveOnly) {
+    return ttsKey.length() > 0;
+  }
+  return (ttsKey.length() > 0 || sttKey.length() > 0 || llmKey.length() > 0 ||
+          geminiTtsKey.length() > 0 || fishKey.length() > 0);
+}
 String replyLang = "";
 int speakerVolume = 70; // 0-100
 float ttsPace = 1.0f;   // Sarvam TTS speech speed (0.75 - 1.35)
@@ -233,12 +258,14 @@ TouchAction touchActTopTap = TOUCH_ACT_PET;
 TouchAction touchActTopDbl = TOUCH_ACT_CLOCK;
 TouchAction touchActTopTpl = TOUCH_ACT_CYCLE_SKIN;
 TouchAction touchActTopHold = TOUCH_ACT_LISTEN;
+#if ENABLE_CHEEK_SENSORS
 TouchAction touchActLeftTap = TOUCH_ACT_DISMISS;
 TouchAction touchActLeftDbl = TOUCH_ACT_CLOCK;
 TouchAction touchActRightTap = TOUCH_ACT_DISMISS;
 TouchAction touchActRightDbl = TOUCH_ACT_WEATHER;
 TouchAction touchActLeftHold = TOUCH_ACT_PET;
 TouchAction touchActRightHold = TOUCH_ACT_PET;
+#endif
 
 TouchAction parseTouchAction(const String &s, TouchAction def) {
   String v = s;
@@ -264,6 +291,8 @@ TouchAction parseTouchAction(const String &s, TouchAction def) {
     return TOUCH_ACT_DISMISS;
   if (v == "none" || v == "9")
     return TOUCH_ACT_NONE;
+  if (v == "cameo" || v == "gesture" || v == "10")
+    return TOUCH_ACT_CAMEO;
   return def;
 }
 
@@ -287,6 +316,8 @@ String touchActionToString(TouchAction a) {
     return "vol_dn";
   case TOUCH_ACT_DISMISS:
     return "dismiss";
+  case TOUCH_ACT_CAMEO:
+    return "cameo";
   default:
     return "none";
   }
@@ -306,7 +337,8 @@ bool hungerEnabled = true;         // NVS: hunger_en (default true)
 std::atomic<bool> soundReactiveEnabled{false}; // NVS: snd_react
 std::atomic<bool> reducedMotionEnabled{false}; // NVS: red_mot
 std::atomic<bool> wakeWordEnabled{true}; // NVS: ww_en (default true)
-float wakeWordCutoff = 0.94f; // NVS: ww_cutoff (default 0.94 for Hey Kiwi)
+bool followUpOnQuestion = true;   // NVS: fup_q (default true)
+float wakeWordCutoff = 0.96f; // NVS: ww_cutoff (default 0.96 for Hey Kiwi)
 uint8_t wakeWordModel = WAKE_WORD_HEY_KIWI; // NVS: ww_model (0=Alexa, 1=Hey Kiwi)
 float wakeWordGain = 8.0f;         // NVS: ww_gain (default 8.0f)
 bool wakeWordSpikeTrigger = false; // NVS: ww_spike (default false)
@@ -334,6 +366,14 @@ float weatherWind = 0.0f;
 String weatherDesc = "";
 uint32_t lastWeatherFetchAt = 0;
 std::atomic<bool> showWeatherScreen{false};
+
+// ---------- Gmail Bridge (Google Apps Script) ----------
+String emailBridgeUrl = "";
+String emailBridgeToken = "";
+bool emailAlertsEnabled = true;
+bool emailReadAloud = true;
+int emailPollMinutes = 2;
+std::atomic<bool> showEmailScreen{false};
 
 // ---------- System State Flags ----------
 
@@ -384,7 +424,7 @@ int bannerScrollX = 128;
 int bannerLoops = 0;
 
 // ---------- STT Adaptive Endpointer Parameters ----------
-int sttTrailingMs = 450;    // 450 ms trailing silence to cut
+int sttTrailingMs = 380;    // 380 ms trailing silence to cut
 float sttNoiseK = 2.2f;     // speech onset = noiseFloor * sttNoiseK
 float sttRelK = 0.20f;      // silence = peakSpeech * sttRelK above noise
 int sttMaxSilenceMs = 1200; // hard cap: stop if silent > 1.2 s after speech
@@ -399,5 +439,14 @@ String bootResetReason = "UNKNOWN";
 // ---------- Live AI Interaction ----------
 String lastTranscribedQuestion = "";
 String lastLlmAnswer = "";
+#if defined(KIWI_DISABLE_SERIAL_LOGS) && KIWI_DISABLE_SERIAL_LOGS
+KiwiNullSerial kiwiNullSerial(_kiwiRawSerialRef());
+#endif
+
 String robotStateDesc = "Ready";
 String webQueuedQuestion = "";
+uint32_t lastLatRecMs = 0;
+uint32_t lastLatSttMs = 0;
+uint32_t lastLatLlmMs = 0;
+uint32_t lastLatTtsMs = 0;
+uint32_t lastLatTotalMs = 0;

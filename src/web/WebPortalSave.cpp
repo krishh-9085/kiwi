@@ -8,6 +8,7 @@
 #include "hardware/AudioEngine.h"
 #include "hardware/RgbLed.h"
 #include "hardware/WakeWordEngine.h"
+#include "integrations/EmailService.h"
 #include "memory/MemoryService.h"
 #include "net/WifiManager.h"
 #include "web/WebPortal.h"
@@ -428,6 +429,25 @@ void handleSave() {
     fishModel = sanitizeField(in.arg("fishmodel"), DEFAULT_FISH_TTS_MODEL);
   if (in.has("fishvoice"))
     fishVoice = sanitizeField(in.arg("fishvoice"));
+  if (in.has("geminittsurl"))
+    geminiTtsEndpoint =
+        sanitizeUrl(in.arg("geminittsurl"), DEFAULT_GEMINI_TTS_URL);
+  if (in.has("geminittskey") && in.arg("geminittskey").length() > 0 &&
+      !isMaskedSecret(in.arg("geminittskey"))) {
+    geminiTtsKey = sanitizeField(in.arg("geminittskey"));
+  }
+  if (in.has("geminittsmodel"))
+    geminiTtsModel =
+        sanitizeField(in.arg("geminittsmodel"), DEFAULT_GEMINI_TTS_MODEL);
+  if (in.has("geminittsvoice"))
+    geminiTtsVoice =
+        sanitizeField(in.arg("geminittsvoice"), DEFAULT_GEMINI_TTS_VOICE);
+  if (geminiTtsEndpoint.indexOf("generativelanguage.googleapis.com") >= 0 &&
+      geminiTtsModel.length() > 0) {
+    geminiTtsEndpoint =
+        "https://generativelanguage.googleapis.com/v1beta/models/" +
+        geminiTtsModel + ":generateContent";
+  }
 
   // mDNS Hostname
   bool hostChanged = false;
@@ -534,9 +554,9 @@ void handleSave() {
   }
   if (in.has("ww_cutoff")) {
     float c = 0.0f;
-    if (!parseStrictFloat(in.arg("ww_cutoff"), c) || c < 0.10f || c > 0.98f) {
+    if (!parseStrictFloat(in.arg("ww_cutoff"), c) || c < 0.10f || c > 0.99f) {
       server.send(400, "application/json",
-                  "{\"ok\":false,\"error\":\"Invalid ww_cutoff (expected 0.10..0.98)\"}");
+                  "{\"ok\":false,\"error\":\"Invalid ww_cutoff (expected 0.10..0.99)\"}");
       return;
     }
     wakeWordCutoff = c;
@@ -555,6 +575,9 @@ void handleSave() {
   if (in.has("ww_spike")) {
     wakeWordSpikeTrigger = parsePortalBool(in.arg("ww_spike"));
     wakeWordSetSpikeTrigger(wakeWordSpikeTrigger);
+  }
+  if (in.has("fup_q")) {
+    followUpOnQuestion = parsePortalBool(in.arg("fup_q"));
   }
   // STT Adaptive Endpointer Parameters
   if (in.has("stt_trail_ms")) {
@@ -668,6 +691,7 @@ void handleSave() {
   if (in.has("act_top_hld"))
     touchActTopHold =
         parseTouchAction(in.arg("act_top_hld"), TOUCH_ACT_LISTEN);
+#if ENABLE_CHEEK_SENSORS
   if (in.has("act_lt_tap"))
     touchActLeftTap =
         parseTouchAction(in.arg("act_lt_tap"), TOUCH_ACT_DISMISS);
@@ -686,6 +710,7 @@ void handleSave() {
   if (in.has("act_rt_hld"))
     touchActRightHold =
         parseTouchAction(in.arg("act_rt_hld"), TOUCH_ACT_PET);
+#endif
 
   if (in.has("skin")) {
     EyeSkin nextSkin = SKIN_KIWI;
@@ -768,16 +793,75 @@ void handleSave() {
   if (in.has("wthr_city") || in.has("wthr_lat") || in.has("wthr_lon")) {
     DisplayLockGuard lock(150);
     if (lock.locked()) {
+      bool coordsChanged = false;
       if (in.has("wthr_city"))
         weatherCity = in.arg("wthr_city");
-      if (in.has("wthr_lat"))
-        weatherLat = in.arg("wthr_lat");
-      if (in.has("wthr_lon"))
-        weatherLon = in.arg("wthr_lon");
+      if (in.has("wthr_lat")) {
+        String nl = in.arg("wthr_lat");
+        nl.trim();
+        if (nl != weatherLat) {
+          weatherLat = nl;
+          coordsChanged = true;
+        }
+      }
+      if (in.has("wthr_lon")) {
+        String nlon = in.arg("wthr_lon");
+        nlon.trim();
+        if (nlon != weatherLon) {
+          weatherLon = nlon;
+          coordsChanged = true;
+        }
+      }
       weatherCity.trim();
-      weatherLat.trim();
-      weatherLon.trim();
+      if (coordsChanged) {
+        lastWeatherFetchAt = 0;
+      }
     }
+  }
+
+  bool mailCredsChanged = false;
+  if (in.has("mail_url")) {
+    String rawUrl = in.arg("mail_url");
+    rawUrl.trim();
+    String nextUrl = rawUrl.length() ? sanitizeEmailBridgeUrl(rawUrl) : String("");
+    if (rawUrl.length() > 0 && nextUrl.length() == 0) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Invalid Gmail Bridge URL (expected https://... or Deployment ID)\"}");
+      return;
+    }
+    if (nextUrl != emailBridgeUrl) {
+      emailBridgeUrl = nextUrl;
+      mailCredsChanged = true;
+    }
+  }
+  if (in.has("mail_tok")) {
+    String tokArg = in.arg("mail_tok");
+    tokArg.trim();
+    if (tokArg.length() > 0 && !isMaskedSecret(tokArg)) {
+      if (tokArg != emailBridgeToken) {
+        emailBridgeToken = tokArg;
+        mailCredsChanged = true;
+      }
+    }
+  }
+  if (in.has("mail_tok_clear") && parsePortalBool(in.arg("mail_tok_clear"))) {
+    emailBridgeToken = "";
+    mailCredsChanged = true;
+  }
+  if (in.has("mail_alrt")) {
+    emailAlertsEnabled = parsePortalBool(in.arg("mail_alrt"));
+  }
+  if (in.has("mail_spk")) {
+    emailReadAloud = parsePortalBool(in.arg("mail_spk"));
+  }
+  if (in.has("mail_mins")) {
+    int m = 0;
+    if (parseStrictInt(in.arg("mail_mins"), m) && m >= 1 && m <= 30) {
+      emailPollMinutes = m;
+    }
+  }
+  if (mailCredsChanged) {
+    resetEmailPollBaseline();
   }
 
   wifiSSID.trim();
@@ -799,6 +883,14 @@ void handleSave() {
   ttsKey.trim();
   ttsModel.trim();
   ttsVoice.trim();
+  fishEndpoint.trim();
+  fishKey.trim();
+  fishModel.trim();
+  fishVoice.trim();
+  geminiTtsEndpoint.trim();
+  geminiTtsKey.trim();
+  geminiTtsModel.trim();
+  geminiTtsVoice.trim();
 
   bool cfgOk = saveConfigImmediate();
   if (schedOrTzChanged) {

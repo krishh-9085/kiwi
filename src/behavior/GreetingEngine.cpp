@@ -95,10 +95,7 @@ static bool hasActiveLlmKey() {
 }
 
 static bool hasActiveTtsKey() {
-  if (ttsProvider == "fish" || ttsProvider == "fishaudio") {
-    return fishKey.length() > 0;
-  }
-  return (ttsKey.length() > 0 || sttKey.length() > 0 || llmKey.length() > 0);
+  return isTtsKeyConfigured(false);
 }
 
 static bool containsWordOrPhrase(const String &hayLower, const char *needle) {

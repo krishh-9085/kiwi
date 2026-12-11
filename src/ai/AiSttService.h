@@ -3,4 +3,6 @@
 #include "core/CoreTypes.h"
 
 SttCfg resolveStt();
-String recordAndTranscribe(uint32_t recordSeconds);
+String recordAndTranscribe(uint32_t recordSeconds,
+                           uint32_t initialSilenceMs = 3000,
+                           bool silentEntry = false);

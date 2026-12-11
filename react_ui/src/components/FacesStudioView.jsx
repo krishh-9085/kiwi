@@ -578,10 +578,10 @@ export default function FacesStudioView({
             <button
               key={txt}
               type="button"
+              className="flux-hit-btn"
               onClick={() => sendBannerText(txt)}
               style={{
-                minHeight: '44px',
-                padding: '6px 12px',
+                padding: '5px 11px',
                 borderRadius: '999px',
                 background: 'var(--card-subtle)',
                 border: '1px solid var(--border-light)',
@@ -638,11 +638,19 @@ export default function FacesStudioView({
         </div>
       </div>
 
-      {/* Eye Skins Card (Horizontal swipe strip on mobile, 6-up row on desktop) */}
+      {/* Eye Skins Card (Responsive grid: 2-col phone, 3-col tablet, 6-up desktop) */}
       <div className="flux-white-card" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-        <div className="flux-card-header" style={{ marginBottom: 0, gap: '10px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flexWrap: 'wrap' }}>
-            <span className="flux-card-title">
+        <div
+          className="flux-card-header"
+          style={{
+            marginBottom: 0,
+            gap: '8px 12px',
+            flexWrap: 'wrap',
+            alignItems: 'center'
+          }}
+        >
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+            <span className="flux-card-title" style={{ whiteSpace: 'nowrap' }}>
               <Eye size={15} />
               <span>Eye Skins</span>
             </span>
@@ -679,7 +687,7 @@ export default function FacesStudioView({
                 Mouth
               </span>
               <Tooltip title={showMouth ? 'Disable OLED animated mouth' : 'Enable OLED animated mouth'}>
-                <label className="flux-toggle flux-toggle-sm" style={{ margin: 0, gap: 0, cursor: 'pointer', '--toggle-accent': '#06B6D4' }}>
+                <label className="flux-toggle flux-toggle-sm" style={{ margin: 0, gap: 0, minHeight: 0, cursor: 'pointer', '--toggle-accent': '#06B6D4' }}>
                   <input
                     type="checkbox"
                     checked={Boolean(showMouth)}
@@ -707,7 +715,7 @@ export default function FacesStudioView({
                 Reduced Motion
               </span>
               <Tooltip title={reducedMotion ? 'Restore sigh, yawn, head tilt & normal blinks' : 'Disable sigh, yawn, head tilt & lower blink rate'}>
-                <label className="flux-toggle flux-toggle-sm" style={{ margin: 0, gap: 0, cursor: 'pointer', '--toggle-accent': '#8B5CF6' }}>
+                <label className="flux-toggle flux-toggle-sm" style={{ margin: 0, gap: 0, minHeight: 0, cursor: 'pointer', '--toggle-accent': '#8B5CF6' }}>
                   <input
                     type="checkbox"
                     checked={Boolean(reducedMotion)}
@@ -792,6 +800,8 @@ export default function FacesStudioView({
               style={{
                 border: 'none',
                 background: 'transparent',
+                padding: 0,
+                lineHeight: 1.3,
                 color: 'var(--text-dark)',
                 fontSize: '12px',
                 fontFamily: 'inherit',
@@ -829,10 +839,10 @@ export default function FacesStudioView({
               <button
                 key={cat}
                 type="button"
+                className="flux-hit-btn"
                 onClick={() => setSelectedCategory(cat)}
                 style={{
-                  minHeight: '44px',
-                  padding: '6px 13px',
+                  padding: '5px 12px',
                   borderRadius: '999px',
                   fontSize: '11px',
                   fontWeight: activeCat ? 700 : 600,

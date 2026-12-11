@@ -2,6 +2,8 @@
 #include "behavior/CircadianEngine.h"
 #include "behavior/HungerEngine.h"
 #include "behavior/InteractionManager.h"
+#include "commands/ActionExecutor.h"
+#include "commands/ReminderService.h"
 #include "config/AppConfig.h"
 #include "core/Timing.h"
 #include "face/FaceDisplay.h"
@@ -55,6 +57,24 @@ void setFlourish(Flourish fl, uint32_t t0) {
 static void setFaceUnlocked(float w, float h, float gap, float y, float r,
                             float lidIn, float lidOut, float cheek,
                             float blush) {
+#if OLED_DRIVER_SH1106
+  // 1.3" OLED scaling: trim unused side/top margins while preserving mouth &
+  // corner badge clearance.
+  if (h >= 10.0f) {
+    w = fminf(40.0f, w * 1.11f);
+    h = fminf(40.0f, h * 1.10f);
+    gap = fminf(34.0f, gap + 2.0f);
+    y = fmaxf(23.0f, y - 2.0f);
+    r = fminf(9.0f, r * 1.12f);
+    lidIn *= 1.08f;
+    lidOut *= 1.08f;
+    cheek *= 1.08f;
+  } else {
+    w = fminf(36.0f, w * 1.10f);
+    gap = fminf(34.0f, gap + 2.0f);
+    y = fmaxf(24.0f, y - 1.5f);
+  }
+#endif
   faceTgt.w = w;
   faceTgt.h = h;
   faceTgt.gap = gap;
@@ -167,20 +187,20 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
   case EMOTION_THINKING:
     switch (thinkMood.load()) {
     case THINK_CURIOUS_LEFT:
-      // Mirrored quizzical look: Left eye squinted, Right eye wide & curious
-      setFace(29, 20, 29, 28, 6, 5, 3, 2);
-      faceTgt.wR = 1.17f;
-      faceTgt.hR = 1.60f;
+      // Quizzical look: Left eye subtly squinted, Right eye naturally attentive
+      setFace(30, 23, 29, 29, 6, 4, 2, 1);
+      faceTgt.wR = 1.04f;
+      faceTgt.hR = 1.24f;
       faceTgt.lidInR = 1.0f;
       faceTgt.lidOutR = 1.0f;
       faceTgt.cheekR = 0.0f;
-      faceTgt.headTilt = -2.2f;
+      faceTgt.headTilt = -1.8f;
       faceTgt.mouthW = 15;
       faceTgt.mouthH = 2;
       faceTgt.mouthCurve = -0.15f;
       faceTgt.mouthStyle = MOUTH_WAVY;
       faceTgt.mouthY = 1;
-      faceTgt.pupilScale = 1.06f;
+      faceTgt.pupilScale = 1.04f;
       break;
     case THINK_DEEP_CALCULATE:
       // Focused data-crunching squint scanning side-to-side
@@ -194,16 +214,16 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
       faceTgt.pupilScale = 0.86f;
       break;
     case THINK_RECALL_SKY:
-      // Wide-eyed upward memory recall with contemplative ':3' mouth
-      setFace(34, 34, 30, 28, 7, 0, 0);
+      // Upward memory recall with clear top/corner space for sparkle & ':3' mouth
+      setFace(32, 29, 28, 30, 7, 0, 0);
       faceTgt.glint = 1;
-      faceTgt.headTilt = -1.6f;
+      faceTgt.headTilt = -1.4f;
       faceTgt.mouthW = 14;
       faceTgt.mouthH = 2;
       faceTgt.mouthCurve = 0.2f;
       faceTgt.mouthStyle = MOUTH_CAT;
       faceTgt.mouthY = 1;
-      faceTgt.pupilScale = 1.14f;
+      faceTgt.pupilScale = 1.10f;
       break;
     case THINK_PUZZLED_TILT:
       // Head-tilted wonder with asymmetric brows & wavy mouth
@@ -233,14 +253,14 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
       break;
     case THINK_QUIZZICAL_RIGHT:
     default:
-      // Classic pensive quizzical look: Left eye wide, Right eye narrowed
-      setFace(34, 32, 28, 28, 6, 2, 1);
-      faceTgt.wR = 0.82f;
-      faceTgt.hR = 0.58f;
-      faceTgt.lidInR = 6.0f;
-      faceTgt.lidOutR = 4.0f;
+      // Classic pensive quizzical look: Left eye open, Right eye lightly narrowed
+      setFace(32, 29, 29, 29, 6, 1, 1);
+      faceTgt.wR = 0.90f;
+      faceTgt.hR = 0.72f;
+      faceTgt.lidInR = 5.0f;
+      faceTgt.lidOutR = 3.0f;
       faceTgt.cheekR = 2.0f;
-      faceTgt.headTilt = 2.0f;
+      faceTgt.headTilt = 1.6f;
       faceTgt.mouthW = 14;
       faceTgt.mouthH = 2;
       faceTgt.mouthCurve = 0.25f;
@@ -269,13 +289,14 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.pupilScale = 1.18f;
     break;
   case EMOTION_EXCITED:
-    setFace(38, 38, 31, 28, 7);
+    // Wide starry-eyed thrill with rosy blush, big open ':D' grin & corner
+    // sparkles (no bottom cheek slice)
+    setFace(38, 38, 31, 27, 8, 0, 0, 0, 0.50f);
     faceTgt.glint = 1;
-    faceTgt.blush = 0.3f;
-    faceTgt.mouthW = 24;
-    faceTgt.mouthH = 5;
-    faceTgt.mouthCurve = 0.85f;
-    faceTgt.pupilScale = 1.22f;
+    faceTgt.mouthW = 26;
+    faceTgt.mouthH = 7;
+    faceTgt.mouthCurve = 0.90f;
+    faceTgt.pupilScale = 1.24f;
     break;
   case EMOTION_SAD:
     setFace(34, 28, 30, 30, 6, 0, 10);
@@ -354,16 +375,19 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.pupilScale = 0.82f;
     break;
   case EMOTION_CURIOUS:
-    setFace(34, 34, 30, 28, 6, 3, 1);
+    // Unmistakable inquisitive look: left brow squinted, right eye popped tall,
+    // strong head tilt, tiny 'o' mouth & floating '?'
+    setFace(32, 26, 30, 29, 6, 8, 4);
     faceTgt.lidInR = 0.0f;
     faceTgt.lidOutR = 0.0f;
-    faceTgt.hR = 1.15f;
-    faceTgt.headTilt = -2.5f;
+    faceTgt.hR = 1.32f;
+    faceTgt.wR = 1.08f;
+    faceTgt.headTilt = -3.8f;
     faceTgt.glint = 1;
-    faceTgt.mouthW = 14;
-    faceTgt.mouthH = 3;
-    faceTgt.mouthCurve = 0.3f;
-    faceTgt.pupilScale = 1.30f;
+    faceTgt.mouthW = 10;
+    faceTgt.mouthH = 4;
+    faceTgt.mouthCurve = 0.10f;
+    faceTgt.pupilScale = 1.26f;
     break;
   case EMOTION_BORED:
     setFace(34, 28, 30, 31, 6, 11, 11);
@@ -424,13 +448,13 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.pupilScale = 0.75f;
     break;
   case EMOTION_CRYING:
-    setFace(34, 28, 30, 31, 6, 1, 10);
+    setFace(33, 27, 29, 28, 7, 1, 8, 5, 0.45f);
     faceTgt.gazeLock = true;
-    faceTgt.lockY = 4;
-    faceTgt.mouthW = 22;
-    faceTgt.mouthH = 4;
-    faceTgt.mouthCurve = -0.9f;
-    faceTgt.pupilScale = 1.15f;
+    faceTgt.lockY = 3;
+    faceTgt.mouthW = 20;
+    faceTgt.mouthH = 5;
+    faceTgt.mouthCurve = -0.85f;
+    faceTgt.pupilScale = 1.18f;
     break;
   case EMOTION_HEARTS:
     setFace(32, 30, 30, 27, 7);
@@ -607,10 +631,12 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
 }
 
 void maybeChangeEmotion() {
-  if (showClockScreen || showWeatherScreen || bannerActive)
+  if (showClockScreen || showWeatherScreen || showReminderScreen ||
+      bannerActive || isReminderRinging() || isRobotTimerRinging())
     return;
   if (isKiwiAngry()) {
-    if (currentEmotion != EMOTION_ANGRY) {
+    if (!busyProcessing && !startRecording && !isSpeechPlaying() &&
+        !isTonePlaying() && currentEmotion != EMOTION_ANGRY) {
       setEmotion(EMOTION_ANGRY);
     }
     return;
@@ -626,6 +652,8 @@ void maybeChangeEmotion() {
   if (bootInfoUntil != 0 && (int32_t)(now - bootInfoUntil) < 0)
     return;
   if (gazeLockUntil != 0 && (int32_t)(gazeLockUntil - now) > 0)
+    return;
+  if (isSpeechPlaying())
     return;
   if (emotionAutoReturnAt != 0 && (int32_t)(now - emotionAutoReturnAt) >= 0) {
     emotionAutoReturnAt = 0;

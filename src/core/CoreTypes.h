@@ -17,7 +17,8 @@ enum ToneShape : uint8_t {
   SHAPE_PURR = 2,       // Low purring motor with warm tremolo & flutter
   SHAPE_CHIRP = 3,      // Bright expressive robot chirp (harmonic overtones)
   SHAPE_WARBLE = 4,     // Wall-E / R2-D2 expressive FM warble & robotic vocal
-  SHAPE_BELL = 5        // Acoustic bell / marimba / chime with natural percussive decay
+  SHAPE_BELL = 5,       // Acoustic bell / marimba / chime with natural percussive decay
+  SHAPE_BREATH = 6      // Filtered breathy air/noise burst (realistic sneeze, sigh, page turn)
 };
 
 struct Tone {
@@ -41,7 +42,7 @@ enum MouthStyle : uint8_t {
 };
 
 struct FaceState {
-  float w = 34, h = 32, gap = 30, y = 29, r = 6;
+  float w = 40, h = 36, gap = 33, y = 27, r = 7;
   float lidIn = 0, lidOut = 0;
   float lidInR = 0, lidOutR = 0;
   float cheek = 0, cheekR = 0;
@@ -86,7 +87,8 @@ enum TouchAction {
   TOUCH_ACT_VOL_UP,
   TOUCH_ACT_VOL_DOWN,
   TOUCH_ACT_DISMISS,
-  TOUCH_ACT_NONE
+  TOUCH_ACT_NONE,
+  TOUCH_ACT_CAMEO
 };
 
 enum Emotion {

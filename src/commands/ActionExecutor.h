@@ -21,6 +21,10 @@ bool executeRobotAction(const String &actionCmd);
 // Maps friendly skin name to EyeSkin enum
 bool setEyeSkinByName(const String &nameIn);
 
+// Controls onboard NeoPixel RGB LED (on/off/auto/brightness/color)
+bool applyRgbLightAction(const String &paramIn, String *outHi = nullptr,
+                         String *outEn = nullptr);
+
 // Switches active personality mode ("friendly", "funny", "serious", "savage", "cute", "custom")
 Emotion getPersonalityEmotion(const String &modeIn);
 bool applyPersonalityMode(const String &modeIn, bool resetHistory = true,
@@ -43,3 +47,4 @@ bool isRobotTimerActive();
 bool isRobotTimerRinging();
 uint32_t getRobotTimerRingingDurationMs();
 uint32_t getRobotTimerRemainingSec();
+String getRobotTimerLabel();

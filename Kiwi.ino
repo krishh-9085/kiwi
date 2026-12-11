@@ -45,10 +45,12 @@
 #include "face/FaceEngine.h"
 #include "face/SleepyWakeAnim.h"
 #include "hardware/AudioEngine.h"
+#include "hardware/KiwiUsbHid.h"
 #include "hardware/RgbLed.h"
 #include "hardware/SoundLevel.h"
 #include "hardware/TouchController.h"
 #include "hardware/WakeWordEngine.h"
+#include "integrations/EmailService.h"
 #include "integrations/WeatherService.h"
 #include "memory/MemoryService.h"
 #include "net/WifiManager.h"
@@ -190,6 +192,7 @@ void setup() {
   Serial.println("  MYROBOT (KIWI) - MODULAR ARCHITECTURE   ");
   Serial.println("==========================================");
   initBootDiagnostics();
+  initUsbHid();
   if (psramFound()) {
     Serial.printf(
         "[PSRAM] Hardware 2MB PSRAM Initialized! Total: %u KB, Free: %u KB\n",
@@ -512,6 +515,7 @@ void loop() {
   updateTouch();
   checkRobotTimer();
   checkReminders();
+  checkEmailNotifications();
   updateOfflineBrain();
   checkAutonomousBoredom();
   checkHungerBehavior();
@@ -525,6 +529,9 @@ void loop() {
   maybeChangeEmotion();
   updateTonePlayer();
   processPendingSound();
+  if (!busyProcessing && !kiwiIsOutputting() && !startRecording) {
+    flushPendingMemorySave();
+  }
 
   if (pendingSleepAction && !busyProcessing && !kiwiIsOutputting()) {
     triggerPendingSleepAction();
@@ -540,6 +547,8 @@ void loop() {
       robotStateDesc = "Ready";
     } else {
       busyProcessing = true;
+      lastLatRecMs = 0;
+      lastLatSttMs = 0;
       lastProgressAt = millis();
       cancelRequest = false;
       lastTranscribedQuestion = q;
@@ -580,9 +589,10 @@ void loop() {
   }
 
   if (startRecording && !busyProcessing) {
-    if (showClockScreen || showWeatherScreen) {
+    if (showClockScreen || showWeatherScreen || showEmailScreen) {
       showClockScreen = false;
       showWeatherScreen = false;
+      showEmailScreen = false;
       returnIdleAt = 0;
     }
     powerNotifyActivity();
@@ -621,63 +631,110 @@ void loop() {
         resyncTouch();
         busyProcessing = false;
       } else {
-        robotStateDesc = "Listening...";
-        addTerminalLog("[STT] Listening with " + sttProvider + " (" +
-                       cfg.model + ")...");
-        String question = recordAndTranscribe(RECORD_SECONDS);
-        if (!cancelRequest && question.length()) {
-          String rawTranscript = question;
-          question = cleanTranscribedQuestion(question);
-          if (question.length() == 0) {
-            Serial.printf("[STT] Ignored wake-word/empty transcript: '%s'\n",
-                          rawTranscript.c_str());
-            addTerminalLog("[STT] Ignored wake-word only: \"" + rawTranscript +
-                           "\"");
-            setEmotion(EMOTION_IDLE);
-            robotStateDesc = "Ready";
+        bool isFollowUpTurn = false;
+        do {
+          if (isFollowUpTurn) {
+            returnIdleAt = 0;
+            emotionAutoReturnAt = 0;
+            lastProgressAt = millis();
+            lastUserInteractionAt = millis();
+            powerNotifyActivity();
+            extendTempWakeIfActive(CIRCADIAN_TEMP_WAKE_MS);
+            spkEndSpeech();
+            preWakeReset();
+            audioDrainRxDmaOnly();
+            uint32_t settleAt = millis();
+            while ((uint32_t)(millis() - settleAt) < 120UL && !cancelRequest) {
+              pumpUI();
+              delay(10);
+            }
+            if (cancelRequest) {
+              break;
+            }
+            robotStateDesc = "Follow-up listening...";
+            addTerminalLog("[STT] Follow-up listening (4s window)...");
           } else {
-            lastTranscribedQuestion = question;
-            addTerminalLog("[STT] User: \"" + question + "\"");
-            handleQuestion(question);
+            robotStateDesc = "Listening...";
+            addTerminalLog("[STT] Listening with " + sttProvider + " (" +
+                           cfg.model + ")...");
           }
-        } else if (!cancelRequest) {
-          robotStateDesc = "STT: " + sttFail;
-          addTerminalLog("[STT] Speech not recognized: " + sttFail);
-          Serial.printf("[ROBOT] STT failed: %s\n", sttFail.c_str());
-          if (sttFail == "quiet") {
-            // Siri / Alexa style: user didn't speak within timeout window,
-            // smoothly return to idle and briefly suppress echo/transient re-wake
-            wakeWordSuppressUntil(millis() + 350UL);
-            setEmotion(EMOTION_IDLE);
-            robotStateDesc = "Ready";
-          } else if (sttFail == "empty") {
-            setEmotion(EMOTION_CONFUSED);
-            speakText("Maine kuch suna, par samajh nahi aaya. Firse bolo?");
-            returnIdleAt = millis() + 2500;
-          } else if (sttFail == "no API key") {
-            setEmotion(EMOTION_CONFUSED);
-            speakText("Voice API key set nahi hai, settings check karo!");
-            returnIdleAt = millis() + 2500;
-          } else if (sttFail.startsWith("HTTP 429")) {
-            setEmotion(EMOTION_CONFUSED);
-            speakText("Awaaz service abhi busy hai, thodi der baad poocho!");
-            returnIdleAt = millis() + 2500;
-          } else if (sttFail == "no Wi-Fi" || sttFail == "Wi-Fi dropped" ||
-                     sttFail == "connect failed") {
-            setEmotion(EMOTION_CONFUSED);
-            speakText("Internet connect nahi ho pa raha, network check karo!");
-            returnIdleAt = millis() + 2500;
-          } else if (sttFail.startsWith("HTTP 401") ||
-                     sttFail.startsWith("HTTP 403")) {
-            setEmotion(EMOTION_CONFUSED);
-            speakText("Voice API key invalid lag rahi hai, settings check karo!");
-            returnIdleAt = millis() + 2500;
-          } else {
-            setEmotion(EMOTION_CONFUSED);
-            speakText("Awaaz theek se nahi aayi, ek baar firse try karo!");
-            returnIdleAt = millis() + 2000;
+
+          String question = recordAndTranscribe(
+              RECORD_SECONDS, isFollowUpTurn ? 4000UL : 3000UL, isFollowUpTurn);
+          bool openFollowUp = false;
+          if (!cancelRequest && question.length()) {
+            String rawTranscript = question;
+            question = cleanTranscribedQuestion(question);
+            if (question.length() == 0) {
+              Serial.printf("[STT] Ignored wake-word/empty transcript: '%s'\n",
+                            rawTranscript.c_str());
+              addTerminalLog("[STT] Ignored wake-word only: \"" + rawTranscript +
+                             "\"");
+              setEmotion(EMOTION_IDLE);
+              robotStateDesc = "Ready";
+            } else {
+              lastTranscribedQuestion = question;
+              addTerminalLog("[STT] User: \"" + question + "\"");
+              handleQuestion(question);
+              if (followUpOnQuestion && didLastTurnEndWithQuestion() &&
+                  !cancelRequest && !startRecording && !pendingSleepAction &&
+                  !manualSleep && !inCircadianSleep &&
+                  !sleepyFallAsleepIsActive() && !showClockScreen &&
+                  !showWeatherScreen && !showReminderScreen &&
+                  !isRobotTimerRinging() && !isReminderRinging() &&
+                  WiFi.status() == WL_CONNECTED) {
+                openFollowUp = true;
+                Serial.println(
+                    "[ROBOT] Reply ended with '?' -> opening 4s soft follow-up");
+              }
+            }
+          } else if (!cancelRequest) {
+            robotStateDesc = "STT: " + sttFail;
+            addTerminalLog("[STT] Speech not recognized: " + sttFail);
+            Serial.printf("[ROBOT] STT failed: %s\n", sttFail.c_str());
+            if (isFollowUpTurn &&
+                (sttFail == "quiet" || sttFail == "empty" ||
+                 sttFail.length() == 0)) {
+              // Silent exit when user skips answering the follow-up question
+              wakeWordSuppressUntil(millis() + 800UL);
+              setEmotion(EMOTION_IDLE);
+              robotStateDesc = "Ready";
+            } else if (sttFail == "quiet") {
+              // Siri / Alexa style: user didn't speak within timeout window,
+              // smoothly return to idle and cool off briefly against repeated false triggers
+              wakeWordSuppressUntil(millis() + 1200UL);
+              setEmotion(EMOTION_IDLE);
+              robotStateDesc = "Ready";
+            } else if (sttFail == "empty") {
+              setEmotion(EMOTION_CONFUSED);
+              speakText("Maine kuch suna, par samajh nahi aaya. Firse bolo?");
+              returnIdleAt = millis() + 2500;
+            } else if (sttFail == "no API key") {
+              setEmotion(EMOTION_CONFUSED);
+              speakText("Voice API key set nahi hai, settings check karo!");
+              returnIdleAt = millis() + 2500;
+            } else if (sttFail.startsWith("HTTP 429")) {
+              setEmotion(EMOTION_CONFUSED);
+              speakText("Awaaz service abhi busy hai, thodi der baad poocho!");
+              returnIdleAt = millis() + 2500;
+            } else if (sttFail == "no Wi-Fi" || sttFail == "Wi-Fi dropped" ||
+                       sttFail == "connect failed") {
+              setEmotion(EMOTION_CONFUSED);
+              speakText("Internet connect nahi ho pa raha, network check karo!");
+              returnIdleAt = millis() + 2500;
+            } else if (sttFail.startsWith("HTTP 401") ||
+                       sttFail.startsWith("HTTP 403")) {
+              setEmotion(EMOTION_CONFUSED);
+              speakText("Voice API key invalid lag rahi hai, settings check karo!");
+              returnIdleAt = millis() + 2500;
+            } else {
+              setEmotion(EMOTION_CONFUSED);
+              speakText("Awaaz theek se nahi aayi, ek baar firse try karo!");
+              returnIdleAt = millis() + 2000;
+            }
           }
-        }
+          isFollowUpTurn = openFollowUp;
+        } while (isFollowUpTurn && !cancelRequest);
         bool wasCancelled = cancelRequest;
         bool bargeInListen = startRecording;
         cancelRequest = false;
@@ -704,7 +761,12 @@ void loop() {
                    !manualSleep && !inCircadianSleep &&
                    !sleepyFallAsleepIsActive() && !isKiwiHungry() &&
                    !isKiwiAngry()) {
-          setEmotion(EMOTION_IDLE);
+          if (didLastTurnEndWithQuestion()) {
+            setEmotion(EMOTION_CURIOUS);
+            returnIdleAt = millis() + 1600UL;
+          } else {
+            setEmotion(EMOTION_IDLE);
+          }
         }
         if (!bargeInListen) {
           spkEndSpeech();
@@ -740,7 +802,7 @@ void loop() {
       !busyProcessing) {
     returnIdleAt = 0;
     robotStateDesc = "Ready";
-    if (!showClockScreen && !showWeatherScreen)
+    if (!showClockScreen && !showWeatherScreen && !showEmailScreen)
       setEmotion(EMOTION_IDLE);
   }
 

@@ -80,20 +80,26 @@ void bootWakeDraw(Adafruit_SSD1306 &d) {
     o = 1.0f;
   }
 
-  // Active neutral geometry (matching EMOTION_IDLE neutral parameters exactly):
-  // faceNow.w = 34, faceNow.h = 32, faceNow.r = 6, gap = 30, cy = 29
-  // cxL = 64 - 30 = 34, cxR = 64 + 30 = 94
+#if OLED_DRIVER_SH1106
+  // Active neutral geometry matching EMOTION_IDLE after SH1106 1.3" scaling:
+  // w=40.1, h=35.8, gap=32.5 -> cxL=32, cxR=97, cy=27, r=6
+  const int cxL = 32;
+  const int cxR = 97;
+  const int cy = 27;
+  const int baseR = 6;
+  const float baseW = 40.0f;
+  const float baseH = 36.0f;
+#else
   const int cxL = 34;
   const int cxR = 94;
   const int cy = 29;
   const int baseR = 6;
+  const float baseW = 34.0f;
+  const float baseH = 32.0f;
+#endif
 
-  // Squash & stretch width scaling from normal renderer:
-  // w = iround(faceNow.w * (1.0f + 0.05f * (1.0f - o)))
-  int w = (int)lroundf(34.0f * (1.0f + 0.05f * (1.0f - o)));
-
-  // Scaled height:
-  int h = (int)lroundf(32.0f * o);
+  int w = (int)lroundf(baseW * (1.0f + 0.05f * (1.0f - o)));
+  int h = (int)lroundf(baseH * o);
   if (h < 2)
     h = 2;
 
@@ -109,12 +115,6 @@ void bootWakeDraw(Adafruit_SSD1306 &d) {
                   true, false);
   drawEyeWithSkin(wakeSkin, EMOTION_IDLE, PET_LOVE, cxR, cy, w, h, r, 0, 0, 0,
                   false, false);
-
-  // Accents / decorations (ears, horns, HUD brackets, etc.) appear near end (o
-  // >= 0.85)
-  if (o >= 0.85f) {
-    drawSkinAccents(now, cxL, cxR, cy, w, h, 0, 0);
-  }
 }
 
 void bootAnimPump() {
@@ -127,6 +127,9 @@ void bootAnimPump() {
   static uint32_t lastDrawAt = 0;
   uint32_t now = millis();
   if (now - lastDrawAt >= 25) {
+    DisplayLockGuard lock(20);
+    if (!lock.locked())
+      return;
     lastDrawAt = now;
     bootWakeDraw(display);
     presentDisplay(true);

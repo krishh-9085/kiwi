@@ -288,18 +288,100 @@ static Emotion inferFallbackTextEmotion(const String &plainText) {
       padded.indexOf(" lmao ") >= 0) {
     return EMOTION_LAUGHING;
   }
-  if (low.indexOf('?') >= 0) {
+  if (low.indexOf('?') >= 0 || padded.indexOf(" kya ") >= 0 ||
+      padded.indexOf(" kaise ") >= 0 || padded.indexOf(" kyun ") >= 0) {
     return EMOTION_CURIOUS;
+  }
+  if (padded.indexOf(" sorry ") >= 0 || padded.indexOf(" sorry,") >= 0 ||
+      padded.indexOf(" maaf ") >= 0 || padded.indexOf(" afsos ") >= 0 ||
+      padded.indexOf(" sad ") >= 0 || padded.indexOf(" dukh ") >= 0) {
+    return EMOTION_SAD;
   }
   if (low.indexOf("!!") >= 0 || padded.indexOf(" wow") >= 0 ||
       padded.indexOf(" whoa") >= 0 || padded.indexOf(" omg") >= 0 ||
-      low.indexOf("kya baat") >= 0 || low.indexOf("bawal") >= 0) {
+      low.indexOf("kya baat") >= 0 || low.indexOf("bawal") >= 0 ||
+      padded.indexOf(" mazaa ") >= 0 || padded.indexOf(" kamaal ") >= 0 ||
+      padded.indexOf(" zabardast") >= 0 || padded.indexOf(" awesome") >= 0 ||
+      padded.indexOf(" amazing") >= 0) {
     return EMOTION_EXCITED;
   }
-  if (low.indexOf('!') >= 0) {
+  if (padded.indexOf(" love ") >= 0 || padded.indexOf(" pyaar ") >= 0 ||
+      padded.indexOf(" cute ") >= 0 || padded.indexOf(" aww") >= 0 ||
+      padded.indexOf(" sweet ") >= 0) {
+    return EMOTION_CUTE;
+  }
+  if (low.indexOf('!') >= 0 || padded.indexOf(" thanks") >= 0 ||
+      padded.indexOf(" thank you") >= 0 || padded.indexOf(" shukriya") >= 0 ||
+      padded.indexOf(" welcome") >= 0 || padded.indexOf(" badhiya") >= 0) {
     return EMOTION_HAPPY;
   }
   return EMOTION_SPEAKING;
+}
+
+static int buildMergedTimelineCues(const String &mergedText,
+                                   const TtsTimelineCue *rawCues, int rawCount,
+                                   TtsTimelineCue *outCues, int maxOut) {
+  if (!outCues || maxOut <= 0) return 0;
+  const size_t totalLen = mergedText.length();
+  if (totalLen < 24) return 0;
+
+  // Prefer explicit/segment cues recorded during merging; if only 1 segment exists,
+  // also inspect sentence boundaries inside mergedText for punctuation/word shifts.
+  TtsTimelineCue candidates[8];
+  int candCount = 0;
+  if (rawCues && rawCount > 1) {
+    for (int i = 0; i < rawCount && candCount < 8; i++) {
+      candidates[candCount++] = rawCues[i];
+    }
+  } else {
+    size_t sentStart = 0;
+    for (size_t idx = 0; idx < totalLen && candCount < 8; idx++) {
+      char c = mergedText[idx];
+      bool isBoundary = (c == '.' || c == '!' || c == '?');
+      if (!isBoundary && idx + 2 < totalLen &&
+          (uint8_t)mergedText[idx] == 0xE0 &&
+          (uint8_t)mergedText[idx + 1] == 0xA5 &&
+          (uint8_t)mergedText[idx + 2] == 0xA4) {
+        idx += 2;
+        isBoundary = true;
+      }
+      if (isBoundary || idx + 1 == totalLen) {
+        if (idx >= sentStart) {
+          String sub = mergedText.substring(sentStart, idx + 1);
+          Emotion subEmo = inferFallbackTextEmotion(sub);
+          if (subEmo == EMOTION_SPEAKING && rawCount == 1) {
+            subEmo = rawCues[0].emo;
+          }
+          float frac = (float)sentStart / (float)totalLen;
+          candidates[candCount++] = {frac, subEmo};
+        }
+        sentStart = idx + 1;
+        while (sentStart < totalLen && mergedText[sentStart] == ' ') {
+          sentStart++;
+        }
+      }
+    }
+  }
+
+  int outCount = 0;
+  float lastFrac = -1.0f;
+  Emotion lastEmo = EMOTION_SPEAKING;
+  for (int i = 0; i < candCount && outCount < maxOut; i++) {
+    if (candidates[i].progress01 <= 0.04f) {
+      lastEmo = candidates[i].emo;
+      lastFrac = 0.0f;
+      continue;
+    }
+    if (candidates[i].emo != lastEmo &&
+        (candidates[i].progress01 - lastFrac) >= 0.28f &&
+        candidates[i].progress01 <= 0.88f) {
+      outCues[outCount++] = candidates[i];
+      if (outCount >= 3) break;
+      lastEmo = candidates[i].emo;
+      lastFrac = candidates[i].progress01;
+    }
+  }
+  return outCount;
 }
 
 static bool speakExpressiveSegments(const String &rawText,
@@ -423,10 +505,22 @@ static bool speakExpressiveSegments(const String &rawText,
     }
   }
 
+  struct MergedSubCue {
+    uint16_t charOff;
+    uint8_t emo;
+  };
+  struct SegmentTimeline {
+    MergedSubCue cues[8];
+    uint8_t count;
+  };
+  static SegmentTimeline s_timelines[kMaxSegments];
+  memset(s_timelines, 0, sizeof(s_timelines));
+
   // Merge consecutive segments to avoid multi-second TLS handshake pauses
   // between comma clauses or short sentences:
   // - On Fish Audio, inline vocal cues work inside one continuous request.
-  // - On Sarvam / other TTS, batch short/medium adjacent clauses together.
+  // - On Sarvam / Gemini / other TTS, batch adjacent clauses and keep a
+  //   character-offset emotion timeline to switch faces mid-audio seamlessly.
   int mergedCount = 0;
   for (int i = 0; i < segCount; i++) {
     String spokenCheck = stripAudioCues(segs[i].text);
@@ -448,14 +542,20 @@ static bool speakExpressiveSegments(const String &rawText,
     }
 
     if (canMerge) {
-      segs[mergedCount - 1].text += " ";
+      int mIdx = mergedCount - 1;
+      size_t appendOff = segs[mIdx].text.length() + 1;
+      segs[mIdx].text += " ";
       if (segs[i].fishPrefix.length() > 0)
-        segs[mergedCount - 1].text += segs[i].fishPrefix;
-      segs[mergedCount - 1].text += segs[i].text;
-      if ((segs[mergedCount - 1].emo == EMOTION_SPEAKING ||
-           segs[mergedCount - 1].emo == EMOTION_IDLE) &&
+        segs[mIdx].text += segs[i].fishPrefix;
+      segs[mIdx].text += segs[i].text;
+      if (s_timelines[mIdx].count < 8) {
+        uint16_t safeOff = (appendOff > 65535U) ? 65535U : (uint16_t)appendOff;
+        s_timelines[mIdx].cues[s_timelines[mIdx].count++] = {
+            safeOff, (uint8_t)segs[i].emo};
+      }
+      if ((segs[mIdx].emo == EMOTION_SPEAKING || segs[mIdx].emo == EMOTION_IDLE) &&
           segs[i].emo != EMOTION_SPEAKING && segs[i].emo != EMOTION_IDLE) {
-        segs[mergedCount - 1].emo = segs[i].emo;
+        segs[mIdx].emo = segs[i].emo;
       }
     } else {
       if (mergedCount != i) {
@@ -466,6 +566,8 @@ static bool speakExpressiveSegments(const String &rawText,
             segs[mergedCount].fishPrefix + segs[mergedCount].text;
         segs[mergedCount].fishPrefix = "";
       }
+      s_timelines[mergedCount].cues[0] = {0, (uint8_t)segs[mergedCount].emo};
+      s_timelines[mergedCount].count = 1;
       mergedCount++;
     }
   }
@@ -473,12 +575,31 @@ static bool speakExpressiveSegments(const String &rawText,
   if (mergedCount == 0)
     return false;
 
+  const bool turnStream = ttsIsTurnStreamOpen();
   bool anyOk = false;
   for (int i = 0; i < mergedCount; i++) {
     if (cancelRequest)
       break;
     if (!holdFaceEmotion) {
-      setEmotion(segs[i].emo);
+      if (turnStream) {
+        ttsQueueTurnEmotion(segs[i].emo);
+      } else {
+        setEmotion(segs[i].emo);
+      }
+      static TtsTimelineCue s_rawFrac[8];
+      static TtsTimelineCue s_schedCues[8];
+      size_t mLen = segs[i].text.length();
+      for (int k = 0; k < s_timelines[i].count; k++) {
+        float f = (mLen > 0)
+                      ? ((float)s_timelines[i].cues[k].charOff / (float)mLen)
+                      : 0.0f;
+        s_rawFrac[k] = {f, (Emotion)s_timelines[i].cues[k].emo};
+      }
+      int schedCount = buildMergedTimelineCues(
+          segs[i].text, s_rawFrac, s_timelines[i].count, s_schedCues, 8);
+      ttsSetPendingTimelineCues(s_schedCues, schedCount);
+    } else {
+      ttsSetPendingTimelineCues(nullptr, 0);
     }
     bool segClean = alreadyPreCleaned && !useFish &&
                     (segs[i].text.indexOf('[') < 0) &&
@@ -573,45 +694,7 @@ static void streamSentenceCallback(const String &sentence, bool isFinal) {
     return;
   }
 
-  // When isFinal arrives, LLM stream is finishing right now.
-  // On PSRAM with dual-TLS support, if first sentence hasn't spoken yet (e.g.
-  // 1-sentence answer), speak it immediately without waiting for LLM connection
-  // teardown!
-  if (isFinal) {
-    if (psramFound() && !streamSpk.firstSpoken) {
-      streamSpk.appendPending(sentence);
-      robotStateDesc = "Speaking...";
-      Serial.printf(
-          "[LATENCY] question->first_audio=%lu ms (PSRAM 1-turn direct)\n",
-          (unsigned long)(millis() - streamSpk.questionStartedAt));
-      streamSpk.firstSpoken = true;
-      streamSpk.ttsInProgress = true;
-      String remaining;
-      bool anySegSpoken = false;
-      bool ok = speakExpressiveSegments(streamSpk.pending, false, &remaining,
-                                        &anySegSpoken, true);
-      streamSpk.ttsInProgress = false;
-      if (anySegSpoken) {
-        streamSpk.anySpoken = true;
-      }
-      if (ok) {
-        streamSpk.pending = "";
-      } else {
-        streamSpk.ttsFailed = true;
-        streamSpk.pending = remaining;
-      }
-      return;
-    }
-
-    streamSpk.appendPending(sentence);
-    return;
-  }
-
-  // c. Decide heap mode ONCE per question at the first sentence:
-  //      heapOk = ESP.getMaxAllocHeap() >= STREAM_TTS_MIN_MAX_ALLOC (or PSRAM
-  //      available)
-  //    Log: "[STREAM] maxAlloc=%u psram=%u heapOk=%d" and, at first audio,
-  //    "[LATENCY] question->first_audio=%lu ms".
+  // Decide heap mode ONCE per question at the first sentence:
   if (!streamSpk.heapDecided) {
     uint32_t maxAlloc = ESP.getMaxAllocHeap();
     streamSpk.heapOk = psramFound() ? (ESP.getFreePsram() >= 65536)
@@ -622,26 +705,29 @@ static void streamSentenceCallback(const String &sentence, bool isFinal) {
                   streamSpk.heapOk ? 1 : 0);
   }
 
-  // d. If heapOk == false -> just append to pending (no TTS during stream).
   if (!streamSpk.heapOk) {
     streamSpk.appendPending(sentence);
     return;
   }
 
-  // f. Never call speakText while another speakText is in progress.
+  // Never start overlapping TTS while another fetch is actively encoding
   if (streamSpk.ttsInProgress) {
     streamSpk.appendPending(sentence);
     return;
   }
 
-  // e. If heapOk == true:
-  //      - First sentence (firstSpoken == false): call speakText(sentence)
-  //        immediately if contiguous heap is safe. Set firstSpoken = true. If
-  //        it returns false, set ttsFailed = true and append the sentence to
-  //        pending.
+  // On Gemini TTS (generative LLM-TTS), accumulate the complete LLM reply
+  // before opening Gemini TTS SSE so the LLM TCP stream never stalls mid-answer
+  // and the entire reply speaks in one steady, uninterrupted voice.
+  const bool isGeminiTts = (ttsProvider == "gemini" || ttsProvider == "google");
+  if (isGeminiTts) {
+    streamSpk.appendPending(sentence);
+    return;
+  }
+
+  // First sentence (whether mid-stream OR single-sentence isFinal): start
+  // overlapped PSRAM turn audio ring immediately without blocking on playback!
   if (!streamSpk.firstSpoken) {
-    // Contiguous heap protection: Ensure at least STREAM_TTS_MIN_MAX_ALLOC
-    // contiguous bytes before dual-TLS (when no PSRAM)
     if (!psramFound() && ESP.getMaxAllocHeap() < STREAM_TTS_MIN_MAX_ALLOC) {
       Serial.printf("[STREAM] Contiguous heap low for first sentence (%u < "
                     "%u). Deferring.\n",
@@ -651,37 +737,71 @@ static void streamSentenceCallback(const String &sentence, bool isFinal) {
       return;
     }
 
-    robotStateDesc = "Speaking...";
+    const bool usePendingForFirst =
+        isFinal || (isGeminiTts && streamSpk.pending.length() > 0);
+    if (usePendingForFirst) {
+      streamSpk.appendPending(sentence);
+    }
+    const String &firstText = usePendingForFirst ? streamSpk.pending : sentence;
 
+    robotStateDesc = "Speaking...";
     Serial.printf(
-        "[LATENCY] question->first_audio=%lu ms (PSRAM dual-TLS parallel)\n",
+        "[LATENCY] question->first_audio=%lu ms (PSRAM overlapped stream)\n",
         (unsigned long)(millis() - streamSpk.questionStartedAt));
+
+    if (lastLatLlmMs == 0) {
+      lastLatLlmMs = millis() - streamSpk.questionStartedAt;
+    }
+    uint32_t ttsStartAt = millis();
+    if (psramFound() && !ttsIsTurnStreamOpen()) {
+      ttsTurnStreamBegin();
+    }
 
     streamSpk.firstSpoken = true;
     streamSpk.ttsInProgress = true;
     String remaining;
     bool anySegSpoken = false;
     bool ok =
-        speakExpressiveSegments(sentence, false, &remaining, &anySegSpoken, true);
+        speakExpressiveSegments(firstText, false, &remaining, &anySegSpoken, true);
     streamSpk.ttsInProgress = false;
+    if ((ok || anySegSpoken) && lastLatTtsMs == 0) {
+      lastLatTtsMs = millis() - ttsStartAt;
+      lastLatTotalMs = lastLatSttMs + (millis() - streamSpk.questionStartedAt);
+    }
 
     if (anySegSpoken) {
       streamSpk.anySpoken = true;
     }
-    if (!ok) {
+    if (ok) {
+      if (usePendingForFirst) {
+        streamSpk.pending = "";
+      }
+    } else {
       streamSpk.ttsFailed = true;
-      String appendRem = remaining.length() > 0 ? remaining : sentence;
-      streamSpk.appendPending(appendRem);
+      if (!anySegSpoken && ttsIsTurnStreamOpen()) {
+        ttsTurnStreamEnd();
+      }
+      if (!usePendingForFirst) {
+        String appendRem = remaining.length() > 0 ? remaining : sentence;
+        streamSpk.appendPending(appendRem);
+      } else if (remaining.length() > 0) {
+        streamSpk.pending = remaining;
+      }
     }
     return;
   }
 
-  //      - Later sentences: append to pending and batch larger multi-sentence
-  //        chunks to prevent multi-second gaps between sentences.
+  if (isFinal) {
+    streamSpk.appendPending(sentence);
+    return;
+  }
+
+  // Later sentences: buffer cleanly while askLLM() finishes reading the full
+  // token stream (only flush mid-stream near buffer limit) so the LLM socket
+  // never stalls and full answers are never cut short.
   streamSpk.appendPending(sentence);
 
-  size_t flushThreshold = psramFound() ? 220 : 160;
-  if (!streamSpk.ttsFailed && streamSpk.pending.length() >= flushThreshold) {
+  if (!streamSpk.ttsFailed && streamSpk.pending.length() >= 3000) {
     if (cancelRequest) {
       streamSpk.pending = "";
       return;
@@ -715,7 +835,54 @@ static void streamSentenceCallback(const String &sentence, bool isFinal) {
 }
 #endif
 
+static bool s_lastTurnEndedWithQuestion = false;
+
+static bool answerEndsWithQuestion(const String &raw) {
+  int i = (int)raw.length() - 1;
+  bool sawBang = false;
+  while (i >= 0) {
+    uint8_t b = (uint8_t)raw[i];
+    if (b < 0x80) {
+      if (b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '"' ||
+          b == '\'' || b == ')' || b == ']' || b == '*' || b == '_') {
+        i--;
+        continue;
+      }
+      if (b == '!' && !sawBang) {
+        sawBang = true;
+        i--;
+        continue;
+      }
+      return (b == '?' && i > 0);
+    }
+    int lead = i;
+    while (lead > 0 && (((uint8_t)raw[lead] & 0xC0) == 0x80)) {
+      lead--;
+    }
+    uint8_t lb = (uint8_t)raw[lead];
+    // Full-width question mark '?' (U+FF1F = EF BC 9F)
+    if (lead + 2 == i && lb == 0xEF && (uint8_t)raw[lead + 1] == 0xBC &&
+        (uint8_t)raw[lead + 2] == 0x9F) {
+      return lead > 0;
+    }
+    // Skip trailing 4-byte emojis, variation selectors, and symbol/dingbat clusters
+    bool isSkipCluster =
+        ((lb & 0xF8) == 0xF0) ||
+        (lb == 0xE2 && lead + 2 == i) ||
+        (lb == 0xEF && lead + 2 == i && (uint8_t)raw[lead + 1] == 0xB8);
+    if (isSkipCluster) {
+      i = lead - 1;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+bool didLastTurnEndWithQuestion() { return s_lastTurnEndedWithQuestion; }
+
 void handleQuestion(const String &qIn) {
+  s_lastTurnEndedWithQuestion = false;
   String q = cleanTranscribedQuestion(qIn);
   uint32_t questionStartedAt = millis();
   lastUserInteractionAt = questionStartedAt;
@@ -733,6 +900,8 @@ void handleQuestion(const String &qIn) {
   qCmd.trim();
   if (handleReminderCommand(qCmd))
     return;
+  if (handlePcControlCommand(qCmd))
+    return;
   if (handleTimerCommand(qCmd))
     return;
   if (handleTimeCommand(qCmd))
@@ -746,6 +915,8 @@ void handleQuestion(const String &qIn) {
   if (handleSleepCommand(qCmd))
     return;
   if (handleWeatherCommand(qCmd))
+    return;
+  if (handleEmailCommand(qCmd))
     return;
   if (handlePersonalityCommand(qCmd))
     return;
@@ -762,6 +933,9 @@ void handleQuestion(const String &qIn) {
   if (cancelRequest)
     return;
   lastTranscribedQuestion = q;
+  lastLatLlmMs = 0;
+  lastLatTtsMs = 0;
+  lastLatTotalMs = 0;
   robotStateDesc = "Thinking...";
   addTerminalLog("[LLM] Sending to " +
                  (llmProvider == "groq" ? groqModel : llmModel) + ": \"" + q +
@@ -780,10 +954,14 @@ void handleQuestion(const String &qIn) {
   clearDeferredActionSound();
   ttsReplayBeginTurn();
   String answer = askLLM(q, streamCb);
+  if (lastLatLlmMs == 0) {
+    lastLatLlmMs = millis() - questionStartedAt;
+  }
 #if LLM_STREAM_TTS
   streamSpk.streamActive = false;
 #endif
   if (cancelRequest) {
+    ttsTurnStreamEnd();
     clearDeferredActionSound();
     ttsReplayEndTurn();
     return;
@@ -801,6 +979,7 @@ void handleQuestion(const String &qIn) {
       }
       streamSpk.pending = "";
     }
+    ttsTurnStreamEnd();
     if (streamSpk.anySpoken) {
       ttsReplayEndTurn();
       robotStateDesc = "Ready";
@@ -810,6 +989,8 @@ void handleQuestion(const String &qIn) {
       emotionAutoReturnAt = 0;
       return;
     }
+#else
+    ttsTurnStreamEnd();
 #endif
     ttsReplayEndTurn();
     if (lastActionsExecuted > 0) {
@@ -829,8 +1010,10 @@ void handleQuestion(const String &qIn) {
     robotStateDesc = "LLM Empty / Error";
     addTerminalLog("[LLM] Empty response or error received");
     Serial.println("[ROBOT] LLM empty");
-    lastLlmAnswer =
-        "Error: No response from AI. Please check Wi-Fi, model, or API key.";
+    String llmErr = getLastLlmError();
+    lastLlmAnswer = llmErr.length()
+                        ? ("Error (" + llmErr + "). Check Wi-Fi, model, or API key.")
+                        : String("Error: No response from AI. Please check Wi-Fi, model, or API key.");
     setEmotion(EMOTION_CONFUSED);
     speakText("Sorry, abhi answer nahi de pa raha hoon. Ek baar firse poocho!");
     returnIdleAt = millis() + 2000;
@@ -844,7 +1027,6 @@ void handleQuestion(const String &qIn) {
   lastLlmAnswer = displayAns.length() ? displayAns : answer;
   addTerminalLog("[LLM] Answer: \"" + lastLlmAnswer + "\"");
 
-  robotStateDesc = "Speaking...";
   {
     uint32_t nowMs = millis();
     bool actionHeldEmotion =
@@ -859,12 +1041,21 @@ void handleQuestion(const String &qIn) {
     bool alreadySpoken = false;
 #endif
     if (!actionHeldEmotion && !alreadySpoken) {
-      Emotion vocalEmotion = detectVocalEmotion(answer);
-      if (vocalEmotion != EMOTION_SPEAKING) {
-        setEmotion(vocalEmotion);
-      } else {
-        setEmotion(EMOTION_SPEAKING);
+      if (psramFound() && !ttsIsTurnStreamOpen()) {
+        ttsTurnStreamBegin();
       }
+      Emotion vocalEmotion = detectVocalEmotion(answer);
+      Emotion startEmo =
+          (vocalEmotion != EMOTION_SPEAKING) ? vocalEmotion : EMOTION_SPEAKING;
+      if (ttsIsTurnStreamOpen()) {
+        // Keep THINKING face until pcmRingPlayerTask actually starts audio
+        ttsQueueTurnEmotion(startEmo);
+      } else {
+        robotStateDesc = "Speaking...";
+        setEmotion(startEmo);
+      }
+    } else {
+      robotStateDesc = "Speaking...";
     }
 
     // Bedtime / sleep fallback: If user asked to sleep or answer says good
@@ -890,6 +1081,7 @@ void handleQuestion(const String &qIn) {
     }
 
     if (cancelRequest) {
+      ttsTurnStreamEnd();
       ttsReplayEndTurn();
       return;
     }
@@ -903,9 +1095,6 @@ void handleQuestion(const String &qIn) {
     }
 
     // 3. Final flush: after askLLM() returns in handleQuestion():
-    //    - If cancelRequest -> do nothing more for speech.
-    //    - If pending is non-empty and !cancelRequest -> speakText(pending)
-    //    once.
     if (!cancelRequest && streamSpk.pending.length() > 0) {
       streamSpk.ttsInProgress = true;
       bool anySegSpoken = false;
@@ -919,19 +1108,22 @@ void handleQuestion(const String &qIn) {
     }
 
     if (cancelRequest) {
+      ttsTurnStreamEnd();
       clearDeferredActionSound();
       ttsReplayEndTurn();
       return;
     }
 
-    //    - Do NOT speakText(answer) again if anything was already spoken
-    //      (anySpoken == true). Only fall back to speaking the whole answer if
-    //      nothing was spoken at all and answer is non-empty (keeps the old
-    //      path).
     if (!streamSpk.anySpoken && !cancelRequest && answer.length() > 0) {
+      uint32_t ttsStartAt = millis();
       bool anySegSpoken = false;
       bool ok = speakExpressiveSegments(answer, actionHeldEmotion, nullptr,
                                         &anySegSpoken);
+      if ((ok || anySegSpoken) && lastLatTtsMs == 0) {
+        lastLatTtsMs = millis() - ttsStartAt;
+        lastLatTotalMs = lastLatSttMs + (millis() - questionStartedAt);
+      }
+      ttsTurnStreamEnd();
       if (cancelRequest) {
         clearDeferredActionSound();
         ttsReplayEndTurn();
@@ -947,6 +1139,8 @@ void handleQuestion(const String &qIn) {
         returnIdleAt = millis() + 1500;
         return;
       }
+    } else {
+      ttsTurnStreamEnd();
     }
 #else
     cancelRequest = false;
@@ -970,6 +1164,9 @@ void handleQuestion(const String &qIn) {
     }
 #endif
     ttsReplayEndTurn();
+    s_lastTurnEndedWithQuestion =
+        !cancelRequest && !pendingSleepAction &&
+        answerEndsWithQuestion(lastLlmAnswer);
 
     if (!pendingSleepAction && !cancelRequest && !startRecording) {
       playDeferredActionSound();

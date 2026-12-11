@@ -1,11 +1,13 @@
 #pragma once
 #include <Arduino.h>
+#include "core/CoreTypes.h"
 
 void initTtsBuffers();
 bool speakText(const String &text, bool alreadyCleaned = false);
 bool speakFishAudio(const String &text, uint32_t maxPlayMs = 0);
 int ttsSarvam(const String &text);
 int ttsFishAudio(const String &text, uint32_t maxPlayMs = 0);
+int ttsGemini(const String &text);
 
 // PSRAM 0ms Last-Reply Audio Replay
 void ttsReplayBeginTurn();
@@ -13,3 +15,15 @@ void ttsReplayEndTurn();
 bool hasLastTtsReplay();
 bool playLastTtsReplay();
 bool ttsIsAsyncActive();
+
+// Overlapped PSRAM turn streaming (keeps audio ring open across streamed sentences)
+void ttsTurnStreamBegin();
+void ttsTurnStreamEnd();
+bool ttsIsTurnStreamOpen();
+void ttsQueueTurnEmotion(Emotion emo);
+
+struct TtsTimelineCue {
+  float progress01;
+  Emotion emo;
+};
+void ttsSetPendingTimelineCues(const TtsTimelineCue *cues, int count);

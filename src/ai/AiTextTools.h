@@ -3,7 +3,6 @@
 
 void initBase64Lookup();
 int utf8CharLen(uint8_t b);
-int utf8Count(const String &s);
 String utf8Truncate(const String &s, int maxChars);
 String jsonTextField(const String &json, const char *key);
 String jsonEscape(const String &s);

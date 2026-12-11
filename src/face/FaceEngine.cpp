@@ -1,4 +1,5 @@
 #include "face/FaceEngine.h"
+#include "commands/ActionExecutor.h"
 #include "commands/ReminderService.h"
 #include "config/AppConfig.h"
 #include "face/BootWakeAnim.h"
@@ -8,7 +9,11 @@
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
 #include "hardware/TouchController.h"
+#include "integrations/EmailService.h"
 #include "web/WebPortal.h"
+
+std::atomic<uint32_t> clockScreenUntil{0};
+std::atomic<uint32_t> weatherScreenUntil{0};
 
 static inline uint32_t activeFaceStepMs() {
   return (getDisplayI2cClockHz() >= 800000UL) ? FACE_FRAME_MS_ACTIVE : 33UL;
@@ -46,6 +51,10 @@ void updateFaceFrameRate() {
   else if (sleepyWakeIsActive() || sleepyFallAsleepIsActive()) {
     active = true;
   }
+  // Living-pet idle cameo mini-scene active
+  else if (idleCameoStartAt.load() != 0) {
+    active = true;
+  }
 
   const uint32_t activeMs = activeFaceStepMs();
   const uint32_t idleMs = activeMs * 2UL;
@@ -80,9 +89,38 @@ void tickFace() {
   if (!displayLock(0))
     return;
 
+  uint32_t now = millis();
+  uint32_t cUntil = clockScreenUntil.load();
+  if (cUntil != 0 && !showClockScreen) {
+    clockScreenUntil.store(0);
+  } else if (cUntil != 0 && (int32_t)(now - cUntil) >= 0) {
+    clockScreenUntil.store(0);
+    showClockScreen = false;
+  }
+  uint32_t wUntil = weatherScreenUntil.load();
+  if (wUntil != 0 && !showWeatherScreen) {
+    weatherScreenUntil.store(0);
+  } else if (wUntil != 0 && (int32_t)(now - wUntil) >= 0) {
+    weatherScreenUntil.store(0);
+    showWeatherScreen = false;
+  }
+  uint32_t eUntil = emailScreenUntil.load();
+  if (eUntil != 0 && !showEmailScreen) {
+    emailScreenUntil.store(0);
+  } else if (eUntil != 0 && (int32_t)(now - eUntil) >= 0) {
+    emailScreenUntil.store(0);
+    showEmailScreen = false;
+  }
+
   flushPendingDisplayControlsLocked();
   if (!displayPowerState.load()) {
+    bool wakeNeeded = isRobotTimerRinging() || isReminderRinging() ||
+                      showReminderScreen || showEmailScreen ||
+                      showClockScreen || showWeatherScreen || bannerActive;
     displayUnlock();
+    if (wakeNeeded) {
+      updateDisplayBrightnessMode();
+    }
     return;
   }
 
@@ -91,7 +129,7 @@ void tickFace() {
     displayUnlock();
     return;
   }
-  uint32_t now = millis();
+  now = millis();
   if (bootInfoUntil) {
     if ((int32_t)(now - bootInfoUntil) < 0) {
       displayUnlock();
@@ -108,14 +146,23 @@ void tickFace() {
     statusOverlayUntil = 0;
     markDisplayDirty();
   }
-  static uint8_t s_prevScreenMode = 0; // 0=Face, 1=Clock, 2=Weather, 3=Reminder
-  uint8_t curScreenMode =
-      showReminderScreen ? 3 : (showClockScreen ? 1 : (showWeatherScreen ? 2 : 0));
+  static uint8_t s_prevScreenMode = 0; // 0=Face, 1=Clock, 2=Weather, 3=Reminder, 4=Email
+  uint8_t curScreenMode = showReminderScreen
+                              ? 3
+                              : (showEmailScreen
+                                     ? 4
+                                     : (showClockScreen
+                                            ? 1
+                                            : (showWeatherScreen ? 2 : 0)));
   if (!bannerActive && !sleepyWakeIsActive() && !sleepyFallAsleepIsActive() &&
       curScreenMode != s_prevScreenMode) {
+    // Carousel order: [Weather (-1)] <- [Face (0)] -> [Clock (+1)] -> [Email (+2)] -> [Reminder (+3)]
+    static constexpr int8_t kScreenPos[5] = {0, 1, -1, 3, 2};
+    int8_t dir =
+        (kScreenPos[curScreenMode] > kScreenPos[s_prevScreenMode]) ? 1 : -1;
     s_prevScreenMode = curScreenMode;
     if (!reducedMotionEnabled.load()) {
-      beginScreenTransition();
+      beginScreenTransition(dir);
     }
   }
 
@@ -138,6 +185,26 @@ void tickFace() {
     }
     s_lastScreenDrawAt = now;
     drawReminderScreen();
+    displayUnlock();
+    return;
+  }
+  if (showEmailScreen) {
+    if (!transActive && (uint32_t)(now - s_lastScreenDrawAt) < 60) {
+      displayUnlock();
+      return;
+    }
+    s_lastScreenDrawAt = now;
+    drawEmailScreen();
+    displayUnlock();
+    return;
+  }
+  if (isRobotTimerRinging()) {
+    if ((uint32_t)(now - s_lastScreenDrawAt) < 60) {
+      displayUnlock();
+      return;
+    }
+    s_lastScreenDrawAt = now;
+    drawTimerRingingScreen();
     displayUnlock();
     return;
   }

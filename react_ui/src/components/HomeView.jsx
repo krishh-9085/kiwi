@@ -210,8 +210,8 @@ function QuickModeTile({ title, on, onToggle, accent, icon, sub }) {
   )
 }
 
-function OledMirrorPanel({ connected, getBaseUrl, compact = false }) {
-  const [live, setLive] = useState(false)
+function OledMirrorPanel({ connected, getBaseUrl, compact = false, bento = false }) {
+  const [live, setLive] = useState(Boolean(bento))
   const canvasRef = useRef(null)
 
   useEffect(() => {
@@ -235,9 +235,9 @@ function OledMirrorPanel({ connected, getBaseUrl, compact = false }) {
           const on = (bytes[pageOffset + x] & bitMask) !== 0
           const idx = (y * 128 + x) * 4
           if (on) {
-            data[idx] = 224
-            data[idx + 1] = 247
-            data[idx + 2] = 255
+            data[idx] = 56
+            data[idx + 1] = 189
+            data[idx + 2] = 248
             data[idx + 3] = 255
           } else {
             data[idx] = 7
@@ -293,6 +293,44 @@ function OledMirrorPanel({ connected, getBaseUrl, compact = false }) {
     }
   }, [live, connected, getBaseUrl])
 
+  if (bento) {
+    return (
+      <div style={{
+        background: 'var(--card-white)',
+        border: '1px solid var(--border-light)',
+        borderRadius: '22px',
+        padding: '8px',
+        boxShadow: 'var(--shadow-card)',
+        width: '100%',
+        boxSizing: 'border-box'
+      }}>
+        <div style={{
+          background: '#070A10',
+          borderRadius: '15px',
+          padding: '8px',
+          border: '1px solid rgba(56, 189, 248, 0.28)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center'
+        }}>
+          <canvas
+            ref={canvasRef}
+            width={128}
+            height={64}
+            style={{
+              width: '100%',
+              aspectRatio: '2 / 1',
+              imageRendering: 'pixelated',
+              borderRadius: '4px',
+              display: 'block',
+              opacity: connected ? 1 : 0.25
+            }}
+          />
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div style={{
       background: 'var(--card-subtle)',
@@ -316,7 +354,7 @@ function OledMirrorPanel({ connected, getBaseUrl, compact = false }) {
             borderRadius: '999px',
             border: `1px solid ${live && connected ? 'rgba(56, 189, 248, 0.45)' : 'var(--border-light)'}`,
             background: live && connected ? 'rgba(56, 189, 248, 0.14)' : 'var(--card-white)',
-            color: live && connected ? '#0284C7' : 'var(--text-muted)',
+            color: live && connected ? '#38BDF8' : 'var(--text-muted)',
             fontSize: '10px',
             fontWeight: 800,
             fontFamily: 'inherit',
@@ -1170,7 +1208,14 @@ export default function HomeView({
           { id: 'love', lbl: 'Love' },
           { id: 'violin', lbl: 'Violin' },
           { id: 'fart', lbl: 'Cheeky' },
-          { id: 'dance', lbl: 'Dance' }
+          { id: 'dance', lbl: 'Dance' },
+          { id: 'chai', lbl: 'Chai Sip' },
+          { id: 'cookie', lbl: 'Cookie' },
+          { id: 'sneeze', lbl: 'Sneeze' },
+          { id: 'bubble', lbl: 'Bubble' },
+          { id: 'book', lbl: 'Book' },
+          { id: 'lofi', lbl: 'Lo-Fi' },
+          { id: 'stretch', lbl: 'Stretch' }
         ].map((fx) => (
           <button
             key={fx.id}
@@ -3199,9 +3244,99 @@ export default function HomeView({
               />
             </div>
 
-            {/* Right Column: Online Link (Top) + Suggestions (Bottom) */}
+            {/* Right Column: Live OLED Mirror (Top) + Quick Modes (2 items) + Online Link (Bottom) */}
             <div className="mobile-bento-col">
-              {/* Card 3: Top Right - Online / Offline Link Status */}
+              {/* Card 3: Top Right - Live OLED Mirror */}
+              <OledMirrorPanel connected={connected} getBaseUrl={getBaseUrl} bento />
+
+              {/* Card 4: Middle Right - Quick Auto Controls (Greetings & Idle Chatter) */}
+              <div style={{
+                background: 'var(--card-white)',
+                border: '1px solid var(--border-light)',
+                borderRadius: '22px',
+                padding: '11px 11px',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'center',
+                gap: '7px',
+                boxShadow: 'var(--shadow-card)',
+                width: '100%',
+                boxSizing: 'border-box'
+              }}>
+                {/* Header */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '2px' }}>
+                  <span style={{ fontSize: '10.5px', fontWeight: 800, color: 'var(--text-dark)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                    Quick Modes
+                  </span>
+                  {(() => {
+                    const activeCount = [greetingsEnabled, boredomEnabled].filter(Boolean).length
+                    return (
+                      <span style={{
+                        fontSize: '9px',
+                        fontWeight: 800,
+                        padding: '2px 7px',
+                        borderRadius: '999px',
+                        background: activeCount > 0 ? 'rgba(16, 185, 129, 0.14)' : 'var(--card-muted)',
+                        color: activeCount > 0 ? '#10B981' : 'var(--text-muted)',
+                        border: '1px solid ' + (activeCount > 0 ? 'rgba(16, 185, 129, 0.25)' : 'var(--border-light)')
+                      }}>
+                        {activeCount}/2 ON
+                      </span>
+                    )
+                  })()}
+                </div>
+
+                <QuickModeTile
+                  title="Greetings"
+                  on={greetingsEnabled}
+                  onToggle={() => handleGreetingsToggle(!greetingsEnabled)}
+                  accent="#10B981"
+                  icon={<Sun size={11} color="var(--text-muted)" />}
+                  sub={(
+                    <div style={{
+                      fontSize: '9px',
+                      color: greetingsEnabled ? '#10B981' : 'var(--text-muted)',
+                      fontWeight: greetingsEnabled ? 700 : 500,
+                      marginTop: '1px',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis'
+                    }}>
+                      {greetingsEnabled ? 'Daily active' : 'Off'}
+                    </div>
+                  )}
+                />
+                <QuickModeTile
+                  title="Idle Chatter"
+                  on={boredomEnabled}
+                  onToggle={() => handleBoredomToggle(!boredomEnabled)}
+                  accent="#A855F7"
+                  icon={<MessageCircle size={11} color="var(--text-muted)" />}
+                  sub={(
+                    <div
+                      role="presentation"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                      style={{
+                        display: 'inline-block',
+                        minWidth: '58px',
+                        marginTop: '2px',
+                        opacity: boredomEnabled ? 1 : 0.55,
+                        transition: 'opacity 0.15s ease'
+                      }}
+                    >
+                      <FluxSelect
+                        micro={true}
+                        value={boredomMins}
+                        onChange={(e) => handleBoredomInterval(e.target.value)}
+                        options={MOBILE_BOREDOM_OPTIONS}
+                      />
+                    </div>
+                  )}
+                />
+              </div>
+
+              {/* Card 5: Bottom Right - Online / Offline Link Status */}
               <button
                 type="button"
                 aria-label="Refresh connection telemetry"
@@ -3217,6 +3352,7 @@ export default function HomeView({
                 }}
                 style={{
                   width: '100%',
+                  flex: 1,
                   textAlign: 'left',
                   fontFamily: 'inherit',
                   background: 'var(--card-white)',
@@ -3330,156 +3466,6 @@ export default function HomeView({
                   </span>
                 </div>
               </button>
-
-              {/* Card 4: Bottom Right - Quick Auto Controls */}
-              <div style={{
-                background: 'var(--card-white)',
-                border: '1px solid var(--border-light)',
-                borderRadius: '22px',
-                padding: '11px 11px',
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'space-between',
-                gap: '6px',
-                boxShadow: 'var(--shadow-card)',
-                width: '100%',
-                flex: 1,
-                boxSizing: 'border-box'
-              }}>
-                {/* Header */}
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '2px' }}>
-                  <span style={{ fontSize: '10.5px', fontWeight: 800, color: 'var(--text-dark)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                    Quick Modes
-                  </span>
-                  {(() => {
-                    const activeCount = [greetingsEnabled, wwEnabled, boredomEnabled, vol > 0].filter(Boolean).length
-                    return (
-                      <span style={{
-                        fontSize: '9px',
-                        fontWeight: 800,
-                        padding: '2px 7px',
-                        borderRadius: '999px',
-                        background: activeCount > 0 ? 'rgba(16, 185, 129, 0.14)' : 'var(--card-muted)',
-                        color: activeCount > 0 ? '#10B981' : 'var(--text-muted)',
-                        border: '1px solid ' + (activeCount > 0 ? 'rgba(16, 185, 129, 0.25)' : 'var(--border-light)')
-                      }}>
-                        {activeCount}/4 ON
-                      </span>
-                    )
-                  })()}
-                </div>
-
-                <QuickModeTile
-                  title="Greetings"
-                  on={greetingsEnabled}
-                  onToggle={() => handleGreetingsToggle(!greetingsEnabled)}
-                  accent="#10B981"
-                  icon={<Sun size={11} color="var(--text-muted)" />}
-                  sub={(
-                    <div style={{
-                      fontSize: '9px',
-                      color: greetingsEnabled ? '#10B981' : 'var(--text-muted)',
-                      fontWeight: greetingsEnabled ? 700 : 500,
-                      marginTop: '1px',
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis'
-                    }}>
-                      {greetingsEnabled ? 'Daily active' : 'Off'}
-                    </div>
-                  )}
-                />
-                <QuickModeTile
-                  title="Wake Word"
-                  on={wwEnabled}
-                  onToggle={() => handleWakeWordToggle(!wwEnabled)}
-                  accent="#0EA5E9"
-                  icon={<Radio size={11} color="var(--text-muted)" />}
-                  sub={(
-                    <div
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '5px',
-                        marginTop: '2px',
-                        maxWidth: '100%'
-                      }}
-                    >
-                      <span style={{
-                        fontSize: '10.5px',
-                        fontWeight: 600,
-                        color: 'var(--text-muted)',
-                        opacity: wwEnabled ? 1 : 0.55
-                      }}>
-                        {currentWakeWordName}
-                      </span>
-                      <output
-                        title={wwEnabled ? (status?.wakeWord?.listening ? 'Listening Live' : 'Paused') : 'Off'}
-                        style={{
-                          display: 'inline-block',
-                          width: '6px',
-                          height: '6px',
-                          borderRadius: '999px',
-                          flexShrink: 0,
-                          background: wwEnabled ? (status?.wakeWord?.listening ? '#38BDF8' : '#F59E0B') : 'var(--text-muted)'
-                        }}
-                      >
-                        <span className="flux-sr-only">
-                          {wwEnabled ? (status?.wakeWord?.listening ? 'Wake word listening live' : 'Wake word paused') : 'Wake word off'}
-                        </span>
-                      </output>
-                    </div>
-                  )}
-                />
-                <QuickModeTile
-                  title="Idle Chatter"
-                  on={boredomEnabled}
-                  onToggle={() => handleBoredomToggle(!boredomEnabled)}
-                  accent="#A855F7"
-                  icon={<MessageCircle size={11} color="var(--text-muted)" />}
-                  sub={(
-                    <div
-                      role="presentation"
-                      onClick={(e) => e.stopPropagation()}
-                      onKeyDown={(e) => e.stopPropagation()}
-                      style={{
-                        display: 'inline-block',
-                        minWidth: '58px',
-                        marginTop: '2px',
-                        opacity: boredomEnabled ? 1 : 0.55,
-                        transition: 'opacity 0.15s ease'
-                      }}
-                    >
-                      <FluxSelect
-                        micro={true}
-                        value={boredomMins}
-                        onChange={(e) => handleBoredomInterval(e.target.value)}
-                        options={MOBILE_BOREDOM_OPTIONS}
-                      />
-                    </div>
-                  )}
-                />
-                <QuickModeTile
-                  title="Speaker"
-                  on={vol > 0}
-                  onToggle={() => handleToggleMute()}
-                  accent="#65A30D"
-                  icon={vol > 0
-                    ? <Volume2 size={11} color="var(--text-muted)" />
-                    : <VolumeX size={11} color="#F43F5E" />}
-                  sub={(
-                    <div style={{
-                      fontSize: '9px',
-                      color: vol > 0 ? '#10B981' : '#F43F5E',
-                      fontWeight: 700,
-                      marginTop: '1px',
-                      fontVariantNumeric: 'tabular-nums'
-                    }}>
-                      {vol > 0 ? `On · ${vol}%` : 'Muted'}
-                    </div>
-                  )}
-                />
-              </div>
             </div>
           </div>
 
@@ -3623,11 +3609,11 @@ export default function HomeView({
                     <button
                       key={chip.label}
                       type="button"
+                      className="flux-hit-btn"
                       disabled={sendingPrompt}
                       onClick={() => handleSendPrompt(chip.prompt)}
                       style={{
-                        minHeight: '44px',
-                        padding: '6px 12px',
+                        padding: '5px 11px',
                         borderRadius: '999px',
                         background: 'var(--card-subtle)',
                         border: '1px solid var(--border-light)',
@@ -3646,8 +3632,6 @@ export default function HomeView({
                 </div>
 
                 {renderLastChatCard()}
-
-                <OledMirrorPanel connected={connected} getBaseUrl={getBaseUrl} compact />
               </div>
             )
           })()}

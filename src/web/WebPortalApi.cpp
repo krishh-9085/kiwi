@@ -9,6 +9,7 @@
 #include "hardware/RgbLed.h"
 #include "hardware/WakeWordEngine.h"
 #include "ai/AiService.h"
+#include "integrations/EmailService.h"
 #include "memory/MemoryService.h"
 #include "power/PowerManager.h"
 #include "web/WebPortal.h"
@@ -300,6 +301,12 @@ void handleStatus() {
   j += ",\"rem_ringing\":" + String(isReminderRinging() ? "true" : "false");
   j += ",\"rem_ring_label\":\"" + escJson(getRingingReminderLabel()) + "\"";
   j += ",\"reminders\":" + buildRemindersJson();
+  j += ",\"email\":{\"configured\":" +
+       String(isEmailBridgeConfigured() ? "true" : "false") +
+       ",\"alerts\":" + String(emailAlertsEnabled ? "true" : "false") +
+       ",\"unread\":" + String(getLastEmailUnreadCount()) +
+       ",\"latest\":\"" + escJson(getLastEmailSummaryText()) +
+       "\",\"err\":\"" + escJson(getLastEmailError()) + "\"}";
   j += ",\"hunger\":\"" +
        String(isKiwiAngry() ? "angry"
                             : (isKiwiHungry() ? "hungry" : "satisfied")) +
@@ -312,6 +319,11 @@ void handleStatus() {
   j += ",\"question\":\"" + escJson(lastTranscribedQuestion) + "\"";
   j += ",\"answer\":\"" + escJson(lastLlmAnswer) + "\"";
   j += ",\"repeatReady\":" + String(hasLastTtsReplay() ? "true" : "false");
+  j += ",\"latency\":{\"rec\":" + String(lastLatRecMs) +
+       ",\"stt\":" + String(lastLatSttMs) +
+       ",\"llm\":" + String(lastLatLlmMs) +
+       ",\"tts\":" + String(lastLatTtsMs) +
+       ",\"total\":" + String(lastLatTotalMs) + "}";
   j += ",\"version\":\"" + String(FIRMWARE_VER) + "\"";
   bool wifiUp = (WiFi.status() == WL_CONNECTED);
   int wifiRssi = wifiUp ? WiFi.RSSI() : -100;
@@ -465,7 +477,11 @@ void handleConfigApi() {
        escJson(ttsVoice) + "\",\"pace\":" + String(ttsPace, 2) + ",";
   j += "\"fishUrl\":\"" + escJson(fishEndpoint) + "\",\"fishKey\":\"" +
        escJson(maskSecret(fishKey)) + "\",\"fishModel\":\"" +
-       escJson(fishModel) + "\",\"fishVoice\":\"" + escJson(fishVoice) + "\"},";
+       escJson(fishModel) + "\",\"fishVoice\":\"" + escJson(fishVoice) + "\",";
+  j += "\"geminiUrl\":\"" + escJson(geminiTtsEndpoint) + "\",\"geminiKey\":\"" +
+       escJson(maskSecret(geminiTtsKey)) + "\",\"geminiModel\":\"" +
+       escJson(geminiTtsModel) + "\",\"geminiVoice\":\"" +
+       escJson(geminiTtsVoice) + "\"},";
   j += "\"volume\":" + String(speakerVolume) + ",\"replyLang\":\"" +
        escJson(replyLang) + "\",\"personality\":\"" +
        escJson(personalityMode) + "\",\"prompt\":\"" + escJson(systemPrompt) +
@@ -489,7 +505,8 @@ void handleConfigApi() {
        String(wakeWordGetModelName()) + "\"" +
        ",\"cutoff\":" + String(wakeWordCutoff, 2) +
        ",\"gain\":" + String(wakeWordGain, 1) +
-       ",\"spike\":" + String(wakeWordSpikeTrigger ? "true" : "false") + "},";
+       ",\"spike\":" + String(wakeWordSpikeTrigger ? "true" : "false") +
+       ",\"listenOnQ\":" + String(followUpOnQuestion ? "true" : "false") + "},";
   j += "\"mic\":{\"slot\":" + String(getMicSlot()) +
        ",\"locked\":" + String(isMicSlotLocked() ? "true" : "false") + "},";
   j += "\"rgbLed\":{\"enabled\":" + String(rgbLedEnabled ? "true" : "false") +
@@ -499,6 +516,12 @@ void handleConfigApi() {
        ",\"minutes\":" + String(boredomMinutes) + "},";
   j += "\"weather\":{\"city\":\"" + escJson(weatherCity) + "\",\"lat\":\"" +
        escJson(weatherLat) + "\",\"lon\":\"" + escJson(weatherLon) + "\"},";
+  j += "\"email\":{\"url\":\"" + escJson(emailBridgeUrl) + "\",\"token\":\"" +
+       escJson(maskSecret(emailBridgeToken)) + "\",\"alerts\":" +
+       String(emailAlertsEnabled ? "true" : "false") + ",\"speak\":" +
+       String(emailReadAloud ? "true" : "false") + ",\"mins\":" +
+       String(emailPollMinutes) + ",\"unread\":" +
+       String(getLastEmailUnreadCount()) + "},";
   j += "\"hostname\":\"" + escJson(mdnsHostname) + "\",\"host\":\"" +
        escJson(mdnsHostname + ".local") +
        "\",\"faceTweenMs\":" + String(faceTweenMs.load()) +
@@ -512,12 +535,17 @@ void handleConfigApi() {
        "\",\"topDbl\":\"" + touchActionToString(touchActTopDbl) +
        "\",\"topTpl\":\"" + touchActionToString(touchActTopTpl) +
        "\",\"topHld\":\"" + touchActionToString(touchActTopHold) +
+#if ENABLE_CHEEK_SENSORS
        "\",\"ltTap\":\"" + touchActionToString(touchActLeftTap) +
        "\",\"ltDbl\":\"" + touchActionToString(touchActLeftDbl) +
        "\",\"ltHld\":\"" + touchActionToString(touchActLeftHold) +
        "\",\"rtTap\":\"" + touchActionToString(touchActRightTap) +
        "\",\"rtDbl\":\"" + touchActionToString(touchActRightDbl) +
        "\",\"rtHld\":\"" + touchActionToString(touchActRightHold) +
+#else
+       "\",\"ltTap\":\"dismiss\",\"ltDbl\":\"clock\",\"ltHld\":\"pet"
+       "\",\"rtTap\":\"dismiss\",\"rtDbl\":\"weather\",\"rtHld\":\"pet"
+#endif
        "\",\"sound\":" + String(touchFeedbackSound ? "true" : "false") +
        ",\"deb\":" + String(touchDebounceMs) + "},";
   const char *skinNames[SKIN_COUNT] = {"kiwi", "pixel", "squircle_glint",

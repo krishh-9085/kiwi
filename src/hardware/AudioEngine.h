@@ -30,7 +30,8 @@ void audioSleepWake();
 void makeWavHeader(uint8_t *h, uint32_t dataSize);
 
 // ---------- Tone Synthesis Engine ----------
-void playToneQueue(Tone *tones, int count, bool lipSync = false);
+void playToneQueue(Tone *tones, int count, bool lipSync = false,
+                   float gainScale = 1.0f);
 void updateTonePlayer();
 void toneStop();
 bool isTonePlaying();
@@ -38,6 +39,7 @@ bool isSpeechPlaying();
 bool kiwiIsOutputting();
 float getSpeechAmplitude();
 float getSpeechBrightness();
+float getSpeechStress();
 float getToneMouthAmplitude();
 float getTonePitchNorm();
 
@@ -53,6 +55,13 @@ void soundPetPlayful();
 void soundPetSleepy();
 void soundPetProud();
 void soundPetSurprised();
+void soundChaiSip();
+void soundCookieMunch();
+void soundSneeze();
+void soundBubblePop();
+void soundBookPage();
+void soundLofiVibe();
+void soundStretch();
 void playBootChime();
 void soundError();
 void soundClock();
@@ -70,9 +79,5 @@ void soundCoin();
 void soundSadViolin();
 void soundCrying();
 void soundLaughing();
-bool playAdpcmClip(const uint8_t *data, size_t byteLen, uint32_t sampleRate,
-                   uint32_t totalSamples = 0,
-                   bool (*onTick)(uint32_t elapsedMs, void *ctx) = nullptr,
-                   void *ctx = nullptr);
 bool playShinchanDanceAudio(bool (*onTick)(uint32_t elapsedMs, void *ctx) = nullptr,
                             void *ctx = nullptr);

@@ -7,6 +7,7 @@
 #include "config/AppConfig.h"
 #include "core/Timing.h"
 #include "face/FaceEngine.h"
+#include "face/FaceIdle.h"
 #include "face/SleepyWakeAnim.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/TouchController.h"
@@ -18,9 +19,9 @@
 #include <time.h>
 
 // ---------- Timing Constants ----------
-static const uint32_t HUNGER_DEADLINE_MS = 120000UL;     // 2 minutes to feed
-static const uint32_t HUNGER_REMINDER_MS = 45000UL;      // Whimper reminder every 45s
-static const uint32_t ANGRY_COOLDOWN_MS = 15UL * 60000UL; // Auto-calm after 15 mins if ignored
+static const uint32_t HUNGER_DEADLINE_MS = 300000UL;    // 5 minutes to feed
+static const uint32_t HUNGER_REMINDER_MS = 90000UL;     // Whimper reminder every 90s
+static const uint32_t ANGRY_COOLDOWN_MS = 5UL * 60000UL; // Auto-calm after 5 mins if ignored
 
 enum HungerEvent {
   H_EVENT_NONE = 0,
@@ -218,10 +219,7 @@ static bool hasActiveLlmKey() {
 }
 
 static bool hasActiveTtsKey() {
-  if (ttsProvider == "fish" || ttsProvider == "fishaudio") {
-    return fishKey.length() > 0;
-  }
-  return (ttsKey.length() > 0 || sttKey.length() > 0 || llmKey.length() > 0);
+  return isTtsKeyConfigured(false);
 }
 
 static bool canSpeakHunger() {
@@ -409,7 +407,7 @@ static String generateHungerSpeechLlm(HungerEvent event, MealType meal,
   return res;
 }
 
-static void applyPostSpeechEmotion(HungerEvent event) {
+static void applyPostSpeechEmotion(HungerEvent event, bool spoken) {
   if (event == H_EVENT_TRIGGER || event == H_EVENT_REMINDER) {
     if (s_hungerState == HUNGER_HUNGRY) {
       setEmotion(EMOTION_CUTE);
@@ -424,9 +422,17 @@ static void applyPostSpeechEmotion(HungerEvent event) {
       returnIdleAt = 0;
     }
   } else if (event == H_EVENT_FED) {
-    setEmotion(EMOTION_HEARTS);
-    returnIdleAt = millis() + 2500;
-    emotionAutoReturnAt = returnIdleAt.load();
+    if (spoken) {
+      // Kiwi already munched the cookie while waiting for LLM and thanked the user
+      setEmotion(EMOTION_HAPPY);
+      setFlourish(FL_SPARKLE);
+      returnIdleAt = millis() + 2500;
+      emotionAutoReturnAt = returnIdleAt.load();
+    } else if (idleCameoType.load() != CAMEO_COOKIE) {
+      triggerIdleCameo(CAMEO_COOKIE, false);
+      returnIdleAt = 0;
+      emotionAutoReturnAt = 0;
+    }
   } else if (event == H_EVENT_RECONCILE) {
     setEmotion(EMOTION_LAUGHING);
     returnIdleAt = millis() + 2500;
@@ -498,17 +504,12 @@ static void deliverHungerSpeech(HungerEvent event, MealType meal, bool alreadyBu
   }
 
   if (!canSpeak || !spoken) {
-    if (fallback.length() > 0) {
-      DisplayLockGuard lock(150);
-      if (lock.locked()) {
-        bannerText = fallback;
-        bannerScrollX = SCREEN_WIDTH + 10;
-        bannerLoops = 0;
-        bannerActive = true;
-      }
+    // Keep pleading/angry face visible with a brief chime (skip for H_EVENT_FED which plays cookie munch)
+    if (event != H_EVENT_FED) {
+      soundPetShy();
     }
   }
-  applyPostSpeechEmotion(event);
+  applyPostSpeechEmotion(event, spoken);
 }
 
 static void queueOrDeliverHungerSpeech(HungerEvent event, MealType meal,
@@ -658,13 +659,9 @@ bool feedKiwi(bool deferSpeech) {
     Serial.println("[HUNGER] Kiwi fed! Hunger satisfied.");
     addTerminalLog("[HUNGER] Kiwi fed! Full and happy.");
 
-    setEmotion(EMOTION_HEARTS);
-    setFlourish(FL_HEART);
-    if ((deferSpeech || !canSpeakHunger()) && speakerVolume > 0) {
-      soundFeedHappy();
-    }
-    returnIdleAt = millis() + 3000;
-    emotionAutoReturnAt = returnIdleAt.load();
+    triggerIdleCameo(CAMEO_COOKIE, speakerVolume > 0);
+    returnIdleAt = 0;
+    emotionAutoReturnAt = 0;
 
     queueOrDeliverHungerSpeech(H_EVENT_FED, finishedMeal, deferSpeech);
     return true;

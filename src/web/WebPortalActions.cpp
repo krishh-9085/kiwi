@@ -6,13 +6,16 @@
 #include "face/FaceDisplay.h"
 #include "face/FaceEngine.h"
 #include "face/FaceExpressions.h"
+#include "face/FaceIdle.h"
 #include "face/SleepyWakeAnim.h"
 #include "behavior/CircadianEngine.h"
 #include "hardware/AudioEngine.h"
+#include "hardware/KiwiUsbHid.h"
 #include "hardware/RgbLed.h"
 #include "hardware/WakeWordEngine.h"
 #include "ai/AiService.h"
 #include "memory/MemoryService.h"
+#include "integrations/EmailService.h"
 #include "integrations/WeatherService.h"
 #include "net/WifiManager.h"
 #include "web/WebPortal.h"
@@ -278,6 +281,20 @@ void handleDoAction() {
     return;
   }
 
+  // Host PC / Laptop Control over USB HID (/do?pc=sleep|wake|lock|play|next|prev|mute|vol_up|vol_dn)
+  if (server.hasArg("pc")) {
+    String pcAct = server.arg("pc");
+    pcAct.trim();
+    pcAct.toLowerCase();
+    bool ready = isUsbHidReady();
+    bool ok = ready && executeUsbPcAction(pcAct);
+    server.send(ok ? 200 : (ready ? 400 : 503), "application/json",
+                "{\"ok\":" + String(ok ? "true" : "false") +
+                    ",\"usbReady\":" + String(ready ? "true" : "false") +
+                    ",\"action\":\"" + escJson(pcAct) + "\"}");
+    return;
+  }
+
   // Soundboard FX
   if (server.hasArg("sound")) {
     String s = server.arg("sound");
@@ -336,6 +353,11 @@ void handleDoAction() {
       server.send(200, "application/json",
                   "{\"ok\":true,\"sound\":\"" + escJson(s) + "\"}");
       return;
+    } else if (tryTriggerCameoByName(s, true)) {
+      addTerminalLog("[WEB] Gesture cameo triggered: " + s);
+      server.send(200, "application/json",
+                  "{\"ok\":true,\"cameo\":\"" + escJson(s) + "\"}");
+      return;
     }
     returnIdleAt = millis() + 3000;
     server.send(200, "application/json",
@@ -349,6 +371,20 @@ void handleDoAction() {
     server.send(200, "application/json", "{\"ok\":true,\"sound\":\"dance\"}");
     return;
   }
+  if (server.hasArg("chai")) {
+    triggerChaiSipScene(true);
+    addTerminalLog("[WEB] Chai/Coffee sip scene started!");
+    server.send(200, "application/json", "{\"ok\":true,\"chai\":true}");
+    return;
+  }
+  if (server.hasArg("cameo")) {
+    String cm = server.arg("cameo");
+    bool ok = tryTriggerCameoByName(cm, true);
+    server.send(ok ? 200 : 400, "application/json",
+                ok ? ("{\"ok\":true,\"cameo\":\"" + escJson(cm) + "\"}")
+                   : "{\"ok\":false,\"error\":\"Unknown cameo\"}");
+    return;
+  }
   if (server.hasArg("repeat")) {
     if (!hasLastTtsReplay()) {
       server.send(200, "application/json",
@@ -358,6 +394,42 @@ void handleDoAction() {
     pendingSound = 11;
     server.send(200, "application/json",
                 "{\"ok\":true,\"replaying\":true}");
+    return;
+  }
+
+  // Test & Check Gmail Bridge Now (/do?check_email=1)
+  if (server.hasArg("check_email")) {
+    if (otaInProgress) {
+      server.send(409, "application/json",
+                  "{\"ok\":false,\"error\":\"ota_in_progress\"}");
+      return;
+    }
+    if (!isEmailBridgeConfigured()) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Save your Gmail Bridge URL first\"}");
+      return;
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+      server.send(503, "application/json",
+                  "{\"ok\":false,\"error\":\"Wi-Fi offline\"}");
+      return;
+    }
+    std::vector<KiwiEmailItem> mails;
+    int unread = 0;
+    String err;
+    bool ok = fetchEmails("latest", 1, mails, unread, &err);
+    invalidateStatusCache();
+    if (!ok) {
+      server.send(200, "application/json",
+                  "{\"ok\":false,\"error\":\"" + escJson(err) + "\"}");
+      return;
+    }
+    String from = mails.empty() ? "" : mails[0].from;
+    String subj = mails.empty() ? "" : mails[0].subject;
+    server.send(200, "application/json",
+                "{\"ok\":true,\"unread\":" + String(unread) +
+                    ",\"from\":\"" + escJson(from) +
+                    "\",\"subject\":\"" + escJson(subj) + "\"}");
     return;
   }
 
@@ -640,9 +712,9 @@ void handleDoAction() {
 
   if (server.hasArg("ww_cutoff")) {
     float c = 0.0f;
-    if (!parseStrictFloat(server.arg("ww_cutoff"), c) || c < 0.10f || c > 0.98f) {
+    if (!parseStrictFloat(server.arg("ww_cutoff"), c) || c < 0.10f || c > 0.99f) {
       server.send(400, "application/json",
-                  "{\"ok\":false,\"error\":\"ww_cutoff must be between 0.10 and 0.98\"}");
+                  "{\"ok\":false,\"error\":\"ww_cutoff must be between 0.10 and 0.99\"}");
       return;
     }
     wakeWordCutoff = c;
@@ -707,6 +779,17 @@ void handleDoAction() {
     server.send(200, "application/json",
                 "{\"ok\":true,\"ww_spike\":" +
                     String(wakeWordSpikeTrigger ? "true" : "false") + "}");
+    return;
+  }
+
+  // Live Smart Follow-Up ("Listen on ?") Toggle (default true)
+  if (server.hasArg("fup_q")) {
+    followUpOnQuestion = parsePortalBool(server.arg("fup_q"));
+    saveConfig();
+    invalidateStatusCache();
+    server.send(200, "application/json",
+                "{\"ok\":true,\"fup_q\":" +
+                    String(followUpOnQuestion ? "true" : "false") + "}");
     return;
   }
 

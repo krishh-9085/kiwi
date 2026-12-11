@@ -9,10 +9,12 @@
 #include "face/FaceDisplay.h"
 #include "face/FaceEngine.h"
 #include "face/FaceExpressions.h"
+#include "face/FaceIdle.h"
 #include "face/FaceScreens.h"
 #include "face/SleepyWakeAnim.h"
 #include "behavior/CircadianEngine.h"
 #include "hardware/AudioEngine.h"
+#include "hardware/KiwiUsbHid.h"
 #include "hardware/RgbLed.h"
 #include "hardware/WakeWordEngine.h"
 #include "ai/AiService.h"
@@ -93,6 +95,8 @@ uint32_t getRobotTimerRemainingSec() {
     return 0;
   return (uint32_t)rem / 1000;
 }
+
+String getRobotTimerLabel() { return robotTimerLabel; }
 
 void stopRobotTimerAlarm() {
   if (robotTimerRinging) {
@@ -418,11 +422,14 @@ bool executeShinchanDanceAction() {
   if (hadRgbOverride)
     rgbLedGetOverrideColor(prevR, prevG, prevB);
 
+  bool prevBusy = busyProcessing.exchange(true);
   cancelRequest = false;
   robotStateDesc = "Dancing! Balle Balle~";
 
   ShinchanDanceCtx ctx;
   bool completed = playShinchanDanceAudio(onShinchanDanceTick, &ctx);
+
+  busyProcessing.store(prevBusy);
 
   if (hadRgbOverride)
     rgbLedSetOverride(prevR, prevG, prevB);
@@ -564,6 +571,18 @@ bool executeRobotAction(const String &actionCmd) {
     return false;
   }
 
+  // 2b. ONBOARD NEOPIXEL RGB LED CONTROL
+  if (actionType == "light" || actionType == "lights" || actionType == "led" ||
+      actionType == "rgb" || actionType == "neopixel") {
+    if (applyRgbLightAction(param)) {
+      if (!s_deferSoundActions)
+        soundPetSparkle();
+      addTerminalLog("[ACTION] Light: " + param);
+      return true;
+    }
+    return false;
+  }
+
   // 3. FACIAL EMOTION CHANGE
   if (actionType == "emotion" || actionType == "face" || actionType == "mood") {
     if (triggerEmotionByName(param, 4000, !s_deferSoundActions)) {
@@ -680,10 +699,27 @@ bool executeRobotAction(const String &actionCmd) {
     return true;
   }
 
+  // 7a. LIVING-PET IDLE CAMEO ([ACTION: chai|cookie|sneeze|bubble|book|lofi|stretch])
+  if (tryTriggerCameoByName(actionType, !s_deferSoundActions)) {
+    addTerminalLog("[ACTION] Triggered cameo: " + actionType);
+    return true;
+  }
+
+  // 7b. HOST PC / LAPTOP USB HID CONTROL ([ACTION: pc sleep/wake/lock/play/next/prev/mute/vol_up/vol_dn])
+  if (actionType == "pc" || actionType == "laptop" ||
+      actionType == "computer") {
+    bool ok = executeUsbPcAction(param);
+    addTerminalLog("[ACTION] PC HID '" + param + "': " + String(ok ? "OK" : "FAIL"));
+    return ok;
+  }
+
   // 8. WEATHER DISPLAY (non-blocking screen activation without duplicate speech)
   if (actionType == "weather" || actionType == "forecast") {
     showClockScreen = false;
+    clockScreenUntil.store(0);
     showWeatherScreen = true;
+    weatherScreenUntil.store(millis() + 8000UL);
+    updateDisplayBrightnessMode();
     if (shouldRefreshWeather(15UL * 60UL * 1000UL)) {
       fetchWeatherAsync();
     }
@@ -696,7 +732,10 @@ bool executeRobotAction(const String &actionCmd) {
   // 9. TIME / CLOCK DISPLAY (non-blocking screen activation without duplicate speech)
   if (actionType == "time" || actionType == "clock") {
     showWeatherScreen = false;
+    weatherScreenUntil.store(0);
     showClockScreen = true;
+    clockScreenUntil.store(millis() + 8000UL);
+    updateDisplayBrightnessMode();
     if (!timeSynced && WiFi.status() == WL_CONNECTED) {
       startNtpAsync();
     }

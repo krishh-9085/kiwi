@@ -2,6 +2,7 @@
 #include "ai/AiTransport.h"
 #include "config/AppConfig.h"
 #include "config/RootCaBundle.h"
+#include "core/Timing.h"
 #include "face/FaceDisplay.h"
 #include <HTTPClient.h>
 #include <Stream.h>
@@ -72,7 +73,7 @@ bool shouldRefreshWeather(uint32_t maxAgeMs) {
 
 static bool hasWeatherFetchHeap(uint32_t minNoPsramHeap) {
   if (psramFound() && ESP.getFreePsram() >= 65536) {
-    return ESP.getFreeHeap() >= 14000;
+    return ESP.getFreeHeap() >= 24000;
   }
   return ESP.getFreeHeap() >= minNoPsramHeap;
 }
@@ -204,10 +205,8 @@ static bool fetchWeatherImpl() {
   String lonRaw;
   String citySnap;
   float prevTemp = 0.0f;
-  int prevHum = 0;
   int prevCode = 0;
   String prevDesc;
-  float prevWind = 0.0f;
 
   if (!displayLock(250)) {
     Serial.println("[WEATHER] Could not lock display state; skipping fetch");
@@ -223,10 +222,8 @@ static bool fetchWeatherImpl() {
   lonRaw = weatherLon;
   citySnap = weatherCity;
   prevTemp = weatherTemp;
-  prevHum = weatherHumidity;
   prevCode = weatherCode;
   prevDesc = weatherDesc;
-  prevWind = weatherWind;
   displayUnlock();
 
   double latVal = 0.0;
@@ -316,10 +313,10 @@ static bool fetchWeatherImpl() {
   }
 
   float newTemp = prevTemp;
-  int newHumidity = prevHum;
+  int newHumidity = 0;
   int newCode = prevCode;
   String newDesc = prevDesc;
-  float newWind = prevWind;
+  float newWind = 0.0f;
   double num = 0.0;
   bool gotCoreMetric = false;
 
@@ -366,14 +363,18 @@ static bool fetchWeatherImpl() {
 }
 
 bool fetchWeather() {
-  bool expected = false;
-  if (!s_weatherFetchRunning.compare_exchange_strong(expected, true)) {
+  if (WiFi.status() != WL_CONNECTED)
     return false;
+  if (!isWeatherFetchRunning()) {
+    if (!fetchWeatherAsync()) {
+      return false;
+    }
   }
-  bool ok = fetchWeatherImpl();
-  s_weatherFetchError.store(!ok);
-  s_weatherFetchRunning.store(false);
-  return ok;
+  waitMs(12500, []() -> bool {
+    return !isWeatherFetchRunning() || (bool)cancelRequest;
+  });
+  return !isWeatherFetchRunning() && !hasWeatherFetchError() &&
+         hasValidWeatherData();
 }
 
 static void weatherFetchTask(void *param) {

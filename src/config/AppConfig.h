@@ -97,8 +97,8 @@ extern const char *NTP_SERVER_2;
 #define MIC_SLOT_OFFSET 0
 #define MIC_GAIN 4.5f
 #define UPLOAD_BATCH 1024
-#define LLM_MAX_TOKENS 4096
-#define TTS_MAX_CHARS 600
+#define LLM_MAX_TOKENS 3072
+#define TTS_MAX_CHARS 1200
 #define NOISE_GATE_THRESHOLD 60
 #define SOUND_REACT_ACTIVE_LEVEL 0.05f
 #define SOUND_REACT_GAIN 1.0f
@@ -106,7 +106,7 @@ extern const char *NTP_SERVER_2;
 
 // ---------- Streaming TTS & Latency Optimization ----------
 #ifndef LLM_STREAM_TTS
-#define LLM_STREAM_TTS 0 // 0 = Full-turn fluent natural speech (avoids mid-turn stream stops/gaps)
+#define LLM_STREAM_TTS 1 // 1 = Overlapped PSRAM sentence-streaming TTS (1-2s first audio, 0ms chunk gap)
 #endif
 #ifndef STREAM_TTS_MIN_MAX_ALLOC
 #define STREAM_TTS_MIN_MAX_ALLOC 16000 // ESP32-S3 dual-core optimized (was 45000)
@@ -123,8 +123,8 @@ constexpr uint32_t TOUCH_HOLD_TOP_MS = 1500;
 constexpr uint32_t TICKLE_CHEEK_WINDOW_MS = 1000;
 constexpr uint32_t TICKLE_COOLDOWN_MS = 6000;
 constexpr uint32_t DUAL_CHEEK_HOLD_MS = 600;
-constexpr uint32_t CIRCADIAN_TEMP_WAKE_MS = 45000;
-constexpr uint32_t SLEEP_HOLD_MS = 7000;
+constexpr uint32_t CIRCADIAN_TEMP_WAKE_MS = 120000;
+constexpr uint32_t SLEEP_HOLD_MS = 4000;
 constexpr uint32_t MANUAL_LIGHT_SLEEP_MAX_MIN = 15;
 constexpr uint32_t FACE_FRAME_MS_ACTIVE = 25;
 constexpr uint32_t FACE_FRAME_MS_IDLE = 50;
@@ -155,6 +155,10 @@ extern const char *DEFAULT_TTS_VOICE;
 
 extern const char *DEFAULT_FISH_TTS_URL;
 extern const char *DEFAULT_FISH_TTS_MODEL;
+
+extern const char *DEFAULT_GEMINI_TTS_URL;
+extern const char *DEFAULT_GEMINI_TTS_MODEL;
+extern const char *DEFAULT_GEMINI_TTS_VOICE;
 
 // ============================================================
 // GLOBAL CONFIGURATION VARIABLES (Shared Across Modules)
@@ -197,6 +201,11 @@ extern String fishEndpoint;
 extern String fishModel;
 extern String fishVoice;
 extern String fishKey;
+extern String geminiTtsEndpoint;
+extern String geminiTtsModel;
+extern String geminiTtsVoice;
+extern String geminiTtsKey;
+bool isTtsKeyConfigured(bool strictActiveOnly = false);
 extern String replyLang;
 extern int speakerVolume;
 extern float ttsPace;
@@ -210,19 +219,21 @@ extern TouchAction touchActTopTap;
 extern TouchAction touchActTopDbl;
 extern TouchAction touchActTopTpl;
 extern TouchAction touchActTopHold;
+#if ENABLE_CHEEK_SENSORS
 extern TouchAction touchActLeftTap;
 extern TouchAction touchActLeftDbl;
 extern TouchAction touchActRightTap;
 extern TouchAction touchActRightDbl;
 extern TouchAction touchActLeftHold;
 extern TouchAction touchActRightHold;
+#endif
 
 TouchAction parseTouchAction(const String &s, TouchAction def);
 String touchActionToString(TouchAction a);
 
 // ---------- Circadian Sleep & Display Brightness Mode ----------
 enum NightMode { NIGHT_SAME_AS_DAY = 0, NIGHT_DIM = 1, NIGHT_SCREEN_OFF = 2 };
-extern int displayBrightness; // Daytime display brightness (0-100%, default 80)
+extern int displayBrightness; // Daytime display brightness (0-100%, default 40)
 extern int nightMode;       // 0: Same as day, 1: Dim, 2: Screen off (default 1)
 extern int nightBrightness; // Night display brightness (0-100%, default 10)
 extern bool idleDimEnabled; // NVS: idle_dim (false = stay bright on direct power, true = dim after 60s idle)
@@ -238,7 +249,8 @@ enum WakeWordModelType : uint8_t {
     WAKE_WORD_HEY_KIWI = 1
 };
 extern std::atomic<bool> wakeWordEnabled; // NVS: ww_en (default true)
-extern float wakeWordCutoff;      // NVS: ww_cutoff (default 0.94 for Hey Kiwi)
+extern bool followUpOnQuestion;   // NVS: fup_q (default true, 4s listen when reply ends with '?')
+extern float wakeWordCutoff;      // NVS: ww_cutoff (default 0.96 for Hey Kiwi)
 extern uint8_t wakeWordModel;     // NVS: ww_model (0=Alexa, 1=Hey Kiwi)
 extern float wakeWordGain;        // NVS: ww_gain (default 8.0f)
 extern bool wakeWordSpikeTrigger; // NVS: ww_spike (default false)
@@ -266,6 +278,14 @@ extern float weatherWind;
 extern String weatherDesc;
 extern uint32_t lastWeatherFetchAt;
 extern std::atomic<bool> showWeatherScreen;
+
+// ---------- Gmail Bridge (Google Apps Script) ----------
+extern String emailBridgeUrl;
+extern String emailBridgeToken;
+extern bool emailAlertsEnabled;
+extern bool emailReadAloud;
+extern int emailPollMinutes;
+extern std::atomic<bool> showEmailScreen;
 
 // ---------- System State Flags ----------
 
@@ -324,7 +344,7 @@ extern int bannerLoops;
 
 // ---------- STT Adaptive Endpointer Parameters ----------
 // All exposed via NVS + Web UI; defaults match the original behaviour.
-extern int   sttTrailingMs;    // NVS: stt_trail_ms  – trailing silence to cut (ms, default 450)
+extern int   sttTrailingMs;    // NVS: stt_trail_ms  – trailing silence to cut (ms, default 380)
 extern float sttNoiseK;        // NVS: stt_noise_k   – noise EMA multiplier for speech gate (default 2.2)
 extern float sttRelK;          // NVS: stt_rel_k     – speech-peak fraction for silence (default 0.20)
 extern int   sttMaxSilenceMs;  // NVS: stt_max_sil   – hard silence cap after speech (ms, default 1200)
@@ -341,11 +361,17 @@ extern String lastTranscribedQuestion;
 extern String lastLlmAnswer;
 extern String robotStateDesc;
 extern String webQueuedQuestion;
+extern uint32_t lastLatRecMs;
+extern uint32_t lastLatSttMs;
+extern uint32_t lastLatLlmMs;
+extern uint32_t lastLatTtsMs;
+extern uint32_t lastLatTotalMs;
 #define addTerminalLog(msg) ((void)0)
 
 #if defined(KIWI_DISABLE_SERIAL_LOGS) && KIWI_DISABLE_SERIAL_LOGS
 // Suppresses Serial.print/println/printf in release builds while keeping
 // Serial.begin/available/read/flush working for USB CDC and command input.
+inline decltype(Serial) &_kiwiRawSerialRef() { return Serial; }
 struct KiwiNullSerial : public Print {
   decltype(Serial) &_raw;
   KiwiNullSerial(decltype(Serial) &raw) : _raw(raw) {}
@@ -362,7 +388,7 @@ struct KiwiNullSerial : public Print {
   }
   inline explicit operator bool() { return static_cast<bool>(_raw); }
 };
-static KiwiNullSerial kiwiNullSerial(Serial);
+extern KiwiNullSerial kiwiNullSerial;
 #undef Serial
 #define Serial kiwiNullSerial
 #endif

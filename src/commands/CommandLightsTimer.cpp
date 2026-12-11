@@ -2,6 +2,7 @@
 #include "commands/ActionExecutor.h"
 #include "commands/ReminderService.h"
 #include "config/AppConfig.h"
+#include "config/ConfigManager.h"
 #include "face/FaceEngine.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/RgbLed.h"
@@ -336,8 +337,16 @@ bool handleTimerCommand(const String &qIn) {
       hasAny(q,
              {"band", "hatao", "rok", "बंद", "रोको", "हटाओ", "कैंसिल", "स्टॉप"})) {
     bool prevCancel = cancelRequest;
+    bool stopped = false;
     if (isRobotTimerRinging()) {
       stopRobotTimerAlarm();
+      stopped = true;
+    }
+    if (isReminderRinging()) {
+      stopReminderAlarm();
+      stopped = true;
+    }
+    if (stopped) {
       if (!prevCancel)
         cancelRequest = false;
       speakText((sttLang == "hi") ? "Alarm band kar diya!" : "Alarm stopped!");
@@ -356,8 +365,8 @@ bool handleTimerCommand(const String &qIn) {
     return true;
   }
 
-  // 2. Parse duration (compute in uint64_t and clamp <= 86400s to avoid 32-bit ms overflow)
-  uint32_t totalSec = 0;
+  // 2. Parse compound duration (e.g. "1 minute 30 second", compute in uint64_t <= 86400s)
+  uint64_t totalAccum = 0;
   for (int i = 0; i < (int)q.length(); i++) {
     if (isdigit((unsigned char)q[i])) {
       uint32_t val = 0;
@@ -370,9 +379,19 @@ bool handleTimerCommand(const String &qIn) {
         i++;
       }
       if (val > 0) {
+        int lookEnd = min((int)q.length(), i + 14);
+        String after = q.substring(i, lookEnd);
+        after.trim();
         uint64_t scaledSec = val;
-        if (hasWord(q, {"hour", "hours", "hr", "hrs"}) ||
-            hasAny(q, {"ghanta", "ghante", "घंटा", "घंटे"})) {
+        if (after.startsWith("hour") || after.startsWith("hr") ||
+            after.startsWith("ghant") || after.startsWith("घंट")) {
+          scaledSec = (uint64_t)val * 3600ULL;
+        } else if (after.startsWith("min") || after.startsWith("मिन")) {
+          scaledSec = (uint64_t)val * 60ULL;
+        } else if (after.startsWith("sec") || after.startsWith("सेक")) {
+          scaledSec = (uint64_t)val;
+        } else if (hasWord(q, {"hour", "hours", "hr", "hrs"}) ||
+                   hasAny(q, {"ghanta", "ghante", "घंटा", "घंटे"})) {
           scaledSec = (uint64_t)val * 3600ULL;
         } else if (hasWord(q, {"minute", "minutes", "min", "mins"}) ||
                    hasAny(q, {"minto", "minut", "minuite", "मिनट", "मिन्ट"})) {
@@ -381,16 +400,13 @@ bool handleTimerCommand(const String &qIn) {
                    hasAny(q, {"सेकंड", "सेकेंड"})) {
           scaledSec = (uint64_t)val;
         } else {
-          // If no unit specified: <= 10 assume minutes, > 10 assume seconds
           scaledSec = (val <= 10UL) ? ((uint64_t)val * 60ULL) : (uint64_t)val;
         }
-        if (scaledSec > 86400ULL)
-          scaledSec = 86400ULL;
-        totalSec = (uint32_t)scaledSec;
-        break;
+        totalAccum += scaledSec;
       }
     }
   }
+  uint32_t totalSec = (totalAccum > 86400ULL) ? 86400UL : (uint32_t)totalAccum;
 
   // Word-based numbers (Hindi & English, including Devanagari script)
   if (totalSec == 0) {
@@ -490,14 +506,174 @@ bool handleTimerCommand(const String &qIn) {
   return false;
 }
 
-// ============================================================
-// COMMAND: ONBOARD RGB LED LIGHTS
-// ============================================================
+struct RgbColorPreset {
+  const char *names[6];
+  uint8_t r, g, b;
+  const char *hiReply;
+  const char *enReply;
+};
+
+static const RgbColorPreset kRgbColorPresets[] = {
+    {{"red", "laal", "लाल", "रेड", nullptr},
+     255, 0, 0, "Light red kar di!", "Light set to red!"},
+    {{"green", "hara", "haree", "हरा", "हरी", "ग्रीन"},
+     0, 255, 0, "Light green kar di!", "Light set to green!"},
+    {{"blue", "neela", "neeli", "नीला", "नीली", "ब्लू"},
+     0, 100, 255, "Light blue kar di!", "Light set to blue!"},
+    {{"yellow", "peela", "peeli", "पीला", "पीली", "येलो"},
+     255, 200, 0, "Light yellow kar di!", "Light set to yellow!"},
+    {{"pink", "gulabi", "गुलाबी", "पिंक", nullptr},
+     255, 50, 150, "Light pink kar di!", "Light set to pink!"},
+    {{"purple", "violet", "baingani", "बैंगनी", "पर्पल", nullptr},
+     160, 0, 255, "Light purple kar di!", "Light set to purple!"},
+    {{"orange", "narangi", "नारंगी", "ऑरेंज", nullptr},
+     255, 100, 0, "Light orange kar di!", "Light set to orange!"},
+    {{"cyan", "aqua", "firozi", "फ़िरोज़ी", "फिरीजी", "सियान"},
+     0, 255, 255, "Light cyan kar di!", "Light set to cyan!"},
+    {{"white", "safed", "सफेद", "सफ़ेद", "वाइट", nullptr},
+     255, 255, 255, "Light white kar di!", "Light set to white!"},
+    {{"warm", "night", "वार्म", "हल्की", nullptr},
+     255, 180, 80, "Warm light on kar di!", "Warm light activated!"},
+    {{"cool", "कूल", nullptr},
+     200, 220, 255, "Cool white light on kar di!", "Cool white light activated!"},
+    {{nullptr}, 0, 0, 0, nullptr, nullptr}};
+
+static void setLightOutputs(String *outHi, String *outEn, const String &hi,
+                            const String &en) {
+  if (outHi)
+    *outHi = hi;
+  if (outEn)
+    *outEn = en;
+}
+
+static bool parsePctToken(const String &raw, int &outPct) {
+  String s = raw;
+  s.trim();
+  if (s.endsWith("%")) {
+    s.remove(s.length() - 1);
+    s.trim();
+  }
+  if (!s.length())
+    return false;
+  char *endPtr = nullptr;
+  long v = strtol(s.c_str(), &endPtr, 10);
+  if (endPtr == s.c_str() || *endPtr != '\0')
+    return false;
+  if (v < 0)
+    v = 0;
+  if (v > 100)
+    v = 100;
+  outPct = (int)v;
+  return true;
+}
+
+bool applyRgbLightAction(const String &paramIn, String *outHi, String *outEn) {
+  String p = paramIn;
+  p.trim();
+  p.toLowerCase();
+  if (!p.length())
+    return false;
+
+  if (p == "off" || p == "0" || p == "0%" || p == "false" || p == "disable" ||
+      p == "close" || p == "band" || p == "bujha" || p == "बंद" || p == "ऑफ") {
+    rgbLedClearOverride();
+    rgbLedSetEnabled(false);
+    saveConfig();
+    setLightOutputs(outHi, outEn, "Light band kar di!", "Light turned off!");
+    return true;
+  }
+
+  if (p == "auto" || p == "default" || p == "normal" || p == "mood" ||
+      p == "reset" || p == "ऑटो" || p == "नॉर्मल") {
+    rgbLedClearOverride();
+    if (!rgbLedIsEnabled()) {
+      rgbLedSetEnabled(true);
+    }
+    if (rgbLedBrightness.load() < 15) {
+      rgbLedBrightness = 160;
+      rgbLedSetBrightness(160);
+    }
+    saveConfig();
+    setLightOutputs(outHi, outEn, "Auto mood light chalu kar di!",
+                    "Auto mood light restored!");
+    return true;
+  }
+
+  if (p == "on" || p == "1" || p == "true" || p == "enable" || p == "open" ||
+      p == "chalu" || p == "jalao" || p == "ऑन" || p == "चालू" ||
+      p == "जलाओ") {
+    rgbLedClearOverride();
+    rgbLedSetEnabled(true);
+    if (rgbLedBrightness.load() < 15) {
+      rgbLedBrightness = 160;
+      rgbLedSetBrightness(160);
+    }
+    saveConfig();
+    setLightOutputs(outHi, outEn, "Light on kar di!", "Light turned on!");
+    return true;
+  }
+
+  if (p == "torch" || p == "flashlight") {
+    bool wasOff = !rgbLedIsEnabled();
+    rgbLedSetEnabled(true);
+    rgbLedSetOverride(255, 255, 255);
+    if (wasOff)
+      saveConfig();
+    setLightOutputs(outHi, outEn, "Onboard light on kar di!",
+                    "Onboard light turned on!");
+    return true;
+  }
+
+  int pct = -1;
+  if (p == "dim" || p == "low") {
+    pct = 20;
+  } else if (p == "medium" || p == "half") {
+    pct = 55;
+  } else if (p == "bright" || p == "full" || p == "max") {
+    pct = 100;
+  } else {
+    parsePctToken(p, pct);
+  }
+  if (pct >= 0) {
+    if (pct == 0) {
+      rgbLedClearOverride();
+      rgbLedSetEnabled(false);
+      saveConfig();
+      setLightOutputs(outHi, outEn, "Light band kar di!", "Light turned off!");
+      return true;
+    }
+    rgbLedSetEnabled(true);
+    rgbLedBrightness = (uint8_t)((pct * 255) / 100);
+    rgbLedSetBrightness(rgbLedBrightness);
+    saveConfig();
+    setLightOutputs(outHi, outEn,
+                    "Light brightness " + String(pct) + " percent kar di!",
+                    "Light brightness set to " + String(pct) + " percent!");
+    return true;
+  }
+
+  for (int i = 0; kRgbColorPresets[i].hiReply != nullptr; i++) {
+    for (int k = 0; k < 6 && kRgbColorPresets[i].names[k] != nullptr; k++) {
+      if (p == kRgbColorPresets[i].names[k]) {
+        bool wasOff = !rgbLedIsEnabled();
+        rgbLedSetEnabled(true);
+        rgbLedSetOverride(kRgbColorPresets[i].r, kRgbColorPresets[i].g,
+                          kRgbColorPresets[i].b);
+        if (wasOff)
+          saveConfig();
+        setLightOutputs(outHi, outEn, kRgbColorPresets[i].hiReply,
+                        kRgbColorPresets[i].enReply);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool handleLightCommand(const String &qIn) {
   KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 
-  // Negative filter: Prevent science/optics questions from hijacking light
-  // control
+  // Negative filter: Prevent science/optics questions from hijacking light control
   if (hasAny(q, {"speed of light", "traffic light", "traffic lights",
                  "light year", "light years", "sunlight", "tubelight",
                  "what is light", "quantum", "optics"})) {
@@ -505,176 +681,101 @@ bool handleLightCommand(const String &qIn) {
   }
 
   bool hasLightTrigger =
-      hasWord(q, {"light", "lights", "led", "leds", "rgb", "bulb", "lamp",
-                  "brightness", "torch", "color", "colour"}) ||
-      hasAny(q, {"batti", "roshni", "बत्ती", "रोशनी", "लाइट", "एलईडी", "color",
-                 "colour", "onboard"});
+      hasWord(q, {"light", "lights", "led", "leds", "rgb", "neopixel", "bulb",
+                  "lamp", "brightness", "torch", "flashlight", "color",
+                  "colour", "rang"}) ||
+      hasAny(q, {"neo pixel", "pixel led", "batti", "roshni", "onboard",
+                 "बत्ती", "रोशनी", "लाइट", "एलईडी", "निओपिक्सेल",
+                 "नियोपिक्सेल", "नीओपिक्सेल", "नीओ पिक्सेल", "नियो पिक्सेल",
+                 "निओ पिक्सेल", "रंग", "कलर"});
   if (!hasLightTrigger) {
     return false;
   }
+  if (hasWord(q, {"what", "which", "why", "who", "how", "explain", "meaning",
+                  "favorite", "favourite", "story"}) ||
+      hasAny(q, {"kya rang", "kaunsa rang", "kaisa color", "kya hoti"})) {
+    return false;
+  }
 
-  // Onboard RGB LED specific controls (must run before generic on/off/color)
-  if (hasAny(q, {"onboard", "choti light", "chhoti light", "robot light",
-                 "robot ki light", "torch", "flashlight"})) {
-    if (hasWord(q, {"off", "close"}) || hasAny(q, {"band", "bujha"})) {
-      rgbLedClearOverride();
-      rgbLedShow(0, 0, 0);
-      soundPetSparkle();
-      speakText("Onboard light band kar di!");
-      return true;
-    } else {
-      rgbLedSetOverride(255, 255, 255);
-      soundPetSparkle();
-      speakText("Onboard light on kar di!");
-      return true;
+  bool isHi = (sttLang == "hi") || containsDevanagari(qIn) ||
+              hasAny(q, {"band", "bujha", "chalu", "jalao", "karo", "krdo",
+                         "karde", "apni", "kam", "tez", "aadhi", "adha",
+                         "बंद", "चालू", "ऑफ", "ऑन", "बुझा"});
+
+  String hiReply, enReply;
+  auto respond = [&](const char *token) -> bool {
+    if (!applyRgbLightAction(token, &hiReply, &enReply))
+      return false;
+    soundPetSparkle();
+    speakText(isHi ? hiReply : enReply);
+    return true;
+  };
+
+  // 1. Turn OFF (checked first so "band kar do" / "ऑफ कर दो" works even with "neopixel")
+  if (hasWord(q, {"off", "close", "disable"}) ||
+      hasAny(q, {"band", "bujha", "turn off", "switch off", "close light",
+                 "बंद", "ऑफ", "बुझा"})) {
+    return respond("off");
+  }
+
+  // 2. Auto / Mood Sync restore
+  if (hasWord(q, {"auto", "default", "normal", "mood", "reset"}) ||
+      hasAny(q, {"ऑटो", "नॉर्मल", "डिफॉल्ट"})) {
+    return respond("auto");
+  }
+
+  // 3. Explicit numeric brightness percentage (e.g. "light 40% kar do")
+  for (int i = 0; i < (int)q.length(); i++) {
+    if (isdigit((unsigned char)q[i])) {
+      int val = 0;
+      while (i < (int)q.length() && isdigit((unsigned char)q[i])) {
+        val = val * 10 + (q[i] - '0');
+        i++;
+      }
+      if (val >= 0 && val <= 100 &&
+          (hasWord(q, {"brightness", "percent", "dim", "light", "led", "rgb"}) ||
+           hasAny(q, {"रोशनी", "प्रतिशत", "%"}))) {
+        return respond(String(val).c_str());
+      }
+      break;
     }
   }
 
-  bool hasExplicitColorWord = hasWord(
-      q, {"red", "laal", "green", "hara", "haree", "blue", "neela", "neeli",
-          "yellow", "peela", "peeli", "pink", "gulabi", "purple", "violet",
-          "baingani", "orange", "narangi", "cyan", "aqua", "firozi", "white",
-          "safed", "warm", "cool"});
-
-  // 1. Turn OFF
-  if (hasWord(q, {"off", "close"}) ||
-      hasAny(q, {"band", "bujha", "turn off", "switch off", "close light",
-                 "बंद"})) {
-    rgbLedClearOverride();
-    rgbLedShow(0, 0, 0);
-    setEmotion(EMOTION_IDLE);
-    soundPetSparkle();
-    speakText((sttLang == "hi" || hasAny(q, {"band", "bujha", "बंद"}))
-                  ? "Light band kar di!"
-                  : "Lights turned off!");
-    return true;
-  }
-
-  // 2. Turn ON (skip if caller asked for a specific color like "turn on red light")
-  if (!hasExplicitColorWord &&
-      (hasWord(q, {"on", "open"}) ||
-       hasAny(q, {"chalu", "turn on", "switch on", "jalao", "on kar",
-                  "open light", "चालू", "जलाओ"}))) {
-    rgbLedSetOverride(255, 240, 220);
-    setEmotion(EMOTION_IDLE);
-    soundPetSparkle();
-    speakText((sttLang == "hi" || hasAny(q, {"chalu", "jalao", "चालू", "जलाओ"}))
-                  ? "Light on kar di!"
-                  : "Lights turned on!");
-    return true;
-  }
-
-  // 3. Brightness presets
-  if (hasWord(q, {"dim", "low", "night", "slight"}) ||
-      hasAny(q, {"kam", "dheemi", "kam karo", "कम"})) {
-    rgbLedSetOverride(60, 40, 20);
-    setEmotion(EMOTION_IDLE);
-    soundPetSparkle();
-    speakText((sttLang == "hi") ? "Light dim kar di!" : "Light dimmed!");
-    return true;
+  // 4. Brightness presets
+  if (hasWord(q, {"dim", "low", "slight"}) ||
+      hasAny(q, {"kam", "dheemi", "kam karo", "कम", "धीमी"})) {
+    return respond("dim");
   }
   if (hasWord(q, {"bright", "full", "max", "increase"}) ||
-      hasAny(q, {"tez", "badhao", "poori", "puri", "तेज़"})) {
-    rgbLedSetOverride(255, 255, 255);
-    setEmotion(EMOTION_IDLE);
-    soundPetSparkle();
-    speakText((sttLang == "hi") ? "Light full bright kar di!"
-                                : "Lights set to full brightness!");
-    return true;
+      hasAny(q, {"tez", "badhao", "poori", "puri", "तेज़", "तेज", "पूरी"})) {
+    return respond("bright");
   }
   if (hasWord(q, {"medium", "half"}) || hasAny(q, {"aadhi", "adha", "आधी"})) {
-    rgbLedSetOverride(160, 140, 100);
-    setEmotion(EMOTION_IDLE);
-    soundPetSparkle();
-    speakText((sttLang == "hi") ? "Light 50 percent brightness kar di!"
-                                : "Light set to 50 percent brightness!");
-    return true;
+    return respond("medium");
   }
 
-  // 4. Colors
-  struct ColorMatch {
-    const char *names[5];
-    uint8_t r, g, b;
-    const char *hiReply;
-    const char *enReply;
-  } colors[] = {{{"red", "laal", nullptr},
-                 255,
-                 0,
-                 0,
-                 "Light red kar di!",
-                 "Light set to red!"},
-                {{"green", "hara", "haree", nullptr},
-                 0,
-                 255,
-                 0,
-                 "Light green kar di!",
-                 "Light set to green!"},
-                {{"blue", "neela", "neeli", nullptr},
-                 0,
-                 100,
-                 255,
-                 "Light blue kar di!",
-                 "Light set to blue!"},
-                {{"yellow", "peela", "peeli", nullptr},
-                 255,
-                 200,
-                 0,
-                 "Light yellow kar di!",
-                 "Light set to yellow!"},
-                {{"pink", "gulabi", nullptr},
-                 255,
-                 50,
-                 150,
-                 "Light pink kar di!",
-                 "Light set to pink!"},
-                {{"purple", "violet", "baingani", nullptr},
-                 160,
-                 0,
-                 255,
-                 "Light purple kar di!",
-                 "Light set to purple!"},
-                {{"orange", "narangi", nullptr},
-                 255,
-                 100,
-                 0,
-                 "Light orange kar di!",
-                 "Light set to orange!"},
-                {{"cyan", "aqua", "firozi", nullptr},
-                 0,
-                 255,
-                 255,
-                 "Light cyan kar di!",
-                 "Light set to cyan!"},
-                {{"white", "safed", nullptr},
-                 255,
-                 255,
-                 255,
-                 "Light white kar di!",
-                 "Light set to white!"},
-                {{"warm", "night", nullptr},
-                 255,
-                 180,
-                 80,
-                 "Warm light on kar di!",
-                 "Warm light activated!"},
-                {{"cool", nullptr},
-                 200,
-                 220,
-                 255,
-                 "Cool white light on kar di!",
-                 "Cool white light activated!"},
-                {{nullptr}, 0, 0, 0, nullptr, nullptr}};
-
-  for (int i = 0; colors[i].hiReply != nullptr; i++) {
-    for (int k = 0; colors[i].names[k] != nullptr; k++) {
-      if (matchWord(q, colors[i].names[k])) {
-        rgbLedSetOverride(colors[i].r, colors[i].g, colors[i].b);
-        setEmotion(EMOTION_IDLE);
-        soundPetSparkle();
-        speakText((sttLang == "hi") ? colors[i].hiReply : colors[i].enReply);
-        return true;
+  // 5. Explicit colors (check both exact word and Devanagari substring)
+  for (int i = 0; kRgbColorPresets[i].hiReply != nullptr; i++) {
+    for (int k = 0; k < 6 && kRgbColorPresets[i].names[k] != nullptr; k++) {
+      const char *cname = kRgbColorPresets[i].names[k];
+      bool isAsciiWord = ((unsigned char)cname[0] < 0x80);
+      bool hit = isAsciiWord ? matchWord(q, cname) : (q.indexOf(cname) >= 0);
+      if (hit) {
+        return respond(kRgbColorPresets[i].names[0]);
       }
     }
+  }
+
+  // 6. Torch / Flashlight white
+  if (hasWord(q, {"torch", "flashlight"})) {
+    return respond("torch");
+  }
+
+  // 7. Turn ON
+  if (hasWord(q, {"on", "open", "enable"}) ||
+      hasAny(q, {"chalu", "turn on", "switch on", "jalao", "on kar",
+                 "open light", "चालू", "जलाओ", "ऑन"})) {
+    return respond("on");
   }
 
   return false;

@@ -7,6 +7,10 @@
 #include "face/FaceScreens.h"
 #include "face/FaceSkins.h"
 #include <Arduino.h>
+#include <atomic>
+
+extern std::atomic<uint32_t> clockScreenUntil;
+extern std::atomic<uint32_t> weatherScreenUntil;
 
 void tickFace();
 void updateFaceFrameRate();

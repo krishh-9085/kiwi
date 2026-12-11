@@ -591,9 +591,7 @@ void checkReminders() {
       if (!s_remRinging)
         return;
 
-      bool hasTtsKey = (ttsProvider == "fish" || ttsProvider == "fishaudio")
-                           ? (fishKey.length() > 0)
-                           : (ttsKey.length() > 0);
+      bool hasTtsKey = isTtsKeyConfigured(true);
       if (WiFi.status() == WL_CONNECTED && hasTtsKey && speakerVolume > 0) {
         String msg = (sttLang == "hi")
                          ? ("Reminder! " + s_remRingLabel +

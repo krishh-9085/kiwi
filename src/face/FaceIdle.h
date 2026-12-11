@@ -7,7 +7,6 @@
 extern std::atomic<uint32_t> nextIdleLookAt;
 extern std::atomic<uint32_t> petMoodT0;
 extern std::atomic<uint32_t> flourishT0;
-extern int eyeOpenPct;   // 0..100 (kept for compatibility)
 extern float eyeOpenAmt; // 0.0..1.0 smooth average eyelid openness
 extern float eyeOpenAmtL; // Left eyelid openness (subtle L/R timing asymmetry)
 extern float eyeOpenAmtR; // Right eyelid openness
@@ -22,6 +21,26 @@ extern float idleYawnMouth; // 0..1 smooth idle yawn mouth opening
 extern float idleYawnLid;   // Idle yawn eyelid droop
 extern float idleSleepyDroop; // Gentle late-night heavy eyelid droop
 
+enum IdleCameoType : uint8_t {
+  CAMEO_NONE = 0,
+  CAMEO_CHAI,
+  CAMEO_COOKIE,
+  CAMEO_SNEEZE,
+  CAMEO_BUBBLE,
+  CAMEO_BOOK,
+  CAMEO_LOFI,
+  CAMEO_STRETCH,
+  CAMEO_COUNT
+};
+
+extern std::atomic<uint8_t> idleCameoType;
+extern std::atomic<uint32_t> idleCameoStartAt;
+extern float idleCameoWeight; // 0..1 smooth blend weight
+
+uint32_t getIdleCameoDurationMs(IdleCameoType t);
+bool triggerIdleCameo(IdleCameoType t, bool withSound = true);
+bool tryTriggerCameoByName(const String &name, bool withSound = true);
+bool triggerChaiSipScene(bool withSound = true);
 void eyesInit(uint32_t now);
 void eyesUpdateAnim(uint32_t now);
 bool isTriggeringIdleMood();

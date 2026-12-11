@@ -1,6 +1,7 @@
 #include "face/FaceScreens.h"
 #include "behavior/CircadianEngine.h"
 #include "behavior/InteractionManager.h"
+#include "commands/ActionExecutor.h"
 #include "commands/ReminderService.h"
 #include "config/AppConfig.h"
 #include "core/Timing.h"
@@ -8,6 +9,7 @@
 #include "face/FaceExpressions.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/TouchController.h"
+#include "integrations/EmailService.h"
 #include "integrations/WeatherService.h"
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -200,19 +202,11 @@ void drawClockScreen() {
 // ---------------------------------------------------------------------------
 // Weather (animated 1-bit pixel icon + split telemetry layout)
 // ---------------------------------------------------------------------------
-static void drawCloudGlyph(int cx, int cy, bool hollow) {
-  if (hollow) {
-    display.drawCircle(cx - 5, cy + 1, 5, SSD1306_WHITE);
-    display.drawCircle(cx + 1, cy - 2, 6, SSD1306_WHITE);
-    display.drawCircle(cx + 7, cy + 2, 4, SSD1306_WHITE);
-    display.fillRect(cx - 8, cy, 18, 6, SSD1306_BLACK);
-    display.drawFastHLine(cx - 6, cy + 6, 15, SSD1306_WHITE);
-  } else {
-    display.fillCircle(cx - 6, cy + 2, 4, SSD1306_WHITE);
-    display.fillCircle(cx, cy - 2, 6, SSD1306_WHITE);
-    display.fillCircle(cx + 7, cy + 1, 5, SSD1306_WHITE);
-    display.fillRect(cx - 7, cy + 1, 16, 6, SSD1306_WHITE);
-  }
+static void drawCloudGlyph(int cx, int cy) {
+  display.fillCircle(cx - 6, cy + 2, 4, SSD1306_WHITE);
+  display.fillCircle(cx, cy - 2, 6, SSD1306_WHITE);
+  display.fillCircle(cx + 7, cy + 1, 5, SSD1306_WHITE);
+  display.fillRect(cx - 7, cy + 1, 16, 6, SSD1306_WHITE);
 }
 
 static void drawAnimatedWeatherIcon(int cx, int cy, int code, uint32_t now) {
@@ -249,14 +243,14 @@ static void drawAnimatedWeatherIcon(int cx, int cy, int code, uint32_t now) {
     }
     int drift = (int)lroundf(sinf(t * 6.283185f) * 1.5f);
     display.fillCircle(cx + 2 + drift, cy + 1, 7, SSD1306_BLACK);
-    drawCloudGlyph(cx + 2 + drift, cy + 3, false);
+    drawCloudGlyph(cx + 2 + drift, cy + 3);
     return;
   }
 
   // Overcast -> Softly drifting cloud
   if (code == 3) {
     int drift = (int)lroundf(sinf(t * 6.283185f) * 2.0f);
-    drawCloudGlyph(cx + drift, cy + 1, false);
+    drawCloudGlyph(cx + drift, cy + 1);
     return;
   }
 
@@ -272,7 +266,7 @@ static void drawAnimatedWeatherIcon(int cx, int cy, int code, uint32_t now) {
 
   // Drizzle / Rain / Showers -> Cloud + falling raindrops
   if ((code >= 51 && code <= 65) || (code >= 80 && code <= 82)) {
-    drawCloudGlyph(cx, cy - 4, false);
+    drawCloudGlyph(cx, cy - 4);
     for (int i = 0; i < 3; i++) {
       int phase = ((now / 70UL) + (uint32_t)i * 4UL) % 10UL;
       int rx = cx - 6 + i * 6 - (phase / 3);
@@ -286,7 +280,7 @@ static void drawAnimatedWeatherIcon(int cx, int cy, int code, uint32_t now) {
 
   // Snow -> Cloud + twinkling falling flakes
   if (code >= 71 && code <= 75) {
-    drawCloudGlyph(cx, cy - 4, false);
+    drawCloudGlyph(cx, cy - 4);
     for (int i = 0; i < 3; i++) {
       int phase = ((now / 120UL) + (uint32_t)i * 4UL) % 10UL;
       int fx = cx - 7 + i * 7 + (((phase + i) & 1) ? 1 : -1);
@@ -301,7 +295,7 @@ static void drawAnimatedWeatherIcon(int cx, int cy, int code, uint32_t now) {
 
   // Thunderstorm -> Cloud + flashing lightning bolt
   if (code >= 95 && code <= 99) {
-    drawCloudGlyph(cx, cy - 5, false);
+    drawCloudGlyph(cx, cy - 5);
     if ((now % 900UL) < 600UL) {
       display.drawLine(cx + 1, cy + 2, cx - 3, cy + 7, SSD1306_WHITE);
       display.drawLine(cx + 2, cy + 2, cx - 2, cy + 7, SSD1306_WHITE);
@@ -389,9 +383,9 @@ void drawWeatherScreen() {
   // Footer divider & Humidity/Wind telemetry strip
   display.drawFastHLine(4, 51, SCREEN_WIDTH - 8, SSD1306_WHITE);
   char footStr[32];
-  snprintf(footStr, sizeof(footStr), "HUM %d%%   WIND %.0fkm/h",
+  snprintf(footStr, sizeof(footStr), "HUM %d%%  WIND %.0fkm/h",
            weatherHumidity, weatherWind);
-  printCentered(String(footStr), 54);
+  printCentered(fitText(String(footStr), SCREEN_WIDTH - 4), 54);
 
   presentDisplay();
 }
@@ -417,13 +411,6 @@ void drawReminderScreen() {
 
   uint8_t rh = 0, rm = 0;
   getRingingReminderTime(rh, rm);
-  struct tm ti;
-  time_t nowT = time(nullptr);
-  localtime_r(&nowT, &ti);
-  if (ti.tm_year > (2016 - 1900)) {
-    rh = (uint8_t)ti.tm_hour;
-    rm = (uint8_t)ti.tm_min;
-  }
   char tStr[12];
   uint8_t h12 = rh % 12;
   if (h12 == 0)
@@ -492,6 +479,127 @@ void drawReminderScreen() {
   presentDisplay();
 }
 
+void drawTimerRingingScreen() {
+  if (!oledOK)
+    return;
+  display.clearDisplay();
+  display.setTextWrap(false);
+  display.setTextColor(SSD1306_WHITE);
+  uint32_t now = millis();
+
+  display.fillRoundRect(2, 1, 44, 10, 2, SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_BLACK);
+  display.setCursor(8, 2);
+  display.print("TIMER");
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(74, 2);
+  display.print("TIME UP!");
+  display.drawFastHLine(2, 12, SCREEN_WIDTH - 4, SSD1306_WHITE);
+
+  int wig = (int)lroundf(sinf((float)(now % 260UL) / 260.0f * 6.283185f) * 2.0f);
+  display.drawCircle(20 + wig, 31, 9, SSD1306_WHITE);
+  display.drawFastVLine(20 + wig, 25, 6, SSD1306_WHITE);
+  display.drawFastHLine(20 + wig, 31, 4, SSD1306_WHITE);
+
+  String lbl = getRobotTimerLabel();
+  lbl.trim();
+  if (!lbl.length())
+    lbl = "Timer";
+  display.setTextSize(lbl.length() <= 7 ? 2 : 1);
+  display.setCursor(38, lbl.length() <= 7 ? 24 : 28);
+  display.print(fitText(lbl, 86));
+
+  display.drawFastHLine(2, 51, SCREEN_WIDTH - 4, SSD1306_WHITE);
+  if (((now / 450UL) & 1) == 0) {
+    display.setTextSize(1);
+    printCentered("TAP SENSOR TO STOP", 54);
+  }
+  display.setTextWrap(true);
+  presentDisplay();
+}
+
+// ---------------------------------------------------------------------------
+// Gmail Alert Card (animated envelope + unread count + sender/subject)
+// ---------------------------------------------------------------------------
+void drawEmailScreen() {
+  if (!oledOK)
+    return;
+  display.clearDisplay();
+  display.setTextWrap(false);
+  display.setTextColor(SSD1306_WHITE);
+  uint32_t now = millis();
+
+  // Header bar: [GMAIL] badge + unread count
+  display.fillRoundRect(2, 1, 44, 10, 2, SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_BLACK);
+  display.setCursor(9, 2);
+  display.print("GMAIL");
+  display.setTextColor(SSD1306_WHITE);
+
+  String from, subj;
+  int unread = 0;
+  getEmailAlertCardData(from, subj, unread);
+  char uStr[18];
+  if (unread > 0) {
+    snprintf(uStr, sizeof(uStr), "%d UNREAD", unread > 99 ? 99 : unread);
+  } else {
+    snprintf(uStr, sizeof(uStr), "INBOX");
+  }
+  int uW = (int)strlen(uStr) * 6;
+  display.setCursor(SCREEN_WIDTH - uW - 3, 2);
+  display.print(uStr);
+  display.drawFastHLine(2, 12, SCREEN_WIDTH - 4, SSD1306_WHITE);
+
+  // Left: Gently bobbing envelope icon centered around (18, 31)
+  int bob = (int)lroundf(sinf((float)(now % 1400UL) / 1400.0f * 6.283185f) * 1.5f);
+  int ex = 6;
+  int ey = 22 + bob;
+  display.drawRoundRect(ex, ey, 24, 17, 2, SSD1306_WHITE);
+  display.drawLine(ex + 1, ey + 1, ex + 12, ey + 10, SSD1306_WHITE);
+  display.drawLine(ex + 22, ey + 1, ex + 12, ey + 10, SSD1306_WHITE);
+  if (unread > 0 && ((now / 450UL) & 1) == 0) {
+    display.fillCircle(ex + 22, ey + 2, 3, SSD1306_WHITE);
+  }
+
+  // Right column (x=36..125): Sender (bold/compact) + Subject
+  if (!from.length())
+    from = "New Email";
+  if (!subj.length())
+    subj = "(No Subject)";
+  display.setTextSize(1);
+  display.setCursor(36, 18);
+  display.print(fitText(from, 88));
+
+  const int maxChars = 14;
+  String l1 = subj;
+  String l2 = "";
+  if ((int)subj.length() > maxChars) {
+    int sp = subj.lastIndexOf(' ', maxChars);
+    int cut = (sp >= 4) ? sp : maxChars;
+    l1 = subj.substring(0, cut);
+    l1.trim();
+    l2 = subj.substring(cut);
+    l2.trim();
+    if ((int)l2.length() > maxChars) {
+      l2 = l2.substring(0, maxChars - 2) + "..";
+    }
+  }
+  display.setCursor(36, 29);
+  display.print(fitText(l1, 88));
+  if (l2.length() > 0) {
+    display.setCursor(36, 39);
+    display.print(fitText(l2, 88));
+  }
+
+  display.drawFastHLine(2, 51, SCREEN_WIDTH - 4, SSD1306_WHITE);
+  display.setTextSize(1);
+  printCentered("TAP SENSOR TO CLOSE", 54);
+  display.setTextWrap(true);
+  presentDisplay();
+}
+
 // ---------------------------------------------------------------------------
 // Banner (marquee)
 // ---------------------------------------------------------------------------
@@ -546,13 +654,6 @@ void drawBannerScreen() {
 // ---------------------------------------------------------------------------
 // Error / status / boot screens
 // ---------------------------------------------------------------------------
-void showErrorFace(uint32_t ms) {
-  setEmotion(EMOTION_ERROR);
-  soundError();
-  errorFaceUntil = millis() + ms + 300;
-  waitMs(ms, []() -> bool { return (bool)cancelRequest; });
-}
-
 static void drawStatusHeader(const char *badge, bool inverted, int badgeX,
                              int badgeW, int textX) {
   display.setTextSize(1);
@@ -591,119 +692,6 @@ void drawMessage(const char *l1, const char *l2) {
     display.print(fitText(String(l2), 112));
   }
   presentDisplay(true);
-}
-
-void drawConnectingFrame(const char *targetSSID, int frame) {
-  if (!oledOK)
-    return;
-  bootInfoUntil = 0;
-  display.clearDisplay();
-
-  // Top Status Rail: KIWI OS . [SEARCH]
-  drawStatusHeader("SEARCH", false, 84, 44, 88);
-
-  // Center Animated Wi-Fi Radar Broadcast Pulse (cx = 64, cy = 30)
-  int cx = 64;
-  int cy = 30;
-  display.fillCircle(cx, cy, 2, SSD1306_WHITE);
-
-  int phase = (frame / 2) % 4; // Cycles 0, 1, 2, 3
-  const int arcRadii[3] = {6, 11, 16};
-  const int arcAngles[3] = {45, 50, 55};
-  for (int band = 0; band < 3; band++) {
-    if (phase < band + 1)
-      continue;
-    int rad = arcRadii[band];
-    int lim = arcAngles[band];
-    for (int a = -lim; a <= lim; a += 4) {
-      float r = (a - 90) * 0.0174533f;
-      int px = cx + (int)lroundf(cosf(r) * (float)rad);
-      int py = cy + (int)lroundf(sinf(r) * (float)rad);
-      display.drawPixel(px, py, SSD1306_WHITE);
-      display.drawPixel(px, py + 1, SSD1306_WHITE);
-    }
-  }
-
-  // Network SSID Label (Centered)
-  String s =
-      (targetSSID && strlen(targetSSID)) ? String(targetSSID) : String("Wi-Fi");
-  if (s.length() > 16)
-    s = s.substring(0, 14) + "..";
-  int sLen = s.length() * 6;
-  int sx = (128 - sLen) / 2;
-  display.setCursor(sx > 2 ? sx : 2, 38);
-  display.print(s);
-
-  // Bottom Sleek Laser Scanner Progress Bar (x=14 to 114), eased ping-pong
-  display.drawRoundRect(14, 52, 100, 7, 3, SSD1306_WHITE);
-  float ph = (float)(frame % 18) / 18.0f;
-  float tri = (ph < 0.5f) ? ph * 2.0f : (1.0f - ph) * 2.0f;
-  int bx = (int)lroundf(smooth01(tri) * 72.0f);
-  display.fillRoundRect(16 + bx, 54, 18, 3, 1, SSD1306_WHITE);
-
-  presentDisplay(true);
-}
-
-static void drawConnectedBase(const char *title, float checkProgress) {
-  display.clearDisplay();
-
-  // Top Status Bar: KIWI OS . [ONLINE]
-  drawStatusHeader("ONLINE", true, 78, 50, 83);
-
-  // Center Checkmark Rings
-  display.drawCircle(64, 30, 13, SSD1306_WHITE);
-  display.drawCircle(64, 30, 11, SSD1306_WHITE);
-
-  // Checkmark is drawn progressively: (58,30)->(62,34)->(71,25)
-  float p = clamp01(checkProgress);
-  float seg1 = clamp01(p / 0.31f);
-  float seg2 = clamp01((p - 0.31f) / 0.69f);
-  if (seg1 > 0.0f) {
-    int ex = 58 + (int)lroundf(4.0f * seg1);
-    int ey = 30 + (int)lroundf(4.0f * seg1);
-    display.drawLine(58, 30, ex, ey, SSD1306_WHITE);
-    display.drawLine(58, 31, ex, ey + 1, SSD1306_WHITE);
-  }
-  if (seg2 > 0.0f) {
-    int ex = 62 + (int)lroundf(9.0f * seg2);
-    int ey = 34 - (int)lroundf(9.0f * seg2);
-    display.drawLine(62, 34, ex, ey, SSD1306_WHITE);
-    display.drawLine(62, 35, ex, ey + 1, SSD1306_WHITE);
-  }
-
-  // Network name below
-  String s =
-      (title && strlen(title)) ? String(title) : String("Wi-Fi Connected");
-  if (s.length() > 18)
-    s = s.substring(0, 16) + "..";
-  int sLen = s.length() * 6;
-  int sx = (128 - sLen) / 2;
-  display.setTextColor(SSD1306_WHITE);
-  display.setCursor(sx > 2 ? sx : 2, 50);
-  display.print(s);
-}
-
-void drawConnectedNotice(const char *title, uint32_t holdMs) {
-  if (!oledOK)
-    return;
-  const uint32_t animMs = 200;
-  uint32_t t0 = millis();
-  uint32_t totalMs = animMs + (holdMs > animMs ? holdMs - animMs : 0);
-  uint32_t lastStepAt = 0;
-
-  while (millis() - t0 < totalMs) {
-    uint32_t elapsed = millis() - t0;
-    if (elapsed <= animMs) {
-      if (millis() - lastStepAt >= 24) {
-        lastStepAt = millis();
-        float progress = (float)elapsed / (float)animMs;
-        drawConnectedBase(title, smooth01(progress));
-        presentDisplay(true);
-      }
-    }
-    serviceUi();
-    yield();
-  }
 }
 
 void showStatus(const char *l1, const char *l2, uint32_t ms) {

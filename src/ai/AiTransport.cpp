@@ -53,7 +53,7 @@ bool httpReadLine(WiFiClient &c, String &line, uint32_t timeoutMs) {
       if ((uint32_t)(millis() - idleT0) > timeoutMs)
         return false; // Idle gap limit aligned with caller timeout (prevents premature TTS stream cutoff)
       serviceUi();
-      yield();
+      vTaskDelay(pdMS_TO_TICKS(1));
     }
   }
   return false;
@@ -241,6 +241,3 @@ bool clientWriteAll(WiFiClient &c, const uint8_t *p, size_t n) {
   }
   return true;
 }
-
-// ============================================================
-// CONVERSATION HISTORY MEMORY (MULTI-TURN CHAT CONTEXT)

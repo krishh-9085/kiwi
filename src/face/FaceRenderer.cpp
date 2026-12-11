@@ -189,17 +189,21 @@ static float speakGazeTgtX = 0.0f;
 static float speakGazeTgtY = -1.2f;
 static bool speakLookingAtUser = true;
 
+static float s_animOffX = 0.0f, s_animOffY = 0.0f, s_animSc = 1.0f;
+static float s_animTilt = 0.0f;
+static float s_spkAmpEye = 0.0f, s_spkStressEye = 0.0f;
+
 static void stepFace(const FaceRenderState &rs, float dt) {
-  float omega = 24.0f;
-  float zeta = 0.62f;
+  float omega = 15.5f;
+  float zeta = 0.94f;
   if (rs.emotion == EMOTION_SURPRISED || rs.emotion == EMOTION_SCARED ||
       rs.emotion == EMOTION_EXCITED || rs.emotion == EMOTION_PARTY) {
-    omega = 29.0f;
-    zeta = 0.52f;
+    omega = 18.5f;
+    zeta = 0.88f;
   } else if (rs.emotion == EMOTION_BORED || rs.emotion == EMOTION_SAD ||
              rs.emotion == EMOTION_CRYING || rs.emotion == EMOTION_SLEEPING) {
-    omega = 16.0f;
-    zeta = 0.84f;
+    omega = 12.0f;
+    zeta = 0.96f;
   }
 
   const FaceState &tgt = rs.tgt;
@@ -212,8 +216,9 @@ static void stepFace(const FaceRenderState &rs, float dt) {
   if (!isfinite(faceNow.h) || faceNow.h < 0.0f)
     faceNow.h = 0.0f;
 
-  // Factor shared R = 11.5f exponential coefficient once per frame.
-  const float kR = 1.0f - expf(-11.5f * dt);
+  // Unified smooth morph curve so lids, cheeks, corners, tilt, pupils & mouth
+  // glide together in one seamless flow without snappy overshoot or lag.
+  const float kR = 1.0f - expf(-9.0f * dt);
   faceNow.r = approachK(faceNow.r, tgt.r, kR);
   faceNow.lidIn = approachK(faceNow.lidIn, tgt.lidIn, kR);
   faceNow.lidOut = approachK(faceNow.lidOut, tgt.lidOut, kR);
@@ -223,15 +228,15 @@ static void stepFace(const FaceRenderState &rs, float dt) {
   faceNow.cheekR = approachK(faceNow.cheekR, tgt.cheekR, kR);
   faceNow.hR = approachK(faceNow.hR, tgt.hR, kR);
   faceNow.wR = approachK(faceNow.wR, tgt.wR, kR);
-  faceNow.headTilt = approach(faceNow.headTilt, tgt.headTilt, 10.0f, dt);
-  faceNow.glint = approach(faceNow.glint, tgt.glint, 13.0f, dt);
-  faceNow.blush = approach(faceNow.blush, tgt.blush, 5.5f, dt);
+  faceNow.headTilt = approachK(faceNow.headTilt, tgt.headTilt, kR);
+  faceNow.glint = approachK(faceNow.glint, tgt.glint, kR);
+  faceNow.blush = approach(faceNow.blush, tgt.blush, 4.5f, dt);
   faceNow.mouthW = approachK(faceNow.mouthW, tgt.mouthW, kR);
   faceNow.mouthH = approachK(faceNow.mouthH, tgt.mouthH, kR);
   faceNow.mouthCurve = approachK(faceNow.mouthCurve, tgt.mouthCurve, kR);
   faceNow.mouthY = approachK(faceNow.mouthY, tgt.mouthY, kR);
   faceNow.mouthStyle = tgt.mouthStyle;
-  faceNow.pupilScale = approach(faceNow.pupilScale, tgt.pupilScale, 9.0f, dt);
+  faceNow.pupilScale = approachK(faceNow.pupilScale, tgt.pupilScale, kR);
 }
 
 // ---------------------------------------------------------------------------
@@ -247,8 +252,8 @@ static void drawBlushMarks(int cx, int cy, float amt) {
     display.fillRoundRect(cx + 4, cy + 1, 4, 2, 1, SSD1306_WHITE);
   } else {
     // Clean twin rounded kawaii cheek ovals
-    display.fillRoundRect(cx - 5, cy + 1, 4, 2, 1, SSD1306_WHITE);
-    display.fillRoundRect(cx + 1, cy + 1, 4, 2, 1, SSD1306_WHITE);
+    display.fillRoundRect(cx - 5, cy, 4, 2, 1, SSD1306_WHITE);
+    display.fillRoundRect(cx + 1, cy, 4, 2, 1, SSD1306_WHITE);
   }
 }
 
@@ -475,6 +480,658 @@ static void drawSingingMicSprite(int x, int y, bool mirrorLeftSide) {
   }
 }
 
+// Cute 14x11 ceramic chai/coffee mug with D-handle, tea rim & rising wavy steam
+static void drawChaiCupSprite(int cx, int cy, float sipAmt, int eyeClearBotY,
+                              uint32_t now) {
+  if (cy >= SCREEN_HEIGHT - 1)
+    return;
+  display.fillRoundRect(cx - 1, cy - 1, 16, 13, 2, SSD1306_BLACK);
+  display.fillRoundRect(cx, cy, 10, 10, 2, SSD1306_WHITE);
+  display.drawFastHLine(cx, cy, 10, SSD1306_WHITE);
+  display.drawFastHLine(cx + 2, cy + 2, 6, SSD1306_BLACK);
+  display.drawFastVLine(cx + 2, cy + 4, 3, SSD1306_BLACK);
+  if (sipAmt < 0.35f && cy + 10 < SCREEN_HEIGHT) {
+    display.drawFastHLine(cx - 1, cy + 10, 12, SSD1306_WHITE);
+  }
+  display.drawRoundRect(cx + 9, cy + 2, 4, 6, 1, SSD1306_WHITE);
+  display.drawFastVLine(cx + 10, cy + 3, 4, SSD1306_BLACK);
+  display.drawFastVLine(cx + 11, cy + 3, 4, SSD1306_BLACK);
+
+  if (sipAmt < 0.65f) {
+    uint32_t ph = now / 170UL;
+    for (int w = 0; w < 2; w++) {
+      int sx = cx + 2 + w * 4;
+      for (int k = 0; k < 3; k++) {
+        int sy = cy - 2 - k * 2;
+        if (sy > eyeClearBotY && sy >= 1) {
+          int sway = (((k + (int)ph + w) & 1) != 0) ? 1 : 0;
+          display.drawPixel(sx + sway, sy, SSD1306_WHITE);
+        }
+      }
+    }
+  }
+}
+
+// Crisp chocolate-chip cookie with progressive 3-bite notches & falling crumbs
+static void drawCookieSprite(int cx, int cy, uint8_t bitesTaken, uint32_t tMs) {
+  if (cy >= SCREEN_HEIGHT - 1)
+    return;
+  if (bitesTaken < 3) {
+    display.fillCircle(cx, cy, 7, SSD1306_BLACK);
+    display.fillCircle(cx, cy, 6, SSD1306_WHITE);
+    // Chocolate chips
+    display.drawPixel(cx - 2, cy - 2, SSD1306_BLACK);
+    display.drawPixel(cx + 2, cy - 1, SSD1306_BLACK);
+    display.drawPixel(cx - 1, cy + 2, SSD1306_BLACK);
+    display.drawPixel(cx + 2, cy + 3, SSD1306_BLACK);
+    // Progressive bite cuts from upper-left mouth side
+    if (bitesTaken >= 1) {
+      display.fillCircle(cx - 4, cy - 3, 3, SSD1306_BLACK);
+    }
+    if (bitesTaken >= 2) {
+      display.fillCircle(cx - 3, cy + 2, 4, SSD1306_BLACK);
+      display.fillCircle(cx + 1, cy - 4, 3, SSD1306_BLACK);
+    }
+  }
+  // Tiny falling crumbs right after each bite window
+  auto drawCrumbs = [&](uint32_t biteT) {
+    if (tMs < biteT || tMs > biteT + 750UL)
+      return;
+    int fall = (int)((tMs - biteT) / 80UL);
+    int y1 = cy + 2 + fall;
+    int y2 = cy + 4 + (fall * 3) / 4;
+    if (y1 < SCREEN_HEIGHT - 1)
+      display.drawPixel(cx - 4, y1, SSD1306_WHITE);
+    if (y2 < SCREEN_HEIGHT - 1)
+      display.drawPixel(cx + 1, y2, SSD1306_WHITE);
+  };
+  drawCrumbs(1650UL);
+  drawCrumbs(3350UL);
+  drawCrumbs(5050UL);
+}
+
+// Realistic 3D perspective open V-book (36x14) with bookmark & curling page-flip
+static void drawOpenBookSprite(int cx, int cy, float flipProg) {
+  if (cy >= SCREEN_HEIGHT - 1)
+    return;
+  int bx = cx - 18;
+  // Dark outer hard-cover silhouette + subtle desk edge
+  display.fillRoundRect(bx - 1, cy - 2, 38, 16, 2, SSD1306_BLACK);
+  display.drawFastHLine(bx, cy + 12, 36, SSD1306_WHITE);
+  // Perspective angled V-pages (rises gracefully at center spine)
+  for (int col = 0; col < 17; col++) {
+    int leftLift = (col * 2) / 16; // 0 at outer edge -> +2px at spine
+    int xL = bx + 1 + col;
+    int xR = bx + 34 - col;
+    display.drawFastVLine(xL, cy + leftLift - 1, 11, SSD1306_WHITE);
+    display.drawFastVLine(xR, cy + leftLift - 1, 11, SSD1306_WHITE);
+  }
+  // Crisp spine crease notch & bottom hanging bookmark tip
+  display.drawFastVLine(cx - 1, cy + 1, 10, SSD1306_BLACK);
+  display.drawFastVLine(cx, cy + 1, 10, SSD1306_BLACK);
+  display.drawFastVLine(cx, cy + 12, 2, SSD1306_WHITE);
+  display.drawPixel(cx - 1, cy + 13, SSD1306_WHITE);
+
+  // Page text lines (left & right columns following page perspective)
+  if (flipProg <= 0.01f || flipProg >= 0.99f) {
+    for (int row = 0; row < 3; row++) {
+      int ry = cy + 2 + row * 3;
+      int wL = (row == 2) ? 9 : 12;
+      int wR = (row == 2) ? 10 : 12;
+      display.drawFastHLine(bx + 3, ry, wL, SSD1306_BLACK);
+      display.drawFastHLine(cx + 3, ry, wR, SSD1306_BLACK);
+    }
+  } else {
+    // Sweeping turning page sheet curling from right page -> center -> left page
+    int turnX = cx + 14 - iround(flipProg * 28.0f);
+    int archY = cy - 3 - iround(sinf(flipProg * PI_F) * 4.0f);
+    display.drawLine(cx, cy + 9, turnX, archY, SSD1306_BLACK);
+    display.drawLine(cx, cy + 8, turnX, archY + 1, SSD1306_WHITE);
+    display.drawLine(turnX, archY + 1, turnX, minI(SCREEN_HEIGHT - 2, archY + 9),
+                     SSD1306_WHITE);
+  }
+}
+
+// Chunky solid slanted rectangular bar matching Kiwi's rectangular face DNA
+// innerDropPx > 0 => "\  /" inward squeeze (sneeze), < 0 => "/  \" upward stretch
+static void drawSlantedRectBar(int cx, int cy, int w, int thick, int innerDropPx,
+                               bool isLeft) {
+  int halfW = maxI(8, w / 2);
+  int outerY = cy - innerDropPx / 2;
+  int innerY = cy + innerDropPx / 2;
+  int yL = isLeft ? outerY : innerY;
+  int yR = isLeft ? innerY : outerY;
+  int halfT = thick / 2;
+  int yTopL = yL - halfT;
+  int yBotL = yL + (thick - 1 - halfT);
+  int yTopR = yR - halfT;
+  int yBotR = yR + (thick - 1 - halfT);
+  int x0 = cx - halfW;
+  int x1 = cx + halfW;
+  display.fillTriangle(x0, yTopL, x1, yTopR, x1, yBotR, SSD1306_WHITE);
+  display.fillTriangle(x0, yTopL, x1, yBotR, x0, yBotL, SSD1306_WHITE);
+  // Crisp 1px outer-corner rounding to match Kiwi rounded rectangles
+  display.drawPixel(x0, yTopL, SSD1306_BLACK);
+  display.drawPixel(x1, yTopR, SSD1306_BLACK);
+  display.drawPixel(x0, yBotL, SSD1306_BLACK);
+  display.drawPixel(x1, yBotR, SSD1306_BLACK);
+}
+
+static void drawOneFlourishGlyph(Flourish fl, int x, int y, bool smallOnly);
+
+struct CameoPose {
+  bool active = false;
+  IdleCameoType type = CAMEO_NONE;
+  uint32_t t = 0;
+  uint32_t dur = 0;
+  float weight = 0.0f;
+  float gazeX = 0.0f;
+  float gazeY = 0.0f;
+  bool overrideGaze = false;
+  float tilt = 0.0f;
+  float offY = 0.0f;
+  float offX = 0.0f;
+  float scale = 1.0f;
+  float eyePerk = 0.0f;
+  float extraLidIn = 0.0f;
+  float extraLidOut = 0.0f;
+  float extraLidInR = -1.0f;
+  float hRScale = 1.0f;
+  float eyeConvergence = 0.0f;
+  int8_t slantedCloseDir = 0; // 0=none, +px=\ / sneeze pinch, -px=/ \ stretch
+  bool wideShockEyes = false;
+  float closeAmtL = 0.0f; // 0..1 smooth squash into flat rectangular bar
+  float closeAmtR = 0.0f;
+  float blush = 0.0f;
+  uint8_t mouthMode = 0; // 0=default, 1=oval/shape, 2=hide (book)
+  int mouthW = 12;
+  int mouthH = 3;
+  float mouthCurve = 0.6f;
+  float propLift = 0.0f;
+  int slideY = 0;
+  uint8_t bitesTaken = 0;
+  bool showAfterSparkle = false;
+};
+
+static CameoPose computeCameoPose(Emotion em, uint32_t now) {
+  CameoPose cp;
+  if (em != EMOTION_IDLE || idleCameoWeight <= 0.05f)
+    return cp;
+  uint32_t t0 = idleCameoStartAt.load();
+  IdleCameoType tp = (IdleCameoType)idleCameoType.load();
+  uint32_t dur = getIdleCameoDurationMs(tp);
+  if (t0 == 0 || tp <= CAMEO_NONE || tp >= CAMEO_COUNT || dur == 0)
+    return cp;
+
+  uint32_t t = (uint32_t)(now - t0);
+  if (t >= dur)
+    return cp;
+
+  cp.active = true;
+  cp.type = tp;
+  cp.t = t;
+  cp.dur = dur;
+  cp.weight = idleCameoWeight;
+
+  auto calcSlide = [&](uint32_t inMs, uint32_t outMs, int maxPx) -> int {
+    if (t < inMs) {
+      float p = 1.0f - (float)t / (float)inMs;
+      return iround(p * p * (float)maxPx);
+    }
+    if (t > dur - outMs) {
+      float p = (float)(t - (dur - outMs)) / (float)outMs;
+      return iround(p * p * (float)maxPx);
+    }
+    return 0;
+  };
+
+  switch (tp) {
+  case CAMEO_CHAI: {
+    cp.slideY = calcSlide(550UL, 600UL, 18);
+    auto evalSip = [&](uint32_t winStart) {
+      if (t < winStart || t >= winStart + 1400UL)
+        return;
+      uint32_t u = t - winStart;
+      float lift = 1.0f;
+      if (u < 320UL)
+        lift = 0.5f - 0.5f * cosf(((float)u / 320.0f) * PI_F);
+      else if (u >= 1050UL)
+        lift = 0.5f + 0.5f * cosf(((float)(u - 1050UL) / 350.0f) * PI_F);
+      cp.propLift = fmaxf(cp.propLift, lift);
+      float closeK = 0.0f;
+      if (u >= 200UL && u < 1260UL) {
+        if (u < 380UL)
+          closeK = (float)(u - 200UL) / 180.0f;
+        else if (u < 1060UL)
+          closeK = 1.0f;
+        else
+          closeK = (float)(1260UL - u) / 200.0f;
+      }
+      float ck = clampf(closeK, 0.0f, 1.0f);
+      cp.closeAmtL = fmaxf(cp.closeAmtL, ck);
+      cp.closeAmtR = fmaxf(cp.closeAmtR, ck);
+    };
+    evalSip(1250UL);
+    evalSip(4150UL);
+    cp.showAfterSparkle = (t >= 5600UL && t < 6850UL);
+    // Warm cozy dreamy lids while sniffing steam -> relaxed rectangular bars on sip
+    cp.extraLidIn = 4.2f * (1.0f - fminf(1.0f, cp.propLift));
+    cp.extraLidOut = 3.4f * (1.0f - fminf(1.0f, cp.propLift));
+    cp.overrideGaze = true;
+    cp.gazeX = (cp.propLift >= 0.35f) ? 1.8f : (4.2f + swing(now, 900.0f) * 0.35f);
+    cp.gazeY = (cp.propLift >= 0.35f) ? 1.5f : 2.6f;
+    cp.tilt = -1.6f * cp.propLift + swing(now, 800.0f) * 0.4f;
+    cp.blush = 0.72f * cp.weight;
+    cp.mouthMode = 1;
+    if (cp.propLift > 0.55f) {
+      cp.mouthW = 5;
+      cp.mouthH = 4;
+      cp.mouthCurve = 0.0f;
+    } else {
+      cp.mouthW = 13;
+      cp.mouthH = 3;
+      cp.mouthCurve = 0.85f;
+    }
+    break;
+  }
+
+  case CAMEO_COOKIE: {
+    cp.slideY = calcSlide(520UL, 600UL, 18);
+    if (t >= 1650UL) cp.bitesTaken = 1;
+    if (t >= 3350UL) cp.bitesTaken = 2;
+    if (t >= 5050UL) cp.bitesTaken = 3;
+
+    bool isChompOpen = false;
+    bool isChewHappy = false;
+    bool isBiteTwo = false;
+    auto evalBite = [&](uint32_t winStart, bool secondBite) {
+      if (t < winStart || t >= winStart + 1250UL)
+        return;
+      uint32_t u = t - winStart;
+      float lift = 1.0f;
+      if (u < 280UL)
+        lift = 0.5f - 0.5f * cosf(((float)u / 280.0f) * PI_F);
+      else if (u >= 720UL)
+        lift = 0.5f + 0.5f * cosf(((float)(u - 720UL) / 530.0f) * PI_F);
+      cp.propLift = fmaxf(cp.propLift, lift);
+      if (u >= 180UL && u < 480UL)
+        isChompOpen = true;
+      if (u >= 500UL && u < 1180UL) {
+        isChewHappy = true;
+        if (secondBite)
+          isBiteTwo = true;
+        else {
+          cp.closeAmtL = 1.0f;
+          cp.closeAmtR = 1.0f;
+        }
+      }
+    };
+    evalBite(1150UL, false);
+    evalBite(2850UL, true);
+    evalBite(4550UL, false);
+    if (isBiteTwo) {
+      cp.closeAmtR = 1.0f; // Cheeky rectangular bar wink on Bite 2!
+    }
+    // Wide eager hungry puppy eyes staring at cookie before bites!
+    if (!isChewHappy && cp.bitesTaken < 3) {
+      cp.eyePerk = 4.0f;
+      cp.scale = 1.06f;
+    }
+    if (t >= 5500UL && t < 6600UL) {
+      float ck = 1.0f - (float)(t - 5500UL) / 1100.0f;
+      cp.closeAmtL = fmaxf(cp.closeAmtL, ck);
+      cp.closeAmtR = fmaxf(cp.closeAmtR, ck);
+      cp.showAfterSparkle = true;
+    }
+    cp.overrideGaze = true;
+    cp.gazeX = (cp.bitesTaken >= 3) ? 0.0f : (4.2f * (1.0f - 0.5f * cp.propLift));
+    cp.gazeY = (cp.bitesTaken >= 3) ? 0.0f : 2.8f;
+    cp.tilt = isChewHappy ? swing(now, 170.0f) * 1.6f : -1.2f * cp.propLift;
+    cp.blush = 0.78f * cp.weight;
+    cp.mouthMode = 1;
+    if (isChompOpen) {
+      cp.mouthW = 10;
+      cp.mouthH = 7;
+      cp.mouthCurve = 0.0f;
+    } else if (isChewHappy) {
+      int chewOsc = iround(fabsf(swing(now, 150.0f)) * 4.0f);
+      cp.mouthW = 11 + chewOsc;
+      cp.mouthH = 2 + (chewOsc & 1);
+      cp.mouthCurve = 0.8f;
+    } else {
+      cp.mouthW = 13;
+      cp.mouthH = 3;
+      cp.mouthCurve = 0.9f;
+    }
+    break;
+  }
+
+  case CAMEO_SNEEZE: {
+    cp.overrideGaze = true;
+    if (t < 1450UL) {
+      // Cute human itchy-nose buildup leaning back slowly -> tight "\ /" rect squeeze
+      float p = (float)t / 1450.0f;
+      float ease = p * p;
+      cp.offY = -3.4f * ease + ((p > 0.45f) ? swing(now, 45.0f) * 0.8f : 0.0f);
+      cp.tilt = -3.6f * ease;
+      if (t >= 850UL) {
+        cp.slantedCloseDir = 6;
+      } else {
+        cp.eyePerk = -11.0f * ease;
+        cp.extraLidIn = 7.5f * ease;
+        cp.extraLidOut = 4.0f * ease;
+      }
+      cp.gazeX = 0.0f;
+      cp.gazeY = -1.6f * ease;
+      cp.mouthMode = 1;
+      cp.mouthW = 6;
+      cp.mouthH = 3;
+      cp.mouthCurve = -0.55f;
+    } else if (t < 1950UL) {
+      // Realistic human reflex: EYES SLAM TIGHTLY SHUT ("\ /" rect bars) AT SNEEZE!
+      float u = (float)(t - 1450UL) / 500.0f;
+      float snap = expf(-u * 4.2f);
+      cp.slantedCloseDir = 6;
+      cp.offY = 4.8f * snap;
+      cp.offX = -2.2f * snap;
+      cp.tilt = 3.5f * snap * cosf(u * 14.0f);
+      cp.scale = 1.0f + 0.08f * snap;
+      cp.mouthMode = 1;
+      cp.mouthW = 12;
+      cp.mouthH = 8;
+      cp.mouthCurve = 0.0f;
+    } else {
+      // Post-sneeze asymmetric blink open + shy embarrassed blush & side glance
+      float rp = (float)(t - 1950UL) / 2250.0f;
+      float shy = (rp < 0.78f) ? 1.0f : (1.0f - (rp - 0.78f) / 0.22f);
+      cp.extraLidIn = 5.5f * (1.0f - fminf(1.0f, rp * 1.8f));
+      cp.extraLidOut = 4.0f * (1.0f - fminf(1.0f, rp * 1.8f));
+      cp.hRScale = (rp < 0.45f) ? 0.72f : (0.72f + 0.28f * ((rp - 0.45f) / 0.55f));
+      cp.blush = 0.92f * shy;
+      cp.gazeX = -3.8f * shy;
+      cp.gazeY = 1.6f * shy;
+      cp.tilt = -1.4f * shy;
+      cp.mouthMode = 1;
+      cp.mouthW = 10;
+      cp.mouthH = 2;
+      cp.mouthCurve = 0.7f;
+    }
+    break;
+  }
+
+  case CAMEO_BUBBLE: {
+    cp.overrideGaze = true;
+    if (t < 3950UL) {
+      // Slightly cross-eyed concentrated puffing stare right at growing bubble
+      float puffFrac = (float)t / 3950.0f;
+      cp.eyeConvergence = 2.5f + puffFrac * 2.0f;
+      cp.gazeX = swing(now, 800.0f) * 0.4f;
+      cp.gazeY = 3.4f;
+      cp.extraLidIn = 4.2f;
+      cp.extraLidOut = 2.0f;
+      cp.blush = 0.58f * cp.weight;
+      cp.mouthMode = 1;
+      cp.mouthW = 4;
+      cp.mouthH = 3;
+      cp.mouthCurve = 0.0f;
+    } else if (t < 4500UL) {
+      // POP! Startled O_O shock eyes with wide jump!
+      float snap = 1.0f - (float)(t - 3950UL) / 550.0f;
+      cp.wideShockEyes = true;
+      cp.scale = 1.0f + 0.14f * snap;
+      cp.eyePerk = 6.0f * snap;
+      cp.mouthMode = 1;
+      cp.mouthW = 8;
+      cp.mouthH = 7;
+      cp.mouthCurve = 0.0f;
+    } else {
+      // Cheeky playful rectangular wink + giggle recovery
+      float gp = (float)(t - 4500UL) / 1900.0f;
+      float k = (gp < 0.7f) ? 1.0f : (1.0f - (gp - 0.7f) / 0.3f);
+      if (t < 5450UL) {
+        cp.closeAmtR = 1.0f;
+      } else {
+        cp.closeAmtL = k;
+        cp.closeAmtR = k;
+      }
+      cp.blush = 0.85f * k;
+      cp.offY = swing(now, 240.0f) * 1.0f * k;
+      cp.mouthMode = 1;
+      cp.mouthW = 16;
+      cp.mouthH = 5;
+      cp.mouthCurve = 1.0f;
+    }
+    break;
+  }
+
+  case CAMEO_BOOK: {
+    cp.slideY = calcSlide(480UL, 560UL, 16);
+    cp.offY = -2.2f;
+    // Studious slightly squinted left lid + curious perked right brow!
+    cp.extraLidIn = 4.2f;
+    cp.extraLidOut = 2.4f;
+    cp.extraLidInR = 1.8f;
+    cp.hRScale = 1.08f;
+    cp.mouthMode = 2; // Hide bottom mouth cleanly behind 3D open book
+    cp.overrideGaze = true;
+    uint32_t lineMs = t % 1100UL;
+    if (t >= 3750UL && t < 4250UL) {
+      // Page turn moment: glance to center + quick natural blink
+      cp.gazeX = 0.0f;
+      cp.gazeY = 2.8f;
+      if (t >= 3900UL && t < 4100UL) {
+        cp.closeAmtL = 1.0f;
+        cp.closeAmtR = 1.0f;
+      }
+    } else if (lineMs < 880UL) {
+      float lp = (float)lineMs / 880.0f;
+      cp.gazeX = -5.8f + lp * 11.6f;
+      cp.gazeY = 3.2f + ((t / 1100UL) % 2) * 0.9f;
+    } else {
+      float rp = (float)(lineMs - 880UL) / 220.0f;
+      cp.gazeX = 5.8f - rp * 11.6f;
+      cp.gazeY = 3.0f;
+    }
+    if (t >= 5800UL && t < 6900UL) {
+      // Brief "Aha! interesting line" bright-eyed focus
+      cp.extraLidIn = 1.0f;
+      cp.extraLidInR = 0.0f;
+      cp.eyePerk = 2.5f;
+    }
+    break;
+  }
+
+  case CAMEO_LOFI: {
+    cp.slideY = calcSlide(520UL, 600UL, 18);
+    float fade = 1.0f;
+    if (t < 450UL)
+      fade = (float)t / 450.0f;
+    else if (t > dur - 550UL)
+      fade = (float)(dur - t) / 550.0f;
+    cp.offY = 3.2f * fade + swing(now, 350.0f) * 1.7f * fade;
+    cp.tilt = swing(now, 700.0f) * 1.6f * fade;
+    cp.extraLidIn = 8.2f * fade;
+    cp.extraLidOut = 7.2f * fade;
+    if (t >= 4800UL && t < 6100UL) {
+      cp.closeAmtL = fade; // Blissed-out chorus beat rectangular bar close
+      cp.closeAmtR = fade;
+    }
+    cp.overrideGaze = true;
+    cp.gazeX = swing(now, 1400.0f) * 1.8f;
+    cp.gazeY = 1.4f;
+    cp.blush = 0.45f * fade;
+    cp.mouthMode = 1;
+    cp.mouthW = 12;
+    cp.mouthH = 3;
+    cp.mouthCurve = 0.65f;
+    break;
+  }
+
+  case CAMEO_STRETCH: {
+    cp.overrideGaze = true;
+    if (t < 1900UL) {
+      // Intense tight "/ \" upward rectangular morning stretch rising high!
+      float k = (t < 420UL) ? ((float)t / 420.0f) : 1.0f;
+      cp.slantedCloseDir = -4;
+      cp.offY = -4.2f * k;
+      cp.scale = 1.0f + 0.09f * k;
+      cp.tilt = swing(now, 380.0f) * 2.2f * k;
+      cp.mouthMode = 1;
+      cp.mouthW = 9;
+      cp.mouthH = 6;
+      cp.mouthCurve = 0.0f;
+    } else if (t < 2900UL) {
+      // Lazy heavy-eyelid exhale drop
+      float ep = (float)(t - 1900UL) / 1000.0f;
+      cp.offY = -4.2f * (1.0f - ep);
+      cp.scale = 1.0f + 0.09f * (1.0f - ep);
+      cp.extraLidIn = 7.5f;
+      cp.extraLidOut = 7.5f;
+      cp.blush = 0.55f * ep;
+      cp.mouthMode = 1;
+      cp.mouthW = 13;
+      cp.mouthH = 4;
+      cp.mouthCurve = 0.7f;
+    } else {
+      // Satisfied cozy post-stretch glow
+      float k = 1.0f - (float)(t - 2900UL) / (float)(dur - 2900UL);
+      cp.extraLidIn = 3.0f * k;
+      cp.extraLidOut = 3.0f * k;
+      cp.blush = 0.75f * k;
+      cp.mouthMode = 1;
+      cp.mouthW = 15;
+      cp.mouthH = 3;
+      cp.mouthCurve = 0.90f;
+    }
+    break;
+  }
+
+  default:
+    break;
+  }
+  return cp;
+}
+
+static void drawCameoProps(const CameoPose &cp, int mx, int myBase, int eyeLeftOuter,
+                           int eyeRightOuter, int eyeTopL, int eyeTopR,
+                           int eyeBotR, bool showMouth, uint32_t now) {
+  if (!cp.active)
+    return;
+
+  switch (cp.type) {
+  case CAMEO_CHAI: {
+    int cupX = mx + 15 - iround(cp.propLift * 10.0f);
+    int cupY = maxI(46, myBase - 1) - iround(cp.propLift * 3.0f) + cp.slideY;
+    drawChaiCupSprite(cupX, cupY, cp.propLift, eyeBotR, now);
+    break;
+  }
+
+  case CAMEO_COOKIE: {
+    int ckX = mx + 17 - iround(cp.propLift * 11.0f);
+    int ckY = maxI(48, myBase + 2) - iround(cp.propLift * 3.0f) + cp.slideY;
+    drawCookieSprite(ckX, ckY, cp.bitesTaken, cp.t);
+    break;
+  }
+
+  case CAMEO_SNEEZE: {
+    if (cp.t >= 1450UL && cp.t < 2050UL) {
+      int sp = (int)((cp.t - 1450UL) / 40UL);
+      int dx = mx + 8 + sp;
+      int dy = myBase - 2 + (sp / 2);
+      if (dx < SCREEN_WIDTH - 2 && dy < SCREEN_HEIGHT - 1) {
+        display.fillCircle(dx, dy, 1, SSD1306_WHITE);
+        display.drawPixel(dx + 3, dy - 3, SSD1306_WHITE);
+        display.drawPixel(dx + 4, dy + 2, SSD1306_WHITE);
+      }
+    }
+    break;
+  }
+
+  case CAMEO_BUBBLE: {
+    if (!showMouth)
+      break;
+    if (cp.t < 3950UL) {
+      float frac = (float)cp.t / 3950.0f;
+      int br = 2 + iround(frac * 6.0f);
+      int bx = mx + iround(swing(now, 450.0f) * 0.7f);
+      int by = maxI(eyeBotR + br + 1, minI(SCREEN_HEIGHT - br - 2, myBase + 2 - br / 2));
+      display.fillCircle(bx, by, br + 1, SSD1306_BLACK);
+      display.drawCircle(bx, by, br, SSD1306_WHITE);
+      if (br >= 4) {
+        display.drawPixel(bx - br / 2, by - br / 2 + 1, SSD1306_WHITE);
+      }
+    } else if (cp.t < 4450UL) {
+      int sp = 3 + (int)((cp.t - 3950UL) / 45UL);
+      int cxP = mx;
+      int cyP = myBase;
+      display.drawPixel(cxP - sp, cyP - sp / 2, SSD1306_WHITE);
+      display.drawPixel(cxP + sp, cyP - sp / 2, SSD1306_WHITE);
+      display.drawPixel(cxP - sp, cyP + sp / 2, SSD1306_WHITE);
+      display.drawPixel(cxP + sp, cyP + sp / 2, SSD1306_WHITE);
+      display.drawPixel(cxP, maxI(1, cyP - sp), SSD1306_WHITE);
+      display.drawPixel(cxP, minI(62, cyP + sp), SSD1306_WHITE);
+    }
+    break;
+  }
+
+  case CAMEO_BOOK: {
+    float flipProg = 0.0f;
+    if (cp.t >= 3750UL && cp.t < 4250UL) {
+      flipProg = (float)(cp.t - 3750UL) / 500.0f;
+    }
+    drawOpenBookSprite(mx, 50 + cp.slideY, flipProg);
+    break;
+  }
+
+  case CAMEO_LOFI: {
+    int hbY = 1 - (cp.slideY / 2);
+    if (hbY >= 0) {
+      // Sleek curved overhead headphone band well above eyes
+      int archL = maxI(4, eyeLeftOuter - 5);
+      int archR = minI(123, eyeRightOuter + 5);
+      display.drawFastHLine(archL + 6, hbY, (archR - archL) - 12, SSD1306_WHITE);
+      display.drawFastHLine(archL + 5, hbY + 1, (archR - archL) - 10, SSD1306_WHITE);
+      display.drawLine(archL, hbY + 6, archL + 6, hbY + 1, SSD1306_WHITE);
+      display.drawLine(archR, hbY + 6, archR - 6, hbY + 1, SSD1306_WHITE);
+    }
+    int cupL = maxI(1, eyeLeftOuter - 6) - (cp.slideY / 2);
+    int cupR = minI(122, eyeRightOuter + 2) + (cp.slideY / 2);
+    int earY = maxI(14, ((eyeTopL + eyeTopR) / 2) + 2);
+    if (cupL + 4 < eyeLeftOuter && cupL >= 0) {
+      display.fillRoundRect(cupL, earY, 5, 16, 2, SSD1306_WHITE);
+      display.drawFastVLine(cupL + 1, earY + 4, 8, SSD1306_BLACK);
+    }
+    if (cupR > eyeRightOuter && cupR + 5 <= SCREEN_WIDTH) {
+      display.fillRoundRect(cupR, earY, 5, 16, 2, SSD1306_WHITE);
+      display.drawFastVLine(cupR + 3, earY + 4, 8, SSD1306_BLACK);
+    }
+    // Pulsing lo-fi beat spark at top-right when not sliding
+    if (cp.slideY <= 2) {
+      int ny = 3 + iround(swing(now, 350.0f) * 1.5f);
+      drawOneFlourishGlyph(FL_NOTE, 121, maxI(1, ny), ((now / 420UL) & 1) != 0);
+    }
+    break;
+  }
+
+  case CAMEO_STRETCH: {
+    if (cp.t < 2450UL && ((cp.t / 180UL) & 1) == 0) {
+      drawOneFlourishGlyph(FL_SPARKLE, 7, 2, false);
+      drawOneFlourishGlyph(FL_SPARKLE, 120, 2, false);
+    }
+    break;
+  }
+
+  default:
+    break;
+  }
+
+  if (cp.showAfterSparkle) {
+    drawOneFlourishGlyph((((now / 280UL) & 1) == 0) ? FL_HEART : FL_SPARKLE,
+                         minI(122, maxI(118, eyeRightOuter + 4)),
+                         3 + iround(swing(now, 320.0f) * 1.5f), false);
+  }
+}
+
 static void drawOneFlourishGlyph(Flourish fl, int x, int y, bool smallOnly) {
   switch (fl) {
   case FL_HEART:
@@ -547,7 +1204,7 @@ static void drawFlourishAt(uint32_t now, const FaceRenderState &rs) {
       float e2 = 1.0f - (1.0f - p2) * (1.0f - p2);
       int y2 = 52 - iround(e2 * 22.0f);
       int dx2 = -iround(swing(dt, 140.0f) * 4.0f * p2);
-      drawOneFlourishGlyph(rs.flourish, 64 + 12 + dx2, y2, true);
+      drawOneFlourishGlyph(rs.flourish, 64 + 7 + dx2, y2, true);
     }
   }
 }
@@ -561,25 +1218,30 @@ static void drawQuestionMarkGlyph(int qx, int qy) {
   display.drawPixel(qx, qy + 7, SSD1306_WHITE);
 }
 
-// Custom clean vector Z renderer (crisp 1px lines on 128x64 OLED)
+// Custom clean vector Z renderer (crisp 1px small/medium, 2px bold bars for size >= 7)
 void drawCrispZ(int x, int y, int size) {
-  if (x < 0 || x + size > 128 || y < 0 || y + size > 64)
+  if (size < 3 || x < 0 || x + size > 128 || y < 0 || y + size > 64)
     return;
-  display.drawFastHLine(x, y, size, SSD1306_WHITE);
-  display.drawFastHLine(x, y + size - 1, size, SSD1306_WHITE);
-  display.drawLine(x + size - 1, y, x, y + size - 1, SSD1306_WHITE);
-  if (size >= 8) {
-    display.drawLine(x + size - 2, y, x - 1, y + size - 1, SSD1306_WHITE);
+  if (size >= 7) {
+    display.fillRect(x, y, size, 2, SSD1306_WHITE);
+    display.fillRect(x, y + size - 2, size, 2, SSD1306_WHITE);
+    display.drawLine(x + size - 1, y + 1, x, y + size - 2, SSD1306_WHITE);
+    display.drawLine(x + size - 2, y + 1, x + 1, y + size - 2, SSD1306_WHITE);
+  } else {
+    display.drawFastHLine(x, y, size, SSD1306_WHITE);
+    display.drawFastHLine(x, y + size - 1, size, SSD1306_WHITE);
+    display.drawLine(x + size - 1, y, x, y + size - 1, SSD1306_WHITE);
   }
 }
 
 static void drawSleepingFace(uint32_t now) {
   display.clearDisplay();
 
-  // 1. Organic, peaceful respiratory rhythm (~3.8s period = ~16 breaths/min)
+  // 1. Organic, peaceful respiratory rhythm (3.8s period = ~16 breaths/min)
   // Asymmetric cycle: gentle inhale lift (38%), relaxed exhale settle (62%)
-  uint32_t breathTime = now % 3800;
-  float phase = (float)breathTime / 3800.0f;
+  static constexpr uint32_t kSleepCycleMs = 3800UL;
+  uint32_t breathTime = now % kSleepCycleMs;
+  float phase = (float)breathTime / (float)kSleepCycleMs;
   float breath;
   if (phase < 0.38f) {
     breath = sinf((phase / 0.38f) * HALF_PI_F); // 0.0 -> 1.0 inhale
@@ -590,19 +1252,19 @@ static void drawSleepingFace(uint32_t now) {
   // Smooth chest/face elevation (0 to 2 pixels)
   int by = iround(breath * 2.0f);
 
-  // 2. Rare REM dream flutter: every 10 seconds, a subtle 180ms micro-flutter
+  // 2. Subtle REM micro-flutter once per 11.4s (never jerky)
   int flutter = 0;
-  if ((now % 10000 < 180) && ((now / 45) & 1)) {
+  if ((now % 11400UL < 160UL) && ((now / 45UL) & 1U)) {
     flutter = 1;
   }
 
-  int sleepY = 32 + by - flutter;
-  const int gapVal = 28;
-  const int cL = 64 - gapVal; // 36
-  const int cR = 64 + gapVal; // 92
+  int sleepY = 30 + by - flutter;
+  const int gapVal = 31;
+  const int cL = 64 - gapVal; // 33
+  const int cR = 64 + gapVal; // 95
 
-  // 3. Flat sleeping eye bars ("asleep": { "w": 30, "h": 3, "rt": 1, "rb": 1 })
-  const int SLEEP_W = 30;
+  // 3. Flat sleeping eye bars scaled cleanly for 1.3" OLED
+  const int SLEEP_W = 35;
   const int SLEEP_H = 3;
   const int SLEEP_R = 1;
   display.fillRoundRect(cL - SLEEP_W / 2, sleepY - 1, SLEEP_W, SLEEP_H, SLEEP_R,
@@ -610,46 +1272,103 @@ static void drawSleepingFace(uint32_t now) {
   display.fillRoundRect(cR - SLEEP_W / 2, sleepY - 1, SLEEP_W, SLEEP_H, SLEEP_R,
                         SSD1306_WHITE);
 
-  // 4. Subtle REM sleep murmur mouth when dreaming (10s window)
-  uint32_t remCycle = now % 10000UL;
-  if (remCycle < 900) {
-    if ((remCycle >= 100 && remCycle < 300) ||
-        (remCycle >= 500 && remCycle < 720)) {
-      display.drawCircle(64, sleepY + 18, 2, SSD1306_WHITE);
+  // 4. Breath-synced relaxed sleep mouth (respects showMouth toggle)
+  if (showMouth.load()) {
+    int my = sleepY + 19;
+    float puff = 0.0f;
+    if (phase >= 0.38f) {
+      float ex = (phase - 0.38f) / 0.62f; // 0..1 across exhale
+      if (ex >= 0.08f && ex <= 0.78f) {
+        puff = sinf(((ex - 0.08f) / 0.70f) * PI_F);
+      }
+    }
+    if (puff < 0.25f) {
+      // Calm resting dash line
+      display.drawFastHLine(61, my, 6, SSD1306_WHITE);
+    } else if (puff < 0.65f) {
+      // Gentle transition into tiny soft puff oval (4x3)
+      display.drawRoundRect(62, my - 1, 4, 3, 1, SSD1306_WHITE);
     } else {
-      display.drawFastHLine(62, sleepY + 18, 5, SSD1306_WHITE);
+      // Peak soft exhale sigh puff (5x4)
+      display.drawRoundRect(61, my - 2, 5, 4, 1, SSD1306_WHITE);
     }
   }
 
-  // 5. Two floating Z snore glyphs rising from right eye corner
-  for (int i = 0; i < 2; i++) {
-    uint32_t zTime = (now + (uint32_t)i * 1500) % 3000;
-    float zp = (float)zTime / 3000.0f; // 0.0 to 1.0
-
-    // Drift upward and to the right from the right eye corner
-    float sway = sinf(zp * PI_F) * 2.0f;
-    int zx = 106 + iround(zp * 10.0f + sway);
-    int zy = 24 - iround(zp * 20.0f);
-
-    if (zy >= 2 && zy <= 30 && zx <= 120) {
-      int zSize = (zp < 0.5f) ? 5 : 7;
-      bool visible = (zp <= 0.85f) || (((now / 50) & 1) != 0);
-      if (visible) {
-        drawCrispZ(zx, zy, zSize);
+  // 5. Occasional anime teardrop sleep nose-bubble (every 4th breath = ~15.2s)
+  uint32_t bubbleCycle = now % (kSleepCycleMs * 4UL);
+  if (bubbleCycle >= 1500UL && bubbleCycle < 5150UL) {
+    uint32_t bt = bubbleCycle - 1500UL;
+    int anchorX = 64;
+    int anchorY = sleepY + 5;
+    if (bt < 3350UL) {
+      int rad = 2;
+      if (bt < 900UL) {
+        float inf = (float)bt / 900.0f;
+        rad = 2 + iround(inf * 3.0f);
+      } else {
+        float throb = sinf(((float)(bt - 900UL) / (float)kSleepCycleMs) * PI_F * 2.0f);
+        rad = 5 + (throb < -0.45f ? -1 : 0);
       }
+      // Teardrop bulb offset down-right from pointed nose tip (anchorX, anchorY)
+      int bx = anchorX + rad + 1;
+      int byB = anchorY + rad;
+      int tMaj = (rad == 5) ? 4 : (rad >= 3 ? rad - 1 : 1);
+      int tMin = (rad == 5) ? 3 : tMaj;
+      display.fillCircle(bx, byB, rad, SSD1306_BLACK);
+      display.drawCircle(bx, byB, rad, SSD1306_WHITE);
+      display.fillTriangle(anchorX, anchorY, bx + tMaj, byB - tMin,
+                           bx - tMin, byB + tMaj, SSD1306_BLACK);
+      display.drawLine(anchorX, anchorY, bx + tMaj, byB - tMin, SSD1306_WHITE);
+      display.drawLine(anchorX, anchorY, bx - tMin, byB + tMaj, SSD1306_WHITE);
+      if (rad >= 4) {
+        display.drawPixel(bx + 1, byB + 2, SSD1306_WHITE);
+        display.drawPixel(bx + 2, byB + 1, SSD1306_WHITE);
+      }
+    } else {
+      // Cute 300ms pop burst before vanishing
+      int px = anchorX + 6;
+      int py = anchorY + 5;
+      int dOut = (bt < 3500UL) ? 4 : 6;
+      display.drawLine(px - dOut, py - dOut, px - dOut + 1, py - dOut + 1, SSD1306_WHITE);
+      display.drawLine(px + dOut, py - dOut, px + dOut - 1, py - dOut + 1, SSD1306_WHITE);
+      display.drawLine(px - dOut, py + dOut, px - dOut + 1, py + dOut - 1, SSD1306_WHITE);
+      display.drawLine(px + dOut, py + dOut, px + dOut - 1, py + dOut - 1, SSD1306_WHITE);
+    }
+  }
+
+  // 6. Three non-overlapping staggered z -> z -> Z glyphs synced with exhale
+  static const uint32_t kZSpawnMs[3] = {1350UL, 2100UL, 2850UL};
+  static constexpr uint32_t kZLifeMs = 2250UL;
+  for (int i = 0; i < 3; i++) {
+    uint32_t age = (breathTime + kSleepCycleMs - kZSpawnMs[i]) % kSleepCycleMs;
+    if (age >= kZLifeMs)
+      continue;
+    float zp = (float)age / (float)kZLifeMs; // 0.0 -> 1.0
+
+    int sz = 4;
+    if (zp < 0.28f) {
+      sz = 4;
+    } else if (zp < 0.58f) {
+      sz = 6;
+    } else if (zp < 0.88f) {
+      sz = 7;
+    } else if (zp < 0.94f) {
+      sz = 5; // Soft shrink-out dissolve
+    } else {
+      sz = 4;
+    }
+
+    float sway = sinf(zp * PI_F * 2.0f) * 1.2f;
+    int zx = 86 + iround(zp * 30.0f + sway);
+    int zy = 23 - iround(zp * 21.0f);
+
+    if (zy >= 1 && zy + sz <= 64 && zx >= 0 && zx + sz <= 128) {
+      drawCrispZ(zx, zy, sz);
     }
   }
 
   display.setTextSize(1);
   presentDisplay();
-}
-
-// ---------------------------------------------------------------------------
-// Skin accents and decorations
-// ---------------------------------------------------------------------------
-void drawSkinAccents(uint32_t now, int cxL, int cxR, int cy, int w, int h,
-                     int lidIn, int lidOut) {
-  // Accents reserved for future themes
 }
 
 // ---------------------------------------------------------------------------
@@ -860,6 +1579,9 @@ void drawFace(float soundLevel) {
     singMouthShift = approach(singMouthShift, 0.0f, 16.0f, dt);
   }
 
+  // ---- Living-Pet Idle Cameo Choreography -------------------------------
+  CameoPose cameo = computeCameoPose(rs.emotion, now);
+
   // ---- Gaze -------------------------------------------------------------
   float tx = rs.gazeTgtX, ty = rs.gazeTgtY;
   if (!isfinite(tx))
@@ -870,6 +1592,14 @@ void drawFace(float soundLevel) {
                           (isSpeechPlaying() && !rs.tgt.gazeLock);
 
   float spkAmp = speechActive ? getSpeechAmplitude() : 0.0f;
+  float spkStress = speechActive ? getSpeechStress() : 0.0f;
+  // Keep fast amplitude on mouth lip-sync, while heavily damping eye envelope
+  // so eyes stay calm and grounded instead of shaking on every syllable.
+  s_spkAmpEye = approachK(s_spkAmpEye, spkAmp, 1.0f - expf(-5.5f * dt));
+  s_spkStressEye =
+      approachK(s_spkStressEye, spkStress,
+                1.0f - expf((spkStress > s_spkStressEye ? -7.0f : -3.2f) * dt));
+
   float spkTilt = 0.0f;
   float spkEyePerk = 0.0f;
   if (reactNorm > 0.0f) {
@@ -878,6 +1608,8 @@ void drawFace(float soundLevel) {
   if (isSingingMood) {
     float lean = singMicRight ? 1.0f : -1.0f;
     spkTilt = lean + swing(now, 250.0f) * 1.2f;
+  } else if (cameo.active) {
+    spkTilt = cameo.tilt;
   } else if (rs.emotion == EMOTION_DIZZY) {
     spkTilt = swing(now, 180.0f) * 2.2f;
   }
@@ -885,11 +1617,10 @@ void drawFace(float soundLevel) {
     if (rs.emotion == EMOTION_SPEAKING || rs.emotion == EMOTION_HAPPY ||
         rs.emotion == EMOTION_EXCITED || rs.emotion == EMOTION_PROUD ||
         rs.emotion == EMOTION_CURIOUS || rs.emotion == EMOTION_CUTE) {
-      float storyAlt = (((now / 5000UL) & 1) == 0) ? 0.8f : -0.8f;
-      spkTilt = swing(now, 1450.0f) * 1.4f + storyAlt;
+      spkTilt = swing(now, 3600.0f) * 0.85f;
     }
-    if (spkAmp > 0.14f) {
-      spkEyePerk = clampf((spkAmp - 0.14f) * 8.0f, 0.0f, 2.0f);
+    if (s_spkStressEye > 0.12f) {
+      spkEyePerk = clampf((s_spkStressEye - 0.12f) * 1.8f, 0.0f, 1.5f);
     }
   }
 
@@ -953,43 +1684,77 @@ void drawFace(float soundLevel) {
       tx = dir * 1.2f + swing(now, 360.0f) * 1.1f;
       ty = -2.0f + cwing(now, 280.0f) * 0.7f;
     }
+  } else if (cameo.active && cameo.overrideGaze) {
+    tx = cameo.gazeX;
+    ty = cameo.gazeY;
   } else if (speechGazeActive) {
-    // Dynamic conversational gaze: mostly direct eye contact with user,
-    // punctuated by realistic thinking saccades and speech-reactive micro-nods.
+    // Dynamic conversational gaze: eye contact on user, natural phrase-pause
+    // blinks, and brief thinking glances during pauses.
+    static uint32_t s_speechPauseAt = 0;
+    static uint32_t s_speechActiveMs = 0;
+    static uint32_t s_lastPauseBlinkAt = 0;
+    if (speechActive) {
+      if (spkAmp >= 0.025f) {
+        s_speechActiveMs += (uint32_t)(dt * 1000.0f);
+        if (s_speechPauseAt != 0) {
+          s_speechPauseAt = 0;
+          // Re-lock eye contact smoothly when a new stressed phrase starts
+          speakLookingAtUser = true;
+          speakGazeTgtX = (float)random(-6, 7) * 0.1f;
+          speakGazeTgtY = -1.2f + (float)random(-3, 4) * 0.1f;
+          speakNextSaccadeAt = now + 1500 + random(0, 1300);
+        }
+      } else {
+        if (s_speechPauseAt == 0)
+          s_speechPauseAt = now;
+        if ((uint32_t)(now - s_speechPauseAt) >= 140UL &&
+            s_speechActiveMs >= 450UL && !eyeBlinking &&
+            (uint32_t)(now - s_lastPauseBlinkAt) >= 1500UL) {
+          triggerTouchBlink(now);
+          s_lastPauseBlinkAt = now;
+          s_speechActiveMs = 0;
+          if (random(0, 100) < 35) {
+            speakLookingAtUser = false;
+            speakGazeTgtX = (random(0, 2) == 0) ? -3.4f : 3.4f;
+            speakGazeTgtY = -1.6f;
+            speakNextSaccadeAt = now + 380 + random(0, 260);
+          }
+        }
+      }
+    } else {
+      s_speechPauseAt = 0;
+      s_speechActiveMs = 0;
+    }
+
     if ((int32_t)(now - speakNextSaccadeAt) >= 0) {
       if (!speakLookingAtUser) {
         speakLookingAtUser = true;
         speakGazeTgtX = (float)random(-8, 9) * 0.1f;
         speakGazeTgtY = -1.2f + (float)random(-4, 5) * 0.1f;
         speakNextSaccadeAt = now + 1500 + random(0, 1500);
-        if (!eyeBlinking && random(0, 100) < 35)
-          triggerTouchBlink(now);
       } else {
         speakLookingAtUser = false;
         int r = random(0, 100);
         if (r < 45) {
           speakGazeTgtX = (random(0, 2) == 0) ? -4.5f : 4.5f;
           speakGazeTgtY = -3.2f;
-          speakNextSaccadeAt = now + 500 + random(0, 500);
+          speakNextSaccadeAt = now + 450 + random(0, 450);
         } else if (r < 75) {
           speakGazeTgtX = (random(0, 2) == 0) ? -5.2f : 5.2f;
           speakGazeTgtY = -0.5f;
-          speakNextSaccadeAt = now + 400 + random(0, 450);
+          speakNextSaccadeAt = now + 380 + random(0, 400);
         } else {
           speakGazeTgtX = (float)random(-15, 16) * 0.1f;
           speakGazeTgtY = 2.0f;
-          speakNextSaccadeAt = now + 350 + random(0, 400);
+          speakNextSaccadeAt = now + 340 + random(0, 350);
         }
-        if (!eyeBlinking && random(0, 100) < 25)
-          triggerTouchBlink(now);
       }
     }
 
-    float spk = spkAmp;
-    float driftX = swing(now, 750.0f) * 0.35f;
-    float driftY = cwing(now, 820.0f) * 0.25f;
+    float driftX = swing(now, 1200.0f) * 0.25f;
+    float driftY = cwing(now, 1300.0f) * 0.18f;
     tx = speakGazeTgtX + driftX;
-    ty = speakGazeTgtY + driftY + (spk * 1.6f);
+    ty = speakGazeTgtY + driftY + (s_spkAmpEye * 0.45f);
   }
   if (!rs.tgt.gazeLock && reactNorm > 0.05f) {
     ty -= reactNorm * 2.2f;
@@ -1046,11 +1811,10 @@ void drawFace(float soundLevel) {
     }
     break;
   case EMOTION_SPEAKING: {
-    // Natural conversational speech cadence & head bounce tied to live speech
-    // energy!
-    float spk = getSpeechAmplitude();
-    offY = (swing(now, 450.0f) * 0.5f + spk * 3.2f);
-    sc = 1.0f + 0.015f * swing(now, 380.0f) + spk * 0.04f;
+    // Calm conversational nod without vertical eyeball jitter
+    offY = swing(now, 1400.0f) * 0.35f + s_spkAmpEye * 0.85f +
+           s_spkStressEye * 0.55f;
+    sc = 1.0f + s_spkAmpEye * 0.015f;
     break;
   }
   case EMOTION_EXCITED:
@@ -1143,9 +1907,13 @@ void drawFace(float soundLevel) {
   case EMOTION_EVIL:
     offY = swing(now, 150.0f) * 1.5f;
     break;
-  case EMOTION_CRYING:
-    offY = swing(now, 90.0f) * 1.5f;
+  case EMOTION_CRYING: {
+    float sobHeave = swing(now, 320.0f) * 1.6f;
+    float sniffJolt = (fastSinNorm((float)(now % 900UL) / 900.0f) > 0.85f) ? 1.4f : 0.0f;
+    offY = sobHeave + sniffJolt;
+    offX = swing(now, 190.0f) * 0.8f;
     break;
+  }
   case EMOTION_HEARTS:
     sc = 1.0f + 0.03f * fabsf(swing(now, 850.0f));
     break;
@@ -1177,17 +1945,34 @@ void drawFace(float soundLevel) {
        rs.emotion == EMOTION_PROUD || rs.emotion == EMOTION_CURIOUS ||
        rs.emotion == EMOTION_WINK || rs.emotion == EMOTION_SMUG ||
        rs.emotion == EMOTION_COOL || rs.emotion == EMOTION_SURPRISED);
-  if (hasLivelyBounce && !redMot) {
+  if (hasLivelyBounce && !redMot && !speechActive) {
     offY += swing(now, 480.0f) * 1.3f;
   }
   if (isSpeechPlaying() && rs.emotion != EMOTION_SPEAKING) {
-    float spk = getSpeechAmplitude();
-    offY += spk * 2.8f;
-    sc += spk * 0.035f;
+    offY += s_spkAmpEye * 0.8f + s_spkStressEye * 0.45f;
+    sc += s_spkAmpEye * 0.012f;
   } else if (reactNorm > 0.0f) {
     offY -= reactNorm * 2.2f + swing(now, 320.0f) * reactNorm * 1.3f;
     sc += reactNorm * 0.03f;
   }
+
+  if (cameo.active) {
+    offX += cameo.offX;
+    offY += cameo.offY;
+    sc *= cameo.scale;
+    eyeOffset += cameo.eyePerk;
+  }
+
+  // Smooth per-emotion body offsets & tilt so emotion changes glide seamlessly
+  const float kPose = 1.0f - expf(-9.5f * dt);
+  s_animOffX = approachK(s_animOffX, offX, kPose);
+  s_animOffY = approachK(s_animOffY, offY, kPose);
+  s_animSc = approachK(s_animSc, sc, kPose);
+  s_animTilt = approachK(s_animTilt, spkTilt, kPose);
+  offX = s_animOffX;
+  offY = s_animOffY;
+  sc = s_animSc;
+  spkTilt = s_animTilt;
 
   // ---- Eye geometry -----------------------------------------------------
   float openL = clampf(eyeOpenAmtL, 0.0f, 1.0f);
@@ -1202,7 +1987,6 @@ void drawFace(float soundLevel) {
   float gazeFactorR =
       1.0f -
       clampf(fabsf(gazeX) * (gazeX > 0.0f ? 0.011f : 0.006f), 0.0f, 0.08f);
-  int w = maxI(2, iround(faceNow.w * sc));
   int wL = maxI(2, iround(faceNow.w * sc * squashL * gazeFactorL));
   int wR = maxI(2, iround(faceNow.w * sc * squashR *
                           clampf(faceNow.wR, 0.2f, 2.0f) * gazeFactorR));
@@ -1238,25 +2022,35 @@ void drawFace(float soundLevel) {
   float headFollowTilt = redMot ? 0.0f : clampf(headLagX * 0.09f, -0.7f, 0.7f);
   int tiltPx = redMot ? 0 : iround(faceNow.headTilt + spkTilt + headFollowTilt);
   int cy = iround(faceNow.y + scleraShiftY);
-  int cyL = cy - tiltPx;
-  int cyR = cy + tiltPx;
-  int cxL = 64 - gap + scleraShiftX;
-  int cxR = 64 + gap + scleraShiftX;
+  int cyL = cy - tiltPx - (cameo.active ? iround(cameo.closeAmtL * 2.5f) : 0);
+  int cyR = cy + tiltPx - (cameo.active ? iround(cameo.closeAmtR * 2.5f) : 0);
+  int convPx = cameo.active ? iround(cameo.eyeConvergence) : 0;
+  int cxL = 64 - gap + scleraShiftX + convPx;
+  int cxR = 64 + gap + scleraShiftX - convPx;
 
   float hLf = hBaseReact * openL;
-  float hRf = hBaseReact * clampf(faceNow.hR, 0.1f, 2.0f) * openR;
+  float hRf = hBaseReact * clampf(faceNow.hR * (cameo.active ? cameo.hRScale : 1.0f), 0.1f, 2.0f) * openR;
+  if (cameo.active) {
+    if (cameo.closeAmtL > 0.001f)
+      hLf += (5.0f - hLf) * clampf(cameo.closeAmtL, 0.0f, 1.0f);
+    if (cameo.closeAmtR > 0.001f)
+      hRf += (5.0f - hRf) * clampf(cameo.closeAmtR, 0.0f, 1.0f);
+  }
   float speechCheekScale =
       (speechActive && rs.emotion == EMOTION_HAPPY) ? 0.45f : 1.0f;
   float spkCheekBump = 0.0f;
   if (speechActive &&
       (rs.emotion == EMOTION_SPEAKING || rs.emotion == EMOTION_EXCITED ||
        rs.emotion == EMOTION_PROUD || rs.emotion == EMOTION_CUTE)) {
-    spkCheekBump = clampf((spkAmp - 0.12f) * 14.0f, 0.0f, 3.5f);
+    spkCheekBump = clampf((s_spkAmpEye - 0.14f) * 6.0f, 0.0f, 1.8f);
   }
   float singCheekAdd = isSingingMood ? (singCloseAmt * 11.0f) : 0.0f;
-  float cheekL = faceNow.cheek * speechCheekScale + spkCheekBump + singCheekAdd;
-  float cheekR =
-      faceNow.cheekR * speechCheekScale + spkCheekBump + singCheekAdd;
+  float cheekL = (cameo.active && cameo.closeAmtL > 0.01f)
+                     ? 0.0f
+                     : (faceNow.cheek * speechCheekScale + spkCheekBump + singCheekAdd);
+  float cheekR = (cameo.active && cameo.closeAmtR > 0.01f)
+                     ? 0.0f
+                     : (faceNow.cheekR * speechCheekScale + spkCheekBump + singCheekAdd);
   if (eyeBlinking) {
     // Arch (happy) eyes never fully disappear while blinking
     if (cheekL >= 5 && hLf < 3)
@@ -1280,7 +2074,6 @@ void drawFace(float soundLevel) {
     }
   }
 
-  int h = maxI(0, minI(iround(hBase), SCREEN_HEIGHT - 4));
   int hL = maxI(0, minI(iround(hLf), SCREEN_HEIGHT - 4));
   int hR = maxI(0, minI(iround(hRf), SCREEN_HEIGHT - 4));
 
@@ -1320,14 +2113,35 @@ void drawFace(float soundLevel) {
   cy = (cyL + cyR) / 2;
 
   float extraLid = couplingLid + idleSighLid + idleYawnLid + idleSleepyDroop;
-  int lidInL = maxI(0, iround(faceNow.lidIn + extraLid));
-  int lidOutL = maxI(0, iround(faceNow.lidOut + extraLid));
-  int lidInR = maxI(0, iround(faceNow.lidInR + extraLid));
-  int lidOutR = maxI(0, iround(faceNow.lidOutR + extraLid));
+  float cLidInL = cameo.active ? cameo.extraLidIn : 0.0f;
+  float cLidInR = cameo.active
+                      ? (cameo.extraLidInR >= 0.0f ? cameo.extraLidInR
+                                                   : cameo.extraLidIn)
+                      : 0.0f;
+  float cLidOut = cameo.active ? cameo.extraLidOut : 0.0f;
+  int lidInL = maxI(0, iround(faceNow.lidIn + extraLid + cLidInL));
+  int lidOutL = maxI(0, iround(faceNow.lidOut + extraLid + cLidOut));
+  int lidInR = maxI(0, iround(faceNow.lidInR + extraLid + cLidInR));
+  int lidOutR = maxI(0, iround(faceNow.lidOutR + extraLid + cLidOut));
 
   display.clearDisplay();
-  bool gl = (faceNow.glint > 0.5f) || (reactNorm > 0.25f);
-  if (rs.emotion == EMOTION_COOL) {
+  bool gl = (faceNow.glint > 0.5f) || (reactNorm > 0.25f) ||
+            (cameo.active && cameo.type == CAMEO_COOKIE);
+  auto drawClosedRectBar = [&](int cxB, int cyB, int wB, int hB) {
+    int barH = maxI(4, minI(5, hB > 0 ? hB : 5));
+    display.fillRoundRect(cxB - wB / 2, cyB - barH / 2, wB, barH, 1,
+                          SSD1306_WHITE);
+  };
+  if (cameo.active && cameo.slantedCloseDir != 0) {
+    drawSlantedRectBar(cxL, cyL, wL, 5, cameo.slantedCloseDir, true);
+    drawSlantedRectBar(cxR, cyR, wR, 5, cameo.slantedCloseDir, false);
+  } else if (cameo.active && cameo.wideShockEyes) {
+    int shockR = minI(r + 2, minI(wL, hL) / 3);
+    drawEyeWithSkin(rs.skin, EMOTION_SURPRISED, rs.petMood, cxL, cyL, wL + 2,
+                    hL + 2, shockR, 0, 0, 0, true, true);
+    drawEyeWithSkin(rs.skin, EMOTION_SURPRISED, rs.petMood, cxR, cyR, wR + 2,
+                    hR + 2, shockR, 0, 0, 0, false, true);
+  } else if (rs.emotion == EMOTION_COOL) {
     drawCoolSunglasses(cxL, cyL, cxR, cyR, wL, wR, hL, hR, now);
   } else if (rs.emotion == EMOTION_DIZZY) {
     int maxR = maxI(12, minI(wL, hL) / 2);
@@ -1337,18 +2151,43 @@ void drawFace(float soundLevel) {
     drawDeadKoEye(cxL, cyL, wL, hL);
     drawDeadKoEye(cxR, cyR, wR, hR);
   } else {
-    drawEyeWithSkin(rs.skin, rs.emotion, rs.petMood, cxL, cyL, wL, hL, r,
-                    lidInL, lidOutL, iround(cheekL), true, gl);
-    drawEyeWithSkin(rs.skin, rs.emotion, rs.petMood, cxR, cyR, wR, hR, r,
-                    lidInR, lidOutR, iround(cheekR), false, gl);
-    drawSkinAccents(now, cxL, cxR, cy, w, h, lidInL, lidOutL);
+    if (cameo.active && (cameo.closeAmtL >= 0.82f || (cameo.closeAmtL > 0.35f && hL <= 6))) {
+      drawClosedRectBar(cxL, cyL, wL, hL);
+    } else {
+      drawEyeWithSkin(rs.skin, rs.emotion, rs.petMood, cxL, cyL, wL, hL, r,
+                      lidInL, lidOutL, iround(cheekL), true, gl);
+    }
+    if (cameo.active && (cameo.closeAmtR >= 0.82f || (cameo.closeAmtR > 0.35f && hR <= 6))) {
+      drawClosedRectBar(cxR, cyR, wR, hR);
+    } else {
+      drawEyeWithSkin(rs.skin, rs.emotion, rs.petMood, cxR, cyR, wR, hR, r,
+                      lidInR, lidOutR, iround(cheekR), false, gl);
+    }
   }
 
-  if (faceNow.blush > 0.2f) {
-    int blushYL = minI(48, cyL + maxI(8, h / 2 - iround(cheekL) / 3) + 2);
-    int blushYR = minI(48, cyR + maxI(8, h / 2 - iround(cheekR) / 3) + 2);
-    drawBlushMarks(cxL - 6, blushYL, faceNow.blush);
-    drawBlushMarks(cxR + 6, blushYR, faceNow.blush);
+  float effectiveBlush =
+      fmaxf(faceNow.blush, cameo.active ? cameo.blush : 0.0f);
+  if (effectiveBlush > 0.2f) {
+    bool isHeartMood =
+        (rs.emotion == EMOTION_HEARTS) ||
+        (rs.emotion == EMOTION_PETTED && rs.petMood == PET_LOVE);
+    auto calcBlushTopY = [&](int eyeCy, int eyeH, int eyeW, int eyeCheek) {
+      bool isArch = !isHeartMood && eyeH > 3 &&
+                    ((eyeCheek >= 11 && eyeCheek >= (eyeH * 38) / 100) ||
+                     (eyeCheek >= 9 && eyeH <= 16));
+      int eyeBot = isArch ? (eyeCy + maxI(4, minI(6, eyeW / 6)) / 2 + 3)
+                          : (eyeCy + eyeH - eyeH / 2);
+      // Keep >=4px clear gap below rendered eye bottom without hugging screen edge
+      return minI(55, maxI(eyeCy + 8, eyeBot + 4));
+    };
+    int blushYL = calcBlushTopY(cyL, hL, wL, iround(cheekL));
+    int blushYR = calcBlushTopY(cyR, hR, wR, iround(cheekR));
+    int shiftL =
+        (rs.emotion == EMOTION_CRYING) ? maxI(13, wL / 3) : maxI(9, wL / 4);
+    int shiftR =
+        (rs.emotion == EMOTION_CRYING) ? maxI(13, wR / 3) : maxI(9, wR / 4);
+    drawBlushMarks(maxI(9, cxL - shiftL), blushYL, effectiveBlush);
+    drawBlushMarks(minI(118, cxR + shiftR), blushYR, effectiveBlush);
   }
 
   // ---- Mouth (follows the head socket smoothly) -------------------------
@@ -1389,15 +2228,19 @@ void drawFace(float soundLevel) {
       float t = (float)(now % 600000UL) / 1000.0f;
       float nuance = 0.90f + 0.10f * sinf(t * 14.5f);
 
-      // Spectral shape: vowels -> taller rounder mouth, sibilants -> wider
-      // tighter slit
-      float wShape = 0.88f + 0.34f * bright;
-      float hShape = 1.15f - 0.38f * bright;
+      // Spectral vowel shaping: low <500Hz formants -> rounder 'O'/'U' oval,
+      // sibilants -> wider tighter slit; crisp closure speed on consonants
+      float vowelRound =
+          (!isSingingMood)
+              ? clampf((0.40f - bright) * 2.6f * normSpk, 0.0f, 1.0f)
+              : 0.0f;
+      float wShape = 0.88f + 0.34f * bright - 0.26f * vowelRound;
+      float hShape = 1.12f - 0.34f * bright + 0.22f * vowelRound;
       float tw = (13.0f + 8.0f * normSpk * nuance) * wShape;
       float th = (4.0f + 8.5f * normSpk) * hShape;
-      speakW = approach(speakW, clampf(tw, 9.0f, isSingingMood ? 15.0f : 26.0f),
-                        36.0f, dt);
-      speakH = approach(speakH, clampf(th, 3.0f, 12.0f), 48.0f, dt);
+      speakW = approach(speakW, clampf(tw, 8.0f, isSingingMood ? 15.0f : 26.0f),
+                        40.0f, dt);
+      speakH = approach(speakH, clampf(th, 3.0f, 12.0f), 56.0f, dt);
       int mw = iround(speakW);
       int mh = iround(speakH);
       int myTalk =
@@ -1407,6 +2250,8 @@ void drawFace(float soundLevel) {
       if (mh <= 3) {
         drawMouthShape(mxMouth, myTalk, mw, 2, faceNow.mouthCurve * 0.85f,
                        MOUTH_NORMAL);
+      } else if (vowelRound > 0.50f && mh >= 6) {
+        drawMouthShape(mxMouth, myTalk, mw, mh, 0.0f, MOUTH_NORMAL);
       } else if (faceNow.mouthCurve > 0.40f) {
         drawMouthShape(mxMouth, myTalk, mw, mh, faceNow.mouthCurve,
                        MOUTH_NORMAL);
@@ -1417,6 +2262,12 @@ void drawFace(float soundLevel) {
         drawMouthShape(mxMouth, myTalk, mw, mh, 0.0f, MOUTH_NORMAL);
       }
     }
+  } else if (cameo.active && cameo.mouthMode != 0) {
+    if (cameo.mouthMode == 1 && rs.showMouth) {
+      drawMouthShape(mx, myBase + 1, cameo.mouthW, cameo.mouthH,
+                     cameo.mouthCurve, MOUTH_NORMAL);
+    }
+    // mouthMode == 2 cleanly hides bottom mouth behind open book prop
   } else if (isSingingMood && rs.showMouth) {
     // Rhythmic melodic singing phrasing (cycles between open "O" notes and
     // happy lyrics)
@@ -1475,48 +2326,79 @@ void drawFace(float soundLevel) {
     }
   }
 
+  const int eyeLeftOuter = cxL - wL / 2;
+  const int eyeRightOuter = cxR + wR / 2;
+  const int eyeTopL = cyL - hL / 2;
+  const int eyeTopR = cyR - hR / 2;
+  auto placeTopRightBadge = [&](int halfW, int badgeH, int prefY, int &outX,
+                                int &outY) -> bool {
+    outX = maxI(118, minI(127 - halfW, eyeRightOuter + halfW + 2));
+    outY = maxI(1, prefY);
+    if (outX - halfW <= eyeRightOuter + 1 && outY + badgeH >= eyeTopR) {
+      int aboveY = eyeTopR - badgeH - 2;
+      if (aboveY >= 1) {
+        outY = aboveY;
+      } else if (outX - halfW <= eyeRightOuter) {
+        return false; // Skip drawing over eye when pressed into top-right corner
+      }
+    }
+    return true;
+  };
+
   if (rs.emotion == EMOTION_THINKING) {
     switch (rs.thinkMood) {
     case THINK_CURIOUS_LEFT:
       if (!eyeBlinking) {
-        int qy = 6 + iround(swing(now, 240.0f) * 2.0f);
-        drawQuestionMarkGlyph(12, qy);
+        int qx = maxI(3, minI(10, eyeLeftOuter - 5));
+        int qy = 2 + iround(swing(now, 240.0f) * 1.5f);
+        drawQuestionMarkGlyph(qx, maxI(1, qy));
       }
       break;
     case THINK_DEEP_CALCULATE: {
       int active = (int)((now / 260UL) % 3);
       for (int i = 0; i < 3; i++) {
-        display.fillCircle(105 + i * 7, 8, (i == active) ? 2 : 1,
+        display.fillCircle(57 + i * 7, 4, (i == active) ? 2 : 1,
                            SSD1306_WHITE);
       }
       break;
     }
     case THINK_RECALL_SKY: {
-      int sy = 6 + iround(swing(now, 280.0f) * 2.0f);
-      drawOneFlourishGlyph(FL_SPARKLE, 116, sy, (((now / 300UL) & 1) != 0));
+      int sx = 0, sy = 0;
+      if (placeTopRightBadge(3, 6, 3 + iround(swing(now, 280.0f) * 1.5f), sx,
+                             sy)) {
+        drawOneFlourishGlyph(FL_SPARKLE, sx, sy, (((now / 300UL) & 1) != 0));
+      }
       break;
     }
     case THINK_PUZZLED_TILT:
       if (!eyeBlinking) {
-        int qy = 6 + iround(swing(now, 240.0f) * 2.0f);
-        drawQuestionMarkGlyph(114, qy);
+        int qx = 0, qy = 0;
+        if (placeTopRightBadge(3, 8, 2 + iround(swing(now, 240.0f) * 1.5f), qx,
+                               qy)) {
+          drawQuestionMarkGlyph(qx, qy);
+        }
       }
       break;
     case THINK_AHA_BREW: {
       bool smallSpark = ((now / 260UL) & 1) != 0;
-      drawOneFlourishGlyph(smallSpark ? FL_STAR : FL_SPARKLE, 115, 7, false);
+      int sx = 0, sy = 0;
+      if (placeTopRightBadge(3, 6, 2, sx, sy)) {
+        drawOneFlourishGlyph(smallSpark ? FL_STAR : FL_SPARKLE, sx, sy, false);
+      }
       break;
     }
     case THINK_QUIZZICAL_RIGHT:
     default: {
       float p = (float)(now % 1200UL) / 1200.0f;
-      if (p > 0.15f)
-        display.fillCircle(112, 16, 1, SSD1306_WHITE);
+      int bx = maxI(117, minI(120, eyeRightOuter + 3));
+      if (p > 0.15f && bx - 1 > eyeRightOuter)
+        display.fillCircle(bx, 13, 1, SSD1306_WHITE);
       if (p > 0.45f)
-        display.fillCircle(116, 11, 2, SSD1306_WHITE);
+        display.fillCircle(minI(122, bx + 2), 9, 2, SSD1306_WHITE);
       if (p > 0.72f) {
-        display.fillCircle(122, 5, 3, SSD1306_WHITE);
-        display.drawPixel(121, 4, SSD1306_BLACK);
+        int b3x = minI(124, bx + 6);
+        display.fillCircle(b3x, 4, 3, SSD1306_WHITE);
+        display.drawPixel(b3x - 1, 3, SSD1306_BLACK);
       }
       break;
     }
@@ -1524,27 +2406,42 @@ void drawFace(float soundLevel) {
   }
 
   if (rs.emotion == EMOTION_EVIL) {
-    display.fillTriangle(cxL - 10, cyL - h / 2 - 1, cxL - 16, cyL - h / 2 - 9,
-                         cxL - 4, cyL - h / 2 - 1, SSD1306_WHITE);
-    display.fillTriangle(cxR + 4, cyR - h / 2 - 1, cxR + 16, cyR - h / 2 - 9,
-                         cxR + 10, cyR - h / 2 - 1, SSD1306_WHITE);
+    int baseL = maxI(9, eyeTopL - 1);
+    int baseR = maxI(9, eyeTopR - 1);
+    display.fillTriangle(cxL - 10, baseL, cxL - 16, maxI(1, baseL - 8),
+                         cxL - 4, baseL, SSD1306_WHITE);
+    display.fillTriangle(cxR + 4, baseR, cxR + 16, maxI(1, baseR - 8),
+                         cxR + 10, baseR, SSD1306_WHITE);
   }
 
   if (rs.emotion == EMOTION_CRYING) {
-    int tearY = (int)((now / 40) % 18);
-    int tearY2 = (tearY + 9) % 18;
-    // Tears shrink as they fall so they seem to drip away
-    display.fillCircle(cxL - w / 4, cyL + h / 2 + 2 + tearY, tearY > 12 ? 1 : 2,
-                       SSD1306_WHITE);
-    display.fillCircle(cxR + w / 4, cyR + h / 2 + 2 + tearY2,
-                       tearY2 > 12 ? 1 : 2, SSD1306_WHITE);
+    int baseY_L = cyL + maxI(6, hL / 2 - iround(cheekL) / 2);
+    int baseY_R = cyR + maxI(6, hR / 2 - iround(cheekR) / 2);
+    int fallSpan = 14;
+    int tearL = (int)((now / 48UL) % (uint32_t)fallSpan);
+    int tearR = (tearL + fallSpan / 2) % fallSpan;
+    int dropXL = cxL - maxI(4, wL / 5);
+    int dropXR = cxR + maxI(4, wR / 5);
+    int dropYL = minI(60, baseY_L + 1 + tearL);
+    int dropYR = minI(60, baseY_R + 1 + tearR);
+    // Crisp glistening tear well + falling 2px teardrop from both eyes
+    display.drawFastHLine(dropXL - 2, baseY_L, 5, SSD1306_WHITE);
+    display.drawFastHLine(dropXR - 2, baseY_R, 5, SSD1306_WHITE);
+    display.fillRoundRect(dropXL - 1, dropYL, 3, (tearL > 10) ? 3 : 4, 1,
+                          SSD1306_WHITE);
+    display.fillRoundRect(dropXR - 1, dropYR, 3, (tearR > 10) ? 3 : 4, 1,
+                          SSD1306_WHITE);
   }
 
   if (rs.emotion == EMOTION_HEARTS) {
-    int hYL = 5 + iround(swing(now, 650.0f) * 2.0f);
-    int hYR = 5 + iround(swing(now + 325UL, 650.0f) * 2.0f);
-    display.drawBitmap(4, hYL, heartBmp, 7, 6, SSD1306_WHITE);
-    display.drawBitmap(117, hYR, heartBmp, 7, 6, SSD1306_WHITE);
+    int hYL = maxI(1, 5 + iround(swing(now, 650.0f) * 2.0f));
+    int hYR = maxI(1, 5 + iround(swing(now + 325UL, 650.0f) * 2.0f));
+    int lx = maxI(1, minI(3, eyeLeftOuter - 9));
+    int rx = minI(120, maxI(118, eyeRightOuter + 2));
+    if (lx + 6 < eyeLeftOuter)
+      display.drawBitmap(lx, hYL, heartBmp, 7, 6, SSD1306_WHITE);
+    if (rx > eyeRightOuter)
+      display.drawBitmap(rx, hYR, heartBmp, 7, 6, SSD1306_WHITE);
   }
 
   if (isSingingMood) {
@@ -1576,60 +2473,104 @@ void drawFace(float soundLevel) {
       }
     }
 
-    int noteYR = 4 + iround(swing(now, 150.0f) * 2.0f);
-    display.fillCircle(118, noteYR + 4, 2, SSD1306_WHITE);
-    display.drawFastVLine(120, noteYR, 5, SSD1306_WHITE);
-    display.drawFastHLine(120, noteYR, 6, SSD1306_WHITE);
-    display.drawFastVLine(125, noteYR + 1, 4, SSD1306_WHITE);
-    display.fillCircle(124, noteYR + 5, 1, SSD1306_WHITE);
+    int noteYR = maxI(1, 2 + iround(swing(now, 150.0f) * 1.5f));
+    int nrx = minI(121, maxI(119, eyeRightOuter + 2));
+    if (nrx - 2 > eyeRightOuter || noteYR + 6 < eyeTopR) {
+      display.fillCircle(nrx, noteYR + 4, 2, SSD1306_WHITE);
+      display.drawFastVLine(nrx + 2, noteYR, 5, SSD1306_WHITE);
+      display.drawFastHLine(nrx + 2, noteYR, 4, SSD1306_WHITE);
+      display.drawFastVLine(nrx + 5, noteYR + 1, 4, SSD1306_WHITE);
+      display.fillCircle(nrx + 4, noteYR + 5, 1, SSD1306_WHITE);
+    }
 
-    int noteYL = 4 + iround(swing(now + 380UL, 160.0f) * 2.0f);
-    display.fillCircle(4, noteYL + 4, 2, SSD1306_WHITE);
-    display.drawFastVLine(6, noteYL, 5, SSD1306_WHITE);
-    display.drawFastHLine(6, noteYL, 3, SSD1306_WHITE);
+    int noteYL = maxI(1, 2 + iround(swing(now + 380UL, 160.0f) * 1.5f));
+    int nlx = maxI(3, minI(5, eyeLeftOuter - 5));
+    if (nlx + 4 < eyeLeftOuter || noteYL + 6 < eyeTopL) {
+      display.fillCircle(nlx, noteYL + 4, 2, SSD1306_WHITE);
+      display.drawFastVLine(nlx + 2, noteYL, 5, SSD1306_WHITE);
+      display.drawFastHLine(nlx + 2, noteYL, 3, SSD1306_WHITE);
+    }
+  }
+
+  if (cameo.active) {
+    drawCameoProps(cameo, mx, myBase, eyeLeftOuter, eyeRightOuter, eyeTopL,
+                   eyeTopR, cyR + hR / 2, rs.showMouth, now);
   }
 
   if (rs.emotion == EMOTION_NERVOUS) {
-    int swY = 10 + iround(swing(now, 200.0f) * 2.0f);
-    display.fillCircle(113, swY + 4, 2, SSD1306_WHITE);
-    display.drawFastVLine(113, swY, 3, SSD1306_WHITE);
-    display.drawPixel(112, swY + 2, SSD1306_WHITE);
-    display.drawPixel(114, swY + 2, SSD1306_WHITE);
+    int swX = 0, swY = 0;
+    if (placeTopRightBadge(3, 7, 5 + iround(swing(now, 200.0f) * 2.0f), swX,
+                           swY)) {
+      display.fillCircle(swX, swY + 4, 2, SSD1306_WHITE);
+      display.drawFastVLine(swX, swY, 3, SSD1306_WHITE);
+      display.drawPixel(swX - 1, swY + 2, SSD1306_WHITE);
+      display.drawPixel(swX + 1, swY + 2, SSD1306_WHITE);
+    }
+  }
+
+  if (rs.emotion == EMOTION_EXCITED) {
+    bool pulse = ((now / 220UL) & 1) == 0;
+    int sxR = 0, syR = 0;
+    if (placeTopRightBadge(3, 6, 4 + iround(swing(now, 320.0f) * 1.5f), sxR,
+                           syR)) {
+      drawOneFlourishGlyph(FL_SPARKLE, sxR, syR, !pulse);
+    }
+    int lx = maxI(3, minI(8, eyeLeftOuter - 4));
+    int ly = maxI(2, 4 - iround(swing(now, 320.0f) * 1.5f));
+    if (lx + 2 < eyeLeftOuter || ly + 6 < eyeTopL) {
+      drawOneFlourishGlyph(FL_SPARKLE, lx, ly, pulse);
+    }
+  }
+
+  if (rs.emotion == EMOTION_CURIOUS && !eyeBlinking) {
+    int qx = 0, qy = 0;
+    if (placeTopRightBadge(3, 8, 2 + iround(swing(now, 420.0f) * 1.5f), qx,
+                           qy)) {
+      drawQuestionMarkGlyph(qx, qy);
+    }
   }
 
   if (rs.emotion == EMOTION_CONFUSED && !eyeBlinking) {
-    int qy = 6 + iround(swing(now, 240.0f) * 2.0f);
-    drawQuestionMarkGlyph(114, qy);
+    int qx = 0, qy = 0;
+    if (placeTopRightBadge(3, 8, 3 + iround(swing(now, 240.0f) * 2.0f), qx,
+                           qy)) {
+      drawQuestionMarkGlyph(qx, qy);
+    }
   }
 
   if (rs.emotion == EMOTION_ANGRY) {
-    int ax = 113;
-    int ay = 9;
-    bool big = (((now / 260UL) & 1) == 0);
-    int rOff = big ? 3 : 2;
-    display.drawFastHLine(ax - rOff, ay - 1, 2, SSD1306_WHITE);
-    display.drawFastVLine(ax - 1, ay - rOff, 2, SSD1306_WHITE);
-    display.drawFastHLine(ax + 1, ay + 1, 2, SSD1306_WHITE);
-    display.drawFastVLine(ax + 1, ay + 1, 2, SSD1306_WHITE);
-    if (big) {
-      display.drawPixel(ax - 2, ay + 2, SSD1306_WHITE);
-      display.drawPixel(ax + 2, ay - 2, SSD1306_WHITE);
+    int ax = 0, ay0 = 0;
+    if (placeTopRightBadge(4, 7, 2, ax, ay0)) {
+      int ay = ay0 + 3;
+      bool big = (((now / 260UL) & 1) == 0);
+      int rOff = big ? 3 : 2;
+      display.drawFastHLine(ax - rOff, ay - 1, 2, SSD1306_WHITE);
+      display.drawFastVLine(ax - 1, ay - rOff, 2, SSD1306_WHITE);
+      display.drawFastHLine(ax + 1, ay + 1, 2, SSD1306_WHITE);
+      display.drawFastVLine(ax + 1, ay + 1, 2, SSD1306_WHITE);
+      if (big) {
+        display.drawPixel(ax - 2, ay + 2, SSD1306_WHITE);
+        display.drawPixel(ax + 2, ay - 2, SSD1306_WHITE);
+      }
     }
   }
 
   if (rs.emotion == EMOTION_SURPRISED &&
       (uint32_t)(now - rs.emotionStartedAt) < 550UL) {
-    display.drawLine(6, 6, 11, 11, SSD1306_WHITE);
-    display.drawLine(14, 3, 16, 9, SSD1306_WHITE);
-    display.drawLine(121, 6, 116, 11, SSD1306_WHITE);
-    display.drawLine(113, 3, 111, 9, SSD1306_WHITE);
+    display.drawLine(1, 4, 5, 7, SSD1306_WHITE);
+    display.drawLine(2, 10, 6, 11, SSD1306_WHITE);
+    display.drawLine(126, 4, 122, 7, SSD1306_WHITE);
+    display.drawLine(125, 10, 121, 11, SSD1306_WHITE);
   }
 
   if (rs.emotion == EMOTION_PROUD || rs.emotion == EMOTION_SMUG) {
     int phase = (int)((now / 350UL) % 3);
-    int sx = (phase == 0) ? 114 : (phase == 1 ? 111 : 116);
-    int sy = (phase == 0) ? 7 : (phase == 1 ? 11 : 9);
-    drawOneFlourishGlyph(FL_STAR, sx, sy, phase == 1);
+    int sx = 0, sy = 0;
+    int prefY = (phase == 0) ? 2 : (phase == 1 ? 5 : 3);
+    if (placeTopRightBadge(3, 5, prefY, sx, sy)) {
+      drawOneFlourishGlyph(FL_STAR, sx + (phase == 1 ? -1 : 0), sy,
+                           phase == 1);
+    }
   }
 
   if (rs.emotion == EMOTION_DIZZY) {
@@ -1637,7 +2578,7 @@ void drawFace(float soundLevel) {
     float p = (float)(now % 900UL) / 900.0f;
     for (int k = 0; k < 2; k++) {
       float ph = p + (float)k * 0.5f;
-      int sx = 64 + iround(fastSinNorm(ph + 0.25f) * 11.0f);
+      int sx = 64 + iround(fastSinNorm(ph + 0.25f) * 9.0f);
       int sy = 7 + iround(fastSinNorm(ph) * 2.5f);
       drawOneFlourishGlyph(FL_STAR, sx, sy - 2, (k & 1) != 0);
     }
@@ -1645,15 +2586,15 @@ void drawFace(float soundLevel) {
 
   if (rs.emotion == EMOTION_PARTY) {
     if (((now / 150) % 2) == 0) {
-      display.fillRect(15, 11, 2, 2, SSD1306_WHITE);
-      display.fillRect(111, 13, 2, 2, SSD1306_WHITE);
-      display.fillRect(19, 19, 2, 2, SSD1306_WHITE);
-      display.fillRect(107, 21, 2, 2, SSD1306_WHITE);
+      display.fillRect(3, 8, 2, 2, SSD1306_WHITE);
+      display.fillRect(123, 10, 2, 2, SSD1306_WHITE);
+      display.fillRect(58, 5, 2, 2, SSD1306_WHITE);
+      display.fillRect(68, 13, 2, 2, SSD1306_WHITE);
     } else {
-      display.fillRect(13, 15, 2, 2, SSD1306_WHITE);
-      display.fillRect(113, 9, 2, 2, SSD1306_WHITE);
-      display.fillRect(17, 23, 2, 2, SSD1306_WHITE);
-      display.fillRect(109, 17, 2, 2, SSD1306_WHITE);
+      display.fillRect(2, 16, 2, 2, SSD1306_WHITE);
+      display.fillRect(124, 18, 2, 2, SSD1306_WHITE);
+      display.fillRect(63, 7, 2, 2, SSD1306_WHITE);
+      display.fillRect(59, 15, 2, 2, SSD1306_WHITE);
     }
   }
 
@@ -1662,6 +2603,7 @@ void drawFace(float soundLevel) {
   float holdProg = getTopTouchHoldProgress();
   if (holdProg > 0.01f) {
     int bw = maxI(4, iround(60.0f * clampf(holdProg, 0.0f, 1.0f)));
+    display.fillRect(32, 59, 64, 5, SSD1306_BLACK);
     display.drawRoundRect(33, 60, 62, 4, 1, SSD1306_WHITE);
     display.fillRect(34, 61, bw, 2, SSD1306_WHITE);
   }

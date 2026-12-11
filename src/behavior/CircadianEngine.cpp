@@ -1,6 +1,7 @@
 #include "behavior/CircadianEngine.h"
-#include "config/AppConfig.h"
 #include "commands/ActionExecutor.h"
+#include "commands/ReminderService.h"
+#include "config/AppConfig.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceEngine.h"
 #include "face/SleepyWakeAnim.h"
@@ -9,6 +10,7 @@
 static bool s_prevInWindow = false;
 static bool s_prevInWindowValid = false;
 static time_t s_lastScheduleEpoch = 0;
+static time_t s_manualWakeEpoch = 0;
 
 static int startTotalMinutes() {
   return circadianSleepStart * 60 + circadianSleepStartMin;
@@ -42,7 +44,7 @@ bool isCircadianScheduleActiveNow() {
   return (curM >= startM && curM < endM);
 }
 
-int computeSecondsUntilScheduleWake() {
+static int computeRawSecondsUntilScheduleWake() {
   if (!circadianSleepEnabled || !timeSynced)
     return 0;
   int startM = startTotalMinutes();
@@ -52,12 +54,28 @@ int computeSecondsUntilScheduleWake() {
 
   struct tm ti;
   if (!getLocalTime(&ti, 50)) {
-    return 60;
+    return 0;
   }
   int curSec = ti.tm_hour * 3600 + ti.tm_min * 60 + ti.tm_sec;
   int endSec = endM * 60;
   int secUntilEnd = (endSec <= curSec) ? ((24 * 3600 - curSec) + endSec)
                                        : (endSec - curSec);
+  if (secUntilEnd <= 0)
+    secUntilEnd = 24 * 3600;
+  return secUntilEnd;
+}
+
+int computeSecondsUntilScheduleWake() {
+  if (!circadianSleepEnabled || !timeSynced)
+    return 0;
+  int startM = startTotalMinutes();
+  int endM = endTotalMinutes();
+  if (startM == endM)
+    return 0;
+
+  int secUntilEnd = computeRawSecondsUntilScheduleWake();
+  if (secUntilEnd <= 0)
+    return 60;
   if (secUntilEnd < 60)
     secUntilEnd = 60;
   if (secUntilEnd > 24 * 3600)
@@ -70,6 +88,12 @@ void startManualSleep() {
   inCircadianSleep = false;
   circadianSkipTonight = false;
   circadianTempWakeUntil = 0;
+  s_manualWakeEpoch = 0;
+  int secToWake = computeRawSecondsUntilScheduleWake();
+  time_t nowEp = time(nullptr);
+  if (secToWake > 0 && nowEp > 1700000000L) {
+    s_manualWakeEpoch = nowEp + (time_t)secToWake;
+  }
   showClockScreen = false;
   showWeatherScreen = false;
   bannerActive = false;
@@ -83,6 +107,7 @@ void wakeKiwiFromSleep(bool skipScheduleTonight, uint32_t tempWakeMs,
                        bool playWakeAnim) {
   manualSleep = false;
   inCircadianSleep = false;
+  s_manualWakeEpoch = 0;
   if (skipScheduleTonight && isCircadianScheduleActiveNow()) {
     circadianSkipTonight = true;
   }
@@ -146,6 +171,7 @@ void onCircadianScheduleChanged() {
   circadianTempWakeUntil = 0;
   s_prevInWindowValid = false;
   s_lastScheduleEpoch = 0;
+  s_manualWakeEpoch = 0;
 
   if (!circadianSleepEnabled) {
     if (inCircadianSleep && !manualSleep) {
@@ -219,9 +245,25 @@ void checkCircadianSleep() {
   }
 
   if (manualSleep) {
+    if (circadianSleepEnabled && timeSynced &&
+        startTotalMinutes() != endTotalMinutes() && nowEp > 1700000000L) {
+      if (s_manualWakeEpoch == 0) {
+        int secToWake = computeRawSecondsUntilScheduleWake();
+        if (secToWake > 0) {
+          s_manualWakeEpoch = nowEp + (time_t)secToWake;
+        }
+      } else if (nowEp >= s_manualWakeEpoch) {
+        Serial.println("[CIRCADIAN] Scheduled wake epoch reached during manual sleep -> Morning wake!");
+        s_prevInWindow = isSleepTime;
+        s_prevInWindowValid = true;
+        wakeKiwiFromSleep(false, 0, true);
+        return;
+      }
+    }
     if (currentEmotion != EMOTION_SLEEPING && returnIdleAt == 0 &&
         emotionAutoReturnAt == 0 && !showClockScreen && !showWeatherScreen &&
-        !sleepyFallAsleepIsActive() && !sleepyWakeIsActive()) {
+        !showReminderScreen && !isReminderRinging() && !isRobotTimerRinging() &&
+        !bannerActive && !sleepyFallAsleepIsActive() && !sleepyWakeIsActive()) {
       setEmotion(EMOTION_SLEEPING);
       updateDisplayBrightnessMode();
     }
@@ -257,7 +299,9 @@ void checkCircadianSleep() {
       }
     } else if (currentEmotion != EMOTION_SLEEPING && returnIdleAt == 0 &&
                emotionAutoReturnAt == 0 && !showClockScreen &&
-               !showWeatherScreen && !sleepyFallAsleepIsActive() &&
+               !showWeatherScreen && !showReminderScreen &&
+               !isReminderRinging() && !isRobotTimerRinging() &&
+               !bannerActive && !sleepyFallAsleepIsActive() &&
                !sleepyWakeIsActive()) {
       setEmotion(EMOTION_SLEEPING);
       updateDisplayBrightnessMode();

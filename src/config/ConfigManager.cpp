@@ -51,6 +51,10 @@ static uint32_t calcConfigCrc() {
   crc = crcFeedStr(crc, fishModel);
   crc = crcFeedStr(crc, fishVoice);
   crc = crcFeedStr(crc, fishKey);
+  crc = crcFeedStr(crc, geminiTtsEndpoint);
+  crc = crcFeedStr(crc, geminiTtsModel);
+  crc = crcFeedStr(crc, geminiTtsVoice);
+  crc = crcFeedStr(crc, geminiTtsKey);
   crc = crcFeedStr(crc, replyLang);
   crc = crcFeedStr(crc, weatherCity);
   crc = crcFeedStr(crc, weatherLat);
@@ -74,13 +78,14 @@ static uint32_t calcConfigCrc() {
       (int32_t)touchActTopDbl,
       (int32_t)touchActTopTpl,
       (int32_t)touchActTopHold,
+#if ENABLE_CHEEK_SENSORS
       (int32_t)touchActLeftTap,
       (int32_t)touchActLeftDbl,
       (int32_t)touchActRightTap,
       (int32_t)touchActRightDbl,
       (int32_t)touchActLeftHold,
       (int32_t)touchActRightHold,
-      micSlotLocked.load() ? micSlot : -1,
+#endif
       faceTweenMs.load(),
       maxChatHistory,
       sttTrailingMs,
@@ -93,6 +98,7 @@ static uint32_t calcConfigCrc() {
                      (uint8_t)hungerEnabled,
                      (uint8_t)soundReactiveEnabled.load(),
                      (uint8_t)wakeWordEnabled.load(),
+                     (uint8_t)followUpOnQuestion,
                      wakeWordModel,
                      (uint8_t)wakeWordSpikeTrigger,
                      (uint8_t)rgbLedEnabled.load(),
@@ -100,7 +106,6 @@ static uint32_t calcConfigCrc() {
                      (uint8_t)boredomEnabled,
                      (uint8_t)showMouth.load(),
                      (uint8_t)touchFeedbackSound,
-                     (uint8_t)micSlotLocked.load(),
                      (uint8_t)reducedMotionEnabled.load()};
   crc = esp_rom_crc32_le(crc, flags, sizeof(flags));
   float flts[] = {ttsPace, wakeWordCutoff, wakeWordGain, sttNoiseK, sttRelK};
@@ -174,9 +179,14 @@ String normalizeTtsProvider(const String &v) {
 
   s.toLowerCase();
 
-  if (s == "sarvam" || s == "fish" || s == "fishaudio")
-
-    return (s == "fishaudio") ? "fish" : s;
+  if (s == "sarvam" || s == "fish" || s == "fishaudio" || s == "gemini" ||
+      s == "google") {
+    if (s == "fishaudio")
+      return "fish";
+    if (s == "google")
+      return "gemini";
+    return s;
+  }
 
   return "sarvam";
 }
@@ -351,6 +361,27 @@ void loadConfig() {
 
   fishKey = sanitizeField(prefs.getString("fishkey", fishKey));
 
+  geminiTtsEndpoint = sanitizeUrl(
+      prefs.getString("gemttsurl", DEFAULT_GEMINI_TTS_URL),
+      DEFAULT_GEMINI_TTS_URL);
+
+  geminiTtsModel = sanitizeField(
+      prefs.getString("gemttsmodel", DEFAULT_GEMINI_TTS_MODEL),
+      DEFAULT_GEMINI_TTS_MODEL);
+
+  geminiTtsVoice = sanitizeField(
+      prefs.getString("gemttsvoice", DEFAULT_GEMINI_TTS_VOICE),
+      DEFAULT_GEMINI_TTS_VOICE);
+
+  geminiTtsKey = sanitizeField(prefs.getString("gemttskey", ""));
+
+  if (geminiTtsEndpoint.indexOf("generativelanguage.googleapis.com") >= 0 &&
+      geminiTtsModel.length() > 0) {
+    geminiTtsEndpoint =
+        "https://generativelanguage.googleapis.com/v1beta/models/" +
+        geminiTtsModel + ":generateContent";
+  }
+
   replyLang = sanitizeField(prefs.getString("replang", ""));
 
   speakerVolume = prefs.getInt("volume", 70);
@@ -395,25 +426,43 @@ void loadConfig() {
   soundReactiveEnabled = prefs.getBool("snd_react", false);
   reducedMotionEnabled = prefs.getBool("red_mot", false);
   wakeWordEnabled = prefs.getBool("ww_en", true);
+  followUpOnQuestion = prefs.getBool("fup_q", true);
   wakeWordModel = prefs.getUChar("ww_model", WAKE_WORD_HEY_KIWI);
   if (wakeWordModel > WAKE_WORD_HEY_KIWI)
     wakeWordModel = WAKE_WORD_HEY_KIWI;
 
-  wakeWordCutoff = prefs.getFloat("ww_cutoff", 0.94f);
+  wakeWordCutoff = prefs.getFloat("ww_cutoff", 0.96f);
   if (!prefs.getBool("ww_kiwi_v4", false)) {
-    // One-time upgrade to newly trained Hey Kiwi v4 model (cutoff=0.94)
+    // One-time upgrade to newly trained Hey Kiwi v4 model (cutoff=0.96)
     wakeWordModel = WAKE_WORD_HEY_KIWI;
-    wakeWordCutoff = 0.94f;
+    wakeWordCutoff = 0.96f;
     prefs.end();
     if (prefs.begin("myrobot", false)) {
       prefs.putUChar("ww_model", wakeWordModel);
       prefs.putFloat("ww_cutoff", wakeWordCutoff);
       prefs.putBool("ww_kiwi_v4", true);
+      prefs.putBool("ww_kiwi_v5", true);
       prefs.end();
     }
     prefs.begin("myrobot", true);
     Serial.printf("[CONFIG] Wake word upgraded to Hey Kiwi (cutoff=%.2f)\n",
                   wakeWordCutoff);
+  } else if (!prefs.getBool("ww_kiwi_v5", false)) {
+    // Tighten default Hey Kiwi threshold from 0.94/0.95 -> 0.96 to curb false triggers
+    bool bumped = false;
+    if (wakeWordModel == WAKE_WORD_HEY_KIWI && wakeWordCutoff < 0.96f) {
+      wakeWordCutoff = 0.96f;
+      bumped = true;
+    }
+    prefs.end();
+    if (prefs.begin("myrobot", false)) {
+      if (bumped) {
+        prefs.putFloat("ww_cutoff", wakeWordCutoff);
+      }
+      prefs.putBool("ww_kiwi_v5", true);
+      prefs.end();
+    }
+    prefs.begin("myrobot", true);
   }
 
   rgbLedEnabled = prefs.getBool("rgb_en", true);
@@ -454,6 +503,12 @@ void loadConfig() {
 
   weatherLon = sanitizeField(prefs.getString("wthr_lon", "77.2090"), "77.2090");
 
+  emailBridgeUrl = sanitizeField(prefs.getString("mail_url", ""));
+  emailBridgeToken = sanitizeField(prefs.getString("mail_tok", ""));
+  emailAlertsEnabled = prefs.getBool("mail_alrt", true);
+  emailReadAloud = prefs.getBool("mail_spk", true);
+  emailPollMinutes = constrain(prefs.getInt("mail_mins", 2), 1, 30);
+
   touchDebounceMs = prefs.getInt("tch_deb", 35);
 
   if (touchDebounceMs < 10)
@@ -465,24 +520,25 @@ void loadConfig() {
   touchFeedbackSound = prefs.getBool("tch_snd", true);
 
   touchActTopTap = (TouchAction)prefs.getInt("act_top_tap", (int)TOUCH_ACT_PET);
-  if ((int)touchActTopTap < 0 || (int)touchActTopTap > (int)TOUCH_ACT_NONE) {
+  if ((int)touchActTopTap < 0 || (int)touchActTopTap > (int)TOUCH_ACT_CAMEO) {
     touchActTopTap = TOUCH_ACT_PET;
   }
   touchActTopDbl =
       (TouchAction)prefs.getInt("act_top_dbl", (int)TOUCH_ACT_CLOCK);
-  if ((int)touchActTopDbl < 0 || (int)touchActTopDbl > (int)TOUCH_ACT_NONE) {
+  if ((int)touchActTopDbl < 0 || (int)touchActTopDbl > (int)TOUCH_ACT_CAMEO) {
     touchActTopDbl = TOUCH_ACT_CLOCK;
   }
   touchActTopTpl =
       (TouchAction)prefs.getInt("act_top_tpl", (int)TOUCH_ACT_CYCLE_SKIN);
-  if ((int)touchActTopTpl < 0 || (int)touchActTopTpl > (int)TOUCH_ACT_NONE) {
+  if ((int)touchActTopTpl < 0 || (int)touchActTopTpl > (int)TOUCH_ACT_CAMEO) {
     touchActTopTpl = TOUCH_ACT_CYCLE_SKIN;
   }
   touchActTopHold =
       (TouchAction)prefs.getInt("act_top_hld", (int)TOUCH_ACT_LISTEN);
-  if ((int)touchActTopHold < 0 || (int)touchActTopHold > (int)TOUCH_ACT_NONE) {
+  if ((int)touchActTopHold < 0 || (int)touchActTopHold > (int)TOUCH_ACT_CAMEO) {
     touchActTopHold = TOUCH_ACT_LISTEN;
   }
+#if ENABLE_CHEEK_SENSORS
   touchActLeftTap =
       (TouchAction)prefs.getInt("act_lt_tap", (int)TOUCH_ACT_DISMISS);
 
@@ -500,6 +556,7 @@ void loadConfig() {
 
   touchActRightHold =
       (TouchAction)prefs.getInt("act_rt_hld", (int)TOUCH_ACT_PET);
+#endif
 
   int savedMic = prefs.getInt("micslot", -1);
   if (savedMic == 0 || savedMic == 1) {
@@ -531,7 +588,7 @@ void loadConfig() {
   Serial.println("[AP] AP Password loaded from NVS");
 
   mdnsHostname = sanitizeHostname(prefs.getString("hostname", "kiwi"));
-  int defaultHist = psramFound() ? 16 : 4;
+  int defaultHist = psramFound() ? 8 : 4;
   maxChatHistory = prefs.getInt("chat_hist", defaultHist);
   if (maxChatHistory < 1 || maxChatHistory > MAX_CHAT_HISTORY)
     maxChatHistory = defaultHist;
@@ -541,9 +598,9 @@ void loadConfig() {
     faceTweenMs = FACE_TWEEN_MS;
 
   // STT Adaptive Endpointer Parameters
-  sttTrailingMs = prefs.getInt("stt_trail_ms", 450);
+  sttTrailingMs = prefs.getInt("stt_trail_ms", 380);
   if (sttTrailingMs < 100 || sttTrailingMs > 3000)
-    sttTrailingMs = 450;
+    sttTrailingMs = 380;
   sttNoiseK = prefs.getFloat("stt_noise_k", 2.2f);
   if (sttNoiseK < 1.1f || sttNoiseK > 10.0f)
     sttNoiseK = 2.2f;
@@ -567,13 +624,12 @@ void loadConfig() {
       prefs.putInt("act_top_dbl", (int)touchActTopDbl);
       prefs.putInt("act_top_tpl", (int)touchActTopTpl);
       prefs.putInt("act_top_hld", (int)touchActTopHold);
-      prefs.putBool("top_hold_v2", true);
       prefs.putInt("cfg_ver", 2);
       prefs.end();
     }
     Serial.println("[CONFIG] Migrated Top Head to Single-Sensor Hold-to-Listen "
                    "profile (cfg_ver=2)");
-    return;
+    prefs.begin("myrobot", true);
   }
 
   if (prefs.isKey("cfg_crc")) {
@@ -695,8 +751,20 @@ bool saveConfigImmediate() {
   putStr("groqstturl", groqSttEndpoint);
   putStr("groqsttkey", groqSttKey);
   putStr("groqsttmodel", groqSttModel);
-  putStr("prompt", systemPrompt);
-  putStr("custom_prompt", systemPrompt);
+  if (prefs.isKey("prompt")) {
+    prefs.remove("prompt");
+    wroteAny = true;
+  }
+  if (prefs.isKey("top_hold_v2")) {
+    prefs.remove("top_hold_v2");
+    wroteAny = true;
+  }
+  if (personalityMode == "custom" || systemPrompt != DEFAULT_PROMPT) {
+    putStr("custom_prompt", systemPrompt);
+  } else if (prefs.isKey("custom_prompt")) {
+    prefs.remove("custom_prompt");
+    wroteAny = true;
+  }
   putStr("persona", personalityMode);
   putStr("llmprov", llmProvider);
   putStr("llmurl", llmEndpoint);
@@ -715,6 +783,10 @@ bool saveConfigImmediate() {
   putStr("fishmodel", fishModel);
   putStr("fishvoice", fishVoice);
   putStr("fishkey", fishKey);
+  putStr("gemttsurl", geminiTtsEndpoint);
+  putStr("gemttsmodel", geminiTtsModel);
+  putStr("gemttsvoice", geminiTtsVoice);
+  putStr("gemttskey", geminiTtsKey);
   putStr("replang", replyLang);
   putInt("volume", speakerVolume);
   putInt("disp_bright", displayBrightness);
@@ -729,6 +801,7 @@ bool saveConfigImmediate() {
   putBool("snd_react", soundReactiveEnabled);
   putBool("red_mot", reducedMotionEnabled);
   putBool("ww_en", wakeWordEnabled);
+  putBool("fup_q", followUpOnQuestion);
   putFlt("ww_cutoff", wakeWordCutoff);
   putUChar("ww_model", wakeWordModel);
   putFlt("ww_gain", wakeWordGain);
@@ -741,6 +814,11 @@ bool saveConfigImmediate() {
   putInt("circ_emin", circadianSleepEndMin);
   putBool("boredom", boredomEnabled);
   putInt("boredom_mins", boredomMinutes);
+  putStr("mail_url", emailBridgeUrl);
+  putStr("mail_tok", emailBridgeToken);
+  putBool("mail_alrt", emailAlertsEnabled);
+  putBool("mail_spk", emailReadAloud);
+  putInt("mail_mins", emailPollMinutes);
   putInt("eyeskin", (int)currentEyeSkin);
   putBool("showmouth", showMouth);
   putStr("wthr_city", weatherCity);
@@ -752,12 +830,14 @@ bool saveConfigImmediate() {
   putInt("act_top_dbl", (int)touchActTopDbl);
   putInt("act_top_tpl", (int)touchActTopTpl);
   putInt("act_top_hld", (int)touchActTopHold);
+#if ENABLE_CHEEK_SENSORS
   putInt("act_lt_tap", (int)touchActLeftTap);
   putInt("act_lt_dbl", (int)touchActLeftDbl);
   putInt("act_rt_tap", (int)touchActRightTap);
   putInt("act_rt_dbl", (int)touchActRightDbl);
   putInt("act_lt_hld", (int)touchActLeftHold);
   putInt("act_rt_hld", (int)touchActRightHold);
+#endif
 
   if (micSlotLocked) {
     putInt("micslot", micSlot);

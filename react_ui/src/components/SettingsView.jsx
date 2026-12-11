@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react'
 import {
-  Wifi, Key, Mic, Brain, Volume2, Hand, CloudSun, Sparkles, User, Save, RefreshCw,
+  Wifi, Key, Mic, Brain, Volume2, Hand, CloudSun, Mail, Sparkles, User, Save, RefreshCw,
   Plus, Trash2, CheckCircle2, Eye, EyeOff, ChevronDown, X
 } from 'lucide-react'
 import FluxSelect from './FluxSelect'
@@ -14,6 +14,7 @@ const SETTING_TABS = [
   { id: 'voice', lbl: 'Voice AI' },
   { id: 'touch', lbl: 'Touch' },
   { id: 'weather', lbl: 'Weather' },
+  { id: 'gmail', lbl: 'Gmail' },
   { id: 'persona', lbl: 'Personality' },
   { id: 'diary', lbl: 'Memory' }
 ]
@@ -24,7 +25,8 @@ const API_KEY_FIELDS = [
   { name: 'sttkey', label: 'SARVAM STT API (OPTIONAL)', placeholder: 'Shares Sarvam AI key if blank' },
   { name: 'groqkey', label: 'GROQ CLOUD API', placeholder: 'gsk_...' },
   { name: 'groqsttkey', label: 'GROQ STT API (OPTIONAL)', placeholder: 'Shares Groq Cloud key if blank' },
-  { name: 'fishkey', label: 'FISH AUDIO API', placeholder: 'fa_...' }
+  { name: 'fishkey', label: 'FISH AUDIO API', placeholder: 'fa_...' },
+  { name: 'geminittskey', label: 'GEMINI TTS API (OPTIONAL)', placeholder: 'Shares Google Gemini key if blank' }
 ]
 
 const VAD_FIELDS = [
@@ -41,7 +43,7 @@ const MIC_MODE_OPTIONS = [
 ]
 
 const WAKE_WORD_MODEL_OPTIONS = [
-  { val: '1', lbl: 'Hey Kiwi (Custom v4 · 0.94)' },
+  { val: '1', lbl: 'Hey Kiwi (Custom v4 · 0.96)' },
   { val: '0', lbl: 'Alexa (0.90)' }
 ]
 
@@ -65,6 +67,7 @@ const TOUCH_ACTION_OPTIONS = [
   { val: 'clock', lbl: 'Show Clock Screen' },
   { val: 'weather', lbl: 'Show Weather Screen' },
   { val: 'skin', lbl: 'Cycle OLED Eye Skin' },
+  { val: 'cameo', lbl: 'Play Fun Gesture (Chai/Cookie/Sneeze...)' },
   { val: 'pet', lbl: 'Pet Reaction / Cuddle' },
   { val: 'tickle', lbl: 'Tickle Laugh Mode' },
   { val: 'vol_up', lbl: 'Volume Up (+10%)' },
@@ -108,11 +111,11 @@ const LLM_PROVIDER_OPTIONS = [
 ]
 
 const LLM_GEMINI_MODELS = [
-  { val: 'gemini-2.5-flash', lbl: 'gemini-2.5-flash' },
-  { val: 'gemini-2.5-flash-lite', lbl: 'gemini-2.5-flash-lite' },
-  { val: 'gemini-3.5-flash-lite', lbl: 'gemini-3.5-flash-lite' },
+  { val: 'gemini-3.5-flash-lite', lbl: 'gemini-3.5-flash-lite (Fastest)' },
+  { val: 'gemini-3.8-flash', lbl: 'gemini-3.8-flash' },
   { val: 'gemini-3.1-flash-lite', lbl: 'gemini-3.1-flash-lite' },
-  { val: 'gemini-3.8-flash', lbl: 'gemini-3.8-flash' }
+  { val: 'gemini-2.5-flash', lbl: 'gemini-2.5-flash' },
+  { val: 'gemini-2.5-flash-lite', lbl: 'gemini-2.5-flash-lite (Legacy)' }
 ]
 
 const LLM_GROQ_MODELS = [
@@ -122,7 +125,46 @@ const LLM_GROQ_MODELS = [
 
 const TTS_PROVIDER_OPTIONS = [
   { val: 'sarvam', lbl: 'Sarvam AI' },
+  { val: 'gemini', lbl: 'Google Gemini TTS' },
   { val: 'fish', lbl: 'Fish Audio' }
+]
+
+const TTS_GEMINI_MODELS = [
+  { val: 'gemini-3.8-flash-lite-tts', lbl: 'gemini-3.8-flash-lite-tts (Fast · Default)' },
+  { val: 'gemini-3.8-flash-tts', lbl: 'gemini-3.8-flash-tts (High Fidelity)' }
+]
+
+const TTS_GEMINI_VOICES = [
+  { val: 'Puck', lbl: 'Puck (Upbeat · Default)' },
+  { val: 'Kore', lbl: 'Kore (Firm · Clear)' },
+  { val: 'Zephyr', lbl: 'Zephyr (Bright)' },
+  { val: 'Charon', lbl: 'Charon (Informative)' },
+  { val: 'Fenrir', lbl: 'Fenrir (Excitable)' },
+  { val: 'Leda', lbl: 'Leda (Youthful)' },
+  { val: 'Orus', lbl: 'Orus (Firm)' },
+  { val: 'Aoede', lbl: 'Aoede (Breezy)' },
+  { val: 'Callirrhoe', lbl: 'Callirrhoe (Easy-going)' },
+  { val: 'Autonoe', lbl: 'Autonoe (Bright)' },
+  { val: 'Enceladus', lbl: 'Enceladus (Breathy)' },
+  { val: 'Iapetus', lbl: 'Iapetus (Clear)' },
+  { val: 'Umbriel', lbl: 'Umbriel (Easy-going)' },
+  { val: 'Algieba', lbl: 'Algieba (Smooth)' },
+  { val: 'Despina', lbl: 'Despina (Smooth)' },
+  { val: 'Erinome', lbl: 'Erinome (Clear)' },
+  { val: 'Algenib', lbl: 'Algenib (Gravelly)' },
+  { val: 'Rasalgethi', lbl: 'Rasalgethi (Informative)' },
+  { val: 'Laomedeia', lbl: 'Laomedeia (Upbeat)' },
+  { val: 'Achernar', lbl: 'Achernar (Soft)' },
+  { val: 'Alnilam', lbl: 'Alnilam (Firm)' },
+  { val: 'Schedar', lbl: 'Schedar (Even)' },
+  { val: 'Gacrux', lbl: 'Gacrux (Mature)' },
+  { val: 'Pulcherrima', lbl: 'Pulcherrima (Forward)' },
+  { val: 'Achird', lbl: 'Achird (Friendly)' },
+  { val: 'Zubenelgenubi', lbl: 'Zubenelgenubi (Casual)' },
+  { val: 'Vindemiatrix', lbl: 'Vindemiatrix (Gentle)' },
+  { val: 'Sadachbia', lbl: 'Sadachbia (Lively)' },
+  { val: 'Sadaltager', lbl: 'Sadaltager (Knowledgeable)' },
+  { val: 'Sulafat', lbl: 'Sulafat (Warm)' }
 ]
 
 const TTS_SARVAM_MODELS = [
@@ -244,6 +286,7 @@ export default function SettingsView({
     groqkey: '',
     groqsttkey: '',
     fishkey: '',
+    geminittskey: '',
     sttprovider: 'sarvam',
     sttlang: 'auto',
     stturl: 'https://api.sarvam.ai/speech-to-text',
@@ -254,16 +297,18 @@ export default function SettingsView({
     stt_noise_k: 2.2,
     stt_rel_k: 0.20,
     stt_max_sil: 1200,
+    ww_en: '1',
     ww_model: '1',
-    ww_cutoff: 0.94,
+    ww_cutoff: 0.96,
     ww_gain: 8.0,
     ww_spike: '0',
+    fup_q: '1',
     mic_mode: 'auto',
     llmprovider: 'gemini',
     replang: '',
     chat_hist: '16',
-    llmmodel: 'gemini-2.5-flash',
-    llmurl: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+    llmmodel: 'gemini-3.5-flash-lite',
+    llmurl: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
     groqmodel: 'openai/gpt-oss-120b',
     groqurl: 'https://api.groq.com/openai/v1/chat/completions',
     ttsprovider: 'sarvam',
@@ -274,6 +319,9 @@ export default function SettingsView({
     fishurl: 'https://api.fish.audio/v1/tts',
     fishmodel: 's2.1-pro-free',
     fishvoice: 'default',
+    geminittsurl: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-lite-tts:generateContent',
+    geminittsmodel: 'gemini-3.8-flash-lite-tts',
+    geminittsvoice: 'Puck',
     tch_snd: '1',
     tch_deb: 30,
     face_tween: 220,
@@ -284,6 +332,11 @@ export default function SettingsView({
     wthr_city: '',
     wthr_lat: '',
     wthr_lon: '',
+    mail_url: '',
+    mail_tok: '',
+    mail_alrt: '1',
+    mail_spk: '1',
+    mail_mins: '2',
     personality: 'friendly',
     prompt: '',
     mem_name: '',
@@ -301,6 +354,9 @@ export default function SettingsView({
   const [showAllKeys, setShowAllKeys] = useState(false)
   const [revealedKeys, setRevealedKeys] = useState({})
   const [showPass, setShowPass] = useState(false)
+  const [showMailTok, setShowMailTok] = useState(false)
+  const [checkingMail, setCheckingMail] = useState(false)
+  const [mailTestInfo, setMailTestInfo] = useState(null)
   const [showVad, setShowVad] = useState(false)
   const [scanningWifi, setScanningWifi] = useState(false)
   const [wifiNetworks, setWifiNetworks] = useState([])
@@ -337,6 +393,11 @@ export default function SettingsView({
       if (loadedLlmUrl && loadedLlmUrl.includes('generativelanguage.googleapis.com') && loadedLlmModel) {
         loadedLlmUrl = `https://generativelanguage.googleapis.com/v1beta/models/${loadedLlmModel}:generateContent`
       }
+      const loadedGemTtsModel = config.tts?.geminiModel || prev.geminittsmodel
+      let loadedGemTtsUrl = config.tts?.geminiUrl || prev.geminittsurl
+      if (loadedGemTtsUrl && loadedGemTtsUrl.includes('generativelanguage.googleapis.com') && loadedGemTtsModel) {
+        loadedGemTtsUrl = `https://generativelanguage.googleapis.com/v1beta/models/${loadedGemTtsModel}:generateContent`
+      }
 
       const incoming = {
         ssid: config.wifi?.ssid || config.wifiSSID || config.ssid || prev.ssid,
@@ -347,6 +408,7 @@ export default function SettingsView({
         groqkey: config.llm?.groqKey || config.groqKey || prev.groqkey,
         groqsttkey: config.stt?.groqKey || config.groqSttKey || prev.groqsttkey,
         fishkey: config.tts?.fishKey || config.fishKey || prev.fishkey,
+        geminittskey: config.tts?.geminiKey || prev.geminittskey,
         sttprovider: config.stt?.provider || config.sttProvider || prev.sttprovider,
         sttlang: config.stt?.lang || config.sttLang || prev.sttlang,
         stturl: config.stt?.url || config.sttEndpoint || prev.stturl,
@@ -357,10 +419,12 @@ export default function SettingsView({
         stt_noise_k: config.sttVad?.noiseK ?? prev.stt_noise_k,
         stt_rel_k: config.sttVad?.relK ?? prev.stt_rel_k,
         stt_max_sil: config.sttVad?.maxSilenceMs ?? prev.stt_max_sil,
+        ww_en: config.wakeWord?.enabled != null ? (config.wakeWord.enabled ? '1' : '0') : prev.ww_en,
         ww_model: config.wakeWord?.model != null ? String(config.wakeWord.model) : prev.ww_model,
         ww_cutoff: config.wakeWord?.cutoff ?? prev.ww_cutoff,
         ww_gain: config.wakeWord?.gain ?? prev.ww_gain,
         ww_spike: config.wakeWord?.spike != null ? (config.wakeWord.spike ? '1' : '0') : prev.ww_spike,
+        fup_q: config.wakeWord?.listenOnQ != null ? (config.wakeWord.listenOnQ ? '1' : '0') : prev.fup_q,
         mic_mode: config.mic ? (config.mic.locked ? String(config.mic.slot ?? 0) : 'auto') : prev.mic_mode,
         llmprovider: config.llm?.provider || config.llmProvider || prev.llmprovider,
         replang: config.replyLang ?? prev.replang,
@@ -377,6 +441,9 @@ export default function SettingsView({
         fishurl: config.tts?.fishUrl || config.fishEndpoint || prev.fishurl,
         fishmodel: config.tts?.fishModel || config.fishModel || prev.fishmodel,
         fishvoice: config.tts?.fishVoice || config.fishVoice || prev.fishvoice,
+        geminittsurl: loadedGemTtsUrl,
+        geminittsmodel: loadedGemTtsModel,
+        geminittsvoice: config.tts?.geminiVoice || prev.geminittsvoice,
         tch_snd: config.touch?.sound != null ? (config.touch.sound ? '1' : '0') : prev.tch_snd,
         tch_deb: config.touch?.deb ?? prev.tch_deb,
         face_tween: config.faceTweenMs ?? prev.face_tween,
@@ -387,6 +454,11 @@ export default function SettingsView({
         wthr_city: config.weather?.city || config.weatherCity || prev.wthr_city,
         wthr_lat: config.weather?.lat || config.weatherLat || prev.wthr_lat,
         wthr_lon: config.weather?.lon || config.weatherLon || prev.wthr_lon,
+        mail_url: config.email?.url ?? prev.mail_url,
+        mail_tok: config.email?.token ?? prev.mail_tok,
+        mail_alrt: config.email?.alerts != null ? (config.email.alerts ? '1' : '0') : prev.mail_alrt,
+        mail_spk: config.email?.speak != null ? (config.email.speak ? '1' : '0') : prev.mail_spk,
+        mail_mins: config.email?.mins != null ? String(config.email.mins) : prev.mail_mins,
         personality: config.personality || prev.personality,
         prompt: (() => {
           const loadedPersona = config.personality || prev.personality || 'friendly'
@@ -429,8 +501,12 @@ export default function SettingsView({
         updated.llmurl = `https://generativelanguage.googleapis.com/v1beta/models/${val}:generateContent`
         dirtyFieldsRef.current.add('llmurl')
       }
+      if (name === 'geminittsmodel' && (!prev.geminittsurl || prev.geminittsurl.includes('generativelanguage.googleapis.com'))) {
+        updated.geminittsurl = `https://generativelanguage.googleapis.com/v1beta/models/${val}:generateContent`
+        dirtyFieldsRef.current.add('geminittsurl')
+      }
       if (name === 'ww_model') {
-        updated.ww_cutoff = val === '1' ? 0.94 : 0.90
+        updated.ww_cutoff = val === '1' ? 0.96 : 0.90
         dirtyFieldsRef.current.add('ww_cutoff')
       }
       return updated
@@ -727,6 +803,9 @@ export default function SettingsView({
     if (dirtyFieldsRef.current.has('pass') && nextPass === '') {
       payload.append('pass_clear', '1')
     }
+    if (dirtyFieldsRef.current.has('mail_tok') && String(formData.mail_tok || '').trim() === '') {
+      payload.append('mail_tok_clear', '1')
+    }
     const isClearedWifiPass = Boolean(
       dirtyFieldsRef.current.has('pass') && nextPass === '' && oldPass && oldPass !== ''
     )
@@ -790,10 +869,10 @@ export default function SettingsView({
               <button
                 key={tab.id}
                 type="button"
+                className="flux-hit-btn"
                 onClick={() => setActiveSection(tab.id)}
                 style={{
-                  minHeight: '44px',
-                  padding: '8px 14px',
+                  padding: '6px 13px',
                   borderRadius: '999px',
                   fontSize: '12px',
                   fontWeight: active ? 700 : 600,
@@ -877,10 +956,9 @@ export default function SettingsView({
                           dirtyFieldsRef.current.add('ssid')
                           setFormData((prev) => ({ ...prev, ssid: net.ssid }))
                         }}
-                        className="flux-btn"
+                        className="flux-btn flux-hit-btn"
                         style={{
-                          minHeight: '44px',
-                          padding: '6px 12px',
+                          padding: '5px 11px',
                           fontSize: '11.5px',
                           borderRadius: '999px',
                           background: net.ssid === formData.ssid ? 'var(--card-muted)' : 'var(--card-white)',
@@ -1081,12 +1159,52 @@ export default function SettingsView({
           </div>
 
           <div style={{ ...subPanelStyle, marginBottom: '12px' }}>
-            <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '12px' }}>
-              Microphone &amp; Wake-Word Sensitivity
-            </h3>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: '12px', flexWrap: 'wrap' }}>
+              <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', margin: 0 }}>
+                Microphone &amp; Wake-Word Sensitivity
+              </h3>
+              <label className="flux-toggle flux-toggle-sm" style={{ margin: 0, '--toggle-accent': '#0EA5E9' }}>
+                <input
+                  type="checkbox"
+                  name="ww_en"
+                  checked={formData.ww_en === '1'}
+                  onChange={handleChange}
+                />
+                <span className="flux-toggle-slider" />
+                <span style={{ fontSize: '11.5px', fontWeight: 700, color: formData.ww_en === '1' ? '#0EA5E9' : 'var(--text-muted)' }}>
+                  Wake Word {formData.ww_en === '1' ? 'ON' : 'OFF'}
+                </span>
+              </label>
+            </div>
             <div style={{ marginBottom: '12px' }}>
-              <label htmlFor="cfg-ww_model" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Wake Word Model (ww_model)</label>
-              <FluxSelect id="cfg-ww_model" name="ww_model" value={formData.ww_model} onChange={handleChange} options={WAKE_WORD_MODEL_OPTIONS} />
+              <span style={{ ...fieldLabelStyle, display: 'block', marginBottom: '6px', fontWeight: 600 }}>Wake Word Phrase (ww_model)</span>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                {WAKE_WORD_MODEL_OPTIONS.map((opt) => {
+                  const active = String(formData.ww_model) === opt.val
+                  return (
+                    <button
+                      key={opt.val}
+                      type="button"
+                      className="flux-hit-btn"
+                      onClick={() => handleChange({ target: { name: 'ww_model', value: opt.val, type: 'button' } })}
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: '11px',
+                        fontSize: '11.5px',
+                        fontWeight: 700,
+                        fontFamily: 'inherit',
+                        cursor: 'pointer',
+                        background: active ? 'rgba(14, 165, 233, 0.14)' : 'var(--card-white)',
+                        color: active ? '#0EA5E9' : 'var(--text-muted)',
+                        border: active ? '1px solid rgba(14, 165, 233, 0.45)' : '1px solid var(--border-light)',
+                        transition: 'all 0.14s ease'
+                      }}
+                    >
+                      {opt.val === '1' ? 'Hey Kiwi' : 'Alexa'}
+                    </button>
+                  )
+                })}
+              </div>
             </div>
             <div className="flux-grid-2" style={{ gap: '14px', marginBottom: '12px' }}>
               <div>
@@ -1126,7 +1244,7 @@ export default function SettingsView({
                 <WakeSlider
                   value={Number(formData.ww_cutoff)}
                   min={0.5}
-                  max={0.98}
+                  max={0.99}
                   step={0.01}
                   bars={32}
                   height={44}
@@ -1150,7 +1268,20 @@ export default function SettingsView({
                 <FluxSelect id="cfg-mic_mode" name="mic_mode" value={formData.mic_mode} onChange={handleChange} options={MIC_MODE_OPTIONS} />
               </div>
 
-              <div style={{ paddingTop: '14px' }}>
+              <div style={{ paddingTop: '14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <label className="flux-toggle" style={{ '--toggle-accent': '#0EA5E9' }}>
+                  <input
+                    type="checkbox"
+                    name="fup_q"
+                    checked={formData.fup_q === '1'}
+                    onChange={handleChange}
+                  />
+                  <span className="flux-toggle-slider" />
+                  <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
+                    Listen on ? (4s Follow-up)
+                  </span>
+                </label>
+
                 <label className="flux-toggle" style={{ '--toggle-accent': '#F59E0B' }}>
                   <input
                     type="checkbox"
@@ -1546,6 +1677,36 @@ export default function SettingsView({
                 </div>
               </div>
             )}
+
+            {formData.ttsprovider === 'gemini' && (
+              <div>
+                <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Google Gemini TTS Settings</h3>
+                <div className="flux-grid-autofit">
+                  <div>
+                    <label htmlFor="cfg-geminittsurl" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
+                    <input
+                      id="cfg-geminittsurl"
+                      type="url"
+                      name="geminittsurl"
+                      value={formData.geminittsurl}
+                      onChange={handleChange}
+                      className="flux-field-input flux-field-input-card"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="cfg-geminittsmodel" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
+                    <FluxSelect id="cfg-geminittsmodel" name="geminittsmodel" value={formData.geminittsmodel} onChange={handleChange} options={TTS_GEMINI_MODELS} />
+                  </div>
+                  <div>
+                    <label htmlFor="cfg-geminittsvoice" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Voice</label>
+                    <FluxSelect id="cfg-geminittsvoice" name="geminittsvoice" value={formData.geminittsvoice} onChange={handleChange} options={TTS_GEMINI_VOICES} />
+                  </div>
+                </div>
+                <p style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '8px' }}>
+                  Uses your Google Gemini API key automatically unless Gemini TTS API is set above.
+                </p>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1663,7 +1824,7 @@ export default function SettingsView({
                 '1× Busy: Stop / Dismiss',
                 '4× Tap: Tickle Laugh',
                 'Hold 1.2s: Feed / Forgive',
-                'Hold 7s: Sleep / Wake'
+                'Hold 4s: Sleep / Wake'
               ].map((tip) => (
                 <span
                   key={tip}
@@ -1744,6 +1905,156 @@ export default function SettingsView({
 
           <small style={{ display: 'block', marginTop: '8px', color: 'var(--text-muted)', fontSize: '12px' }}>
             Used for Kiwi&apos;s OLED weather screen and local weather updates.
+          </small>
+        </div>
+      )}
+
+      {/* ================= CARD 7B: GMAIL BRIDGE ================= */}
+      {showTab('gmail') && (
+        <div className="flux-white-card">
+          <div className="flux-card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <span className="flux-card-title">
+              <Mail size={16} />
+              <span>Gmail Bridge</span>
+            </span>
+            {config?.email?.unread > 0 && (
+              <span style={{ fontSize: '11px', fontWeight: 700, padding: '2px 9px', borderRadius: '999px', background: 'rgba(14,165,233,0.14)', color: 'var(--accent-sky)' }}>
+                {config.email.unread} unread
+              </span>
+            )}
+          </div>
+
+          <div style={{ marginBottom: '12px' }}>
+            <label htmlFor="cfg-mail-url" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Apps Script Web App URL (or Deployment ID)</label>
+            <input
+              id="cfg-mail-url"
+              type="text"
+              name="mail_url"
+              value={formData.mail_url}
+              onChange={handleChange}
+              placeholder="https://script.google.com/macros/s/.../exec"
+              className="flux-field-input"
+            />
+          </div>
+
+          <div className="flux-grid-2" style={{ marginBottom: '12px' }}>
+            <div>
+              <label htmlFor="cfg-mail-tok" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Secret Token</label>
+              <div style={{ position: 'relative' }}>
+                <input
+                  id="cfg-mail-tok"
+                  type={showMailTok ? 'text' : 'password'}
+                  name="mail_tok"
+                  value={formData.mail_tok}
+                  onChange={handleChange}
+                  autoComplete="off"
+                  placeholder="kiwi_secret_9876"
+                  className="flux-field-input"
+                  style={{ paddingRight: '44px' }}
+                />
+                <PasswordEyeBtn
+                  visible={showMailTok}
+                  onClick={() => setShowMailTok(!showMailTok)}
+                  label={showMailTok ? 'Hide token' : 'Show token'}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="cfg-mail-mins" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Check Interval (Min)</label>
+              <FluxSelect
+                id="cfg-mail-mins"
+                value={String(formData.mail_mins)}
+                onChange={(v) => {
+                  dirtyFieldsRef.current.add('mail_mins')
+                  setFormData((prev) => ({ ...prev, mail_mins: String(v) }))
+                }}
+                options={[
+                  { val: '1', lbl: 'Every 1 min' },
+                  { val: '2', lbl: 'Every 2 min (Default)' },
+                  { val: '3', lbl: 'Every 3 min' },
+                  { val: '5', lbl: 'Every 5 min' },
+                  { val: '10', lbl: 'Every 10 min' },
+                  { val: '15', lbl: 'Every 15 min' }
+                ]}
+              />
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12.5px', fontWeight: 600, cursor: 'pointer', color: 'var(--text-dark)' }}>
+                <input
+                  type="checkbox"
+                  name="mail_alrt"
+                  checked={formData.mail_alrt === '1'}
+                  onChange={handleChange}
+                />
+                Auto New-Mail Alerts
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12.5px', fontWeight: 600, cursor: 'pointer', color: 'var(--text-dark)' }}>
+                <input
+                  type="checkbox"
+                  name="mail_spk"
+                  checked={formData.mail_spk === '1'}
+                  onChange={handleChange}
+                />
+                Speak Aloud
+              </label>
+            </div>
+
+            <button
+              type="button"
+              disabled={checkingMail}
+              onClick={async () => {
+                if (dirtyFieldsRef.current.has('mail_url') || dirtyFieldsRef.current.has('mail_tok')) {
+                  onToast?.('Save Settings first so Kiwi tests your updated URL/token.')
+                  return
+                }
+                if (!onTriggerAction) return
+                setCheckingMail(true)
+                setMailTestInfo(null)
+                try {
+                  const res = await onTriggerAction('/do?check_email=1')
+                  if (res && res.ok) {
+                    setMailTestInfo({ ok: true, unread: res.unread ?? 0, from: res.from || '', subject: res.subject || '' })
+                    onToast?.(`Gmail connected (${res.unread ?? 0} unread)`)
+                  } else {
+                    const errTxt = (res && res.error) ? res.error : 'Check failed'
+                    setMailTestInfo({ ok: false, error: errTxt })
+                    onToast?.(errTxt)
+                  }
+                } finally {
+                  setCheckingMail(false)
+                }
+              }}
+              className="flux-btn"
+              style={{ ...neutralBtnStyle, padding: '6px 13px', fontSize: '12px' }}
+            >
+              {checkingMail ? <RefreshCw size={13} className="spin-fast" /> : <Mail size={13} />}
+              <span>{checkingMail ? 'Checking...' : 'Check Mail Now'}</span>
+            </button>
+          </div>
+
+          {mailTestInfo && (
+            <div style={{
+              marginTop: '10px',
+              padding: '8px 11px',
+              borderRadius: '10px',
+              fontSize: '12px',
+              background: mailTestInfo.ok ? 'rgba(16,185,129,0.1)' : 'rgba(244,63,94,0.1)',
+              color: mailTestInfo.ok ? 'var(--text-dark)' : '#F43F5E'
+            }}>
+              {mailTestInfo.ok
+                ? (mailTestInfo.from
+                    ? `Unread: ${mailTestInfo.unread} · Latest: ${mailTestInfo.from} — ${mailTestInfo.subject}`
+                    : `Connected! Unread: ${mailTestInfo.unread} (Inbox empty)`)
+                : `Error: ${mailTestInfo.error}`}
+            </div>
+          )}
+
+          <small style={{ display: 'block', marginTop: '8px', color: 'var(--text-muted)', fontSize: '12px' }}>
+            Ask Kiwi &ldquo;latest mail padh ke batao&rdquo; or &ldquo;koi naya email aaya kya?&rdquo; (OTP codes stay masked).
           </small>
         </div>
       )}
@@ -1925,9 +2236,8 @@ export default function SettingsView({
                         style={{
                           display: 'inline-flex',
                           alignItems: 'center',
-                          gap: '2px',
-                          padding: '0 2px 0 12px',
-                          minHeight: '44px',
+                          gap: '4px',
+                          padding: '4px 8px 4px 12px',
                           borderRadius: '999px',
                           fontSize: '12px',
                           background: isEditing ? 'var(--card-muted)' : 'var(--card-subtle)',
@@ -1947,7 +2257,6 @@ export default function SettingsView({
                             flexWrap: 'wrap',
                             background: 'transparent',
                             border: 'none',
-                            minHeight: '44px',
                             padding: 0,
                             cursor: 'pointer',
                             color: 'inherit',
@@ -1961,6 +2270,7 @@ export default function SettingsView({
                         </button>
                         <button
                           type="button"
+                          className="flux-hit-btn"
                           onClick={() => handleRemoveFamily(idx)}
                           aria-label={`Remove ${name}`}
                           title="Remove member"
@@ -1969,9 +2279,7 @@ export default function SettingsView({
                             border: 'none',
                             color: '#F43F5E',
                             cursor: 'pointer',
-                            minWidth: '44px',
-                            minHeight: '44px',
-                            padding: 0,
+                            padding: '2px',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center'

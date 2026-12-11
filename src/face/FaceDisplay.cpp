@@ -1,5 +1,6 @@
 #include "face/FaceDisplay.h"
 #include "commands/ActionExecutor.h"
+#include "commands/ReminderService.h"
 #include "config/AppConfig.h"
 #include "core/PsramUtils.h"
 #include "web/WebPortal.h"
@@ -20,10 +21,10 @@
 #define FACE_I2C_CLK_AFTER FACE_I2C_CLK_DURING
 #endif
 
-// Oscillator / clock divide (0xA0 = flicker-free crisp SH1106, 0xF0 = fast SSD1306).
+// Oscillator / clock divide (0x80 = nominal ~100Hz with full row charge time on SH1106, 0xF0 = fast SSD1306).
 #ifndef FACE_OLED_OSC
 #if OLED_DRIVER_SH1106
-#define FACE_OLED_OSC 0xA0
+#define FACE_OLED_OSC 0x80
 #else
 #define FACE_OLED_OSC 0xF0
 #endif
@@ -39,10 +40,11 @@
 #endif
 #endif
 
-// Lowest non-zero contrast so pixels remain visible at very low brightness.
+// Lowest non-zero contrast so dimmed pixels stay above the SH1106 diode knee
+// without patchy shadows on wide solid eye rows.
 #ifndef FACE_CONTRAST_MIN
 #if OLED_DRIVER_SH1106
-#define FACE_CONTRAST_MIN 4
+#define FACE_CONTRAST_MIN 22
 #else
 #define FACE_CONTRAST_MIN 2
 #endif
@@ -57,10 +59,11 @@
 #endif
 #endif
 
-// Pre-charge period (0xD9).
+// Pre-charge period (0xD9): 0xF2 = 2-DCLK discharge + 15-DCLK full pre-charge on SH1106
+// (maximizes uniformity on wide white lower-eye rows without 0xF1 1-DCLK crosstalk).
 #ifndef FACE_OLED_PRECHARGE
 #if OLED_DRIVER_SH1106
-#define FACE_OLED_PRECHARGE 0xF1
+#define FACE_OLED_PRECHARGE 0xF2
 #else
 #define FACE_OLED_PRECHARGE 0xF1
 #endif
@@ -105,7 +108,8 @@ static constexpr size_t kOledMirrorBytes =
 static uint8_t *s_transOldBuf = nullptr;
 static bool s_transActive = false;
 static uint32_t s_transStartAt = 0;
-static constexpr uint32_t kScreenTransMs = 180UL;
+static int8_t s_transDir = 1;
+static constexpr uint32_t kScreenTransMs = 240UL;
 
 static void recoverI2cBus();
 static void setDisplayPowerLocked(bool on);
@@ -160,7 +164,7 @@ static bool initSh1106Panel() {
       0xD3, 0x00,                          // Display offset = 0
       0x40,                                // Display start line = 0
       0xAD, 0x8B,                          // Internal DC-DC charge pump ON
-      0x32,                                // Charge pump VPP voltage
+      0x33,                                // Charge pump VPP 9.0V (prevents sag on wide solid eye rows)
       0xA1,                                // Segment remap (normal X)
       0xC8,                                // COM scan direction (normal Y)
       0xDA, 0x12,                          // COM pins hardware config (128x64)
@@ -300,22 +304,46 @@ bool presentDisplay(bool force) {
     if (force || bannerActive || el >= kScreenTransMs || !s_transOldBuf) {
       s_transActive = false;
     } else if (n == kOledMirrorBytes) {
+      // Smooth horizontal smartwatch-style card slide (cubic ease-out)
       float t = (float)el / (float)kScreenTransMs;
-      float e = t * t * (3.0f - 2.0f * t);
-      int splitY = (int)lroundf(e * (float)(SCREEN_HEIGHT - 1));
-      int splitPage = splitY >> 3;
-      uint8_t splitBit = (uint8_t)(splitY & 7);
-      uint8_t keepMask = (uint8_t)((1U << splitBit) - 1U);
-      uint8_t lineBit = (uint8_t)(1U << splitBit);
-      for (int p = splitPage; p < 8; p++) {
+      if (t < 0.0f)
+        t = 0.0f;
+      else if (t > 1.0f)
+        t = 1.0f;
+      float inv = 1.0f - t;
+      float e = 1.0f - inv * inv * inv;
+      int dx = (int)lroundf(e * (float)SCREEN_WIDTH);
+      if (dx < 0)
+        dx = 0;
+      else if (dx > SCREEN_WIDTH)
+        dx = SCREEN_WIDTH;
+
+      uint8_t newRow[SCREEN_WIDTH];
+      for (int p = 0; p < 8; p++) {
         size_t rowOff = (size_t)p * (size_t)SCREEN_WIDTH;
-        if (p > splitPage) {
-          memcpy(buf + rowOff, s_transOldBuf + rowOff, SCREEN_WIDTH);
+        uint8_t *dst = buf + rowOff;
+        const uint8_t *oldRow = s_transOldBuf + rowOff;
+        memcpy(newRow, dst, SCREEN_WIDTH);
+
+        if (s_transDir >= 0) {
+          int seam = SCREEN_WIDTH - dx;
+          if (seam > 0)
+            memcpy(dst, oldRow + dx, (size_t)seam);
+          if (dx > 0)
+            memcpy(dst + seam, newRow, (size_t)dx);
+          if (seam > 1 && seam < SCREEN_WIDTH - 1) {
+            dst[seam - 1] = 0x00;
+            dst[seam] = 0x00;
+          }
         } else {
-          for (int x = 0; x < SCREEN_WIDTH; x++) {
-            size_t idx = rowOff + (size_t)x;
-            buf[idx] = (buf[idx] & keepMask) |
-                       (s_transOldBuf[idx] & (uint8_t)(~keepMask)) | lineBit;
+          int seam = dx;
+          if (seam > 0)
+            memcpy(dst, newRow + (SCREEN_WIDTH - seam), (size_t)seam);
+          if (SCREEN_WIDTH - seam > 0)
+            memcpy(dst + seam, oldRow, (size_t)(SCREEN_WIDTH - seam));
+          if (seam > 1 && seam < SCREEN_WIDTH - 1) {
+            dst[seam - 1] = 0x00;
+            dst[seam] = 0x00;
           }
         }
       }
@@ -463,7 +491,7 @@ static void setDisplayPowerLocked(bool on) {
   powerSentAt = now;
 #if OLED_DRIVER_SH1106
   if (on) {
-    const uint8_t wakeCmds[3] = {0xAD, 0x8B, 0xAF};
+    const uint8_t wakeCmds[4] = {0xAD, 0x8B, 0x33, 0xAF};
     sh1106WriteCmdList(wakeCmds, sizeof(wakeCmds));
   } else {
     const uint8_t offCmd = 0xAE;
@@ -526,7 +554,8 @@ static void setDisplayBrightnessLocked(uint8_t percent) {
 
 static void updateDisplayBrightnessModeLocked() {
   uint32_t now = millis();
-  if (isRobotTimerRinging()) {
+  if (isRobotTimerRinging() || isReminderRinging() || showReminderScreen ||
+      showEmailScreen || showClockScreen || showWeatherScreen) {
     setDisplayPowerLocked(true);
     setDisplayBrightnessLocked((uint8_t)displayBrightness);
     return;
@@ -707,13 +736,14 @@ bool initDisplay() {
   return oledOK;
 }
 
-void beginScreenTransition() {
+void beginScreenTransition(int8_t dir) {
   if (!oledOK || !s_transOldBuf)
     return;
   uint8_t *buf = display.getBuffer();
   if (!buf)
     return;
   memcpy(s_transOldBuf, buf, kOledMirrorBytes);
+  s_transDir = (dir >= 0) ? 1 : -1;
   s_transStartAt = millis();
   s_transActive = true;
 }

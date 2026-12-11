@@ -13,6 +13,3 @@ void updateOfflineBrain();
 
 // Handles top tap when offline (cute sounds, winks, hearts, giggles instead of error screens)
 void handleOfflineBuddyTap();
-
-// Returns true if robot is running in offline Desk Buddy fallback mode
-bool isOfflineBrainActive();

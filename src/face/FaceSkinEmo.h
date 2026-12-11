@@ -12,5 +12,3 @@
 void drawEmoEyeForState(Emotion emotion, PetMood pm, int cx, int cy, int w,
                         int h, int r, int lidIn, int lidOut, int cheek,
                         bool isLeft, bool glint);
-void drawEmoEye(int cx, int cy, int w, int h, int r, int lidIn, int lidOut,
-                int cheek, bool isLeft, bool glint);

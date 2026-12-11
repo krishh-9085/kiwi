@@ -1,5 +1,6 @@
 #include "commands/CommandHandler.h"
 #include "commands/ActionExecutor.h"
+#include "behavior/HungerEngine.h"
 #include "behavior/InteractionManager.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
@@ -7,6 +8,7 @@
 #include "face/FaceDisplay.h"
 #include "face/FaceEngine.h"
 #include "face/FaceExpressions.h"
+#include "face/FaceIdle.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/WakeWordEngine.h"
 #include "ai/AiService.h"
@@ -19,10 +21,15 @@
 bool handleEmotionCommand(const String &qIn) {
   KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 
-  // Never hijack explicit personality/mode switch requests (e.g. "cute mode", "funny vibe")
-  if (hasWord(q, {"mode", "personality", "persona", "vibe", "style",
-                  "avatar", "avtar"}) ||
-      hasAny(q, {"मोड", "मूड", "पर्सनैलिटी"})) {
+  // Never hijack explicit personality switch requests, informational
+  // questions, or stories/poems/dramas meant for the LLM
+  if (hasWord(q, {"personality", "persona", "style", "avatar", "avtar",
+                  "story", "kahani", "kahaani", "drama", "poem", "kavita",
+                  "shayari", "sawal", "question"}) ||
+      hasAny(q, {"पर्सनैलिटी", "कहानी", "कविता", "शायरी",
+                 "सवाल", "ड्रामा", "why do", "why does", "what is",
+                 "who is", "explain", "meaning of", "history of", "recipe",
+                 "difference between"})) {
     return false;
   }
 
@@ -32,23 +39,41 @@ bool handleEmotionCommand(const String &qIn) {
   // laugh" always trigger the pure laughing action without talking!
   // ============================================================
   auto executeCryAction = [&]() -> bool {
-    Serial.println("[CMD] Crying action requested ('cry / ro kr dikhao')");
-    wakeWordSuppressUntil(millis() + 6500UL);
+    const uint32_t CRY_TARGET_MS = 4600UL;
+    Serial.printf("[CMD] Crying action requested ('cry / ro kr dikhao') "
+                  "[tts=%s, fishKey=%d, wifi=%d]\n",
+                  ttsProvider.c_str(), (int)fishKey.length(),
+                  (int)(WiFi.status() == WL_CONNECTED));
+    wakeWordSuppressUntil(millis() + CRY_TARGET_MS + 3000UL);
     cancelRequest = false;
     startRecording = false;
 
     setEmotion(EMOTION_CRYING);
     uint32_t t0 = millis();
-    const uint32_t CRY_TARGET_MS = 4800UL;
-    returnIdleAt = t0 + CRY_TARGET_MS;
+    returnIdleAt = t0 + CRY_TARGET_MS + 3000UL;
     emotionAutoReturnAt = returnIdleAt.load();
-    soundCrying();
 
-    while (millis() - t0 < CRY_TARGET_MS) {
-      serviceUi();
-      if (cancelRequest)
-        break;
-      yield();
+    bool spoke = false;
+    if (fishKey.length() > 0 && WiFi.status() == WL_CONNECTED) {
+      spoke = speakFishAudio(
+          "[sobbing] Uwaaaah, huhuhu! [sigh] Hmm... [crying] Uwaaah!",
+          CRY_TARGET_MS);
+    }
+
+    if (!spoke && !cancelRequest) {
+      spkEndSpeech();
+      setEmotion(EMOTION_CRYING);
+      t0 = millis();
+      returnIdleAt = t0 + CRY_TARGET_MS;
+      emotionAutoReturnAt = returnIdleAt.load();
+      soundCrying();
+
+      while (millis() - t0 < CRY_TARGET_MS) {
+        serviceUi();
+        if (cancelRequest)
+          break;
+        yield();
+      }
     }
 
     toneStop();
@@ -170,13 +195,17 @@ bool handleEmotionCommand(const String &qIn) {
   };
 
   bool isCryReq =
-      hasAny(q, {"ro kr",      "ro kar",    "ro ke",  "ro k ",   "rokar",
-                 "rone ki",    "ro do",     "ro lo",  "rona dikha",
-                 "rona shuru", "rone lago", "ro pad", "ro pado",
-                 "रो के",       "रो कर",     "रोकर",   "रोने की",  "रो दो",
-                 "रो पड़",      "रो पड़ो"}) ||
+      hasAny(q, {"ro kr",       "ro kar",      "ro ke",      "ro k ",
+                 "rokar",       "roke dikha",  "ro ke dikha","ro kar dikha",
+                 "rone ki",     "ro do",       "ro lo",      "rona dikha",
+                 "rona shuru",  "rone lago",   "ro pad",     "ro pado",
+                 "thoda ro",    "zara ro",     "cry karke",  "cry kar",
+                 "cry karo",    "cry for me",  "can you cry","please cry",
+                 "रो के",        "रो कर",       "रोकर",       "रोके",
+                 "रोने की",     "रो दो",       "रो पड़",     "रो पड़ो",
+                 "थोड़ा रो",     "ज़रा रो",     "रोना दिखा"}) ||
       hasWord(q, {"cry", "crying", "sob", "sobbing", "weep", "tears", "rona",
-                  "roke", "ro", "रो", "रोना"});
+                  "roona", "roke", "ro", "रो", "रोना", "रोओ"});
 
   if (isCryReq) {
     return executeCryAction();
@@ -253,6 +282,91 @@ bool handleEmotionCommand(const String &qIn) {
 
   if (isDanceReq) {
     return executeShinchanDanceAction();
+  }
+
+  bool isCameoInfoQuestion =
+      hasAny(q, {"how to", "recipe", "benefits of", "coffee shop",
+                 "chai kaise", "banate", "how cookies", "browser cookie",
+                 "book a ", "book an ", "book ticket", "book cab",
+                 "ticket book", "cab book", "flight book", "hotel book",
+                 "bubble sort", "cookie policy", "stretch marks", "mode on",
+                 "friendly", "funny", "serious", "savage", "roast"});
+  if (!isCameoInfoQuestion) {
+    IdleCameoType cameoMatch = CAMEO_NONE;
+    const char *cameoLog = "";
+
+    bool hasChaiNoun =
+        hasWord(q, {"chai", "tea", "coffee", "cup", "mug"}) ||
+        hasAny(q, {"चाय", "कॉफी", "कॉफ़ी"});
+    bool hasCookieNoun =
+        hasWord(q, {"cookie", "cookies", "biscuit", "biscuits", "snack",
+                    "snacks", "munch", "biskut"}) ||
+        hasAny(q, {"बिस्किट", "कुकी", "कुकीज", "स्नैक"});
+    bool hasSneezeNoun =
+        hasWord(q, {"sneeze", "sneezing", "achoo", "aachhoo", "chhink",
+                    "chink", "chhinko"}) ||
+        hasAny(q, {"छींक", "आछू", "छींको"});
+    bool hasBubbleNoun =
+        hasWord(q, {"bubble", "bubbles", "bubblegum", "gum"}) ||
+        hasAny(q, {"बबल", "बबलगम"});
+    bool hasBookNoun =
+        hasWord(q, {"book", "books", "kitab", "kitaab", "padhai", "study",
+                    "studying", "read", "reading", "coding", "novel"}) ||
+        hasAny(q, {"किताब", "पढ़ाई", "पढाई", "पढ़ो", "पढो", "पढ़ना",
+                   "कोडिंग", "बुक"});
+    bool hasLofiNoun =
+        hasWord(q, {"lofi", "headphone", "headphones", "chill", "vibe",
+                    "vibing", "beats"}) ||
+        hasAny(q, {"लोफी", "लो-फी", "हेडफोन", "चिल"});
+    bool hasStretchNoun =
+        hasWord(q, {"stretch", "stretching", "angdai", "yoga"}) ||
+        hasAny(q, {"अंगड़ाई", "अंगडाई", "स्ट्रेच"});
+
+    if (hasAny(q, {"chai peelo", "chai pi lo", "chai piyo", "chai pee lo",
+                   "chai break", "chai time", "coffee peelo", "coffee pi lo",
+                   "coffee piyo", "coffee pee lo", "coffee break",
+                   "coffee time", "sip coffee", "sip chai", "drink coffee",
+                   "drink chai", "have a coffee", "have some coffee",
+                   "have some chai", "चाय पी लो", "चाय पियो", "चाय ब्रेक",
+                   "कॉफी पी लो", "कॉफी पियो", "कॉफी ब्रेक", "कॉफी टाइम"}) ||
+        hasChaiNoun) {
+      cameoMatch = CAMEO_CHAI;
+      cameoLog = "*sipping warm chai/coffee*";
+    } else if (hasCookieNoun) {
+      cameoMatch = CAMEO_COOKIE;
+      cameoLog = "*munching a cookie*";
+    } else if (hasSneezeNoun) {
+      cameoMatch = CAMEO_SNEEZE;
+      cameoLog = "*achoo!*";
+    } else if (hasBubbleNoun) {
+      cameoMatch = CAMEO_BUBBLE;
+      cameoLog = "*blowing a bubblegum pop*";
+    } else if (hasBookNoun) {
+      cameoMatch = CAMEO_BOOK;
+      cameoLog = "*reading a book*";
+    } else if (hasAny(q, {"lo-fi"}) || hasLofiNoun) {
+      cameoMatch = CAMEO_LOFI;
+      cameoLog = "*vibing to lo-fi beats*";
+    } else if (hasStretchNoun) {
+      cameoMatch = CAMEO_STRETCH;
+      cameoLog = "*doing a big cozy stretch*";
+    }
+
+    if (cameoMatch != CAMEO_NONE) {
+      if (cameoMatch == CAMEO_COOKIE && isKiwiHungry()) {
+        feedKiwi(false);
+        return true;
+      }
+      lastLlmAnswer = cameoLog;
+      wakeWordSuppressUntil(millis() + 1800UL);
+      triggerIdleCameo(cameoMatch, true);
+      Serial.printf("[CMD] Living-pet cameo triggered: %d\n", (int)cameoMatch);
+      return true;
+    }
+  }
+
+  if (hasWord(q, {"mode", "vibe"}) || hasAny(q, {"मोड", "मूड"})) {
+    return false;
   }
 
   // Negative filter: Reject questions, stories, recipes, informational requests
@@ -335,7 +449,7 @@ bool handleEmotionCommand(const String &qIn) {
     return true;
   }
   if (hasWord(q, {"cry", "crying", "sob", "ro", "rona"}) ||
-      hasAny(q, {"रोना", "rona", "ro mat", "aansu", "ro"})) {
+      hasAny(q, {"रोना", "rona", "ro mat", "aansu"})) {
     return executeCryAction();
   }
   if (hasWord(q, {"heart", "hearts"}) || hasAny(q, {"dil", "दिल"})) {
@@ -401,11 +515,11 @@ bool handleSkinCommand(const String &qIn) {
   EyeSkin targetSkin = currentEyeSkin;
 
   if (hasWord(q, {"desk buddy", "deskbuddy"}) ||
-      hasAny(q, {"kiwi skin", "kiwi eyes", "kiwi theme", "cute skin", "cute eyes",
+      hasAny(q, {"kiwi skin", "kiwi eyes", "kiwi theme", "cute skin",
                  "default skin", "default eyes", "normal skin", "normal eyes",
                  "कीवी स्किन", "कीवी थीम"}) ||
-      (isExplicitSkinWord && (hasWord(q, {"kiwi", "buddy", "cute", "default"}) ||
-                              hasAny(q, {"कीवी"})))) {
+      (hasWord(q, {"skin", "theme"}) &&
+       (hasWord(q, {"kiwi", "buddy", "cute", "default"}) || hasAny(q, {"कीवी"})))) {
     targetSkin = SKIN_KIWI;
     name = "Kiwi";
   } else if (!hasWord(q, {"phone", "camera", "photo", "picture"}) &&

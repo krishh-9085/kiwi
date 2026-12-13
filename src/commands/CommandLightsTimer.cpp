@@ -318,8 +318,27 @@ bool handleReminderCommand(const String &qIn) {
 // ============================================================
 // COMMAND: TIMER / COUNTDOWN
 // ============================================================
+static bool shouldReplyHindiForTimer(const String &qIn, const String &q) {
+  if (replyLang == "hi")
+    return true;
+  if (replyLang == "en")
+    return false;
+  if (sttLang == "hi")
+    return true;
+  // Detect Devanagari UTF-8 (U+0900..U+097F -> E0 A4 / E0 A5)
+  if (qIn.indexOf("\xE0\xA4") >= 0 || qIn.indexOf("\xE0\xA5") >= 0)
+    return true;
+  // Detect common Hinglish timer phrases even when Whisper transcribes in Latin
+  if (hasAny(q, {"lagao", "laga do", "laga de", "shuru", "chalu", "karo",
+                 "kardo", "kar do", "band", "hata", "roko", "kitna", "batao",
+                 "ka timer", "ke liye", "ki timer", "mera timer", "chal raha"}))
+    return true;
+  return false;
+}
+
 bool handleTimerCommand(const String &qIn) {
   KIWI_NORMALIZE_CMD_QUERY(qIn, q)
+  bool useHi = shouldReplyHindiForTimer(qIn, q);
 
   if (!hasWord(q, {"timer", "countdown", "alarm", "alaram"}) &&
       !hasAny(q, {"टाइमर", "अलार्म", "काउन्टडाउन", "काउंटडाउन"})) {
@@ -349,19 +368,18 @@ bool handleTimerCommand(const String &qIn) {
     if (stopped) {
       if (!prevCancel)
         cancelRequest = false;
-      speakText((sttLang == "hi") ? "Alarm band kar diya!" : "Alarm stopped!");
+      speakText(useHi ? "Alarm band kar diya!" : "Alarm stopped!");
       return true;
     }
     if (isRobotTimerActive()) {
       cancelRobotTimer();
       if (!prevCancel)
         cancelRequest = false;
-      speakText((sttLang == "hi") ? "Timer cancel kar diya!"
-                                  : "Timer cancelled!");
+      speakText(useHi ? "Timer cancel kar diya!" : "Timer cancelled!");
       return true;
     }
-    speakText((sttLang == "hi") ? "Koi timer ya alarm chal nahi raha hai."
-                                : "No timer or alarm is active.");
+    speakText(useHi ? "Koi timer ya alarm chal nahi raha hai."
+                    : "No timer or alarm is active.");
     return true;
   }
 
@@ -476,30 +494,28 @@ bool handleTimerCommand(const String &qIn) {
     if (label.length() == 0 || label.length() > 20)
       label = "Timer";
 
-    startRobotTimer(totalSec, label);
+    startRobotTimer(totalSec, label, useHi);
 
     String durationDesc;
     if (totalSec >= 60) {
       uint32_t m = totalSec / 60;
       uint32_t s = totalSec % 60;
       if (s > 0) {
-        durationDesc = String(m) + (sttLang == "hi" ? " minute " : " minute ") +
-                       String(s) + (sttLang == "hi" ? " second" : " seconds");
+        durationDesc = String(m) + " minute " + String(s) +
+                       (useHi ? " second" : " seconds");
       } else {
         durationDesc =
             String(m) +
-            (sttLang == "hi" ? " minute" : (m == 1 ? " minute" : " minutes"));
+            (useHi ? " minute" : (m == 1 ? " minute" : " minutes"));
       }
     } else {
       durationDesc =
-          String(totalSec) + (sttLang == "hi"
-                                  ? " second"
-                                  : (totalSec == 1 ? " second" : " seconds"));
+          String(totalSec) +
+          (useHi ? " second" : (totalSec == 1 ? " second" : " seconds"));
     }
 
-    String reply = (sttLang == "hi")
-                       ? durationDesc + " ka timer shuru kar diya hai!"
-                       : "Timer started for " + durationDesc + "!";
+    String reply = useHi ? durationDesc + " ka timer shuru kar diya hai!"
+                         : "Timer started for " + durationDesc + "!";
     speakText(reply);
     return true;
   }

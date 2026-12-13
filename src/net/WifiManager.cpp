@@ -56,6 +56,7 @@ static bool s_fallbackApStarted = false;
 static uint32_t s_disconnectSinceAt = 0;
 static uint8_t s_reconnectFailures = 0;
 static uint32_t s_lastReconnectTryAt = 0;
+static uint8_t s_tryWifiSlot = 0;
 static bool s_apPendingRetry = false;
 static uint8_t s_apRetryCount = 0;
 static uint32_t s_apNextRetryAt = 0;
@@ -95,13 +96,7 @@ void initMdns(const char *mode) {
 // WIFI & AP MANAGEMENT
 // ============================================================
 void createAPName() {
-  uint8_t mac[6];
-  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
-    WiFi.macAddress(mac);
-  }
-  char s[5];
-  snprintf(s, sizeof(s), "%02X%02X", mac[4], mac[5]);
-  apSSID = "MyRobot-" + String(s);
+  apSSID = "Kiwi";
 }
 
 static bool tryBringUpAp(wifi_mode_t mode, const char *logPrefix) {
@@ -151,16 +146,22 @@ void startAPParallel() {
 }
 
 void startConnectHomeAsync() {
-  if (!wifiSSID.length()) {
+  if (!wifiSSID.length() && wifiSavedCount <= 0) {
     wifiConnecting = false;
     return;
   }
-  Serial.printf("[WIFI] Connecting to %s (non-blocking)\n", wifiSSID.c_str());
+  s_tryWifiSlot = 0;
+  const char *targetSsid =
+      (wifiSavedCount > 0) ? wifiSsidList[0].c_str() : wifiSSID.c_str();
+  const char *targetPass =
+      (wifiSavedCount > 0) ? wifiPassList[0].c_str() : wifiPassword.c_str();
+  Serial.printf("[WIFI] Connecting to %s (non-blocking, saved=%d)\n",
+                targetSsid, wifiSavedCount);
   WiFi.persistent(false);
   WiFi.disconnect(true, false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);
-  WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
+  WiFi.begin(targetSsid, targetPass);
   WiFi.setTxPower(WIFI_TX);
   wifiConnecting = true;
   wifiConnectStartAt = millis();
@@ -172,9 +173,25 @@ bool isWifiConnecting() {
   if (!wifiConnecting)
     return false;
   if (WiFi.status() == WL_CONNECTED) {
+    if (s_tryWifiSlot > 0 && s_tryWifiSlot < wifiSavedCount) {
+      wifiSSID = wifiSsidList[s_tryWifiSlot];
+      wifiPassword = wifiPassList[s_tryWifiSlot];
+    }
     return false;
   }
-  if (millis() - wifiConnectStartAt >= 15000UL) {
+  uint32_t perSlotMs = (wifiSavedCount > 1) ? 6000UL : 15000UL;
+  if (millis() - wifiConnectStartAt >= perSlotMs) {
+    if ((int)s_tryWifiSlot + 1 < wifiSavedCount) {
+      s_tryWifiSlot++;
+      Serial.printf("[WIFI] Slot %u timed out -> auto-switching to saved Wi-Fi #%u: %s\n",
+                    (unsigned)s_tryWifiSlot, (unsigned)(s_tryWifiSlot + 1),
+                    wifiSsidList[s_tryWifiSlot].c_str());
+      WiFi.disconnect(true, false);
+      WiFi.begin(wifiSsidList[s_tryWifiSlot].c_str(),
+                 wifiPassList[s_tryWifiSlot].c_str());
+      wifiConnectStartAt = millis();
+      return true;
+    }
     return false;
   }
   return true;
@@ -220,10 +237,15 @@ void maintainWiFi() {
     }
   }
 
-  if (!wifiSSID.length())
+  if (!wifiSSID.length() && wifiSavedCount <= 0)
     return;
 
   if (WiFi.status() == WL_CONNECTED) {
+    if (s_tryWifiSlot > 0 && s_tryWifiSlot < wifiSavedCount &&
+        wifiSSID != wifiSsidList[s_tryWifiSlot]) {
+      wifiSSID = wifiSsidList[s_tryWifiSlot];
+      wifiPassword = wifiPassList[s_tryWifiSlot];
+    }
     s_disconnectSinceAt = 0;
     s_reconnectFailures = 0;
     s_lastReconnectTryAt = 0;
@@ -302,10 +324,21 @@ void maintainWiFi() {
   s_lastReconnectTryAt = now;
   if (s_reconnectFailures < 10)
     s_reconnectFailures++;
-  Serial.printf("[WIFI] Reconnecting (attempt %u, next backoff=%lus)\n",
-                (unsigned)s_reconnectFailures,
-                (unsigned long)(backoffMs / 1000UL));
-  WiFi.reconnect();
+  if (wifiSavedCount > 1 && s_reconnectFailures >= 2) {
+    s_tryWifiSlot = (uint8_t)((s_tryWifiSlot + 1) % wifiSavedCount);
+    Serial.printf("[WIFI] Reconnecting via saved Wi-Fi #%u: %s (attempt %u)\n",
+                  (unsigned)(s_tryWifiSlot + 1),
+                  wifiSsidList[s_tryWifiSlot].c_str(),
+                  (unsigned)s_reconnectFailures);
+    WiFi.disconnect(true, false);
+    WiFi.begin(wifiSsidList[s_tryWifiSlot].c_str(),
+               wifiPassList[s_tryWifiSlot].c_str());
+  } else {
+    Serial.printf("[WIFI] Reconnecting (attempt %u, next backoff=%lus)\n",
+                  (unsigned)s_reconnectFailures,
+                  (unsigned long)(backoffMs / 1000UL));
+    WiFi.reconnect();
+  }
 }
 
 // ============================================================

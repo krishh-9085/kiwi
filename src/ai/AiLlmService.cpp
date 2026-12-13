@@ -46,8 +46,8 @@ static String getLlmTimeContextPrompt() {
     char buf[48];
     snprintf(buf, sizeof(buf), "%02d:%02d %s (%s, %s)", h12, ti.tm_min,
              (ti.tm_hour >= 12) ? "PM" : "AM", period, dayStr);
-    return String(" [CLOCK: Current local time is ") + buf +
-           ". Use matching greetings (NEVER say Good morning outside Morning); only mention exact clock time if asked.]";
+    return String(" [CLOCK: ") + buf +
+           " — background reference ONLY. NEVER mention time, date, day, or morning/evening unless the user explicitly asks about time/date.]";
   }
   return " [CLOCK: Current local time is unknown; never guess time of day or say Good morning/afternoon/evening/night unless asked.]";
 }
@@ -71,7 +71,8 @@ static String getLlmWeatherContextPrompt() {
     out += city;
     out += ", ";
   }
-  out += String(tempC) + "C, " + desc + "]";
+  out += String(tempC) + "C, " + desc +
+         " — background reference ONLY. NEVER mention weather, temperature, or city unless the user explicitly asks about weather.]";
   return out;
 }
 
@@ -90,12 +91,17 @@ static String getReplyLangInstruction() {
             "explanation, alphabet, counting, table, list, prayer, chalisa, "
             "mantra, story, poem, or recipe, ALWAYS finish the COMPLETE "
             "answer from start to end without cutting off or skipping items. "
+            "Start DIRECTLY with the answer, story, or content — NEVER add "
+            "filler intros like 'Ye lo ek kahani', 'Sure, here is', or 'Suno'. "
             "No markdown."
           : "Keep simple hi/bye chat 2-3 natural sentences; whenever asked any "
             "question, story, explanation, alphabet/A-Z, counting, table, "
             "list, prayer, chalisa, mantra, aarti, poem, song, or recipe, "
             "ALWAYS give the COMPLETE finished answer from start to end "
-            "without stopping halfway or skipping items. No markdown.";
+            "without stopping halfway or skipping items. Start DIRECTLY with "
+            "the answer, story, or joke — NEVER add filler intros like 'Ye lo "
+            "ek chhoti si kahani', 'Sure, here is', or 'Chalo sunata hoon'. "
+            "No markdown.";
   const char *genderRule =
       (replyLang == "en")
           ? " GENDER: Boy (he/him)."
@@ -115,24 +121,29 @@ static String getSmartActionInstruction() {
          "[ACTION: emotion happy/sad/angry/cool/surprised/sleepy/wink/laughing/"
          "excited/curious/confused/proud/smug/scared/nervous/cute/crying/hearts/"
          "dizzy/singing/party/evil] "
-         "[ACTION: skin kiwi/pixel/lumina/mecha/emo/kiwi_plus] "
+         "[ACTION: skin kiwi/emo] "
          "[ACTION: light on/off/auto/red/green/blue/yellow/pink/purple/orange/cyan/white/warm/cool/dim/bright/0-100] "
          "[ACTION: volume 0-100] [ACTION: timer SECS] "
          "[ACTION: reminder HH:MM/+SECS/*SECS LABEL] "
          "[ACTION: personality friendly/funny/serious/savage/cute] "
          "[ACTION: weather] "
          "[ACTION: pc sleep/wake/lock/play/next/prev/mute/vol_up/vol_dn] "
-         "(PC only if laptop/computer/music asked; never Kiwi) "
+         "(PC only if laptop/computer asked) "
+         "[ACTION: music SONG_NAME] (use when user asks Kiwi to play a song on Kiwi's speaker!) "
          "[ACTION: dance] [ACTION: sleep] (Kiwi only).";
 }
 
 static String getVoiceExpressionInstruction() {
   if (ttsProvider == "fish" || ttsProvider == "fishaudio") {
-    return " VOCAL: Laugh -> ONLY '[ACTION: sound laugh]'. Dance -> ONLY '[ACTION: dance]'. "
+    return " VOCAL: Use '[ACTION: sound laugh]' or '[ACTION: dance]' ONLY when "
+           "the user explicitly asks you to laugh or dance — NEVER replace "
+           "greetings or normal replies with them. "
            "Start sentences with one tag from [laughing] [giggle] [sobbing] [angry] [sad] "
            "[whisper] [excited] [proud] [surprised] [scared] [sigh] [gasp].";
   }
-  return " VOICE: Plain text only. Laugh -> ONLY '[ACTION: sound laugh]'; Dance -> ONLY '[ACTION: dance]'. "
+  return " VOICE: Plain text only. Use '[ACTION: sound laugh]' or '[ACTION: dance]' "
+         "ONLY when the user explicitly commands you to laugh or dance — NEVER "
+         "skip speaking on greetings or questions. "
          "Start each sentence with a face tag (not spoken) from: "
          "[curious] [happy] [excited] [laughing] [smug] [proud] [surprised] "
          "[wink] [cute] [confused] [sad] [angry] [shy] [cool] [scared].";
@@ -1181,9 +1192,46 @@ String askLLM(const String &question, SentenceCallback onSentence,
                 : askGeminiInternal(question, onSentence, saveChatHistory,
                                     &ansTruncated);
 
+  // If the stream ended mid-sentence (e.g. "...! Par" with no terminal punctuation),
+  // do one quick continuation call so the answer finishes naturally instead of cutting off.
+  if (ans.length() >= 16 && !hasCompleteSentenceEnd(ans) && saveChatHistory &&
+      !cancelRequest) {
+    String cleanPartial = stripAudioCues(stripRobotTags(ans));
+    cleanPartial.trim();
+    int tailStart = (cleanPartial.length() > 140)
+                        ? (int)cleanPartial.length() - 140
+                        : 0;
+    String tail = cleanPartial.substring(tailStart);
+    String contPrompt =
+        "Your previous reply got cut off mid-sentence right at the end:\n\"" +
+        tail +
+        "\"\nFinish ONLY that incomplete sentence naturally in 1 short sentence "
+        "(do NOT repeat words already written above).";
+    bool contTrunc = false;
+    String cont = useGroq
+                      ? askGroqInternal(contPrompt, nullptr, false, &contTrunc)
+                      : askGeminiInternal(contPrompt, nullptr, false, &contTrunc);
+    cont = stripRobotTags(cont);
+    cont.replace("\"", "");
+    cont.trim();
+    if (cont.length() > 0) {
+      if (ans[ans.length() - 1] != ' ' && cont[0] != ' ' &&
+          cont[0] != '.' && cont[0] != '!' && cont[0] != '?' &&
+          cont[0] != ',') {
+        ans += ' ';
+      }
+      ans += cont;
+      String contSpeak = cleanSentenceForSpeech(cont);
+      if (contSpeak.length() > 0 && onSentence && !cancelRequest) {
+        onSentence(contSpeak, true);
+      }
+      Serial.printf("[LLM] Auto-completed cut-off sentence: +%s\n", cont.c_str());
+    }
+  }
+
   restoreWebAndAP(apWasUp);
 
-  if (ansTruncated && ans.length() > 0 && !hasCompleteSentenceEnd(ans)) {
+  if (ans.length() > 0 && !hasCompleteSentenceEnd(ans)) {
     String trimmed = trimTruncatedReply(ans);
     if (trimmed.length() > 0)
       ans = trimmed;

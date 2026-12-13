@@ -388,7 +388,6 @@ void powerUpdate() {
     bool faceActivity =
         ((now - lastUserInteractionAt) < 60000) || kiwiIsOutputting() ||
         isTonePlaying() ||
-        (soundReactiveEnabled && soundLevelGet() > SOUND_REACT_ACTIVE_LEVEL) ||
         sleepyWakeIsActive() || sleepyFallAsleepIsActive() ||
         showClockScreen || showWeatherScreen || showEmailScreen ||
         showReminderScreen || isReminderRinging() || isRobotTimerRinging() ||

@@ -4,9 +4,11 @@
 
 void initTtsBuffers();
 bool speakText(const String &text, bool alreadyCleaned = false);
-bool speakFishAudio(const String &text, uint32_t maxPlayMs = 0);
+bool speakFishAudio(const String &text, uint32_t maxPlayMs = 0,
+                    Emotion playEmotion = EMOTION_SPEAKING);
 int ttsSarvam(const String &text);
-int ttsFishAudio(const String &text, uint32_t maxPlayMs = 0);
+int ttsFishAudio(const String &text, uint32_t maxPlayMs = 0,
+                 Emotion playEmotion = EMOTION_SPEAKING);
 int ttsGemini(const String &text);
 
 // PSRAM 0ms Last-Reply Audio Replay

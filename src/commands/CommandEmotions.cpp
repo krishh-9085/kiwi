@@ -48,7 +48,6 @@ bool handleEmotionCommand(const String &qIn) {
     cancelRequest = false;
     startRecording = false;
 
-    setEmotion(EMOTION_CRYING);
     uint32_t t0 = millis();
     returnIdleAt = t0 + CRY_TARGET_MS + 3000UL;
     emotionAutoReturnAt = returnIdleAt.load();
@@ -57,7 +56,7 @@ bool handleEmotionCommand(const String &qIn) {
     if (fishKey.length() > 0 && WiFi.status() == WL_CONNECTED) {
       spoke = speakFishAudio(
           "[sobbing] Uwaaaah, huhuhu! [sigh] Hmm... [crying] Uwaaah!",
-          CRY_TARGET_MS);
+          CRY_TARGET_MS, EMOTION_CRYING);
     }
 
     if (!spoke && !cancelRequest) {
@@ -110,7 +109,6 @@ bool handleEmotionCommand(const String &qIn) {
     cancelRequest = false;
     startRecording = false;
 
-    setEmotion(EMOTION_LAUGHING);
     uint32_t t0 = millis();
     returnIdleAt = t0 + LAUGH_TARGET_MS + 3000UL;
     emotionAutoReturnAt = returnIdleAt.load();
@@ -121,7 +119,7 @@ bool handleEmotionCommand(const String &qIn) {
     if (fishKey.length() > 0 && WiFi.status() == WL_CONNECTED) {
       spoke = speakFishAudio(
           "[laughing] Hahahahaha! Ahahaha, hahahaha! Hehehe, hahaha!",
-          LAUGH_TARGET_MS);
+          LAUGH_TARGET_MS, EMOTION_LAUGHING);
     } else if ((ttsProvider == "sarvam") && ttsKey.length() > 0 &&
                fishKey.length() == 0 && WiFi.status() == WL_CONNECTED) {
       Serial.println("[CMD/Laugh] No Fish Audio key configured -> fallback synth");
@@ -284,14 +282,43 @@ bool handleEmotionCommand(const String &qIn) {
     return executeShinchanDanceAction();
   }
 
-  bool isCameoInfoQuestion =
-      hasAny(q, {"how to", "recipe", "benefits of", "coffee shop",
-                 "chai kaise", "banate", "how cookies", "browser cookie",
-                 "book a ", "book an ", "book ticket", "book cab",
-                 "ticket book", "cab book", "flight book", "hotel book",
-                 "bubble sort", "cookie policy", "stretch marks", "mode on",
-                 "friendly", "funny", "serious", "savage", "roast"});
-  if (!isCameoInfoQuestion) {
+  bool isInformationalQuery =
+      q.indexOf('?') >= 0 ||
+      hasWord(q, {"why", "what", "how", "who", "when", "where", "which",
+                  "explain", "define", "definition", "meaning", "difference",
+                  "compare", "benefits", "benefit", "side", "effects",
+                  "harmful", "healthy", "calories", "ingredients", "recipe",
+                  "history", "story", "review", "recommend", "suggest",
+                  "fayde", "fayede", "faayde", "fayda", "faida", "nuksan",
+                  "nuksaan", "kya", "kyu", "kyun", "kaise", "kaisa", "kaisi",
+                  "kab", "kahan", "kaun", "konsa", "konsi", "kaunsa", "kaunsi",
+                  "kitna", "kitni", "kitne", "btao", "batao", "bata",
+                  "bataiye", "samjhao", "matlab", "kahani", "banate", "banta",
+                  "banti"}) ||
+      hasAny(q, {"tell me", "benefits of", "coffee shop", "chai kaise",
+                 "browser cookie", "book a ", "book an ", "book ticket",
+                 "book cab", "ticket book", "cab book", "flight book",
+                 "hotel book", "bubble sort", "cookie policy",
+                 "stretch marks", "mode on", "friendly", "funny", "serious",
+                 "savage", "roast", "फायदे", "नुकसान", "क्या", "क्यों",
+                 "कैसे", "बताओ", "समझाओ", "कहानी", "रेसिपी"});
+
+  int qWords = 1;
+  for (int i = 0; i < (int)q.length(); i++) {
+    if (q[i] == ' ')
+      qWords++;
+  }
+  bool isShortOrActionCmd =
+      (qWords <= 4) ||
+      hasWord(q, {"peelo", "piyo", "khao", "phulao", "padho", "padhai",
+                  "lagao", "karo", "kr", "dikhao", "dikha", "bano", "sip",
+                  "drink", "munch", "eat", "blow", "read", "chill", "vibe",
+                  "stretch", "mode", "time", "break", "maro", "maaro",
+                  "bajao", "bajaao"}) ||
+      hasAny(q, {"pi lo", "pee lo", "kha lo", "kar do", "पी लो", "खाओ",
+                 "पढ़ो", "फुलाओ", "लगाओ", "करो", "दिखाओ", "मारो", "बजाओ"});
+
+  if (!isInformationalQuery && isShortOrActionCmd) {
     IdleCameoType cameoMatch = CAMEO_NONE;
     const char *cameoLog = "";
 
@@ -321,6 +348,10 @@ bool handleEmotionCommand(const String &qIn) {
     bool hasStretchNoun =
         hasWord(q, {"stretch", "stretching", "angdai", "yoga"}) ||
         hasAny(q, {"अंगड़ाई", "अंगडाई", "स्ट्रेच"});
+    bool hasWhistleNoun =
+        hasWord(q, {"whistle", "whistling", "wisil", "whisle", "siti",
+                    "seeti"}) ||
+        hasAny(q, {"सीटी", "व्हिसल"});
 
     if (hasAny(q, {"chai peelo", "chai pi lo", "chai piyo", "chai pee lo",
                    "chai break", "chai time", "coffee peelo", "coffee pi lo",
@@ -350,6 +381,9 @@ bool handleEmotionCommand(const String &qIn) {
     } else if (hasStretchNoun) {
       cameoMatch = CAMEO_STRETCH;
       cameoLog = "*doing a big cozy stretch*";
+    } else if (hasWhistleNoun) {
+      cameoMatch = CAMEO_WHISTLE;
+      cameoLog = "*whistling a cheerful tune*";
     }
 
     if (cameoMatch != CAMEO_NONE) {
@@ -522,31 +556,12 @@ bool handleSkinCommand(const String &qIn) {
        (hasWord(q, {"kiwi", "buddy", "cute", "default"}) || hasAny(q, {"कीवी"})))) {
     targetSkin = SKIN_KIWI;
     name = "Kiwi";
-  } else if (!hasWord(q, {"phone", "camera", "photo", "picture"}) &&
-             (hasWord(q, {"pixel", "pixel 8-bit", "arcade", "retro", "8bit",
-                          "8-bit"}) ||
-              hasAny(q, {"रेट्रो", "पिक्सेल"}))) {
-    targetSkin = SKIN_PIXEL;
-    name = "Pixel 8-Bit";
-  } else if (hasAny(q, {"lumina spark", "squircle glint", "lumina"}) ||
-             (isExplicitSkinWord && hasAny(q, {"spark", "glint"}))) {
-    targetSkin = SKIN_LUMINA_SPARK;
-    name = "Lumina Spark";
-  } else if (hasWord(q, {"mecha", "circtangle", "circrect"}) ||
-             hasAny(q, {"मेका", "मैका"})) {
-    targetSkin = SKIN_MECHA;
-    name = "Mecha";
   } else if (hasWord(q, {"emo-style", "emostyle"}) ||
              hasAny(q, {"emo style"}) ||
              (isExplicitSkinWord && (hasWord(q, {"emo"}) ||
                                      hasAny(q, {"ईमो", "इमो"})))) {
     targetSkin = SKIN_EMO;
     name = "EMO Style";
-  } else if (hasWord(q, {"kiwi+", "kiwi_plus", "nova"}) ||
-             hasAny(q, {"kiwi plus", "kiwi pro", "kiwi glow", "कीवी प्लस"}) ||
-             (isExplicitSkinWord && hasWord(q, {"plus", "pro", "glow"}))) {
-    targetSkin = SKIN_KIWI_PLUS;
-    name = "Kiwi+";
   }
 
   // Check for generic "cycle / next / change" eyes command
@@ -563,8 +578,7 @@ bool handleSkinCommand(const String &qIn) {
   if (name.length() == 0 && isCycleCommand) {
     FaceStateGuard guard;
     targetSkin = (EyeSkin)(((uint8_t)currentEyeSkin.load() + 1) % SKIN_COUNT);
-    const char *skinNames[SKIN_COUNT] = {"Kiwi", "Pixel 8-Bit", "Lumina Spark",
-                                         "Mecha", "EMO Style", "Kiwi+"};
+    const char *skinNames[SKIN_COUNT] = {"Kiwi", "EMO Style"};
     name = skinNames[targetSkin];
   }
 

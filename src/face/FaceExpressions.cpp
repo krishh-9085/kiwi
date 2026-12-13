@@ -483,12 +483,12 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.mouthY = 1;
     break;
   case EMOTION_SINGING:
-    setFace(34, 32, 30, 28, 7, 0, 0, 4, 0.45f);
+    setFace(32, 24, 29, 18, 6, 0, 0, 0, 0.35f);
     faceTgt.glint = 1;
-    faceTgt.mouthW = 12;
-    faceTgt.mouthH = 7;
-    faceTgt.mouthCurve = 0.35f;
-    faceTgt.pupilScale = 1.20f;
+    faceTgt.mouthW = 0;
+    faceTgt.mouthH = 0;
+    faceTgt.mouthCurve = 0.0f;
+    faceTgt.pupilScale = 1.15f;
     break;
   case EMOTION_PARTY:
     setFace(38, 36, 31, 27, 7, 0, 0, 12, 0.7f);

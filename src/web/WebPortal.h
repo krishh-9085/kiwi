@@ -30,6 +30,7 @@ void handleStatus();
 void handleFaceFrame();
 void handleConfigApi();
 void handleScanNetworks();
+void handleRemoveSavedWifi();
 void handleOtaStatus();
 void handleOtaInstall();
 void handleOtaRollback();

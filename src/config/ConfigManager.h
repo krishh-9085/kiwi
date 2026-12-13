@@ -9,6 +9,8 @@ void saveVolumeNvsOnly();       // Fast single-key NVS commit for speaker volume
 void serviceConfigManager();    // Periodic tick to flush dirty config after debounce timeout
 bool isConfigDirty();
 void clearConfig();
+void addOrUpdateSavedWifi(const String &ssid, const String &pass);
+bool removeSavedWifi(int idx);
 
 String normalizeSttLang(const String &v);
 String normalizeSttProvider(const String &v);

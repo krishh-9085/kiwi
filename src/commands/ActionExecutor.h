@@ -40,7 +40,8 @@ bool executeShinchanDanceAction();
 
 // Countdown timer subsystem
 void checkRobotTimer();
-void startRobotTimer(uint32_t seconds, const String &label = "Timer");
+void startRobotTimer(uint32_t seconds, const String &label = "Timer",
+                     bool isHindi = false);
 void cancelRobotTimer();
 void stopRobotTimerAlarm();
 bool isRobotTimerActive();

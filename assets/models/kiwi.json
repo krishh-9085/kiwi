@@ -1,0 +1,17 @@
+{
+  "type": "micro",
+  "wake_word": "Kiwi",
+  "author": "Kiwi Custom Trained (Alexa-Parity)",
+  "model": "kiwi.tflite",
+  "trained_languages": [
+    "en"
+  ],
+  "version": 2,
+  "micro": {
+    "probability_cutoff": 0.86,
+    "sliding_window_size": 6,
+    "feature_step_size": 10,
+    "tensor_arena_size": 22348,
+    "minimum_esphome_version": "2024.7.0"
+  }
+}

@@ -47,7 +47,6 @@
 #include "hardware/AudioEngine.h"
 #include "hardware/KiwiUsbHid.h"
 #include "hardware/RgbLed.h"
-#include "hardware/SoundLevel.h"
 #include "hardware/TouchController.h"
 #include "hardware/WakeWordEngine.h"
 #include "integrations/EmailService.h"
@@ -352,7 +351,7 @@ static void updateBootFlow() {
 // VARIED BOOT GREETING (time-of-day aware, no immediate repeats)
 // ============================================================
 static const char *GREET_MORNING[] = {
-    "Good morning{n}! Chai pee li?",
+    "Good morning{n}! Aaj ka din zabardast jaaye.",
     "Subah subah{n}! Aaj ka din kaisa rahega?",
     "Morning{n}! Aaj kuch naya karein?",
     "Rise and shine{n}! Ready for the day?",
@@ -366,7 +365,7 @@ static const char *GREET_AFTERNOON[] = {
 };
 static const char *GREET_EVENING[] = {
     "Good evening{n}! Din kaisa gaya?",
-    "Shaam ho gayi{n}! Chai ya coffee?",
+    "Shaam ho gayi{n}! Aaj ka din kaisa raha?",
     "Evening{n}! Thaka hua lag raha hai kya?",
     "Good evening{n}! Chalo, kuch fun karte hain.",
 };
@@ -450,15 +449,13 @@ static void checkBootGreeting() {
   if (isTonePlaying() || isSpeechPlaying())
     return;
 
-  // Wait up to 15s when Wi-Fi is connected (or 10s while connecting) so NTP
-  // syncs local time before choosing the boot greeting time-of-day.
+  // Wait while Wi-Fi is still connecting (e.g. Slot 1 -> Slot 2 auto-switch)
+  // so Kiwi doesn't show the offline marquee prematurely before Wi-Fi joins.
   uint32_t waitMs = (millis() - bootStartAt);
-  if (!timeSynced) {
-    if (WiFi.status() == WL_CONNECTED && waitMs < 15000UL)
-      return;
-    if (isWifiConnecting() && waitMs < 10000UL)
-      return;
-  }
+  if (isWifiConnecting() && waitMs < 15000UL)
+    return;
+  if (!timeSynced && WiFi.status() == WL_CONNECTED && waitMs < 5500UL)
+    return;
 
   greetingTriggered = true;
 
@@ -522,7 +519,6 @@ void loop() {
   if (!uiTaskRunning) {
     updateIdleVariety();
   }
-  soundLevelTick();
   if (!uiTaskRunning) {
     tickFace();
   }

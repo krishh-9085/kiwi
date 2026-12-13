@@ -62,6 +62,7 @@ void soundBubblePop();
 void soundBookPage();
 void soundLofiVibe();
 void soundStretch();
+void soundWhistle();
 void playBootChime();
 void soundError();
 void soundClock();

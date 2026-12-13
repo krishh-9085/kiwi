@@ -195,14 +195,6 @@ void markCurrentMealFed() {
   }
 }
 
-// Cheek tap history for combo (L-R-L-R)
-struct TapEvent {
-  uint8_t pin;
-  uint32_t at;
-};
-static TapEvent s_tapHistory[12];
-static uint8_t s_tapCount = 0;
-
 static String getTargetName() {
   String n = getOwnerName();
   n.trim();
@@ -541,7 +533,6 @@ bool isNightQuietTime() {
 
 void initHungerEngine() {
   clearHungerState(false);
-  s_tapCount = 0;
   s_bootMealsInitialized = false;
 
   loadHungerDays();
@@ -643,7 +634,6 @@ bool feedKiwi(bool deferSpeech) {
     s_hungerStartedAt = 0;
     s_lastReminderAt = 0;
     s_angryAt = 0;
-    s_tapCount = 0;
 
     saveHungerActiveStateToNvs(HUNGER_SATISFIED, MEAL_GENERIC, -1, 0, 0);
 
@@ -701,7 +691,6 @@ bool reconcileKiwi(bool deferSpeech) {
     s_hungerStartedAt = 0;
     s_lastReminderAt = 0;
     s_angryAt = 0;
-    s_tapCount = 0;
 
     saveHungerActiveStateToNvs(HUNGER_SATISFIED, MEAL_GENERIC, -1, 0, 0);
 
@@ -725,51 +714,6 @@ bool reconcileKiwi(bool deferSpeech) {
     emotionAutoReturnAt = returnIdleAt.load();
 
     queueOrDeliverHungerSpeech(H_EVENT_RECONCILE, finishedMeal, deferSpeech);
-    return true;
-  }
-  return false;
-}
-
-void recordCheekTapForCombo(uint8_t pin, uint32_t now) {
-  // Prune taps older than 4500ms
-  uint8_t writeIdx = 0;
-  for (uint8_t i = 0; i < s_tapCount; i++) {
-    if ((uint32_t)(now - s_tapHistory[i].at) <= 4500UL) {
-      s_tapHistory[writeIdx++] = s_tapHistory[i];
-    }
-  }
-  s_tapCount = writeIdx;
-
-  // Shift ring buffer when full so newest rapid taps are never dropped
-  if (s_tapCount >= 12) {
-    for (uint8_t i = 1; i < 12; i++) {
-      s_tapHistory[i - 1] = s_tapHistory[i];
-    }
-    s_tapCount = 11;
-  }
-  s_tapHistory[s_tapCount].pin = pin;
-  s_tapHistory[s_tapCount].at = now;
-  s_tapCount++;
-}
-
-bool checkCheekComboLRLR() {
-  if (s_tapCount < 4)
-    return false;
-
-  // Check last 4 taps
-  uint8_t p1 = s_tapHistory[s_tapCount - 4].pin;
-  uint8_t p2 = s_tapHistory[s_tapCount - 3].pin;
-  uint8_t p3 = s_tapHistory[s_tapCount - 2].pin;
-  uint8_t p4 = s_tapHistory[s_tapCount - 1].pin;
-
-  // Alternating: L-R-L-R or R-L-R-L
-  bool lrlr = (p1 == PIN_TOUCH_LEFT && p2 == PIN_TOUCH_RIGHT &&
-               p3 == PIN_TOUCH_LEFT && p4 == PIN_TOUCH_RIGHT);
-  bool rlrl = (p1 == PIN_TOUCH_RIGHT && p2 == PIN_TOUCH_LEFT &&
-               p3 == PIN_TOUCH_RIGHT && p4 == PIN_TOUCH_LEFT);
-
-  if (lrlr || rlrl) {
-    s_tapCount = 0; // Reset combo
     return true;
   }
   return false;

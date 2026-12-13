@@ -27,8 +27,6 @@ extern uint32_t bootSetupEnterAt;
 // ============================================================
 // HARDWARE PIN MAP (ESP32-S3 Super Mini)
 // ============================================================
-#define PIN_TOUCH_LEFT 4   // Old C3: 10 -> S3 Pin: 4
-#define PIN_TOUCH_RIGHT 5  // Old C3: 20 -> S3 Pin: 5
 #define PIN_TOUCH_TOP 12   // Old C3: 3  -> S3 Pin: 12 (RTC GPIO, deep sleep wakeup)
 #define PIN_MIC_SD 13      // Old C3: 4  -> S3 Pin: 13
 #define PIN_I2S_BCLK 43    // Old C3: 5  -> S3 TX (GPIO 43)
@@ -37,11 +35,6 @@ extern uint32_t bootSetupEnterAt;
 #define PIN_OLED_SDA 2     // Old C3: 8  -> S3 Pin: 2
 #define PIN_OLED_SCL 3     // Old C3: 9  -> S3 Pin: 3
 #define PIN_RGB_LED 48     // Built-in WS2812 RGB LED on ESP32-S3
-
-// 0 = Single Top Head sensor only (GPIO 12); disables polling of unplugged L/R cheek pins (GPIO 4/5)
-#ifndef ENABLE_CHEEK_SENSORS
-#define ENABLE_CHEEK_SENSORS 0
-#endif
 
 // ---------- Audio Amplifier & Speaker Profile ----------
 // 1 = Coin-size 8-ohm 1W crisp-voice DSP (350 Hz HPF + 450 Hz de-mud + 3.2 kHz crisp boost, calibrated for MAX98357A +15dB)
@@ -92,7 +85,7 @@ extern const char *NTP_SERVER_1;
 extern const char *NTP_SERVER_2;
 
 #define SAMPLE_RATE 16000
-#define RECORD_SECONDS 7
+#define RECORD_SECONDS 15
 #define AUDIO_FRAMES 256
 #define MIC_SLOT_OFFSET 0
 #define MIC_GAIN 4.5f
@@ -100,9 +93,6 @@ extern const char *NTP_SERVER_2;
 #define LLM_MAX_TOKENS 3072
 #define TTS_MAX_CHARS 1200
 #define NOISE_GATE_THRESHOLD 60
-#define SOUND_REACT_ACTIVE_LEVEL 0.05f
-#define SOUND_REACT_GAIN 1.0f
-#define SOUND_REACT_MAX_OPEN 3
 
 // ---------- Streaming TTS & Latency Optimization ----------
 #ifndef LLM_STREAM_TTS
@@ -116,15 +106,11 @@ extern const char *NTP_SERVER_2;
 // TOUCH TIMING CONSTANTS
 // ============================================================
 constexpr uint32_t TOUCH_DEBOUNCE = 30;
-constexpr uint32_t TOUCH_HOLD_MS = 1500;
-constexpr uint32_t TOUCH_TAP_MAX_MS = TOUCH_HOLD_MS;
 constexpr uint32_t TOUCH_CLOCK_MS = 1500;
-constexpr uint32_t TOUCH_HOLD_TOP_MS = 1500;
-constexpr uint32_t TICKLE_CHEEK_WINDOW_MS = 1000;
+constexpr uint32_t TOUCH_HOLD_TOP_MS = 1000;
 constexpr uint32_t TICKLE_COOLDOWN_MS = 6000;
-constexpr uint32_t DUAL_CHEEK_HOLD_MS = 600;
 constexpr uint32_t CIRCADIAN_TEMP_WAKE_MS = 120000;
-constexpr uint32_t SLEEP_HOLD_MS = 4000;
+constexpr uint32_t SLEEP_HOLD_MS = 5000;
 constexpr uint32_t MANUAL_LIGHT_SLEEP_MAX_MIN = 15;
 constexpr uint32_t FACE_FRAME_MS_ACTIVE = 25;
 constexpr uint32_t FACE_FRAME_MS_IDLE = 50;
@@ -166,6 +152,10 @@ extern const char *DEFAULT_GEMINI_TTS_VOICE;
 extern String apSSID;
 extern bool apMode;
 extern String wifiSSID, wifiPassword;
+static constexpr int MAX_SAVED_WIFIS = 3;
+extern String wifiSsidList[MAX_SAVED_WIFIS];
+extern String wifiPassList[MAX_SAVED_WIFIS];
+extern int wifiSavedCount;
 
 extern String sttProvider;
 extern String sttLang;
@@ -219,14 +209,6 @@ extern TouchAction touchActTopTap;
 extern TouchAction touchActTopDbl;
 extern TouchAction touchActTopTpl;
 extern TouchAction touchActTopHold;
-#if ENABLE_CHEEK_SENSORS
-extern TouchAction touchActLeftTap;
-extern TouchAction touchActLeftDbl;
-extern TouchAction touchActRightTap;
-extern TouchAction touchActRightDbl;
-extern TouchAction touchActLeftHold;
-extern TouchAction touchActRightHold;
-#endif
 
 TouchAction parseTouchAction(const String &s, TouchAction def);
 String touchActionToString(TouchAction a);
@@ -242,7 +224,6 @@ extern bool ecoSleepEnabled;       // NVS: eco_slp (false = Desk Mode, true = Ha
 extern int tzOffsetMin;            // NVS: tz_min (minutes from UTC, default 330 = IST +05:30)
 extern bool greetingsEnabled;
 extern bool hungerEnabled;         // NVS: hunger_en (default true)
-extern std::atomic<bool> soundReactiveEnabled; // NVS: snd_react
 extern std::atomic<bool> reducedMotionEnabled; // NVS: red_mot (disable sigh/yawn/tilt, slow blinks)
 enum WakeWordModelType : uint8_t {
     WAKE_WORD_ALEXA = 0,
@@ -286,6 +267,9 @@ extern bool emailAlertsEnabled;
 extern bool emailReadAloud;
 extern int emailPollMinutes;
 extern std::atomic<bool> showEmailScreen;
+
+// ---------- Laptop Music Relay Bridge ----------
+extern String musicBridgeUrl;
 
 // ---------- System State Flags ----------
 

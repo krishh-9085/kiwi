@@ -182,6 +182,9 @@ static uint32_t lastRenderAt = 0;
 static float velW = 0, velH = 0, velGap = 0, velY = 0;
 static float velGazeX = 0, velGazeY = 0;
 static float speakW = 16, speakH = 3;
+static float s_mouthMorphGain = 1.0f;
+static uint8_t s_mouthStyleActive = MOUTH_NORMAL;
+static bool s_wasMouthTalking = false;
 static float singMouthShift = 0.0f;
 static float headLagX = 0.0f, headLagY = 0.0f;
 static uint32_t speakNextSaccadeAt = 0;
@@ -235,7 +238,15 @@ static void stepFace(const FaceRenderState &rs, float dt) {
   faceNow.mouthH = approachK(faceNow.mouthH, tgt.mouthH, kR);
   faceNow.mouthCurve = approachK(faceNow.mouthCurve, tgt.mouthCurve, kR);
   faceNow.mouthY = approachK(faceNow.mouthY, tgt.mouthY, kR);
-  faceNow.mouthStyle = tgt.mouthStyle;
+  if (s_mouthStyleActive != tgt.mouthStyle) {
+    s_mouthMorphGain = approach(s_mouthMorphGain, 0.0f, 11.0f, dt);
+    if (s_mouthMorphGain <= 0.08f) {
+      s_mouthStyleActive = tgt.mouthStyle;
+    }
+  } else {
+    s_mouthMorphGain = approach(s_mouthMorphGain, 1.0f, 11.0f, dt);
+  }
+  faceNow.mouthStyle = s_mouthStyleActive;
   faceNow.pupilScale = approachK(faceNow.pupilScale, tgt.pupilScale, kR);
 }
 
@@ -262,6 +273,9 @@ static int calcMouthBottomExtent(int w, int h, float curve, uint8_t style) {
   int halfW = maxI(2, w / 2);
   float ac = fabsf(curve);
 
+  if (style == MOUTH_WHISTLE) {
+    return 5;
+  }
   if (style == MOUTH_KISS) {
     return maxI(2, minI(halfW, maxI(2, h / 2)));
   }
@@ -310,6 +324,16 @@ static void drawMouthShape(int cx, int cy, int w, int h, float curve,
   }
   if (cy < 36) {
     cy = 36;
+  }
+
+  if (style == MOUTH_WHISTLE) {
+    // Cute pursed '3' / epsilon whistling lips stacked under eyes
+    display.drawCircle(cx, cy - 2, 2, SSD1306_WHITE);
+    display.drawCircle(cx, cy + 2, 2, SSD1306_WHITE);
+    display.drawFastVLine(cx + 2, cy - 3, 2, SSD1306_BLACK);
+    display.drawFastVLine(cx + 2, cy + 1, 2, SSD1306_BLACK);
+    display.drawPixel(cx - 1, cy, SSD1306_WHITE);
+    return;
   }
 
   if (style == MOUTH_KISS) {
@@ -463,21 +487,59 @@ static const uint8_t PROGMEM micBmp[] = {
     0x00, 0x7C, 0xC0, 0x31, 0xC0, 0x03, 0x80, 0x01, 0xC0, 0x00, 0xA0,
     0x00, 0xE0, 0x00, 0x60, 0x00, 0x60, 0x00, 0x30, 0x00, 0x30};
 
-static void drawSingingMicSprite(int x, int y, bool mirrorLeftSide) {
-  if (!mirrorLeftSide) {
-    display.drawBitmap(x, y, micBmp, 12, 16, SSD1306_WHITE);
-    return;
-  }
-  for (int r = 0; r < 16; r++) {
-    uint8_t b0 = pgm_read_byte(&micBmp[r * 2]);
-    uint8_t b1 = pgm_read_byte(&micBmp[r * 2 + 1]);
-    uint16_t rowBits = ((uint16_t)b0 << 4) | ((uint16_t)(b1 >> 4));
-    for (int c = 0; c < 12; c++) {
-      if (rowBits & (1U << (11 - c))) {
-        display.drawPixel(x + (11 - c), y + r, SSD1306_WHITE);
-      }
+static void drawSingingMicSprite(int x, int y, bool mirrorRightHand) {
+  auto mx = [&](int dx) -> int { return mirrorRightHand ? (x + 30 - dx) : (x + dx); };
+  auto mr = [&](int dx, int dy, int rw, int rh, int rr, uint16_t c) {
+    int rx = mirrorRightHand ? (x + 30 - dx - rw + 1) : (x + dx);
+    display.fillRoundRect(rx, y + dy, rw, rh, rr, c);
+  };
+  auto drawSeg = [&](int x0, int y0, int x1, int y1, int thick, uint16_t c) {
+    int ax0 = mx(x0), ax1 = mx(x1);
+    for (int i = -thick; i <= thick; i++) {
+      display.drawLine(ax0 + i, y + y0, ax1 + i, y + y1, c);
     }
+  };
+
+  // 1. Thick angled mic handle extending down to bottom edge
+  drawSeg(18, 13, 5, 34, 3, SSD1306_WHITE);
+  display.drawLine(mx(15), y + 13, mx(2), y + 34, SSD1306_WHITE);
+
+  // 2. Big round stage mic head (centered at lips area: hx = mx(22), hy = y+9)
+  int hx = mx(22);
+  int hy = y + 9;
+  int dir = mirrorRightHand ? -1 : 1;
+  display.fillCircle(hx, hy, 8, SSD1306_BLACK);
+  display.fillCircle(hx, hy, 7, SSD1306_WHITE);
+  // Grille mesh stipple in upper dome
+  display.drawPixel(hx - 3 * dir, hy - 3, SSD1306_BLACK);
+  display.drawPixel(hx, hy - 4, SSD1306_BLACK);
+  display.drawPixel(hx + 3 * dir, hy - 2, SSD1306_BLACK);
+  display.drawPixel(hx - 1 * dir, hy - 1, SSD1306_BLACK);
+  display.drawPixel(hx + 2 * dir, hy, SSD1306_BLACK);
+  // Angled collar ring separating grille dome from base cup
+  display.drawLine(hx - 5 * dir, hy + 1, hx + 1 * dir, hy + 7, SSD1306_BLACK);
+  display.drawLine(hx - 4 * dir, hy, hx + 2 * dir, hy + 6, SSD1306_BLACK);
+  display.drawLine(hx - 6 * dir, hy + 2, hx, hy + 8, SSD1306_WHITE);
+
+  // 3. Cute big hand + 4 curled fingers gripping the handle (front layer)
+  mr(3, 13, 18, 22, 4, SSD1306_BLACK);
+
+  // Palm & wrist base going down-edge
+  drawSeg(11, 21, 1, 36, 4, SSD1306_WHITE);
+
+  // 4 stacked rounded fingers wrapping across the handle
+  for (int f = 0; f < 4; f++) {
+    int fw = 11 - (f == 3 ? 2 : 0);
+    int fx = 6 + f;
+    int fy = 13 + f * 4;
+    mr(fx, fy, fw, 3, 1, SSD1306_WHITE);
+    int gx = mirrorRightHand ? (x + 30 - fx - fw + 2) : (x + fx + 1);
+    display.drawFastHLine(gx, y + fy + 3, fw - 2, SSD1306_BLACK);
   }
+
+  // Thumb curving around inner-upper side of grip
+  mr(17, 19, 4, 7, 1, SSD1306_WHITE);
+  display.drawFastVLine(mx(16), y + 20, 5, SSD1306_BLACK);
 }
 
 // Cute 14x11 ceramic chai/coffee mug with D-handle, tea rim & rising wavy steam
@@ -644,6 +706,7 @@ struct CameoPose {
   float closeAmtR = 0.0f;
   float blush = 0.0f;
   uint8_t mouthMode = 0; // 0=default, 1=oval/shape, 2=hide (book)
+  uint8_t mouthStyle = MOUTH_NORMAL;
   int mouthW = 12;
   int mouthH = 3;
   float mouthCurve = 0.6f;
@@ -859,6 +922,22 @@ static CameoPose computeCameoPose(Emotion em, uint32_t now) {
     break;
   }
 
+  case CAMEO_WHISTLE: {
+    cp.overrideGaze = true;
+    // Innocent whistling look: eyes glance upward-sideways with subtle squint & head bob
+    cp.gazeX = 4.0f + swing(now, 1400.0f) * 1.4f;
+    cp.gazeY = -3.8f + swing(now, 900.0f) * 0.6f;
+    cp.extraLidIn = 1.6f;
+    cp.extraLidOut = 1.6f;
+    cp.offY = swing(now, 420.0f) * 0.9f;
+    cp.blush = 0.55f * cp.weight;
+    cp.mouthMode = 1;
+    cp.mouthStyle = MOUTH_WHISTLE;
+    cp.mouthW = 6;
+    cp.mouthH = 8;
+    break;
+  }
+
   case CAMEO_BUBBLE: {
     cp.overrideGaze = true;
     if (t < 3950UL) {
@@ -1042,6 +1121,22 @@ static void drawCameoProps(const CameoPose &cp, int mx, int myBase, int eyeLeftO
         display.fillCircle(dx, dy, 1, SSD1306_WHITE);
         display.drawPixel(dx + 3, dy - 3, SSD1306_WHITE);
         display.drawPixel(dx + 4, dy + 2, SSD1306_WHITE);
+      }
+    }
+    break;
+  }
+
+  case CAMEO_WHISTLE: {
+    // Floating little musical notes drifting up-right from pursed lips
+    for (int i = 0; i < 2; i++) {
+      uint32_t ph = (cp.t + (uint32_t)i * 850UL) % 1700UL;
+      float f = (float)ph / 1700.0f;
+      int nx = mx + 10 + iround(f * 14.0f) + i * 6;
+      int ny = myBase - 2 - iround(f * 16.0f);
+      if (ny >= 2 && nx < SCREEN_WIDTH - 5) {
+        display.fillCircle(nx, ny + 3, 1, SSD1306_WHITE);
+        display.drawFastVLine(nx + 1, ny - 1, 4, SSD1306_WHITE);
+        display.drawFastHLine(nx + 1, ny - 1, 3, SSD1306_WHITE);
       }
     }
     break;
@@ -1491,29 +1586,8 @@ void drawFace(float soundLevel) {
 
   bool speechActive = isSpeechPlaying();
   float eyeOffset = 0.0f;
-  float mouthPulse = 0.0f;
-  float reactNorm = 0.0f;
-  bool canReactSound =
-      soundReactiveEnabled && bootWakeDone() && !speechActive &&
-      (soundLevel > SOUND_REACT_ACTIVE_LEVEL) &&
-      rs.emotion != EMOTION_SLEEPING && rs.emotion != EMOTION_LISTENING &&
-      rs.emotion != EMOTION_THINKING && rs.emotion != EMOTION_ERROR &&
-      rs.emotion != EMOTION_DEAD && rs.emotion != EMOTION_CRYING &&
-      rs.emotion != EMOTION_SPEAKING;
-  if (canReactSound) {
-    reactNorm = clampf((soundLevel - SOUND_REACT_ACTIVE_LEVEL) /
-                           (1.0f - SOUND_REACT_ACTIVE_LEVEL),
-                       0.0f, 1.0f);
-    if (reactNorm > 0.78f) {
-      // Crisp wide-eyed "O" perk on sudden claps or loud bursts
-      eyeOffset = 4.5f + (reactNorm - 0.78f) * 8.0f;
-      mouthPulse = 6.5f + (reactNorm - 0.78f) * 8.0f;
-    } else {
-      // Attentive wide eyes & expressive mouth bounce on voice/music
-      eyeOffset = reactNorm * 5.2f;
-      mouthPulse = reactNorm * 6.8f;
-    }
-  }
+  const float mouthPulse = 0.0f;
+  const float reactNorm = 0.0f;
 
   bool skinChanged = false;
   if (lastEyeSkin != rs.skin) {
@@ -1528,6 +1602,8 @@ void drawFace(float soundLevel) {
 
   if (rs.tweenMs <= 0 || skinChanged) {
     faceNow = rs.tgt;
+    s_mouthStyleActive = rs.tgt.mouthStyle;
+    s_mouthMorphGain = 1.0f;
     velW = velH = velGap = velY = 0.0f;
   } else {
     float speedScale = clampf(220.0f / (float)rs.tweenMs, 0.35f, 2.5f);
@@ -1539,45 +1615,40 @@ void drawFace(float soundLevel) {
     return;
   }
 
-  // ---- Dynamic Singing Choreography (Left <-> Right mic, Eyes Open <-> ^ ^)
+  // ---- Dynamic Singing Choreography (EMO-style: open <-> happy close eyes, big center mic switching Left <-> Right hand, NO lips)
   bool isSingingMood = (rs.emotion == EMOTION_SINGING);
-  bool singMicRight = true;
+  bool singHandRight = false;
   float singCloseAmt = 0.0f;
   int singMicSlideY = 0;
-  uint32_t singLocalT = 0;
   if (isSingingMood) {
     uint32_t singElapsed = (uint32_t)(now - rs.emotionStartedAt);
-    const uint32_t SIDE_PERIOD = 2800UL;
-    singMicRight = ((singElapsed / SIDE_PERIOD) & 1) == 0;
-    singLocalT = singElapsed % SIDE_PERIOD;
+    const uint32_t HAND_PERIOD = 4400UL;
+    singHandRight = ((singElapsed / HAND_PERIOD) & 1) == 1;
+    uint32_t singLocalT = singElapsed % HAND_PERIOD;
 
-    // Smooth slide-in (0..180ms) and slide-out (2620..2800ms) for mic handoffs
-    if (singLocalT < 180UL) {
-      float p = 1.0f - (float)singLocalT / 180.0f;
-      singMicSlideY = iround(p * p * 16.0f);
-    } else if (singLocalT > SIDE_PERIOD - 180UL) {
-      float p = (float)(singLocalT - (SIDE_PERIOD - 180UL)) / 180.0f;
-      singMicSlideY = iround(p * p * 16.0f);
+    // Smooth slide-in (0..240ms) and slide-out (4160..4400ms) for hand swap
+    if (singLocalT < 240UL) {
+      float p = 1.0f - (float)singLocalT / 240.0f;
+      singMicSlideY = iround(p * p * 28.0f);
+    } else if (singLocalT > HAND_PERIOD - 240UL) {
+      float p = (float)(singLocalT - (HAND_PERIOD - 240UL)) / 240.0f;
+      singMicSlideY = iround(p * p * 28.0f);
     }
 
-    // Expressive eyes: open groove -> joyful ^ ^ closed chorus -> back open
-    if (singLocalT >= 1100UL && singLocalT < 2250UL) {
-      if (singLocalT < 1300UL) {
-        singCloseAmt = (float)(singLocalT - 1100UL) / 200.0f;
-      } else if (singLocalT < 2050UL) {
+    // Smooth Eyes Open <-> Happy Closed Singing Eyes (no abrupt snapping)
+    if (singLocalT >= 1600UL && singLocalT < 3400UL) {
+      if (singLocalT < 1950UL) {
+        float u = (float)(singLocalT - 1600UL) / 350.0f;
+        singCloseAmt = u * u * (3.0f - 2.0f * u);
+      } else if (singLocalT < 3050UL) {
         singCloseAmt = 1.0f;
       } else {
-        singCloseAmt = (float)(2250UL - singLocalT) / 200.0f;
+        float u = (float)(3400UL - singLocalT) / 350.0f;
+        singCloseAmt = u * u * (3.0f - 2.0f * u);
       }
     }
-
-    float singSideTgt = (singLocalT < SIDE_PERIOD - 180UL)
-                            ? (singMicRight ? -7.0f : 7.0f)
-                            : 0.0f;
-    singMouthShift = approach(singMouthShift, singSideTgt, 14.0f, dt);
-  } else {
-    singMouthShift = approach(singMouthShift, 0.0f, 16.0f, dt);
   }
+  singMouthShift = 0.0f;
 
   // ---- Living-Pet Idle Cameo Choreography -------------------------------
   CameoPose cameo = computeCameoPose(rs.emotion, now);
@@ -1606,8 +1677,7 @@ void drawFace(float soundLevel) {
     spkTilt += swing(now, 520.0f) * reactNorm * 1.8f;
   }
   if (isSingingMood) {
-    float lean = singMicRight ? 1.0f : -1.0f;
-    spkTilt = lean + swing(now, 250.0f) * 1.2f;
+    spkTilt = swing(now, 320.0f) * 1.4f;
   } else if (cameo.active) {
     spkTilt = cameo.tilt;
   } else if (rs.emotion == EMOTION_DIZZY) {
@@ -1674,16 +1744,9 @@ void drawFace(float soundLevel) {
       ty = -4.5f;
     }
   } else if (isSingingMood) {
-    // Glance toward active mic right after handoff, then lively stage eye
-    // contact
-    float dir = singMicRight ? 1.0f : -1.0f;
-    if (singLocalT < 750UL) {
-      tx = dir * 3.0f + swing(now, 400.0f) * 0.6f;
-      ty = 0.6f + swing(now, 320.0f) * 0.4f;
-    } else {
-      tx = dir * 1.2f + swing(now, 360.0f) * 1.1f;
-      ty = -2.0f + cwing(now, 280.0f) * 0.7f;
-    }
+    // Gentle musical stage eye groove
+    tx = swing(now, 620.0f) * 2.2f;
+    ty = 0.5f + cwing(now, 380.0f) * 0.6f;
   } else if (cameo.active && cameo.overrideGaze) {
     tx = cameo.gazeX;
     ty = cameo.gazeY;
@@ -2190,25 +2253,28 @@ void drawFace(float soundLevel) {
     drawBlushMarks(minI(118, cxR + shiftR), blushYR, effectiveBlush);
   }
 
-  // ---- Mouth (follows the head socket smoothly) -------------------------
+  // ---- Mouth (hidden completely in EMO-style EMOTION_SINGING so big mic shines)
   int mx = 64 + iround((headLagX + offX) * 0.35f);
   int myBase =
       50 + iround(clampf(offY * 0.45f + headLagY * 0.20f, -2.0f, 2.0f));
-  int mxMouth = isSingingMood ? (mx + iround(singMouthShift)) : mx;
-  float toneSpk =
-      (!speechActive && isTonePlaying()) ? getToneMouthAmplitude() : 0.0f;
-  bool mouthTalking =
-      (rs.emotion == EMOTION_SPEAKING) || speechActive || (toneSpk > 0.02f);
-  bool singingWaveActive = false;
+  int mxMouth = mx;
+  bool mouthTalking = !isSingingMood && ((rs.emotion == EMOTION_SPEAKING) || speechActive);
+  if (mouthTalking && !s_wasMouthTalking) {
+    speakW = fmaxf(8.0f, faceNow.mouthW);
+    speakH = fmaxf(2.0f, faceNow.mouthH);
+  } else if (!mouthTalking && s_wasMouthTalking) {
+    faceNow.mouthW = speakW;
+    faceNow.mouthH = speakH;
+  }
+  s_wasMouthTalking = mouthTalking;
 
   if (rs.emotion == EMOTION_IDLE && idleYawnMouth > 0.08f) {
     int mw = 8 + iround(idleYawnMouth * 6.0f);
     int mh = 3 + iround(idleYawnMouth * 8.0f);
     drawMouthShape(mxMouth, myBase, mw, mh, 0.0f, MOUTH_NORMAL);
   } else if (mouthTalking) {
-    float activeAmp = speechActive ? getSpeechAmplitude() : toneSpk;
-    float bright = speechActive ? getSpeechBrightness()
-                                : (1.0f - getTonePitchNorm() * 0.5f);
+    float activeAmp = speechActive ? getSpeechAmplitude() : 0.0f;
+    float bright = speechActive ? getSpeechBrightness() : 0.0f;
     if (activeAmp < 0.015f) {
       // Natural pause between words: smoothly settle into expression's resting
       // curve
@@ -2220,9 +2286,18 @@ void drawFace(float soundLevel) {
       drawMouthShape(mxMouth, myBase + iround(faceNow.mouthY), mw, 2,
                      faceNow.mouthCurve, faceNow.mouthStyle);
     } else {
-      // Real DMA-aligned audio-driven viseme lip sync with asymmetric downward
-      // jaw-drop!
-      float linSpk = clampf((activeAmp - 0.015f) * 4.2f, 0.0f, 1.0f);
+      // Real DMA-aligned audio-driven viseme lip sync (vocals-only gate during singing)
+      float linSpk = 0.0f;
+      if (isSingingMood) {
+        static float s_songEnv = 0.05f;
+        s_songEnv += (activeAmp - s_songEnv) * clampf(dt * 2.5f, 0.01f, 0.2f);
+        float vocalGate = clampf((bright - 0.22f) * 3.8f, 0.0f, 1.0f);
+        float relBeat = clampf((activeAmp - s_songEnv * 0.55f) * 7.5f, 0.0f, 1.0f);
+        float stressBoost = clampf(getSpeechStress() * 0.85f, 0.0f, 0.45f);
+        linSpk = clampf((relBeat + stressBoost) * vocalGate, 0.0f, 1.0f);
+      } else {
+        linSpk = clampf((activeAmp - 0.015f) * 4.2f, 0.0f, 1.0f);
+      }
       float normSpk =
           powf(linSpk, 0.72f); // Gentle boost so normal speech opens clearly
       float t = (float)(now % 600000UL) / 1000.0f;
@@ -2245,7 +2320,6 @@ void drawFace(float soundLevel) {
       int mh = iround(speakH);
       int myTalk =
           minI(53, myBase + iround(faceNow.mouthY) + maxI(0, (mh - 3) / 4));
-      singingWaveActive = isSingingMood && (mh >= 4);
 
       if (mh <= 3) {
         drawMouthShape(mxMouth, myTalk, mw, 2, faceNow.mouthCurve * 0.85f,
@@ -2265,30 +2339,20 @@ void drawFace(float soundLevel) {
   } else if (cameo.active && cameo.mouthMode != 0) {
     if (cameo.mouthMode == 1 && rs.showMouth) {
       drawMouthShape(mx, myBase + 1, cameo.mouthW, cameo.mouthH,
-                     cameo.mouthCurve, MOUTH_NORMAL);
+                     cameo.mouthCurve, cameo.mouthStyle);
     }
     // mouthMode == 2 cleanly hides bottom mouth behind open book prop
-  } else if (isSingingMood && rs.showMouth) {
-    // Rhythmic melodic singing phrasing (cycles between open "O" notes and
-    // happy lyrics)
-    float t = (float)(now % 600000UL) / 1000.0f;
-    float beat = 0.5f + 0.5f * sinf(t * 4.4f);
-    float phrase = 0.5f + 0.5f * sinf(t * 1.35f);
-    float wave =
-        clampf(beat * (0.45f + 0.55f * phrase) + reactNorm * 0.35f, 0.0f, 1.0f);
-    int mwSing = 9 + iround(wave * 5.0f);
-    int mhSing = 2 + iround(wave * 7.5f);
-    float curveSing = (mhSing >= 6) ? 0.25f : 0.65f;
-    int mySing = myBase + iround(faceNow.mouthY);
-    singingWaveActive = (mhSing >= 5);
-    drawMouthShape(mxMouth, mySing, mwSing, mhSing, curveSing, MOUTH_NORMAL);
-  } else if (rs.showMouth && faceNow.mouthW > 3) {
+  } else if (!isSingingMood && rs.showMouth && faceNow.mouthW > 3) {
+    float gMorph = clampf(s_mouthMorphGain, 0.0f, 1.0f);
     int mwReact = iround(faceNow.mouthW) +
                   ((reactNorm > 0.78f) ? 3 : iround(reactNorm * 2.5f));
-    float curveReact = (reactNorm > 0.78f) ? 0.0f : faceNow.mouthCurve;
+    float mhEff = 2.0f + (faceNow.mouthH - 2.0f) * gMorph + mouthPulse;
+    float curveReact =
+        ((reactNorm > 0.78f) ? 0.0f : faceNow.mouthCurve) * gMorph;
+    uint8_t styleDraw =
+        (gMorph < 0.28f) ? (uint8_t)MOUTH_NORMAL : faceNow.mouthStyle;
     drawMouthShape(mxMouth, myBase + iround(faceNow.mouthY), mwReact,
-                   iround(faceNow.mouthH + mouthPulse), curveReact,
-                   faceNow.mouthStyle);
+                   iround(mhEff), curveReact, styleDraw);
   }
 
   if (rs.emotion == EMOTION_LISTENING) {
@@ -2445,50 +2509,17 @@ void drawFace(float soundLevel) {
   }
 
   if (isSingingMood) {
-    // Handheld mic alternates Right <-> Left smoothly, subtly bobbing to the
-    // beat
-    int micBob = iround(swing(now, 250.0f) * 1.2f);
-    int micX = singMicRight ? (mxMouth + 15) : (mxMouth - 27);
-    micX = maxI(2, minI(SCREEN_WIDTH - 14, micX));
-    int baseMicY = minI(SCREEN_HEIGHT - 17,
-                        maxI(46, myBase + iround(faceNow.mouthY) - 4 + micBob));
-    int micY = baseMicY + singMicSlideY;
+    // Big EMO-style mic head stays centered at lips area (y ~ 36..52 -> hy=45),
+    // while Left <-> Right hand swaps smoothly every phrase and bobs to beat.
+    int micBob = speechActive
+                     ? -iround(clampf(spkAmp * 9.0f, 0.0f, 3.0f))
+                     : iround(swing(now, 280.0f) * 1.2f);
+    int micSwayX = iround(swing(now, 640.0f) * 1.5f);
+    int micBaseX = singHandRight ? 56 : 42; // keeps mic ball centered at x=64
+    int micX = micBaseX + micSwayX;
+    int micY = 36 + micBob + singMicSlideY;
     if (micY < SCREEN_HEIGHT - 1) {
-      drawSingingMicSprite(micX, micY, !singMicRight);
-    }
-
-    if (singingWaveActive && singMicSlideY <= 2) {
-      int phasePx = (int)((now / 180UL) & 1);
-      int wy = minI(SCREEN_HEIGHT - 4, micY + 4);
-      if (singMicRight) {
-        int wx = micX - 4 + phasePx;
-        display.drawPixel(wx - 1, wy - 2, SSD1306_WHITE);
-        display.drawFastVLine(wx, wy - 1, 3, SSD1306_WHITE);
-        display.drawPixel(wx - 1, wy + 2, SSD1306_WHITE);
-      } else {
-        int wx = micX + 15 - phasePx;
-        display.drawPixel(wx + 1, wy - 2, SSD1306_WHITE);
-        display.drawFastVLine(wx, wy - 1, 3, SSD1306_WHITE);
-        display.drawPixel(wx + 1, wy + 2, SSD1306_WHITE);
-      }
-    }
-
-    int noteYR = maxI(1, 2 + iround(swing(now, 150.0f) * 1.5f));
-    int nrx = minI(121, maxI(119, eyeRightOuter + 2));
-    if (nrx - 2 > eyeRightOuter || noteYR + 6 < eyeTopR) {
-      display.fillCircle(nrx, noteYR + 4, 2, SSD1306_WHITE);
-      display.drawFastVLine(nrx + 2, noteYR, 5, SSD1306_WHITE);
-      display.drawFastHLine(nrx + 2, noteYR, 4, SSD1306_WHITE);
-      display.drawFastVLine(nrx + 5, noteYR + 1, 4, SSD1306_WHITE);
-      display.fillCircle(nrx + 4, noteYR + 5, 1, SSD1306_WHITE);
-    }
-
-    int noteYL = maxI(1, 2 + iround(swing(now + 380UL, 160.0f) * 1.5f));
-    int nlx = maxI(3, minI(5, eyeLeftOuter - 5));
-    if (nlx + 4 < eyeLeftOuter || noteYL + 6 < eyeTopL) {
-      display.fillCircle(nlx, noteYL + 4, 2, SSD1306_WHITE);
-      display.drawFastVLine(nlx + 2, noteYL, 5, SSD1306_WHITE);
-      display.drawFastHLine(nlx + 2, noteYL, 3, SSD1306_WHITE);
+      drawSingingMicSprite(micX, micY, singHandRight);
     }
   }
 
@@ -2609,4 +2640,8 @@ void drawFace(float soundLevel) {
   }
 
   presentDisplay(false);
+}
+
+void drawBootMouth(int cx, int cy, int w, int h, float curve) {
+  drawMouthShape(cx, cy, w, h, curve, MOUTH_NORMAL);
 }

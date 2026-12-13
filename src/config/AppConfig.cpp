@@ -198,6 +198,9 @@ String apSSID = "";
 bool apMode = false;
 String wifiSSID = "";
 String wifiPassword = "";
+String wifiSsidList[MAX_SAVED_WIFIS];
+String wifiPassList[MAX_SAVED_WIFIS];
+int wifiSavedCount = 0;
 
 String sttProvider = "sarvam";
 String sttLang = "hi";
@@ -258,14 +261,6 @@ TouchAction touchActTopTap = TOUCH_ACT_PET;
 TouchAction touchActTopDbl = TOUCH_ACT_CLOCK;
 TouchAction touchActTopTpl = TOUCH_ACT_CYCLE_SKIN;
 TouchAction touchActTopHold = TOUCH_ACT_LISTEN;
-#if ENABLE_CHEEK_SENSORS
-TouchAction touchActLeftTap = TOUCH_ACT_DISMISS;
-TouchAction touchActLeftDbl = TOUCH_ACT_CLOCK;
-TouchAction touchActRightTap = TOUCH_ACT_DISMISS;
-TouchAction touchActRightDbl = TOUCH_ACT_WEATHER;
-TouchAction touchActLeftHold = TOUCH_ACT_PET;
-TouchAction touchActRightHold = TOUCH_ACT_PET;
-#endif
 
 TouchAction parseTouchAction(const String &s, TouchAction def) {
   String v = s;
@@ -334,12 +329,11 @@ bool ecoSleepEnabled = false; // false = Desk Mode (Zzz face + Web live), true =
 int tzOffsetMin = 330;        // Default IST (UTC +05:30)
 bool greetingsEnabled = false;
 bool hungerEnabled = true;         // NVS: hunger_en (default true)
-std::atomic<bool> soundReactiveEnabled{false}; // NVS: snd_react
 std::atomic<bool> reducedMotionEnabled{false}; // NVS: red_mot
 std::atomic<bool> wakeWordEnabled{true}; // NVS: ww_en (default true)
 bool followUpOnQuestion = true;   // NVS: fup_q (default true)
-float wakeWordCutoff = 0.96f; // NVS: ww_cutoff (default 0.96 for Hey Kiwi)
-uint8_t wakeWordModel = WAKE_WORD_HEY_KIWI; // NVS: ww_model (0=Alexa, 1=Hey Kiwi)
+float wakeWordCutoff = 0.85f; // NVS: ww_cutoff (default 0.85 for Kiwi)
+uint8_t wakeWordModel = WAKE_WORD_HEY_KIWI; // NVS: ww_model (0=Alexa, 1=Kiwi)
 float wakeWordGain = 8.0f;         // NVS: ww_gain (default 8.0f)
 bool wakeWordSpikeTrigger = false; // NVS: ww_spike (default false)
 std::atomic<bool> rgbLedEnabled{true};        // NVS: rgb_en (default true)
@@ -391,6 +385,7 @@ std::atomic<uint32_t> lastProgressAt{0};
 int micSlot = MIC_SLOT_OFFSET;
 std::atomic<bool> micSlotLocked{false};
 String sttFail = "";
+String musicBridgeUrl = "";
 
 // ---------- Face & Emotions State ----------
 std::atomic<int> faceTweenMs{FACE_TWEEN_MS};
@@ -424,10 +419,10 @@ int bannerScrollX = 128;
 int bannerLoops = 0;
 
 // ---------- STT Adaptive Endpointer Parameters ----------
-int sttTrailingMs = 380;    // 380 ms trailing silence to cut
+int sttTrailingMs = 1400;   // 1400 ms trailing silence so mid-sentence thinking pauses don't cut off
 float sttNoiseK = 2.2f;     // speech onset = noiseFloor * sttNoiseK
 float sttRelK = 0.20f;      // silence = peakSpeech * sttRelK above noise
-int sttMaxSilenceMs = 1200; // hard cap: stop if silent > 1.2 s after speech
+int sttMaxSilenceMs = 2600; // hard cap: stop if silent > 2.6 s after speech
 
 // ---------- Custom OLED Eye Skins ----------
 std::atomic<EyeSkin> currentEyeSkin{SKIN_KIWI};

@@ -30,10 +30,10 @@ const API_KEY_FIELDS = [
 ]
 
 const VAD_FIELDS = [
-  { name: 'stt_trail_ms', label: 'Trailing Silence Cutoff', min: 100, max: 3000, step: 50, unit: 'ms', decimals: 0, hint: 'Default 450 ms wait after speech finishes.' },
+  { name: 'stt_trail_ms', label: 'Trailing Silence Cutoff', min: 100, max: 4000, step: 50, unit: 'ms', decimals: 0, hint: 'Default 1400 ms wait after speech finishes.' },
   { name: 'stt_noise_k', label: 'Noise Floor Multiplier (K_noise)', min: 1.1, max: 10.0, step: 0.1, unit: 'x', decimals: 1, hint: 'Default 2.2x. Speech gate = noiseFloor * K.' },
   { name: 'stt_rel_k', label: 'Relative Peak Multiplier (K_rel)', min: 0.05, max: 1.0, step: 0.05, unit: '', decimals: 2, hint: 'Default 0.20 (20%) silence threshold.' },
-  { name: 'stt_max_sil', label: 'Max Silence Hard-Cap', min: 300, max: 5000, step: 100, unit: 'ms', decimals: 0, hint: 'Default 1200 ms hard cutoff.' }
+  { name: 'stt_max_sil', label: 'Max Silence Hard-Cap', min: 300, max: 6000, step: 100, unit: 'ms', decimals: 0, hint: 'Default 2600 ms hard cutoff.' }
 ]
 
 const MIC_MODE_OPTIONS = [
@@ -43,7 +43,7 @@ const MIC_MODE_OPTIONS = [
 ]
 
 const WAKE_WORD_MODEL_OPTIONS = [
-  { val: '1', lbl: 'Hey Kiwi (Custom v4 · 0.96)' },
+  { val: '1', lbl: 'Kiwi (Custom · 0.86)' },
   { val: '0', lbl: 'Alexa (0.90)' }
 ]
 
@@ -293,10 +293,10 @@ export default function SettingsView({
     sttmodel: 'saaras:v4',
     groqstturl: 'https://api.groq.com/openai/v1/audio/transcriptions',
     groqsttmodel: 'whisper-large-v3-turbo',
-    stt_trail_ms: 450,
+    stt_trail_ms: 1400,
     stt_noise_k: 2.2,
     stt_rel_k: 0.20,
-    stt_max_sil: 1200,
+    stt_max_sil: 2600,
     ww_en: '1',
     ww_model: '1',
     ww_cutoff: 0.96,
@@ -334,6 +334,7 @@ export default function SettingsView({
     wthr_lon: '',
     mail_url: '',
     mail_tok: '',
+    music_url: '',
     mail_alrt: '1',
     mail_spk: '1',
     mail_mins: '2',
@@ -360,6 +361,7 @@ export default function SettingsView({
   const [showVad, setShowVad] = useState(false)
   const [scanningWifi, setScanningWifi] = useState(false)
   const [wifiNetworks, setWifiNetworks] = useState([])
+  const [savedWifis, setSavedWifis] = useState([])
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
   const [customFishVoice, setCustomFishVoice] = useState(false)
@@ -380,6 +382,9 @@ export default function SettingsView({
 
   useEffect(() => {
     if (!config) return
+    if (Array.isArray(config.wifi?.saved)) {
+      setSavedWifis(config.wifi.saved)
+    }
     const dirty = dirtyFieldsRef.current
     const pick = (name, nextVal) => (dirty.has(name) ? undefined : nextVal)
     const rawCustom = config.customPrompt ?? config.prompt ?? config.systemPrompt
@@ -456,6 +461,7 @@ export default function SettingsView({
         wthr_lon: config.weather?.lon || config.weatherLon || prev.wthr_lon,
         mail_url: config.email?.url ?? prev.mail_url,
         mail_tok: config.email?.token ?? prev.mail_tok,
+        music_url: config.musicUrl ?? prev.music_url,
         mail_alrt: config.email?.alerts != null ? (config.email.alerts ? '1' : '0') : prev.mail_alrt,
         mail_spk: config.email?.speak != null ? (config.email.speak ? '1' : '0') : prev.mail_spk,
         mail_mins: config.email?.mins != null ? String(config.email.mins) : prev.mail_mins,
@@ -1015,6 +1021,82 @@ export default function SettingsView({
               </div>
             </div>
           </div>
+
+          {savedWifis.length > 0 && (
+            <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px solid var(--border-light)' }}>
+              <div style={{ fontSize: '10.5px', fontWeight: 700, color: 'var(--text-muted)', letterSpacing: '0.04em', marginBottom: '6px' }}>
+                SAVED WI-FI NETWORKS (AUTO-SWITCH · UP TO 3)
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                {savedWifis.map((s, idx) => (
+                  <span
+                    key={s + idx}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      padding: '4px 10px',
+                      borderRadius: '999px',
+                      fontSize: '11.5px',
+                      fontWeight: idx === 0 ? 700 : 600,
+                      background: idx === 0 ? 'rgba(14, 165, 233, 0.14)' : 'var(--card-muted)',
+                      color: idx === 0 ? '#0EA5E9' : 'var(--text-dark)',
+                      border: idx === 0 ? '1px solid rgba(14, 165, 233, 0.4)' : '1px solid var(--border-light)'
+                    }}
+                  >
+                    <span>{idx === 0 ? '★ ' : ''}{s}</span>
+                    <button
+                      type="button"
+                      title="Remove saved Wi-Fi"
+                      onClick={async () => {
+                        try {
+                          const base = typeof getBaseUrl === 'function' ? getBaseUrl() : ''
+                          let tok = config?.csrfToken || ''
+                          if (!tok) {
+                            const cr = await fetch(`${base}/csrf`)
+                            const cd = await cr.json().catch(() => ({}))
+                            tok = cd?.csrf || cd?.csrfToken || ''
+                          }
+                          const postRemove = async (csrfTok) => {
+                            const fd = new URLSearchParams({ idx: String(idx) })
+                            const headers = csrfTok ? { 'X-CSRF-Token': csrfTok } : {}
+                            return fetch(`${base}/api/wifi/remove`, { method: 'POST', headers, body: fd })
+                          }
+                          let r = await postRemove(tok)
+                          if (r.status === 403) {
+                            const cr = await fetch(`${base}/csrf`)
+                            const cd = await cr.json().catch(() => ({}))
+                            const freshTok = cd?.csrf || cd?.csrfToken || ''
+                            if (freshTok) r = await postRemove(freshTok)
+                          }
+                          const data = await r.json().catch(() => ({}))
+                          if (data.ok && Array.isArray(data.saved)) {
+                            setSavedWifis(data.saved)
+                            onToast?.(`Removed "${s}" from saved Wi-Fi list`)
+                          } else {
+                            onToast?.(data.error || 'Could not remove saved Wi-Fi', 'error')
+                          }
+                        } catch {
+                          onToast?.('Failed to reach Kiwi', 'error')
+                        }
+                      }}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        color: 'var(--text-muted)',
+                        cursor: 'pointer',
+                        padding: 0,
+                        fontSize: '13px',
+                        lineHeight: 1
+                      }}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1200,7 +1282,7 @@ export default function SettingsView({
                         transition: 'all 0.14s ease'
                       }}
                     >
-                      {opt.val === '1' ? 'Hey Kiwi' : 'Alexa'}
+                      {opt.val === '1' ? 'Kiwi' : 'Alexa'}
                     </button>
                   )
                 })}
@@ -2056,6 +2138,22 @@ export default function SettingsView({
           <small style={{ display: 'block', marginTop: '8px', color: 'var(--text-muted)', fontSize: '12px' }}>
             Ask Kiwi &ldquo;latest mail padh ke batao&rdquo; or &ldquo;koi naya email aaya kya?&rdquo; (OTP codes stay masked).
           </small>
+
+          <div style={{ borderTop: '1px solid var(--border-light)', marginTop: '14px', paddingTop: '12px' }}>
+            <label className="flux-label" style={{ display: 'block', marginBottom: '6px' }}>
+              Laptop Music Relay URL (Stream Songs on Kiwi Speaker)
+            </label>
+            <input
+              type="text"
+              className="flux-input"
+              placeholder="http://192.168.1.42:8765"
+              value={formData.music_url}
+              onChange={(e) => setFormData({ ...formData, music_url: e.target.value })}
+            />
+            <small style={{ display: 'block', marginTop: '6px', color: 'var(--text-muted)', fontSize: '12px' }}>
+              Run <code>tools/music_bridge/start_music_bridge.bat</code> on your laptop, paste its URL here, then say &ldquo;Kiwi Kesariya chalao&rdquo;.
+            </small>
+          </div>
         </div>
       )}
 

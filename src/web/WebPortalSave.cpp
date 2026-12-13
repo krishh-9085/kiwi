@@ -537,9 +537,6 @@ void handleSave() {
       clearHungerState(true);
     }
   }
-  if (in.has("snd_react")) {
-    soundReactiveEnabled = parsePortalBool(in.arg("snd_react"));
-  }
   if (in.has("ww_en")) {
     wakeWordEnabled = parsePortalBool(in.arg("ww_en"));
     wakeWordSetEnabled(wakeWordEnabled);
@@ -582,7 +579,7 @@ void handleSave() {
   // STT Adaptive Endpointer Parameters
   if (in.has("stt_trail_ms")) {
     int v = 0;
-    if (parseStrictInt(in.arg("stt_trail_ms"), v) && v >= 100 && v <= 3000)
+    if (parseStrictInt(in.arg("stt_trail_ms"), v) && v >= 100 && v <= 4000)
       sttTrailingMs = v;
   }
   if (in.has("stt_noise_k")) {
@@ -597,7 +594,7 @@ void handleSave() {
   }
   if (in.has("stt_max_sil")) {
     int v = 0;
-    if (parseStrictInt(in.arg("stt_max_sil"), v) && v >= 300 && v <= 5000)
+    if (parseStrictInt(in.arg("stt_max_sil"), v) && v >= 300 && v <= 6000)
       sttMaxSilenceMs = v;
   }
   if (in.has("micslot")) {
@@ -691,26 +688,6 @@ void handleSave() {
   if (in.has("act_top_hld"))
     touchActTopHold =
         parseTouchAction(in.arg("act_top_hld"), TOUCH_ACT_LISTEN);
-#if ENABLE_CHEEK_SENSORS
-  if (in.has("act_lt_tap"))
-    touchActLeftTap =
-        parseTouchAction(in.arg("act_lt_tap"), TOUCH_ACT_DISMISS);
-  if (in.has("act_lt_dbl"))
-    touchActLeftDbl =
-        parseTouchAction(in.arg("act_lt_dbl"), TOUCH_ACT_CLOCK);
-  if (in.has("act_rt_tap"))
-    touchActRightTap =
-        parseTouchAction(in.arg("act_rt_tap"), TOUCH_ACT_DISMISS);
-  if (in.has("act_rt_dbl"))
-    touchActRightDbl =
-        parseTouchAction(in.arg("act_rt_dbl"), TOUCH_ACT_WEATHER);
-  if (in.has("act_lt_hld"))
-    touchActLeftHold =
-        parseTouchAction(in.arg("act_lt_hld"), TOUCH_ACT_PET);
-  if (in.has("act_rt_hld"))
-    touchActRightHold =
-        parseTouchAction(in.arg("act_rt_hld"), TOUCH_ACT_PET);
-#endif
 
   if (in.has("skin")) {
     EyeSkin nextSkin = SKIN_KIWI;
@@ -863,9 +840,21 @@ void handleSave() {
   if (mailCredsChanged) {
     resetEmailPollBaseline();
   }
+  if (in.has("music_url")) {
+    String mu = in.arg("music_url");
+    mu.trim();
+    if (mu.length() == 0 || mu.startsWith("http://") || mu.startsWith("https://")) {
+      musicBridgeUrl = mu;
+    } else {
+      musicBridgeUrl = "http://" + mu;
+    }
+  }
 
   wifiSSID.trim();
   wifiPassword.trim();
+  if (wifiChanged && wifiSSID.length() > 0) {
+    addOrUpdateSavedWifi(wifiSSID, wifiPassword);
+  }
   replyLang.trim();
   sttEndpoint.trim();
   sttKey.trim();
@@ -925,4 +914,22 @@ void handleSave() {
                 "{\"ok\":true,\"reboot\":false,\"message\":\"Settings saved "
                 "and applied live!\"}");
   }
+}
+
+void handleRemoveSavedWifi() {
+  if (!verifyPortalWriteRequest()) {
+    return;
+  }
+  int idx = server.hasArg("idx") ? server.arg("idx").toInt() : -1;
+  bool ok = removeSavedWifi(idx);
+  invalidateStatusCache();
+  String j = "{\"ok\":";
+  j += ok ? "true" : "false";
+  j += ",\"saved\":[";
+  for (int i = 0; i < wifiSavedCount; i++) {
+    if (i > 0) j += ",";
+    j += "\"" + escJson(wifiSsidList[i]) + "\"";
+  }
+  j += "]}";
+  server.send(ok ? 200 : 400, "application/json", j);
 }

@@ -24,5 +24,6 @@ static inline float easeInOutCubic(float t) {
 static inline float lerpf(float a, float b, float k) { return a + (b - a) * k; }
 
 void drawCrispZ(int x, int y, int size);
+void drawBootMouth(int cx, int cy, int w, int h, float curve);
 
 void drawFace(float soundLevel = 0.0f);

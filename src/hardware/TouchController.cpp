@@ -21,23 +21,17 @@
 #include <WiFi.h>
 #include <esp_sleep.h>
 
-TouchSensor touchL = {PIN_TOUCH_LEFT, false, false, 0, 0,
-                      false,          false, false, 0, 0};
-TouchSensor touchR = {PIN_TOUCH_RIGHT, false, false, 0, 0,
-                      false,           false, false, 0, 0};
 TouchSensor touchT = {PIN_TOUCH_TOP, false, false, 0, 0,
                       false,         false, false, 0, 0};
 
 void triggerPetReaction();
 
 // ---------- Tickle / Gudgudi Tracking ----------
-static uint32_t lastCheekTouchAt = 0;
-static uint8_t cheekTapCount = 0;
 uint32_t lastTickleTriggeredAt = 0;
-static uint32_t s_tickleSuppressUntil = 0;
 static volatile bool s_inTickleSpeech = false;
 static bool s_pendingTickle = false;
 static bool s_inUpdateTouch = false;
+static bool s_sleepHoldArmed = false;
 static portMUX_TYPE s_touchMux = portMUX_INITIALIZER_UNLOCKED;
 
 static inline void setTouchHandledFlags(TouchSensor &ts, bool holdVal,
@@ -74,18 +68,16 @@ float getTopTouchHoldProgress() {
   }
   if (held < 350)
     return 0.0f;
-  // Continuous single progress fill: 0 -> 35% up to 1.5s (Listen cue), then
-  // seamlessly continues 35% -> 100% until SLEEP_HOLD_MS (4s) without resetting.
-  if (held < TOUCH_HOLD_TOP_MS) {
-    if (tHold)
-      return 0.0f;
-    return 0.35f * (float)(held - 350) / (float)(TOUCH_HOLD_TOP_MS - 350);
+  if (s_sleepHoldArmed) {
+    if (held >= SLEEP_HOLD_MS)
+      return 1.0f;
+    return (float)(held - 350) / (float)(SLEEP_HOLD_MS - 350);
   }
-  if (held < SLEEP_HOLD_MS) {
-    return 0.35f + 0.65f * (float)(held - TOUCH_HOLD_TOP_MS) /
-                       (float)(SLEEP_HOLD_MS - TOUCH_HOLD_TOP_MS);
-  }
-  return 0.0f;
+  if (tHold)
+    return 0.0f;
+  if (held >= TOUCH_HOLD_TOP_MS)
+    return 1.0f;
+  return (float)(held - 350) / (float)(TOUCH_HOLD_TOP_MS - 350);
 }
 
 void triggerTickleMode() {
@@ -97,8 +89,7 @@ void triggerTickleMode() {
   startRecording = false;
   lastTickleTriggeredAt = millis();
   lastUserInteractionAt = millis();
-  cheekTapCount = 0;
-  Serial.println("[TICKLE] Cheek tickle detected! Triggering Gudgudi mode!");
+  Serial.println("[TICKLE] Triggering Gudgudi mode!");
   setEmotion(EMOTION_LAUGHING);
   soundPetGiggle();
 
@@ -106,8 +97,26 @@ void triggerTickleMode() {
       "Arey arey pet me gudgudi ho rahi hai, chhodo mujhe!",
       "Haha bas karo bhai, pet pe bohot ticklish hoon main!",
       "Hehe haha! Pet me itni tez gudgudi mat karo!"};
-  int idx = random(0, 3);
-  speakText(tickleReplies[idx]);
+
+  String reply;
+  if (WiFi.status() == WL_CONNECTED && !cancelRequest) {
+    static uint32_t s_tickleCount = 0;
+    s_tickleCount++;
+    String prompt =
+        "The user just rapidly tapped/tickled your tummy/belly (pet) 4 times! "
+        "Give a fresh, playful, expressive 1-2 sentence reaction laughing/giggling "
+        "about your tummy being ticklish or playfully telling them to stop (variation #" +
+        String(s_tickleCount) +
+        "). Be spontaneous and different every time. No markdown, no action tags.";
+    reply = askLLM(prompt, nullptr, false, false);
+    reply.trim();
+  }
+  if (!reply.length()) {
+    reply = tickleReplies[random(0, 3)];
+  }
+  if (!cancelRequest) {
+    speakText(reply);
+  }
   bool wasCancelled = cancelRequest;
   bool bargeInListen = startRecording;
   cancelRequest = false;
@@ -125,8 +134,6 @@ void triggerTickleMode() {
 }
 
 void initTouch() {
-  pinMode(PIN_TOUCH_LEFT, INPUT_PULLDOWN);
-  pinMode(PIN_TOUCH_RIGHT, INPUT_PULLDOWN);
   pinMode(PIN_TOUCH_TOP, INPUT_PULLDOWN);
   if (digitalRead(PIN_TOUCH_TOP) == LOW) {
 #if defined(ESP_GPIO_WAKEUP_GPIO_HIGH)
@@ -138,13 +145,6 @@ void initTouch() {
   } else {
     Serial.println("[TOUCH] WARN: Top pin HIGH at boot; deep-sleep GPIO wakeup deferred");
   }
-#if ENABLE_CHEEK_SENSORS
-  touchL.armed = true;
-  touchR.armed = true;
-#else
-  touchL.armed = false;
-  touchR.armed = false;
-#endif
   touchT.armed = true;
   resyncTouch();
 }
@@ -165,40 +165,25 @@ static void resyncOneTouch(TouchSensor &ts, uint32_t now) {
 
 void resyncTouch() {
   uint32_t now = millis();
-#if ENABLE_CHEEK_SENSORS
-  resyncOneTouch(touchL, now);
-  resyncOneTouch(touchR, now);
-#endif
+  s_sleepHoldArmed = false;
   resyncOneTouch(touchT, now);
 }
 
 // ---------- Touch Gesture Action Dispatcher ----------
 // Calibrated multi-tap window & single-sensor top-hold thresholds.
 constexpr uint32_t DOUBLE_TAP_WINDOW_MS = 430;
-constexpr uint32_t TOP_HUNGER_HOLD_MS = 1200;
+constexpr uint32_t TOP_HUNGER_HOLD_MS = 950;
 static bool s_topHoldCuePlayed = false;
 
 TouchAction getSingleTapAction(uint8_t pin) {
   if (pin == PIN_TOUCH_TOP)
     return touchActTopTap;
-#if ENABLE_CHEEK_SENSORS
-  if (pin == PIN_TOUCH_LEFT)
-    return touchActLeftTap;
-  if (pin == PIN_TOUCH_RIGHT)
-    return touchActRightTap;
-#endif
   return TOUCH_ACT_NONE;
 }
 
 TouchAction getDoubleTapAction(uint8_t pin) {
   if (pin == PIN_TOUCH_TOP)
     return touchActTopDbl;
-#if ENABLE_CHEEK_SENSORS
-  if (pin == PIN_TOUCH_LEFT)
-    return touchActLeftDbl;
-  if (pin == PIN_TOUCH_RIGHT)
-    return touchActRightDbl;
-#endif
   return TOUCH_ACT_NONE;
 }
 
@@ -215,15 +200,6 @@ void executeTouchAction(TouchAction act, uint8_t pin) {
   }
   uint32_t now = millis();
   lastUserInteractionAt = now;
-
-  // Protect ongoing speech and tickle mode from accidental cheek touches:
-  // Cheek taps while Kiwi is speaking or tickling must NEVER cancel or interrupt speech!
-  if (pin == PIN_TOUCH_LEFT || pin == PIN_TOUCH_RIGHT) {
-    if (s_inTickleSpeech || isSpeechPlaying() || (now - lastTickleTriggeredAt < 4500 && busyProcessing)) {
-      Serial.printf("[TOUCH] Cheek pin %d touched during active speech/tickle -> Absorbed! Speech protected.\n", pin);
-      return;
-    }
-  }
 
   if (isRobotTimerRinging() || isReminderRinging()) {
     Serial.println("[TOUCH] Action -> Dismissing Timer/Reminder Alarm");
@@ -269,14 +245,6 @@ void executeTouchAction(TouchAction act, uint8_t pin) {
           "[TOUCH] Screen active (Clock/Weather) -> Dismissed by touch action!");
       return;
     }
-  }
-
-  // Cheek angry guard (rapid 4-tap tickle tracking is handled on press so mapped
-  // tap/double-tap cheek actions do not swallow rapid tickle bursts)
-  if ((pin == PIN_TOUCH_LEFT || pin == PIN_TOUCH_RIGHT) && isKiwiAngry() &&
-      (act == TOUCH_ACT_DISMISS || act == TOUCH_ACT_PET || act == TOUCH_ACT_NONE)) {
-    cheekTapCount = 0;
-    return;
   }
 
   switch (act) {
@@ -427,10 +395,6 @@ void executeTouchAction(TouchAction act, uint8_t pin) {
   }
 
   case TOUCH_ACT_DISMISS:
-    if (pin != PIN_TOUCH_TOP && (busyProcessing || isSpeechPlaying() || s_inTickleSpeech)) {
-      Serial.printf("[TOUCH] Cheek pin %d touched during busy/speech -> Dismiss ignored to protect speech\n", pin);
-      return;
-    }
     if (busyProcessing) {
       Serial.println(
           "[TOUCH] Action DISMISS -> Cancel current request / listening");
@@ -461,8 +425,8 @@ void executeTouchAction(TouchAction act, uint8_t pin) {
       soundPetSparkle();
     } else if (!busyProcessing) {
       FaceStateGuard stateLock;
-      gazeTgtX = (pin == PIN_TOUCH_LEFT) ? -8.0f : 8.0f;
-      gazeTgtY = 0;
+      gazeTgtX = 0;
+      gazeTgtY = -6.0f;
       gazeLockUntil = now + 2500;
       faceTgt.gazeLock = false;
     }
@@ -534,9 +498,6 @@ void checkPendingMultiTap(TouchSensor &ts, uint32_t now) {
     ts.tapCount = 0;
     if (ts.pin == PIN_TOUCH_TOP) {
       dispatchTopMultiTap(taps);
-    } else {
-      Serial.printf("[TOUCH] Pin %d SINGLE TAP confirmed\n", ts.pin);
-      executeTouchAction(getSingleTapAction(ts.pin), ts.pin);
     }
   }
 }
@@ -565,6 +526,10 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       portEXIT_CRITICAL(&s_touchMux);
       if (ts.pin == PIN_TOUCH_TOP) {
         s_topHoldCuePlayed = false;
+        bool asleepNow =
+            (inCircadianSleep || manualSleep || sleepyFallAsleepIsActive());
+        s_sleepHoldArmed = (!asleepNow && ts.tapCount == 1 &&
+                            (now - ts.lastReleaseAt <= DOUBLE_TAP_WINDOW_MS + 120));
       }
       returnIdleAt = 0;
       if (bootInfoUntil > 0) {
@@ -594,16 +559,6 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
         updateDisplayBrightnessMode();
         setTouchHandledFlags(ts, true, true);
         ts.tapCount = 0;
-        bool isCheek = (ts.pin == PIN_TOUCH_LEFT || ts.pin == PIN_TOUCH_RIGHT);
-        if (isCheek && !isKiwiAngry() && !busyProcessing &&
-            !inCircadianSleep && !manualSleep &&
-            cheekTapCount > 0 &&
-            (now - lastCheekTouchAt < TICKLE_CHEEK_WINDOW_MS)) {
-          cheekTapCount++;
-          lastCheekTouchAt = now;
-        } else if (isCheek) {
-          cheekTapCount = 0;
-        }
         setEmotion(EMOTION_IDLE);
         returnIdleAt = 0;
         soundPetSparkle();
@@ -621,59 +576,8 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
           soundTouchBlip();
           updateTonePlayer();
         }
-        if (ts.pin == PIN_TOUCH_LEFT) {
-          activeWinkLeft = true;
-          activeWinkEnd = now + 180;
-          recordCheekTapForCombo(PIN_TOUCH_LEFT, now);
-        } else if (ts.pin == PIN_TOUCH_RIGHT) {
-          activeWinkLeft = false;
-          activeWinkEnd = now + 180;
-          recordCheekTapForCombo(PIN_TOUCH_RIGHT, now);
-        } else if (ts.pin == PIN_TOUCH_TOP) {
+        if (ts.pin == PIN_TOUCH_TOP) {
           triggerTouchBlink(now);
-        }
-
-        // Left-Right alternating apology combo when angry (leave holdHandled unset
-        // until reconciled so simultaneous dual-cheek hold can trigger handleAngryFeedAttempt)
-        if (isKiwiAngry() &&
-            (ts.pin == PIN_TOUCH_LEFT || ts.pin == PIN_TOUCH_RIGHT)) {
-          touchL.tapCount = 0;
-          touchR.tapCount = 0;
-          cheekTapCount = 0;
-          if (checkCheekComboLRLR()) {
-            Serial.println("[TOUCH] Alternating cheek combo triggered! "
-                           "Reconciling angry Kiwi!");
-            setTouchHandledFlags(ts, true, true);
-            lastTickleTriggeredAt = now;
-            s_tickleSuppressUntil = now + 10000UL; // 10s cooldown for tickle mode
-            reconcileKiwi();
-          }
-          return;
-        }
-
-        // Rapid 4-tap cheek tickle tracking independent of tap/double-tap mappings
-        if ((ts.pin == PIN_TOUCH_LEFT || ts.pin == PIN_TOUCH_RIGHT) &&
-            !busyProcessing && !s_inTickleSpeech && !isSpeechPlaying() &&
-            !isKiwiHungry()) {
-          if (now - lastCheekTouchAt < TICKLE_CHEEK_WINDOW_MS) {
-            cheekTapCount++;
-          } else {
-            cheekTapCount = 1;
-          }
-          lastCheekTouchAt = now;
-          if (cheekTapCount >= 4 &&
-              (s_tickleSuppressUntil == 0 ||
-               (int32_t)(now - s_tickleSuppressUntil) >= 0) &&
-              now - lastTickleTriggeredAt > TICKLE_COOLDOWN_MS) {
-            showClockScreen = false;
-            showWeatherScreen = false;
-            updateDisplayBrightnessMode();
-            touchL.tapCount = 0;
-            touchR.tapCount = 0;
-            setTouchHandledFlags(ts, true, true);
-            s_pendingTickle = true;
-            return;
-          }
         }
       }
     } else {
@@ -683,7 +587,7 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
                           ? (now - ts.startedAt)
                           : 0;
       portEXIT_CRITICAL(&s_touchMux);
-      if (!touchL.state && !touchR.state && !touchT.state) {
+      if (!touchT.state) {
         if (currentEmotion == EMOTION_IDLE || currentEmotion == EMOTION_HAPPY) {
           gazeTgtX = 0.0f;
           gazeTgtY = 0.0f;
@@ -692,20 +596,14 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       Serial.printf("[TOUCH] Pin %d RELEASED after %lu ms\n", ts.pin,
                     (unsigned long)held);
       constexpr uint32_t SLEEP_WAKE_HOLD_MS = 2000;
+      bool wasSleepHoldArmed = s_sleepHoldArmed;
+      s_sleepHoldArmed = false;
       bool isAsleep =
           (inCircadianSleep || manualSleep || sleepyFallAsleepIsActive());
-      uint32_t tapMax =
-          (ts.pin == PIN_TOUCH_TOP)
-              ? (isAsleep ? SLEEP_WAKE_HOLD_MS : TOUCH_HOLD_TOP_MS)
-              : TOUCH_TAP_MAX_MS;
+      uint32_t tapMax = isAsleep ? SLEEP_WAKE_HOLD_MS : TOUCH_HOLD_TOP_MS;
       if (!ts.holdHandled && !ts.sleepHandled && held < tapMax) {
         if (isAsleep) {
           executeTouchAction(TOUCH_ACT_DISMISS, ts.pin);
-          ts.tapCount = 0;
-          return;
-        }
-        if (isKiwiAngry() &&
-            (ts.pin == PIN_TOUCH_LEFT || ts.pin == PIN_TOUCH_RIGHT)) {
           ts.tapCount = 0;
           return;
         }
@@ -727,31 +625,14 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
             ts.tapCount = 0;
             dispatchTopMultiTap(4);
           }
-        } else {
-          TouchAction dblAct = getDoubleTapAction(ts.pin);
-          bool isSecondTap = (ts.tapCount > 0) &&
-                             (dblAct != TOUCH_ACT_NONE) &&
-                             ((ts.startedAt - ts.lastReleaseAt <= DOUBLE_TAP_WINDOW_MS) ||
-                              (now - ts.lastReleaseAt <= DOUBLE_TAP_WINDOW_MS + 250));
-
-          if (isSecondTap) {
-            ts.tapCount = 0;
-            Serial.printf("[TOUCH] Pin %d DOUBLE TAP triggered!\n", ts.pin);
-            executeTouchAction(dblAct, ts.pin);
-          } else if (dblAct == TOUCH_ACT_NONE) {
-            executeTouchAction(getSingleTapAction(ts.pin), ts.pin);
-          } else {
-            ts.tapCount = 1;
-            ts.lastReleaseAt = now;
-          }
         }
-      } else if (ts.pin == PIN_TOUCH_TOP && !ts.holdHandled && !ts.sleepHandled &&
-                 bootWakeDone() && held >= TOUCH_HOLD_TOP_MS &&
-                 held < SLEEP_HOLD_MS && !busyProcessing && !isAsleep) {
-        // Defer top 1.5s hold action until release so holding 7s to sleep never triggers it first
+      } else if (ts.pin == PIN_TOUCH_TOP && !wasSleepHoldArmed &&
+                 !ts.holdHandled && !ts.sleepHandled && bootWakeDone() &&
+                 held >= TOUCH_HOLD_TOP_MS && !busyProcessing && !isAsleep) {
+        // Normal 1.5s hold (without preceding tap) -> Listen / Hold Action
         ts.tapCount = 0;
         setTouchHandledFlags(ts, true, ts.sleepHandled);
-        Serial.println("[TOUCH] Top Held 1.5s -> Listen / Hold Action!");
+        Serial.println("[TOUCH] Top Held 1.0s -> Listen / Hold Action!");
         executeTouchAction(touchActTopHold, ts.pin);
       } else {
         ts.tapCount = 0;
@@ -770,54 +651,12 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       ts.tapCount = 0;
     }
 
-    // Directional Gazing: Eyes look towards the touched cheek or head
+    // Directional Gazing: Eyes look up towards the touched head sensor
     if (!ts.sleepHandled && !busyProcessing && !inCircadianSleep && !manualSleep) {
-      if (touchL.state && !touchR.state) {
-        gazeTgtX = -10.0f;
-      } else if (touchR.state && !touchL.state) {
-        gazeTgtX = 10.0f;
-      } else if (touchT.state) {
+      if (touchT.state) {
         gazeTgtY = -6.0f;
       }
     }
-
-    // Dual-cheek hold (both left & right cheeks pressed simultaneously)
-    if (touchL.state && touchR.state) {
-      uint32_t heldL = now - touchL.startedAt;
-      uint32_t heldR = now - touchR.startedAt;
-      if (heldL >= DUAL_CHEEK_HOLD_MS && heldR >= DUAL_CHEEK_HOLD_MS &&
-          !touchL.holdHandled && !touchR.holdHandled) {
-        setTouchHandledFlags(touchL, true, touchL.sleepHandled);
-        setTouchHandledFlags(touchR, true, touchR.sleepHandled);
-        if (isKiwiHungry()) {
-          feedKiwi();
-          return;
-        } else if (isKiwiAngry()) {
-          handleAngryFeedAttempt();
-          return;
-        } else if (!busyProcessing && !s_inTickleSpeech &&
-                   (s_tickleSuppressUntil == 0 ||
-                    (int32_t)(now - s_tickleSuppressUntil) >= 0) &&
-                   now - lastTickleTriggeredAt > TICKLE_COOLDOWN_MS &&
-                   !inCircadianSleep && !manualSleep) {
-          s_pendingTickle = true;
-          return;
-        }
-      }
-    }
-
-#if ENABLE_CHEEK_SENSORS
-    if (ts.pin == PIN_TOUCH_LEFT && held >= TOUCH_HOLD_MS && !ts.holdHandled &&
-        !busyProcessing && !isSpeechPlaying() && !isKiwiAngry()) {
-      setTouchHandledFlags(ts, true, ts.sleepHandled);
-      executeTouchAction(touchActLeftHold, ts.pin);
-    }
-    if (ts.pin == PIN_TOUCH_RIGHT && held >= TOUCH_HOLD_MS && !ts.holdHandled &&
-        !busyProcessing && !isSpeechPlaying() && !isKiwiAngry()) {
-      setTouchHandledFlags(ts, true, ts.sleepHandled);
-      executeTouchAction(touchActRightHold, ts.pin);
-    }
-#endif
 
     // Single-sensor Top Hold (1.2s) feeds Hungry Kiwi or reconciles Angry Kiwi
     if (ts.pin == PIN_TOUCH_TOP && (isKiwiHungry() || isKiwiAngry()) &&
@@ -835,24 +674,25 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       return;
     }
 
-    // Gentle blip cue when Top hold crosses 1.5s ("release now for Listen, or keep holding 4s for Sleep")
-    if (ts.pin == PIN_TOUCH_TOP && held >= TOUCH_HOLD_TOP_MS &&
-        !ts.holdHandled && !ts.sleepHandled && !s_topHoldCuePlayed &&
-        !busyProcessing && !inCircadianSleep && !manualSleep &&
-        !sleepyFallAsleepIsActive()) {
+    // Gentle blip cue when normal Top hold crosses 1.5s (Listen)
+    if (ts.pin == PIN_TOUCH_TOP && !s_sleepHoldArmed &&
+        held >= TOUCH_HOLD_TOP_MS && !ts.holdHandled && !ts.sleepHandled &&
+        !s_topHoldCuePlayed && !busyProcessing && !inCircadianSleep &&
+        !manualSleep && !sleepyFallAsleepIsActive()) {
       s_topHoldCuePlayed = true;
       soundTouchBlip();
       updateTonePlayer();
     }
 
-    // Hold 2s while asleep (or 4s while awake) on Top -> Sleep Mode Toggle!
-    // (1.5s Listen/Hold fires on release between 1.5s and 4s so sleep-hold never triggers it first.)
-    uint32_t sleepHoldRequired =
-        (inCircadianSleep || manualSleep || sleepyFallAsleepIsActive())
-            ? 2000
-            : SLEEP_HOLD_MS;
-    if (ts.pin == PIN_TOUCH_TOP && held >= sleepHoldRequired &&
-        !ts.sleepHandled && !busyProcessing) {
+    // Sleep Mode Toggle:
+    // - Awake: Single tap, then Tap & Hold 5s (SLEEP_HOLD_MS) -> Sleep
+    // - Asleep: Hold 2s -> Wake up
+    bool isAsleepHold =
+        (inCircadianSleep || manualSleep || sleepyFallAsleepIsActive());
+    uint32_t sleepHoldRequired = isAsleepHold ? 2000 : SLEEP_HOLD_MS;
+    bool sleepGestureAllowed = isAsleepHold || s_sleepHoldArmed;
+    if (ts.pin == PIN_TOUCH_TOP && sleepGestureAllowed &&
+        held >= sleepHoldRequired && !ts.sleepHandled && !busyProcessing) {
       setTouchHandledFlags(ts, ts.holdHandled, true);
       sleepyWakeCancel();
       sleepyFallAsleepCancel();
@@ -876,18 +716,8 @@ void updateTouch() {
     return;
   bool wasInUpdate = s_inUpdateTouch;
   s_inUpdateTouch = true;
-#if ENABLE_CHEEK_SENSORS
-  updateOneTouch(touchL, millis());
-  updateOneTouch(touchR, millis());
-#endif
   updateOneTouch(touchT, millis());
-
-  uint32_t now = millis();
-#if ENABLE_CHEEK_SENSORS
-  checkPendingMultiTap(touchL, now);
-  checkPendingMultiTap(touchR, now);
-#endif
-  checkPendingMultiTap(touchT, now);
+  checkPendingMultiTap(touchT, millis());
   s_inUpdateTouch = wasInUpdate;
 
   if (!s_inUpdateTouch && s_pendingTickle) {

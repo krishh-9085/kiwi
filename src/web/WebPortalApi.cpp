@@ -161,27 +161,8 @@ bool tryParseEyeSkinArg(const String &raw, EyeSkin &outSkin) {
     outSkin = SKIN_KIWI;
     return true;
   }
-  if (s == "pixel" || s == "8bit" || s == "retro" || s == "retro8bit") {
-    outSkin = SKIN_PIXEL;
-    return true;
-  }
-  if (s == "squircle_glint" || s == "lumina_spark" || s == "spark" ||
-      s == "glint") {
-    outSkin = SKIN_LUMINA_SPARK;
-    return true;
-  }
-  if (s == "mecha" || s == "circtangle" || s == "circrect") {
-    outSkin = SKIN_MECHA;
-    return true;
-  }
   if (s == "emo" || s == "emo_style" || s == "emo-style" || s == "emostyle") {
     outSkin = SKIN_EMO;
-    return true;
-  }
-  if (s == "kiwi_plus" || s == "kiwi+" || s == "kiwi plus" || s == "kiwiplus" ||
-      s == "kiwi_pro" || s == "plus" || s == "pro" || s == "glow" ||
-      s == "nova") {
-    outSkin = SKIN_KIWI_PLUS;
     return true;
   }
   return false;
@@ -237,8 +218,7 @@ void handleStatus() {
   j += "\"sleeping\":";
   j += (inCircadianSleep || manualSleep) ? "true," : "false,";
   j += "\"history\":" + String(getConversationHistoryCount());
-  const char *skinNames[SKIN_COUNT] = {"kiwi", "pixel", "squircle_glint",
-                                       "mecha", "emo", "kiwi_plus"};
+  const char *skinNames[SKIN_COUNT] = {"kiwi", "emo"};
   int skIdx = (int)currentEyeSkin;
   if (skIdx < 0 || skIdx >= SKIN_COUNT)
     skIdx = 0;
@@ -249,9 +229,6 @@ void handleStatus() {
   j += ",\"reducedMotion\":" + String(reducedMotionEnabled ? "true" : "false");
   j += ",\"greetings\":{\"enabled\":" +
        String(greetingsEnabled ? "true" : "false") + "}";
-  // Status JSON: soundReactive (snd_react)
-  j += ",\"soundReactive\":{\"enabled\":" +
-       String(soundReactiveEnabled ? "true" : "false") + "}";
   j += ",\"wakeWord\":{\"enabled\":" +
        String(wakeWordEnabled ? "true" : "false") +
        ",\"model\":" + String(wakeWordModel) + ",\"name\":\"" +
@@ -456,7 +433,12 @@ void handleConfigApi() {
   j.reserve(2048);
   j = "{";
   j += "\"wifi\":{\"ssid\":\"" + escJson(wifiSSID) + "\",\"password\":\"" +
-       escJson(maskSecret(wifiPassword)) + "\"},";
+       escJson(maskSecret(wifiPassword)) + "\",\"saved\":[";
+  for (int i = 0; i < wifiSavedCount; i++) {
+    if (i > 0) j += ",";
+    j += "\"" + escJson(wifiSsidList[i]) + "\"";
+  }
+  j += "]},";
   j += "\"stt\":{\"provider\":\"" + escJson(sttProvider) + "\",\"lang\":\"" +
        escJson(sttLang) + "\",";
   j += "\"url\":\"" + escJson(sttEndpoint) + "\",\"key\":\"" +
@@ -497,8 +479,6 @@ void handleConfigApi() {
        String(greetingsEnabled ? "true" : "false") + "},";
   j += "\"hunger\":{\"enabled\":" + String(hungerEnabled ? "true" : "false") +
        "},";
-  j += "\"soundReactive\":{\"enabled\":" +
-       String(soundReactiveEnabled ? "true" : "false") + "},";
   j += "\"wakeWord\":{\"enabled\":" +
        String(wakeWordEnabled ? "true" : "false") +
        ",\"model\":" + String(wakeWordModel) + ",\"name\":\"" +
@@ -522,6 +502,7 @@ void handleConfigApi() {
        String(emailReadAloud ? "true" : "false") + ",\"mins\":" +
        String(emailPollMinutes) + ",\"unread\":" +
        String(getLastEmailUnreadCount()) + "},";
+  j += "\"musicUrl\":\"" + escJson(musicBridgeUrl) + "\",";
   j += "\"hostname\":\"" + escJson(mdnsHostname) + "\",\"host\":\"" +
        escJson(mdnsHostname + ".local") +
        "\",\"faceTweenMs\":" + String(faceTweenMs.load()) +
@@ -535,21 +516,9 @@ void handleConfigApi() {
        "\",\"topDbl\":\"" + touchActionToString(touchActTopDbl) +
        "\",\"topTpl\":\"" + touchActionToString(touchActTopTpl) +
        "\",\"topHld\":\"" + touchActionToString(touchActTopHold) +
-#if ENABLE_CHEEK_SENSORS
-       "\",\"ltTap\":\"" + touchActionToString(touchActLeftTap) +
-       "\",\"ltDbl\":\"" + touchActionToString(touchActLeftDbl) +
-       "\",\"ltHld\":\"" + touchActionToString(touchActLeftHold) +
-       "\",\"rtTap\":\"" + touchActionToString(touchActRightTap) +
-       "\",\"rtDbl\":\"" + touchActionToString(touchActRightDbl) +
-       "\",\"rtHld\":\"" + touchActionToString(touchActRightHold) +
-#else
-       "\",\"ltTap\":\"dismiss\",\"ltDbl\":\"clock\",\"ltHld\":\"pet"
-       "\",\"rtTap\":\"dismiss\",\"rtDbl\":\"weather\",\"rtHld\":\"pet"
-#endif
        "\",\"sound\":" + String(touchFeedbackSound ? "true" : "false") +
        ",\"deb\":" + String(touchDebounceMs) + "},";
-  const char *skinNames[SKIN_COUNT] = {"kiwi", "pixel", "squircle_glint",
-                                       "mecha", "emo", "kiwi_plus"};
+  const char *skinNames[SKIN_COUNT] = {"kiwi", "emo"};
   int skinIndex = (int)currentEyeSkin;
   if (skinIndex < 0 || skinIndex >= SKIN_COUNT)
     skinIndex = 0;

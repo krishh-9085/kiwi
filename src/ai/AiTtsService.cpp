@@ -1480,7 +1480,7 @@ int ttsGemini(const String &text) {
   return dec.finishPlayback(net) ? 1 : 0;
 }
 
-int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
+int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
   String host, path;
   TtsNetGuard net;
 
@@ -1542,10 +1542,6 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
   }
   if (!gotResponse)
     return 0;
-  if (!(maxPlayMs == 0 && ttsIsTurnStreamOpen()) &&
-      (currentEmotion == EMOTION_IDLE || currentEmotion == EMOTION_THINKING)) {
-    setEmotion(EMOTION_SPEAKING);
-  }
   uint32_t prevFaceMs = gFaceFrameMs.load();
   gFaceFrameMs = FACE_FRAME_MS_ACTIVE;
   bool playing = false, haveLo = false;
@@ -1590,6 +1586,12 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
         if (!playing) {
           playing = true;
           playStartedAt = readStart;
+          if (!(maxPlayMs == 0 && ttsIsTurnStreamOpen()) &&
+              (playEmotion != EMOTION_SPEAKING ||
+               currentEmotion == EMOTION_IDLE ||
+               currentEmotion == EMOTION_THINKING)) {
+            setEmotion(playEmotion);
+          }
         }
       }
     }
@@ -1621,7 +1623,7 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs) {
   return audioPlayed ? 1 : 0;
 }
 
-bool speakFishAudio(const String &text, uint32_t maxPlayMs) {
+bool speakFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
   initTtsBuffers();
   String toSpeak = cleanForSpeechForProvider(
       text, false, true, (maxPlayMs > 0) ? TTS_MAX_CHARS : 0);
@@ -1637,7 +1639,7 @@ bool speakFishAudio(const String &text, uint32_t maxPlayMs) {
   bool anyOk = false;
   bool useAsync = false;
   if (maxPlayMs > 0) {
-    anyOk = (ttsFishAudio(toSpeak, maxPlayMs) == 1);
+    anyOk = (ttsFishAudio(toSpeak, maxPlayMs, playEmotion) == 1);
   } else {
     useAsync = ttsAsyncBeginSession();
     static constexpr int kSafeTtsChunkChars = 420;
@@ -1653,7 +1655,7 @@ bool speakFishAudio(const String &text, uint32_t maxPlayMs) {
         if (cancelRequest)
           break;
       }
-      if (ttsFishAudio(chunk, 0) == 1) {
+      if (ttsFishAudio(chunk, 0, playEmotion) == 1) {
         anyOk = true;
         chunkIdx++;
       } else {

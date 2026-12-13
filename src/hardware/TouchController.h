@@ -2,8 +2,6 @@
 #include <Arduino.h>
 #include "core/CoreTypes.h"
 
-extern TouchSensor touchL;
-extern TouchSensor touchR;
 extern TouchSensor touchT;
 
 void initTouch();

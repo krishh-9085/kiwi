@@ -112,6 +112,8 @@ uint32_t getIdleCameoDurationMs(IdleCameoType t) {
     return 8500UL;
   case CAMEO_STRETCH:
     return 4500UL;
+  case CAMEO_WHISTLE:
+    return 4800UL;
   default:
     return 0;
   }
@@ -538,6 +540,9 @@ bool triggerIdleCameo(IdleCameoType type, bool withSound) {
     case CAMEO_STRETCH:
       soundStretch();
       break;
+    case CAMEO_WHISTLE:
+      soundWhistle();
+      break;
     default:
       break;
     }
@@ -568,6 +573,8 @@ bool tryTriggerCameoByName(const String &name, bool withSound) {
     return triggerIdleCameo(CAMEO_LOFI, withSound);
   if (s == "stretch" || s == "angdai" || s == "yoga")
     return triggerIdleCameo(CAMEO_STRETCH, withSound);
+  if (s == "whistle" || s == "wisil" || s == "siti" || s == "seeti")
+    return triggerIdleCameo(CAMEO_WHISTLE, withSound);
   return false;
 }
 
@@ -733,33 +740,26 @@ void updateIdleVariety() {
     return;
   }
 
-  // 3. Natural eye gaze shifts + live soundLevel curiosity boost (no raw audio stored)
+  // 3. Natural eye gaze shifts
   if ((int32_t)(now - nextIdleLookAt) >= 0 && idleCameoStartAt.load() == 0) {
     float oldX = gazeTgtX;
     float newX = 0.0f;
     float newY = 0.0f;
-    float liveSnd = soundReactiveEnabled.load() ? soundLevelGet() : 0.0f;
-    float ampScale = 1.0f;
-    if (liveSnd > 0.08f) {
-      float boost = (liveSnd - 0.08f) * 1.2f;
-      if (boost > 0.45f) boost = 0.45f;
-      ampScale += boost;
-    }
     int gRoll = random(0, 100);
     if (gRoll < 42) {
       newX = 0.0f;
-      newY = (liveSnd > 0.12f) ? -1.5f : 0.0f;
+      newY = 0.0f;
       nextIdleLookAt = now + sampleExpMs(1200UL, 1600UL, 4800UL);
     } else if (gRoll < 62) {
-      newX = -7.0f * ampScale;
+      newX = -7.0f;
       newY = (random(0, 3) == 0) ? -2.0f : 0.0f;
       nextIdleLookAt = now + sampleExpMs(1000UL, 1200UL, 3800UL);
     } else if (gRoll < 82) {
-      newX = 7.0f * ampScale;
+      newX = 7.0f;
       newY = (random(0, 3) == 0) ? -2.0f : 0.0f;
       nextIdleLookAt = now + sampleExpMs(1000UL, 1200UL, 3800UL);
     } else if (gRoll < 91) {
-      newX = (float)random(-4, 5) * ampScale;
+      newX = (float)random(-4, 5);
       newY = -4.5f;
       nextIdleLookAt = now + sampleExpMs(900UL, 1100UL, 3200UL);
     } else {

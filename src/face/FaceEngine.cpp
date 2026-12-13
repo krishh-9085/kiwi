@@ -43,10 +43,6 @@ void updateFaceFrameRate() {
   else if ((uint32_t)(now - lastEmotionChangeAt) < 2000) {
     active = true;
   }
-  // Sound-reactive enabled and above noise gate
-  else if (soundReactiveEnabled && soundLevelGet() > SOUND_REACT_ACTIVE_LEVEL) {
-    active = true;
-  }
   // Sleepy or wake animation active
   else if (sleepyWakeIsActive() || sleepyFallAsleepIsActive()) {
     active = true;
@@ -263,9 +259,8 @@ void tickFace() {
   if (uiTaskRunning.load()) {
     updateIdleVariety();
   }
-  float sndLevel = soundLevelGet();
   eyesUpdateAnim(now);
-  drawFace(sndLevel);
+  drawFace(0.0f);
   displayUnlock();
 }
 

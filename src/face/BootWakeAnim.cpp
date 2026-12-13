@@ -81,14 +81,14 @@ void bootWakeDraw(Adafruit_SSD1306 &d) {
   }
 
 #if OLED_DRIVER_SH1106
-  // Active neutral geometry matching EMOTION_IDLE after SH1106 1.3" scaling:
-  // w=40.1, h=35.8, gap=32.5 -> cxL=32, cxR=97, cy=27, r=6
+  // Exact EMOTION_IDLE geometry after SH1106 1.3" scaling (FaceExpressions.cpp):
+  // w=37.74, h=35.20, gap=32 -> cxL=32, cxR=96, cy=27, r=7
   const int cxL = 32;
-  const int cxR = 97;
+  const int cxR = 96;
   const int cy = 27;
-  const int baseR = 6;
-  const float baseW = 40.0f;
-  const float baseH = 36.0f;
+  const int baseR = 7;
+  const float baseW = 37.74f;
+  const float baseH = 35.20f;
 #else
   const int cxL = 34;
   const int cxR = 94;
@@ -111,10 +111,29 @@ void bootWakeDraw(Adafruit_SSD1306 &d) {
   d.clearDisplay();
 
   // Draw strictly with wakeSkin captured at animation start without mutating global currentEyeSkin.
+  // EMOTION_IDLE has glint = 0 so passing false matches the first live frame pixel-for-pixel.
   drawEyeWithSkin(wakeSkin, EMOTION_IDLE, PET_LOVE, cxL, cy, w, h, r, 0, 0, 0,
                   true, false);
   drawEyeWithSkin(wakeSkin, EMOTION_IDLE, PET_LOVE, cxR, cy, w, h, r, 0, 0, 0,
                   false, false);
+
+  // Smooth mouth progression: cute wake-up yawn (1900..2700ms) -> smile grows in
+  // cleanly (2700..3450ms) to match EMOTION_IDLE (20x2, curve 0.40 at (64, 50)).
+  if (showMouth) {
+    if (t >= 1900UL && t < 2700UL) {
+      float yp = (t < 2200UL)
+                     ? easeInOutCubic((float)(t - 1900UL) / 300.0f)
+                     : (1.0f - easeOutCubic((float)(t - 2200UL) / 500.0f));
+      int mw = 4 + (int)lroundf(6.0f * yp);
+      int mh = 2 + (int)lroundf(6.0f * yp);
+      drawBootMouth(64, 50, mw, mh, 0.0f);
+    } else if (t >= 2700UL) {
+      float mp = easeOutCubic((float)(t - 2700UL) / 750.0f);
+      int mw = 4 + (int)lroundf(16.0f * mp);
+      float mCurve = 0.40f * mp;
+      drawBootMouth(64, 50, mw, 2, mCurve);
+    }
+  }
 }
 
 void bootAnimPump() {

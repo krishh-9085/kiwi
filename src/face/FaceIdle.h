@@ -30,6 +30,7 @@ enum IdleCameoType : uint8_t {
   CAMEO_BOOK,
   CAMEO_LOFI,
   CAMEO_STRETCH,
+  CAMEO_WHISTLE,
   CAMEO_COUNT
 };
 

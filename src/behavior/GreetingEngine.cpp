@@ -20,22 +20,29 @@ static const char *const PERIOD_NAMES[] = {"morning", "afternoon", "evening",
                                            "night"};
 
 static const char *const GREETINGS_MORNING[] = {
-    "Good morning{n}! Aaj ka din achha ho.", "Good morning{n}! Chai pee li?",
-    "Rise and shine{n}! Ready for the day?"};
+    "Good morning{n}! Aaj ka din zabardast jaaye.",
+    "Good morning{n}! Fresh start, ready ho aaj ke liye?",
+    "Rise and shine{n}! Naya din, naya vibe!"};
 
 static const char *const GREETINGS_AFTERNOON[] = {
-    "Good afternoon{n}! Lunch ho gaya?", "Good afternoon{n}! Kaise ho?",
-    "Hey{n}, dopahar ho gayi! Kaisa chal raha hai kaam?"};
+    "Good afternoon{n}! Lunch ho gaya kya?",
+    "Good afternoon{n}! Kaise chal raha hai din?",
+    "Hey{n}, dopahar ho gayi! Kaam smoothly chal raha hai?"};
 
 static const char *const GREETINGS_EVENING[] = {
-    "Good evening{n}! Shaam ho gayi, chai ya coffee?",
-    "Good evening{n}! Din kaisa gaya?",
-    "Evening{n}! Thoda break le lo, relax karo."};
+    "Good evening{n}! Aaj ka din kaisa raha?",
+    "Good evening{n}! Thoda relax karo ab.",
+    "Evening{n}! Shaam ho gayi, kya plan hai aaj?"};
 
 static const char *const GREETINGS_NIGHT[] = {
     "Good night{n}! So jao, kal milte hain.",
     "Late night{n}! Sone ka time ho gaya hai.",
-    "Hey night owl{n}! Ab so jao, good night!"};
+    "Hey night owl{n}! Ab rest karo, good night!"};
+
+static constexpr int MAX_RECENT_GREETINGS = 4;
+static String s_recentGreetings[MAX_RECENT_GREETINGS];
+static int s_recentGreetWrite = 0;
+static int s_recentGreetCount = 0;
 
 static int lastGreetPeriod = -1;
 static int lastGreetLogicalDay = -1;
@@ -165,9 +172,9 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
 
   static const char *const MORNING_SEEDS[] = {
     "fresh & energetic morning start",
-    "cute sleepy yawn stretching into morning cheer",
-    "warm chai/coffee morning check-in",
-    "affectionate companion happy to start the day"
+    "playful morning hype ready to tackle the day",
+    "witty companion glad to see you awake and kicking",
+    "warm affectionate buddy cheering your morning vibe"
   };
   static const char *const AFTERNOON_SEEDS[] = {
     "sunny midday companion check-in",
@@ -177,9 +184,9 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
   };
   static const char *const EVENING_SEEDS[] = {
     "cozy & warm evening unwind vibe",
-    "cheerful evening chai/coffee companion",
+    "playful evening check-in asking how the day went",
     "affectionate desk buddy thrilled to hang out this evening",
-    "playful evening check-in after a long day"
+    "witty relaxed vibe after a busy day"
   };
   static const char *const NIGHT_SEEDS[] = {
     "cozy calm night-owl companion vibe",
@@ -240,12 +247,21 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
   prompt += seed;
   prompt += F(")\nVerified Current Local Time: ");
   prompt += timeLabel;
+  if (s_recentGreetCount > 0) {
+    prompt += F("\nDO NOT REPEAT THESE RECENT GREETINGS:\n");
+    for (int i = 0; i < s_recentGreetCount; i++) {
+      int idx = (s_recentGreetWrite - 1 - i + MAX_RECENT_GREETINGS) % MAX_RECENT_GREETINGS;
+      prompt += F("- ");
+      prompt += s_recentGreetings[idx];
+      prompt += '\n';
+    }
+  }
   prompt += F("\nStrict Rules:\n- Match your Active Personality tone and speak in ");
   prompt += greetLangRule;
-  prompt += F("\n- Be creative, spontaneous, and fresh every time! NEVER repeat the same greeting phrasing.\n");
+  prompt += F("\n- Be natural, witty/warm, and fresh every time! NEVER repeat the same greeting phrasing.\n");
   prompt += forbiddenRule;
-  prompt += F("\n- NEVER announce clock digits, numbers, temperature, or weather forecasts! You are a companion robot, NOT an alarm clock or weather bot.\n"
-              "- Length: STRICTLY 1 single sentence, maximum 10-14 words. Keep it short, punchy, and quick to speak!\n"
+  prompt += F("\n- BANNED CLICHES: NEVER mention chai, coffee, water, paani, clock numbers, temperature, or weather forecasts.\n"
+              "- Length: STRICTLY 1 single COMPLETE sentence (8-14 words max). Keep it short, punchy, and quick to speak!\n"
               "- Output ONLY the spoken words. No quotes, no asterisks, no emojis, no explanations.");
 
   Serial.println("[GREETING] Requesting dynamic LLM greeting...");
@@ -281,6 +297,13 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
     return "";
   }
 
+  if (res.length() > 0) {
+    s_recentGreetings[s_recentGreetWrite] = res;
+    s_recentGreetWrite = (s_recentGreetWrite + 1) % MAX_RECENT_GREETINGS;
+    if (s_recentGreetCount < MAX_RECENT_GREETINGS) {
+      s_recentGreetCount++;
+    }
+  }
   Serial.printf("[GREETING] Dynamic LLM greeting generated: \"%s\"\n", res.c_str());
   return res;
 }

@@ -856,18 +856,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
         // ENDPOINTING CUTOFF ONLY APPLIES TO LIVE MIC AUDIO, NEVER TO PRE-WAKE
         // DRAIN!
         if (!inPreWake && speechSamples >= MIN_SPEECH_SAMPLES) {
-          // Snappier cutoff once clear speech (>=320ms) has been heard
-          const uint32_t CLEAR_SPEECH_SAMPLES = (SAMPLE_RATE * 32) / 100;
           uint32_t activeTailSamples = TRAILING_SILENCE_SAMPLES;
-          if (sttTrailingMs >= 320 && sttTrailingMs <= 650 &&
-              speechSamples >= CLEAR_SPEECH_SAMPLES &&
-              peakSpeechEnergy >= max(900.0f, noiseFloor * 2.8f)) {
-            uint32_t fastMs = ((uint32_t)sttTrailingMs * 2UL) / 3UL;
-            if (fastMs < 240UL)
-              fastMs = 240UL;
-            activeTailSamples =
-                (uint32_t)(((uint64_t)SAMPLE_RATE * fastMs) / 1000UL);
-          }
           if (silenceSamples >= activeTailSamples) {
             captureStopped = true;
             Serial.printf(

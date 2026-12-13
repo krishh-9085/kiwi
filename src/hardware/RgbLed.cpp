@@ -2,6 +2,7 @@
 #include "config/AppConfig.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
+#include "integrations/MusicStreamService.h"
 #include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -241,7 +242,7 @@ void rgbLedUpdate() {
         targetR = 0.0f;
         targetG = 220.0f;
         targetB = 255.0f;
-        float micLvl = fmaxf(soundLevelGet(), soundLevelGetListening());
+        float micLvl = soundLevelGetListening();
         float dynamicBoost = (micLvl > 0.03f) ? (micLvl * 3.0f) : 0.0f;
         if (dynamicBoost > 0.6f) dynamicBoost = 0.6f;
         uint32_t periodMs = soundLevelIsSpeechLocked() ? 571UL : 1047UL;
@@ -274,13 +275,54 @@ void rgbLedUpdate() {
       case EMOTION_PARTY:
       case EMOTION_PROUD:
       case EMOTION_SMUG:
-      case EMOTION_SINGING:
         // Sunny Warm Gold / Yellow
         targetR = 255.0f;
         targetG = 180.0f;
         targetB = 0.0f;
         breathScale = 0.75f + 0.25f * periodicSin(now, 1257UL);
         break;
+
+      case EMOTION_SINGING: {
+        // Music Beat-Reactive Rainbow / Hue-Shift Effect
+        static float s_musicHue = 190.0f;
+        static float s_ledSongAvg = 0.05f;
+        static uint32_t s_lastBeatJumpAt = 0;
+
+        float spk = getSpeechAmplitude();
+        float stress = getSpeechStress();
+        float bright = getSpeechBrightness();
+        s_ledSongAvg += (spk - s_ledSongAvg) * 0.04f;
+        float relBeat = (spk - s_ledSongAvg * 0.55f) * 7.2f;
+        if (relBeat < 0.0f) relBeat = 0.0f;
+        float beat = relBeat + stress * 0.55f;
+        if (beat > 1.0f) beat = 1.0f;
+
+        s_musicHue += 0.45f + bright * 0.9f;
+        if (stress > 0.42f && (now - s_lastBeatJumpAt >= 180UL)) {
+          s_musicHue += 42.0f;
+          s_lastBeatJumpAt = now;
+        }
+        while (s_musicHue >= 360.0f)
+          s_musicHue -= 360.0f;
+
+        // HSV -> RGB (S = 1.0, V = 1.0 scaled by beat breathScale below)
+        float h = s_musicHue / 60.0f;
+        int sec = (int)h % 6;
+        float frac = h - floorf(h);
+        float q = 255.0f * (1.0f - frac);
+        float t = 255.0f * frac;
+        switch (sec) {
+          case 0: targetR = 255.0f; targetG = t;      targetB = 0.0f;   break;
+          case 1: targetR = q;      targetG = 255.0f; targetB = 0.0f;   break;
+          case 2: targetR = 0.0f;   targetG = 255.0f; targetB = t;      break;
+          case 3: targetR = 0.0f;   targetG = q;      targetB = 255.0f; break;
+          case 4: targetR = t;      targetG = 0.0f;   targetB = 255.0f; break;
+          default:targetR = 255.0f; targetG = 0.0f;   targetB = q;      break;
+        }
+        breathScale = speaking ? (0.22f + 0.78f * beat)
+                               : (0.45f + 0.55f * periodicSin(now, 640UL));
+        break;
+      }
 
       case EMOTION_PETTED:
       case EMOTION_HEARTS:
@@ -340,7 +382,7 @@ void rgbLedUpdate() {
     }
 
     if (speaking && em != EMOTION_SPEAKING && em != EMOTION_LISTENING &&
-        em != EMOTION_ERROR) {
+        em != EMOTION_SINGING && em != EMOTION_ERROR) {
       float spk = getSpeechAmplitude();
       float spkBoost = (spk > 0.02f) ? (spk * 2.8f) : 0.0f;
       if (spkBoost > 0.65f) spkBoost = 0.65f;
@@ -354,10 +396,11 @@ void rgbLedUpdate() {
   targetG *= masterFactor;
   targetB *= masterFactor;
 
-  // Butter-smooth ease / lerp towards target (18% step per 20ms)
-  s_currR += (targetR - s_currR) * 0.18f;
-  s_currG += (targetG - s_currG) * 0.18f;
-  s_currB += (targetB - s_currB) * 0.18f;
+  // Faster beat snap during singing/music playback; smooth ease otherwise
+  float lerpStep = (!ovrActive && emSnapshot == EMOTION_SINGING) ? 0.42f : 0.18f;
+  s_currR += (targetR - s_currR) * lerpStep;
+  s_currG += (targetG - s_currG) * lerpStep;
+  s_currB += (targetB - s_currB) * lerpStep;
 
   uint8_t outR, outG, outB;
   if (ovrActive) {

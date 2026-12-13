@@ -38,7 +38,8 @@ enum MouthStyle : uint8_t {
   MOUTH_CAT = 2,
   MOUTH_SMIRK = 3,
   MOUTH_KISS = 4,
-  MOUTH_TONGUE = 5
+  MOUTH_TONGUE = 5,
+  MOUTH_WHISTLE = 6
 };
 
 struct FaceState {
@@ -154,22 +155,18 @@ enum Flourish { FL_NONE, FL_HEART, FL_SPARKLE, FL_NOTE, FL_MOON, FL_STAR };
 
 enum EyeSkin : uint8_t {
   SKIN_KIWI = 0,          // Kiwi (Flagship Cute Desk Buddy) - Default #1
-  SKIN_PIXEL = 1,         // Pixel 8-Bit (#2, arcade retro)
-  SKIN_LUMINA_SPARK = 2,  // Lumina Spark (#3, dual glint)
-  SKIN_MECHA = 3,         // Mecha (#4, Cirrectangle Solid with floating rounded pupil & glint)
-  SKIN_EMO = 4,           // EMO-style (#5, Large rounded-rectangular eyes, no pupils, expressive procedural eyelids)
-  SKIN_KIWI_PLUS = 5      // Kiwi+ (#6, Soft-shouldered plush Kiwi eye, upper lash-rim, deep rounded iris & dual anime glints)
+  SKIN_EMO = 1            // EMO-style (#2, Large rounded-rectangular eyes, no pupils)
 };
-#define SKIN_COUNT 6
+#define SKIN_COUNT 2
 
 // Compatibility aliases
 #define SKIN_DEFAULT SKIN_KIWI
 #define SKIN_VECTOR SKIN_KIWI
 #define SKIN_SQUIRCLE_BOLD SKIN_KIWI
-#define SKIN_RETRO8BIT SKIN_PIXEL
+#define SKIN_RETRO8BIT SKIN_KIWI
 #define SKIN_SQUIRCLE_SOLID SKIN_KIWI
 #define SKIN_CAPSULE SKIN_KIWI
 #define SKIN_NEON_FRAME SKIN_KIWI
 #define SKIN_SQUIRCLE_OUTLINE SKIN_KIWI
-#define SKIN_SQUIRCLE_GLINT SKIN_LUMINA_SPARK
+#define SKIN_SQUIRCLE_GLINT SKIN_KIWI
 #define SKIN_EMO_STYLE SKIN_EMO

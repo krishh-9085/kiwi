@@ -34,7 +34,3 @@ bool isNightQuietTime();
 bool reconcileKiwi(bool deferSpeech = true);
 void handleAngryRejection(bool deferSpeech = true);
 void handleAngryFeedAttempt(bool deferSpeech = true);
-
-// Alternating cheek tap combo tracking (Left -> Right -> Left -> Right)
-void recordCheekTapForCombo(uint8_t pin, uint32_t now);
-bool checkCheekComboLRLR();

@@ -2,6 +2,7 @@
 #include "config/AppConfig.h"
 #include "core/Timing.h"
 #include "hardware/WakeWordEngine.h"
+#include "hardware/shinchan_dance_audio.h"
 #include "power/PowerManager.h"
 #include <Preferences.h>
 #include <atomic>
@@ -49,6 +50,7 @@ i2s_chan_handle_t txHandle = nullptr;
 
 enum SpkOwner : uint8_t { SPK_NONE, SPK_TONE, SPK_SPEECH };
 static std::atomic<SpkOwner> spkOwner{SPK_NONE};
+static std::atomic<bool> s_adpcmActive{false};
 static std::atomic<uint32_t> s_lastSpeechPushAt{0};
 
 // ---- Sample helpers ---------------------------------------------------------
@@ -350,7 +352,7 @@ bool isTonePlaying() { return tonePlaying.load(); }
 bool isSpeechPlaying() { return spkOwner.load() == SPK_SPEECH; }
 
 bool kiwiIsOutputting() {
-  if (spkOwner.load() == SPK_SPEECH)
+  if (spkOwner.load() == SPK_SPEECH || s_adpcmActive.load())
     return true;
   if (tonePlaying.load())
     return true;
@@ -935,25 +937,52 @@ void soundCoin() {
 
 // Cozy warm ascending chime + gentle satisfied "mmm" purr for Chai / Coffee Sip
 void soundChaiSip() {
+  // Synced to CAMEO_CHAI: cup clink -> Sip 1 (~1450ms) -> Sip 2 (~4350ms)
   Tone t[] = {
-      {523.3f, 80, 0, SHAPE_BELL, 0, 0},          // C5 gentle clink
-      {659.3f, 95, 0, SHAPE_BELL, 0, 0},          // E5 warm chime
-      {784.0f, 140, 0, SHAPE_BELL, 10, 6},        // G5 soft sparkle
-      {0, 120, 0, SHAPE_SINE, 0, 0},
-      {340.0f, 240, 420.0f, SHAPE_WARM_VOCAL, 14, 7} // cozy "mmm" sigh
+      {1046.5f, 45, 1318.5f, SHAPE_BELL, 0, 0},       // Gentle cup clink
+      {0, 1380, 0, SHAPE_SINE, 0, 0},                 // Sniffing steam pause
+      {1150.0f, 320, 2150.0f, SHAPE_BREATH, 0, 0},    // Sip 1 airy slurp!
+      {320.0f, 100, 210.0f, SHAPE_WARM_VOCAL, 0, 0},  // Swallow
+      {360.0f, 220, 440.0f, SHAPE_WARM_VOCAL, 14, 7}, // Cozy "mmm"
+      {0, 2220, 0, SHAPE_SINE, 0, 0},                 // Pause before Sip 2
+      {1200.0f, 340, 2250.0f, SHAPE_BREATH, 0, 0},    // Sip 2 airy slurp!
+      {330.0f, 100, 220.0f, SHAPE_WARM_VOCAL, 0, 0},  // Swallow
+      {440.0f, 260, 540.0f, SHAPE_WARM_VOCAL, 14, 7}, // Blissful "aaah~"
   };
-  playToneQueue(t, 5, false, 0.55f);
+  playToneQueue(t, 9, false, 0.72f);
 }
 
 void soundCookieMunch() {
+  // Synced to CAMEO_COOKIE: Bite 1 (~1330ms), Bite 2 (~3030ms), Bite 3 (~4730ms)
   Tone t[] = {
-      {587.3f, 45, 740.0f, SHAPE_CHIRP, 0, 0},
-      {0, 55, 0, SHAPE_SINE, 0, 0},
-      {659.3f, 45, 830.0f, SHAPE_CHIRP, 0, 0},
-      {0, 55, 0, SHAPE_SINE, 0, 0},
-      {784.0f, 75, 1046.0f, SHAPE_BELL, 10, 7}
+      {659.3f, 45, 880.0f, SHAPE_BELL, 0, 0},         // Cookie appears!
+      {0, 1280, 0, SHAPE_SINE, 0, 0},
+      // Bite 1 CRUNCH + chew-chew
+      {2400.0f, 65, 850.0f, SHAPE_BREATH, 0, 0},
+      {0, 18, 0, SHAPE_SINE, 0, 0},
+      {1950.0f, 75, 700.0f, SHAPE_BREATH, 0, 0},
+      {0, 180, 0, SHAPE_SINE, 0, 0},
+      {290.0f, 65, 360.0f, SHAPE_WARM_VOCAL, 0, 0},
+      {0, 95, 0, SHAPE_SINE, 0, 0},
+      {310.0f, 65, 390.0f, SHAPE_WARM_VOCAL, 0, 0},
+      {0, 1140, 0, SHAPE_SINE, 0, 0},
+      // Bite 2 CRUNCH + chew-chew
+      {2500.0f, 65, 900.0f, SHAPE_BREATH, 0, 0},
+      {0, 18, 0, SHAPE_SINE, 0, 0},
+      {1850.0f, 75, 680.0f, SHAPE_BREATH, 0, 0},
+      {0, 180, 0, SHAPE_SINE, 0, 0},
+      {310.0f, 65, 390.0f, SHAPE_WARM_VOCAL, 0, 0},
+      {0, 95, 0, SHAPE_SINE, 0, 0},
+      {330.0f, 65, 420.0f, SHAPE_WARM_VOCAL, 0, 0},
+      {0, 1140, 0, SHAPE_SINE, 0, 0},
+      // Bite 3 CRUNCH + happy yum chime
+      {2600.0f, 70, 880.0f, SHAPE_BREATH, 0, 0},
+      {0, 20, 0, SHAPE_SINE, 0, 0},
+      {2000.0f, 80, 720.0f, SHAPE_BREATH, 0, 0},
+      {0, 160, 0, SHAPE_SINE, 0, 0},
+      {784.0f, 150, 1046.5f, SHAPE_BELL, 10, 6},
   };
-  playToneQueue(t, 5, false, 0.55f);
+  playToneQueue(t, 23, false, 0.72f);
 }
 
 void soundSneeze() {
@@ -1009,6 +1038,18 @@ void soundStretch() {
       {640.0f, 240, 300.0f, SHAPE_BREATH, 0, 0}
   };
   playToneQueue(t, 3, false, 0.54f);
+}
+
+void soundWhistle() {
+  Tone t[] = {
+      {1380.0f, 260, 2080.0f, SHAPE_SINE, 18, 7},
+      {0, 75, 0, SHAPE_SINE, 0, 0},
+      {1820.0f, 160, 2240.0f, SHAPE_SINE, 14, 7},
+      {2240.0f, 140, 1960.0f, SHAPE_SINE, 12, 6},
+      {0, 65, 0, SHAPE_SINE, 0, 0},
+      {1960.0f, 360, 2480.0f, SHAPE_SINE, 24, 7}
+  };
+  playToneQueue(t, 6, false, 0.56f);
 }
 
 void soundSadViolin() {
@@ -1763,76 +1804,130 @@ void makeWavHeader(uint8_t *h, uint32_t dataSize) {
 }
 
 // ============================================================
-// SYNTHESIZED BALLE BALLE DANCE MELODY (Replaces ~74KB Flash ADPCM blob)
+// STREAMING IMA-ADPCM CLIP PLAYER (WITH LINEAR RESAMPLING)
 // ============================================================
-bool playShinchanDanceAudio(bool (*onTick)(uint32_t elapsedMs, void *ctx),
-                            void *ctx) {
-  if (!txHandle)
+static const int8_t IMA_INDEX_TABLE[16] = {-1, -1, -1, -1, 2, 4, 6, 8,
+                                           -1, -1, -1, -1, 2, 4, 6, 8};
+
+static const uint16_t IMA_STEP_TABLE[89] = {
+    7,     8,     9,     10,    11,    12,    13,    14,    16,    17,
+    19,    21,    23,    25,    28,    31,    34,    37,    41,    45,
+    50,    55,    60,    66,    73,    80,    88,    97,    107,   118,
+    130,   143,   157,   173,   190,   209,   230,   253,   279,   307,
+    337,   371,   408,   449,   494,   544,   598,   658,   724,   796,
+    876,   963,   1060,  1166,  1282,  1411,  1552,  1707,  1878,  2066,
+    2272,  2499,  2749,  3024,  3327,  3660,  4026,  4428,  4871,  5358,
+    5894,  6484,  7132,  7845,  8630,  9493,  10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767};
+
+static inline int16_t decodeImaNibble(uint8_t nib, int32_t &pred,
+                                      int32_t &idx) {
+  int32_t step = (int32_t)IMA_STEP_TABLE[idx];
+  int32_t diffq = step >> 3;
+  if (nib & 4)
+    diffq += step;
+  if (nib & 2)
+    diffq += (step >> 1);
+  if (nib & 1)
+    diffq += (step >> 2);
+  if (nib & 8)
+    pred -= diffq;
+  else
+    pred += diffq;
+  if (pred > 32767)
+    pred = 32767;
+  else if (pred < -32768)
+    pred = -32768;
+  idx += IMA_INDEX_TABLE[nib & 0x0F];
+  if (idx < 0)
+    idx = 0;
+  else if (idx > 88)
+    idx = 88;
+  return (int16_t)pred;
+}
+
+bool playAdpcmClip(const uint8_t *data, size_t byteLen, uint32_t sampleRate,
+                   uint32_t totalSamples,
+                   bool (*onTick)(uint32_t elapsedMs, void *ctx), void *ctx) {
+  if (!data || byteLen == 0 || sampleRate == 0 || !txHandle)
     return false;
-  spkEndSpeech();
+
+  uint32_t maxSamples = (uint32_t)byteLen * 2U;
+  if (totalSamples == 0 || totalSamples > maxSamples)
+    totalSamples = maxSamples;
+  if (totalSamples == 0)
+    return false;
+
   toneStop();
+  s_adpcmActive.store(true);
+  spkBeginSpeech();
 
-  // Upbeat bhangra-style robot chiptune phrase (~3.1s per bar, looped 4x = 12.4s)
-  static Tone danceBar[] = {
-      {523, 140, 0, SHAPE_WARBLE, 0, 0},     // C5
-      {0, 35, 0, SHAPE_SINE, 0, 0},
-      {659, 140, 0, SHAPE_CHIRP, 0, 0},      // E5
-      {0, 35, 0, SHAPE_SINE, 0, 0},
-      {784, 175, 0, SHAPE_WARM_VOCAL, 0, 0}, // G5
-      {0, 35, 0, SHAPE_SINE, 0, 0},
-      {880, 155, 0, SHAPE_BELL, 0, 0},       // A5
-      {784, 155, 0, SHAPE_CHIRP, 0, 0},      // G5
-      {659, 140, 0, SHAPE_WARBLE, 0, 0},     // E5
-      {0, 40, 0, SHAPE_SINE, 0, 0},
-      {587, 140, 0, SHAPE_CHIRP, 0, 0},      // D5
-      {659, 140, 0, SHAPE_CHIRP, 0, 0},      // E5
-      {784, 210, 988, SHAPE_WARM_VOCAL, 20, 10}, // G5 -> B5 slide!
-      {0, 50, 0, SHAPE_SINE, 0, 0},
-      {1046, 180, 0, SHAPE_BELL, 0, 0},      // C6
-      {0, 35, 0, SHAPE_SINE, 0, 0},
-      {880, 150, 0, SHAPE_CHIRP, 0, 0},      // A5
-      {784, 150, 0, SHAPE_WARBLE, 0, 0},     // G5
-      {659, 150, 0, SHAPE_CHIRP, 0, 0},      // E5
-      {784, 190, 0, SHAPE_BELL, 0, 0},       // G5
-      {0, 40, 0, SHAPE_SINE, 0, 0},
-      {659, 140, 0, SHAPE_WARM_VOCAL, 0, 0}, // E5
-      {587, 140, 0, SHAPE_CHIRP, 0, 0},      // D5
-      {523, 280, 0, SHAPE_WARM_VOCAL, 18, 9} // C5 resolution
-  };
-  constexpr int kBarNotes = sizeof(danceBar) / sizeof(danceBar[0]);
-  constexpr uint32_t kTotalDanceMs = 12400UL;
+  uint32_t phaseStep = (uint32_t)(((uint64_t)sampleRate << 16) / SAMPLE_RATE);
+  if (phaseStep == 0)
+    phaseStep = 1U << 16;
 
+  uint32_t phase = 0;
+  int32_t pred = 0;
+  int32_t idx = 0;
+  int32_t prevSample = decodeImaNibble(pgm_read_byte(data) & 0x0F, pred, idx);
+  uint32_t outCount = 0;
   uint32_t startMs = millis();
   uint32_t lastTickMs = startMs;
   bool aborted = false;
-  if (onTick && !onTick(0, ctx))
-    aborted = true;
 
-  playToneQueue(danceBar, kBarNotes, true, 0.85f);
-  while (!aborted && (uint32_t)(millis() - startMs) < kTotalDanceMs) {
-    if (cancelRequest || startRecording) {
-      aborted = true;
-      break;
-    }
-    updateTonePlayer();
-    if (!isTonePlaying() && (uint32_t)(millis() - startMs) + 350UL < kTotalDanceMs) {
-      playToneQueue(danceBar, kBarNotes, true, 0.85f);
-    }
-    serviceUi();
-    uint32_t now = millis();
-    if (onTick && (now - lastTickMs >= 30UL)) {
-      lastTickMs = now;
-      if (!onTick(now - startMs, ctx)) {
-        aborted = true;
-        break;
-      }
-    }
-    lastProgressAt = now;
-    vTaskDelay(pdMS_TO_TICKS(5));
+  if (onTick && !onTick(0, ctx)) {
+    aborted = true;
   }
 
-  toneStop();
+  for (uint32_t sIdx = 1; sIdx < totalSamples && !aborted; ++sIdx) {
+    uint8_t packed = pgm_read_byte(data + (sIdx >> 1));
+    uint8_t nib = (sIdx & 1U) ? (packed >> 4) : (packed & 0x0FU);
+    int32_t curSample = decodeImaNibble(nib, pred, idx);
+
+    while (phase < 65536UL) {
+      int64_t diff = (int64_t)curSample - (int64_t)prevSample;
+      int32_t interp = prevSample + (int32_t)((diff * (int64_t)phase) >> 16);
+      if (interp > 32767)
+        interp = 32767;
+      else if (interp < -32768)
+        interp = -32768;
+      spkPushSample((int16_t)interp);
+      outCount++;
+      if ((outCount & 255U) == 0) {
+        serviceUi();
+        if (cancelRequest || startRecording) {
+          aborted = true;
+          break;
+        }
+        uint32_t now = millis();
+        if (onTick && (now - lastTickMs >= 30UL)) {
+          lastTickMs = now;
+          if (!onTick(now - startMs, ctx)) {
+            aborted = true;
+            break;
+          }
+        }
+        yield();
+      }
+      phase += phaseStep;
+    }
+    phase -= 65536UL;
+    prevSample = curSample;
+  }
+
+  if (aborted || cancelRequest || startRecording) {
+    spkAbortSpeech();
+  } else {
+    spkEndSpeech();
+  }
+  s_adpcmActive.store(false);
   audioDrainRxDmaOnly();
   wakeWordSuppressUntil(millis() + 1200UL);
   return !aborted && !cancelRequest && !startRecording;
+}
+
+bool playShinchanDanceAudio(bool (*onTick)(uint32_t elapsedMs, void *ctx),
+                            void *ctx) {
+  return playAdpcmClip(SHINCHAN_DANCE_ADPCM, sizeof(SHINCHAN_DANCE_ADPCM),
+                       SHINCHAN_DANCE_SR, SHINCHAN_DANCE_SAMPLES, onTick, ctx);
 }

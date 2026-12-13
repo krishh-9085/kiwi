@@ -7,6 +7,7 @@
 #include "core/CoreTypes.h"
 #include "core/Timing.h"
 #include "face/FaceDisplay.h"
+#include "integrations/MusicStreamService.h"
 #include "face/FaceEngine.h"
 #include "face/FaceExpressions.h"
 #include "face/FaceIdle.h"
@@ -72,6 +73,7 @@ static bool robotTimerRinging = false;
 static uint32_t robotTimerEndMs = 0;
 static uint32_t robotTimerTotalSec = 0;
 static String robotTimerLabel = "Timer";
+static bool robotTimerIsHindi = false;
 static uint32_t robotTimerRingingStartMs = 0;
 static uint32_t robotTimerLastAlertMs = 0;
 static uint16_t robotTimerAlertCount = 0;
@@ -125,7 +127,7 @@ void cancelRobotTimer() {
   }
 }
 
-void startRobotTimer(uint32_t seconds, const String &label) {
+void startRobotTimer(uint32_t seconds, const String &label, bool isHindi) {
   if (seconds == 0)
     return;
   if (seconds > kMaxTimerSeconds)
@@ -139,6 +141,7 @@ void startRobotTimer(uint32_t seconds, const String &label) {
   robotTimerEndMs = millis() + (seconds * 1000UL);
   robotTimerTotalSec = seconds;
   robotTimerLabel = (cleanLabel.length() > 0) ? cleanLabel : "Timer";
+  robotTimerIsHindi = isHindi || (replyLang == "hi") || (sttLang == "hi");
 
   Serial.printf("[TIMER] Started: %u seconds (%s)\n", (unsigned)seconds,
                 robotTimerLabel.c_str());
@@ -210,7 +213,7 @@ void checkRobotTimer() {
           (robotTimerLabel != "Timer" && robotTimerLabel != "Focus Timer" &&
            robotTimerLabel.length() > 0);
 
-      if (sttLang == "hi") {
+      if (robotTimerIsHindi || replyLang == "hi" || sttLang == "hi") {
         if (robotTimerAlertCount % 2 == 1) {
           alertMsg =
               isCustom
@@ -274,34 +277,10 @@ bool setEyeSkinByName(const String &nameIn) {
     currentEyeSkin = SKIN_KIWI;
     return true;
   }
-  // 2. Pixel 8-Bit (#2)
-  if (n == "pixel" || n == "pixel 8-bit" || n == "arcade" || n == "retro" ||
-      n == "8bit" || n == "8-bit" || n == "पिक्सेल") {
-    currentEyeSkin = SKIN_PIXEL;
-    return true;
-  }
-  // 3. Lumina Spark (#3)
-  if (n == "lumina spark" || n == "squircle glint" || n == "spark" ||
-      n == "lumina" || n == "glint") {
-    currentEyeSkin = SKIN_LUMINA_SPARK;
-    return true;
-  }
-  // 4. Mecha (#4)
-  if (n == "mecha" || n == "circtangle" || n == "robot" || n == "मेका") {
-    currentEyeSkin = SKIN_MECHA;
-    return true;
-  }
-  // 5. EMO-style (#5)
+  // 2. EMO-style (#2)
   if (n == "emo" || n == "emo-style" || n == "emo style" || n == "livingai" ||
       n == "emostyle" || n == "ईमो" || n == "इमो") {
     currentEyeSkin = SKIN_EMO;
-    return true;
-  }
-  // 6. Kiwi+ (#6)
-  if (n == "kiwi+" || n == "kiwi plus" || n == "kiwi_plus" || n == "kiwi pro" ||
-      n == "kiwi glow" || n == "plus" || n == "pro" || n == "nova" ||
-      n == "कीवी प्लस") {
-    currentEyeSkin = SKIN_KIWI_PLUS;
     return true;
   }
 
@@ -319,11 +298,11 @@ void triggerSoundByName(const String &nameIn) {
   else if (s == "sparkle" || s == "magic")
     soundPetSparkle();
   else if (s == "giggle" || s == "laugh" || s == "laughing") {
-    wakeWordSuppressUntil(millis() + 6500UL);
+    wakeWordSuppressUntil(millis() + 4000UL);
     soundLaughing();
     if (currentEmotion != EMOTION_SLEEPING) {
       setEmotion(EMOTION_LAUGHING);
-      returnIdleAt = millis() + 5000;
+      returnIdleAt = millis() + 2500;
       emotionAutoReturnAt = returnIdleAt.load();
     }
   } else if (s == "cry" || s == "crying" || s == "sob") {
@@ -711,6 +690,22 @@ bool executeRobotAction(const String &actionCmd) {
     bool ok = executeUsbPcAction(param);
     addTerminalLog("[ACTION] PC HID '" + param + "': " + String(ok ? "OK" : "FAIL"));
     return ok;
+  }
+
+  // 7c. LAPTOP MUSIC RELAY STREAM ([ACTION: music <song name>])
+  if (actionType == "music" || actionType == "song") {
+    String q = param;
+    q.trim();
+    if (q == "stop" || q == "off") {
+      stopMusicStream();
+      return true;
+    }
+    if (q.length() > 0 && isMusicBridgeConfigured()) {
+      bool ok = streamMusicFromBridge(q);
+      addTerminalLog("[ACTION] Music stream '" + q + "': " + String(ok ? "OK" : "FAIL"));
+      return ok;
+    }
+    return false;
   }
 
   // 8. WEATHER DISPLAY (non-blocking screen activation without duplicate speech)

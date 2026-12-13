@@ -14,6 +14,7 @@
 #include "ai/AiService.h"
 #include "ai/AiTextTools.h"
 #include "integrations/EmailService.h"
+#include "integrations/MusicStreamService.h"
 #include "integrations/WeatherService.h"
 #include "net/WifiManager.h"
 #include "web/WebPortal.h"
@@ -745,12 +746,20 @@ bool handleHungerCommand(const String &qIn) {
     return true;
   }
 
-  // 3. Feeding Kiwi (always celebrates with Cookie Munch gesture!)
-  if (hasAny(q,
-             {"khana khao", "khana kha lo", "kuch khao", "feed kiwi",
-              "khana khila", "pet bhar lo", "kuch khale", "खाना खाओ",
-              "खाना खिला", "कुछ खा लो"}) ||
-      hasWord(q, {"khana", "feed", "खाना", "खिलाओ"})) {
+  // 3. Feeding Kiwi (always celebrates with Cookie Munch gesture; skip info questions!)
+  bool isFoodQuestion =
+      q.indexOf('?') >= 0 ||
+      hasWord(q, {"why", "what", "how", "recipe", "calories", "fayde", "fayede",
+                  "nuksan", "kya", "kyu", "kyun", "kaise", "kaisa", "kab",
+                  "kahan", "kaun", "konsa", "btao", "batao", "bataiye",
+                  "banate", "banau", "samjhao", "suggest", "recommend"}) ||
+      hasAny(q, {"फायदे", "क्या", "कैसे", "बताओ", "रेसिपी"});
+  if (!isFoodQuestion &&
+      (hasAny(q,
+              {"khana khao", "khana kha lo", "kuch khao", "feed kiwi",
+               "khana khila", "pet bhar lo", "kuch khale", "खाना खाओ",
+               "खाना खिला", "कुछ खा लो"}) ||
+       hasWord(q, {"khana", "feed", "खाना", "खिलाओ"}))) {
     if (isKiwiHungry()) {
       feedKiwi(false);
       return true;
@@ -923,6 +932,107 @@ bool handleRepeatCommand(const String &qIn) {
 // ============================================================
 // COMMAND: HOST PC / LAPTOP CONTROL OVER USB HID
 // ============================================================
+static String extractSongQuery(String s) {
+  s.toLowerCase();
+  s.replace(",", " ");
+  s.replace(".", " ");
+  s.replace("?", " ");
+  s.replace("!", " ");
+  const char *dropWords[] = {
+      "kiwi", "please", "pls", "bhai", "yaar", "ek", "koi", "accha", "acha",
+      "play", "song", "songs", "music", "track", "gaana", "gana", "chalao",
+      "chala", "bajao", "bajaao", "baja", "sunao", "suna", "lagao", "laga",
+      "karo", "kardo", "kar", "do", "wala", "mera", "apne", "apna", "speaker",
+      "me", "mein", "par", "pe", "the", "a", "some", "ye", "yeh", "यह", "ये",
+      "गाना", "गाने", "प्ले", "चलाओ", "चला", "सुनाओ", "सुना", "बजाओ", "बजा",
+      "लगाओ", "लगा", "करो", "कर", "दो"};
+  // Tokenize and rebuild keeping meaningful song title words
+  String out = "";
+  int start = 0;
+  int len = (int)s.length();
+  while (start < len) {
+    while (start < len && s[start] == ' ')
+      start++;
+    if (start >= len)
+      break;
+    int end = start;
+    while (end < len && s[end] != ' ')
+      end++;
+    String tok = s.substring(start, end);
+    bool drop = false;
+    for (const char *w : dropWords) {
+      if (tok == w) {
+        drop = true;
+        break;
+      }
+    }
+    if (!drop) {
+      if (out.length() > 0)
+        out += ' ';
+      out += tok;
+    }
+    start = end + 1;
+  }
+  out.trim();
+  return out;
+}
+
+bool handleMusicStreamCommand(const String &qIn) {
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
+
+  // Never hijack explicit laptop/PC HID media commands
+  if (hasWord(q, {"laptop", "laptops", "labtop", "lappy", "computer", "pc",
+                  "desktop", "windows", "next", "previous", "prev", "pause"}) ||
+      hasAny(q, {"लैपटॉप", "कंप्यूटर", "अगला गाना", "पिछला गाना"})) {
+    return false;
+  }
+
+  // Negative filter for informational questions about songs/music
+  if (hasAny(q, {"who sang", "who wrote", "lyrics", "meaning", "what is",
+                 "kisne gaya", "kaise", "kyu", "kyun"})) {
+    return false;
+  }
+
+  bool hasPlayVerb =
+      hasWord(q, {"play", "chalao", "chala", "bajao", "bajaao", "baja",
+                  "sunao", "suna", "lagao", "laga"}) ||
+      hasAny(q, {"chala do", "baja do", "suna do", "laga do", "प्ले", "चलाओ",
+                 "चला दो", "सुनाओ", "सुना दो", "बजाओ", "बजा दो", "लगाओ",
+                 "लगा दो"});
+  bool hasSongWord =
+      hasWord(q, {"song", "songs", "music", "track", "gaana", "gana"}) ||
+      hasAny(q, {"गाना", "गाने", "सॉन्ग", "म्यूजिक"});
+
+  if (!hasPlayVerb)
+    return false;
+  // Require either a song/music word OR a specific song title after stripping verbs
+  String song = extractSongQuery(qIn);
+  if (!hasSongWord && song.length() < 2)
+    return false;
+  if (song.length() < 2) {
+    if (!isMusicBridgeConfigured())
+      return false; // Let USB HID toggle play/pause if no song title & no bridge
+    song = "trending hindi lofi";
+  }
+
+  if (!isMusicBridgeConfigured()) {
+    setEmotion(EMOTION_CONFUSED);
+    speakText("Laptop music bridge URL set nahi hai — Settings me URL daalo!");
+    setEmotion(EMOTION_IDLE);
+    return true;
+  }
+
+  Serial.printf("[CMD] Streaming song on Kiwi speaker: '%s'\n", song.c_str());
+  bool ok = streamMusicFromBridge(song);
+  if (!ok && !cancelRequest && !startRecording) {
+    setEmotion(EMOTION_CONFUSED);
+    speakText("Laptop music server se connect nahi ho paya — check karo script chal raha hai ya nahi!");
+  }
+  setEmotion(EMOTION_IDLE);
+  returnIdleAt = 0;
+  return true;
+}
+
 bool handlePcControlCommand(const String &qIn) {
   KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 

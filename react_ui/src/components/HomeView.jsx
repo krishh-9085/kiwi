@@ -621,8 +621,8 @@ export default function HomeView({
   const serverWwModel = status?.wakeWord?.model ?? config?.wakeWord?.model ?? 1
   const wwModel = localWwModel !== null ? Number(localWwModel) : Number(serverWwModel)
   const currentWakeWordName = localWwModel !== null
-    ? (wwModel === 1 ? 'Hey Kiwi' : 'Alexa')
-    : (status?.wakeWord?.name || config?.wakeWord?.name || (wwModel === 1 ? 'Hey Kiwi' : 'Alexa'))
+    ? (wwModel === 1 ? 'Kiwi' : 'Alexa')
+    : (status?.wakeWord?.name || config?.wakeWord?.name || (wwModel === 1 ? 'Kiwi' : 'Alexa'))
 
   // Boredom state
   const boredomEnabled = localBoredomEnabled ?? status?.boredom ?? config?.boredom?.enabled ?? true
@@ -700,12 +700,6 @@ export default function HomeView({
   // Night Mode state (0: Same, 1: Dim, 2: Screen off) & Idle Auto-Dim
   const nightMode = status?.nightMode ?? config?.nightMode ?? 1
   const idleDimEnabled = status?.idleDim ?? config?.idleDim ?? false
-
-
-
-  // Sound Reactive state
-
-  const sndReactEnabled = status?.soundReactive?.enabled ?? config?.soundReactive?.enabled ?? false
 
 
 
@@ -810,7 +804,7 @@ export default function HomeView({
     }
     setLocalWwModel(res.ww_model != null ? Number(res.ww_model) : numModel)
     setTimeout(() => setLocalWwModel(null), 500)
-    const label = res.name || (numModel === 1 ? 'Hey Kiwi' : 'Alexa')
+    const label = res.name || (numModel === 1 ? 'Kiwi' : 'Alexa')
     const co = res.cutoff != null ? ` (cutoff ${Number(res.cutoff).toFixed(2)})` : ''
     onToast(`Wake Word switched to "${label}"${co}`)
   }
@@ -1137,15 +1131,6 @@ export default function HomeView({
       return
     }
     onToast('Timezone updated & NTP syncing...')
-  }
-
-  const handleSoundReactToggle = async (checked) => {
-    const res = await onTriggerAction(`/do?snd_react=${checked ? '1' : '0'}`)
-    if (!res || res.ok === false) {
-      onToast('Device offline — Sound-reactive face not changed')
-      return
-    }
-    onToast(`Sound-reactive face ${checked ? 'Enabled' : 'Disabled'}`)
   }
 
   const handleNightModeChange = async (mode) => {
@@ -2789,7 +2774,7 @@ export default function HomeView({
                     </span>
                     <div style={{ display: 'inline-flex', gap: '6px' }}>
                       {[
-                        { id: 1, label: 'Hey Kiwi' },
+                        { id: 1, label: 'Kiwi' },
                         { id: 0, label: 'Alexa' }
                       ].map((m) => {
                         const active = wwModel === m.id
@@ -2999,56 +2984,6 @@ export default function HomeView({
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', lineHeight: 1.35, marginBottom: '8px' }}>
 
                   Kiwi bolega Good morning / afternoon / evening / night, har time slot mein ek baar.
-
-                </div>
-
-
-
-                {/* Sound-Reactive Face Toggle */}
-
-                <div style={{ borderTop: '1px solid var(--border-light)', paddingTop: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-
-                  <label className="flux-toggle" style={{ '--toggle-accent': '#06B6D4' }}>
-
-                    <input
-
-                      type="checkbox"
-
-                      checked={sndReactEnabled}
-
-                      onChange={(e) => handleSoundReactToggle(e.target.checked)}
-
-                    />
-
-                    <span className="flux-toggle-slider" />
-
-                    <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
-
-                      Sound-Reactive Face
-
-                    </span>
-
-                  </label>
-
-                  <span style={{
-
-                    fontSize: '9px',
-
-                    fontWeight: 800,
-
-                    padding: '2px 6px',
-
-                    borderRadius: '999px',
-
-                    background: sndReactEnabled ? 'rgba(52,199,89,0.15)' : 'var(--card-muted)',
-
-                    color: sndReactEnabled ? '#15803D' : 'var(--text-muted)'
-
-                  }}>
-
-                    {sndReactEnabled ? 'ACTIVE' : 'OFF'}
-
-                  </span>
 
                 </div>
 
@@ -3685,66 +3620,6 @@ export default function HomeView({
             </div>
 
             {renderSleepSchedulePanel(false)}
-
-
-
-            {/* Sound-Reactive Face Toggle Panel */}
-
-            <div style={{
-
-              background: 'var(--card-subtle)',
-
-              border: '1px solid var(--border-light)',
-
-              borderRadius: '14px',
-
-              padding: '12px 14px'
-
-            }}>
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-
-                <label className="flux-toggle" style={{ '--toggle-accent': '#06B6D4' }}>
-
-                  <input
-
-                    type="checkbox"
-
-                    checked={sndReactEnabled}
-
-                    onChange={(e) => handleSoundReactToggle(e.target.checked)}
-
-                  />
-
-                  <span className="flux-toggle-slider" />
-
-                  <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
-
-                    Sound-Reactive Face
-
-                  </span>
-
-                </label>
-
-                <span style={{
-
-                  fontSize: '9px', fontWeight: 800, padding: '2px 6px', borderRadius: '999px',
-
-                  background: sndReactEnabled ? 'rgba(6, 182, 212, 0.14)' : 'var(--card-muted)',
-
-                  color: sndReactEnabled ? '#22D3EE' : 'var(--text-muted)'
-
-                }}>
-
-                  {sndReactEnabled ? 'ACTIVE' : 'OFF'}
-
-                </span>
-
-              </div>
-
-            </div>
-
-
 
           </div>
 

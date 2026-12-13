@@ -78,14 +78,6 @@ static uint32_t calcConfigCrc() {
       (int32_t)touchActTopDbl,
       (int32_t)touchActTopTpl,
       (int32_t)touchActTopHold,
-#if ENABLE_CHEEK_SENSORS
-      (int32_t)touchActLeftTap,
-      (int32_t)touchActLeftDbl,
-      (int32_t)touchActRightTap,
-      (int32_t)touchActRightDbl,
-      (int32_t)touchActLeftHold,
-      (int32_t)touchActRightHold,
-#endif
       faceTweenMs.load(),
       maxChatHistory,
       sttTrailingMs,
@@ -96,7 +88,6 @@ static uint32_t calcConfigCrc() {
                      (uint8_t)ecoSleepEnabled,
                      (uint8_t)greetingsEnabled,
                      (uint8_t)hungerEnabled,
-                     (uint8_t)soundReactiveEnabled.load(),
                      (uint8_t)wakeWordEnabled.load(),
                      (uint8_t)followUpOnQuestion,
                      wakeWordModel,
@@ -246,6 +237,39 @@ void loadConfig() {
   wifiSSID = sanitizeField(prefs.getString("ssid", ""));
 
   wifiPassword = sanitizeField(prefs.getString("pass", ""));
+
+  // Load up to MAX_SAVED_WIFIS (3) saved Wi-Fi networks for auto-switch
+  wifiSavedCount = 0;
+  for (int i = 0; i < MAX_SAVED_WIFIS; i++) {
+    wifiSsidList[i] = "";
+    wifiPassList[i] = "";
+  }
+  if (wifiSSID.length() > 0) {
+    wifiSsidList[0] = wifiSSID;
+    wifiPassList[0] = wifiPassword;
+    wifiSavedCount = 1;
+  }
+  for (int slot = 1; slot < MAX_SAVED_WIFIS; slot++) {
+    char kS[10], kP[10];
+    snprintf(kS, sizeof(kS), "ssid_%d", slot);
+    snprintf(kP, sizeof(kP), "pass_%d", slot);
+    String s = sanitizeField(prefs.getString(kS, ""));
+    String p = sanitizeField(prefs.getString(kP, ""));
+    if (s.length() > 0) {
+      bool dup = false;
+      for (int j = 0; j < wifiSavedCount; j++) {
+        if (wifiSsidList[j] == s) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup && wifiSavedCount < MAX_SAVED_WIFIS) {
+        wifiSsidList[wifiSavedCount] = s;
+        wifiPassList[wifiSavedCount] = p;
+        wifiSavedCount++;
+      }
+    }
+  }
 
   sttProvider = normalizeSttProvider(
       sanitizeField(prefs.getString("sttprov", "sarvam"), "sarvam"));
@@ -423,7 +447,6 @@ void loadConfig() {
     tzOffsetMin = 330;
   greetingsEnabled = prefs.getBool("greet_en", false);
   hungerEnabled = prefs.getBool("hunger_en", true);
-  soundReactiveEnabled = prefs.getBool("snd_react", false);
   reducedMotionEnabled = prefs.getBool("red_mot", false);
   wakeWordEnabled = prefs.getBool("ww_en", true);
   followUpOnQuestion = prefs.getBool("fup_q", true);
@@ -431,38 +454,25 @@ void loadConfig() {
   if (wakeWordModel > WAKE_WORD_HEY_KIWI)
     wakeWordModel = WAKE_WORD_HEY_KIWI;
 
-  wakeWordCutoff = prefs.getFloat("ww_cutoff", 0.96f);
-  if (!prefs.getBool("ww_kiwi_v4", false)) {
-    // One-time upgrade to newly trained Hey Kiwi v4 model (cutoff=0.96)
+  wakeWordCutoff = prefs.getFloat("ww_cutoff", 0.85f);
+  if (!prefs.getBool("ww_kiwi_v8", false)) {
+    // One-time upgrade to balanced anti-FP Kiwi wake-word tuning (cutoff=0.85, window=5)
     wakeWordModel = WAKE_WORD_HEY_KIWI;
-    wakeWordCutoff = 0.96f;
+    wakeWordCutoff = 0.85f;
     prefs.end();
     if (prefs.begin("myrobot", false)) {
       prefs.putUChar("ww_model", wakeWordModel);
       prefs.putFloat("ww_cutoff", wakeWordCutoff);
       prefs.putBool("ww_kiwi_v4", true);
       prefs.putBool("ww_kiwi_v5", true);
+      prefs.putBool("ww_kiwi_v6", true);
+      prefs.putBool("ww_kiwi_v7", true);
+      prefs.putBool("ww_kiwi_v8", true);
       prefs.end();
     }
     prefs.begin("myrobot", true);
-    Serial.printf("[CONFIG] Wake word upgraded to Hey Kiwi (cutoff=%.2f)\n",
+    Serial.printf("[CONFIG] Wake word upgraded to Kiwi (cutoff=%.2f)\n",
                   wakeWordCutoff);
-  } else if (!prefs.getBool("ww_kiwi_v5", false)) {
-    // Tighten default Hey Kiwi threshold from 0.94/0.95 -> 0.96 to curb false triggers
-    bool bumped = false;
-    if (wakeWordModel == WAKE_WORD_HEY_KIWI && wakeWordCutoff < 0.96f) {
-      wakeWordCutoff = 0.96f;
-      bumped = true;
-    }
-    prefs.end();
-    if (prefs.begin("myrobot", false)) {
-      if (bumped) {
-        prefs.putFloat("ww_cutoff", wakeWordCutoff);
-      }
-      prefs.putBool("ww_kiwi_v5", true);
-      prefs.end();
-    }
-    prefs.begin("myrobot", true);
   }
 
   rgbLedEnabled = prefs.getBool("rgb_en", true);
@@ -489,7 +499,9 @@ void loadConfig() {
     boredomMinutes = 60;
 
   int savedSkin = prefs.getInt("eyeskin", (int)SKIN_KIWI);
-  if (savedSkin < 0 || savedSkin >= SKIN_COUNT) {
+  if (savedSkin == 4) {
+    savedSkin = (int)SKIN_EMO; // Migrate legacy SKIN_EMO index 4 -> 1
+  } else if (savedSkin < 0 || savedSkin >= SKIN_COUNT) {
     savedSkin = (int)SKIN_KIWI;
   }
   currentEyeSkin = (EyeSkin)savedSkin;
@@ -508,6 +520,7 @@ void loadConfig() {
   emailAlertsEnabled = prefs.getBool("mail_alrt", true);
   emailReadAloud = prefs.getBool("mail_spk", true);
   emailPollMinutes = constrain(prefs.getInt("mail_mins", 2), 1, 30);
+  musicBridgeUrl = sanitizeField(prefs.getString("music_url", ""));
 
   touchDebounceMs = prefs.getInt("tch_deb", 35);
 
@@ -538,25 +551,6 @@ void loadConfig() {
   if ((int)touchActTopHold < 0 || (int)touchActTopHold > (int)TOUCH_ACT_CAMEO) {
     touchActTopHold = TOUCH_ACT_LISTEN;
   }
-#if ENABLE_CHEEK_SENSORS
-  touchActLeftTap =
-      (TouchAction)prefs.getInt("act_lt_tap", (int)TOUCH_ACT_DISMISS);
-
-  touchActLeftDbl =
-      (TouchAction)prefs.getInt("act_lt_dbl", (int)TOUCH_ACT_CLOCK);
-
-  touchActRightTap =
-      (TouchAction)prefs.getInt("act_rt_tap", (int)TOUCH_ACT_DISMISS);
-
-  touchActRightDbl =
-      (TouchAction)prefs.getInt("act_rt_dbl", (int)TOUCH_ACT_WEATHER);
-
-  touchActLeftHold =
-      (TouchAction)prefs.getInt("act_lt_hld", (int)TOUCH_ACT_PET);
-
-  touchActRightHold =
-      (TouchAction)prefs.getInt("act_rt_hld", (int)TOUCH_ACT_PET);
-#endif
 
   int savedMic = prefs.getInt("micslot", -1);
   if (savedMic == 0 || savedMic == 1) {
@@ -598,18 +592,33 @@ void loadConfig() {
     faceTweenMs = FACE_TWEEN_MS;
 
   // STT Adaptive Endpointer Parameters
-  sttTrailingMs = prefs.getInt("stt_trail_ms", 380);
-  if (sttTrailingMs < 100 || sttTrailingMs > 3000)
-    sttTrailingMs = 380;
+  sttTrailingMs = prefs.getInt("stt_trail_ms", 1400);
+  if (sttTrailingMs < 100 || sttTrailingMs > 4000)
+    sttTrailingMs = 1400;
   sttNoiseK = prefs.getFloat("stt_noise_k", 2.2f);
   if (sttNoiseK < 1.1f || sttNoiseK > 10.0f)
     sttNoiseK = 2.2f;
   sttRelK = prefs.getFloat("stt_rel_k", 0.20f);
   if (sttRelK < 0.0f || sttRelK > 1.0f)
     sttRelK = 0.20f;
-  sttMaxSilenceMs = prefs.getInt("stt_max_sil", 1200);
-  if (sttMaxSilenceMs < 300 || sttMaxSilenceMs > 5000)
-    sttMaxSilenceMs = 1200;
+  sttMaxSilenceMs = prefs.getInt("stt_max_sil", 2600);
+  if (sttMaxSilenceMs < 300 || sttMaxSilenceMs > 6000)
+    sttMaxSilenceMs = 2600;
+
+  if (!prefs.getBool("stt_vad_v2", false)) {
+    if (sttTrailingMs < 1000)
+      sttTrailingMs = 1400;
+    if (sttMaxSilenceMs < 2000)
+      sttMaxSilenceMs = 2600;
+    prefs.end();
+    if (prefs.begin("myrobot", false)) {
+      prefs.putInt("stt_trail_ms", sttTrailingMs);
+      prefs.putInt("stt_max_sil", sttMaxSilenceMs);
+      prefs.putBool("stt_vad_v2", true);
+      prefs.end();
+    }
+    prefs.begin("myrobot", true);
+  }
 
   // Schema-versioned one-time migration to Single-Sensor Hold-to-Listen layout
   int cfgVer = prefs.getInt("cfg_ver", prefs.getBool("top_hold_v2", false) ? 2 : 1);
@@ -743,6 +752,10 @@ bool saveConfigImmediate() {
   putInt("cfg_ver", 2);
   putStr("ssid", wifiSSID);
   putStr("pass", wifiPassword);
+  putStr("ssid_1", (wifiSavedCount > 1) ? wifiSsidList[1] : String(""));
+  putStr("pass_1", (wifiSavedCount > 1) ? wifiPassList[1] : String(""));
+  putStr("ssid_2", (wifiSavedCount > 2) ? wifiSsidList[2] : String(""));
+  putStr("pass_2", (wifiSavedCount > 2) ? wifiPassList[2] : String(""));
   putStr("sttprov", sttProvider);
   putStr("sttlang", sttLang);
   putStr("stturl", sttEndpoint);
@@ -798,7 +811,6 @@ bool saveConfigImmediate() {
   putInt("tz_min", tzOffsetMin);
   putBool("greet_en", greetingsEnabled);
   putBool("hunger_en", hungerEnabled);
-  putBool("snd_react", soundReactiveEnabled);
   putBool("red_mot", reducedMotionEnabled);
   putBool("ww_en", wakeWordEnabled);
   putBool("fup_q", followUpOnQuestion);
@@ -819,6 +831,7 @@ bool saveConfigImmediate() {
   putBool("mail_alrt", emailAlertsEnabled);
   putBool("mail_spk", emailReadAloud);
   putInt("mail_mins", emailPollMinutes);
+  putStr("music_url", musicBridgeUrl);
   putInt("eyeskin", (int)currentEyeSkin);
   putBool("showmouth", showMouth);
   putStr("wthr_city", weatherCity);
@@ -830,14 +843,6 @@ bool saveConfigImmediate() {
   putInt("act_top_dbl", (int)touchActTopDbl);
   putInt("act_top_tpl", (int)touchActTopTpl);
   putInt("act_top_hld", (int)touchActTopHold);
-#if ENABLE_CHEEK_SENSORS
-  putInt("act_lt_tap", (int)touchActLeftTap);
-  putInt("act_lt_dbl", (int)touchActLeftDbl);
-  putInt("act_rt_tap", (int)touchActRightTap);
-  putInt("act_rt_dbl", (int)touchActRightDbl);
-  putInt("act_lt_hld", (int)touchActLeftHold);
-  putInt("act_rt_hld", (int)touchActRightHold);
-#endif
 
   if (micSlotLocked) {
     putInt("micslot", micSlot);
@@ -910,4 +915,60 @@ void clearConfig() {
   prefs.end();
   configDirty = false;
   configDirtyAt = 0;
+}
+
+void addOrUpdateSavedWifi(const String &ssidIn, const String &passIn) {
+  String s = ssidIn;
+  String p = passIn;
+  s.trim();
+  p.trim();
+  if (!s.length())
+    return;
+
+  int existing = -1;
+  for (int i = 0; i < wifiSavedCount; i++) {
+    if (wifiSsidList[i] == s) {
+      existing = i;
+      break;
+    }
+  }
+
+  if (existing >= 0) {
+    String keepPass = p.length() > 0 ? p : wifiPassList[existing];
+    for (int i = existing; i > 0; i--) {
+      wifiSsidList[i] = wifiSsidList[i - 1];
+      wifiPassList[i] = wifiPassList[i - 1];
+    }
+    wifiSsidList[0] = s;
+    wifiPassList[0] = keepPass;
+  } else {
+    int limit = (wifiSavedCount < MAX_SAVED_WIFIS) ? wifiSavedCount
+                                                   : (MAX_SAVED_WIFIS - 1);
+    for (int i = limit; i > 0; i--) {
+      wifiSsidList[i] = wifiSsidList[i - 1];
+      wifiPassList[i] = wifiPassList[i - 1];
+    }
+    wifiSsidList[0] = s;
+    wifiPassList[0] = p;
+    if (wifiSavedCount < MAX_SAVED_WIFIS) {
+      wifiSavedCount++;
+    }
+  }
+  wifiSSID = wifiSsidList[0];
+  wifiPassword = wifiPassList[0];
+}
+
+bool removeSavedWifi(int idx) {
+  if (idx < 0 || idx >= wifiSavedCount)
+    return false;
+  for (int i = idx; i < wifiSavedCount - 1; i++) {
+    wifiSsidList[i] = wifiSsidList[i + 1];
+    wifiPassList[i] = wifiPassList[i + 1];
+  }
+  wifiSavedCount--;
+  wifiSsidList[wifiSavedCount] = "";
+  wifiPassList[wifiSavedCount] = "";
+  wifiSSID = (wifiSavedCount > 0) ? wifiSsidList[0] : "";
+  wifiPassword = (wifiSavedCount > 0) ? wifiPassList[0] : "";
+  return saveConfigImmediate();
 }

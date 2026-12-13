@@ -37,6 +37,7 @@ bool handleEmotionCommand(const String &qIn);
 bool handleSkinCommand(const String &qIn);
 bool handleVolumeCommand(const String &qIn);
 bool handleReminderCommand(const String &qIn);
+bool handleMusicStreamCommand(const String &qIn);
 bool handlePcControlCommand(const String &qIn);
 bool handleTimerCommand(const String &qIn);
 bool handleLightCommand(const String &qIn);

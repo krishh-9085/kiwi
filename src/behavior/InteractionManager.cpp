@@ -900,6 +900,8 @@ void handleQuestion(const String &qIn) {
   qCmd.trim();
   if (handleReminderCommand(qCmd))
     return;
+  if (handleMusicStreamCommand(qCmd))
+    return;
   if (handlePcControlCommand(qCmd))
     return;
   if (handleTimerCommand(qCmd))

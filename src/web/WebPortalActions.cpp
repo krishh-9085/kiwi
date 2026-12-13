@@ -686,18 +686,6 @@ void handleDoAction() {
     return;
   }
 
-  // Live Sound-Reactive Face Toggle
-  if (server.hasArg("snd_react")) {
-    soundReactiveEnabled = parsePortalBool(server.arg("snd_react"));
-    saveConfig();
-    Serial.printf("[PORTAL] Sound reactive face live set to: %d\n",
-                  (int)soundReactiveEnabled.load());
-    server.send(200, "application/json",
-                "{\"ok\":true,\"snd_react\":" +
-                    String(soundReactiveEnabled ? "true" : "false") + "}");
-    return;
-  }
-
   // Live Wake-Word Toggle & Cutoff Tuning
   if (server.hasArg("ww_en")) {
     wakeWordEnabled = parsePortalBool(server.arg("ww_en"));

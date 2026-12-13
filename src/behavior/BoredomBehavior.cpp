@@ -26,7 +26,7 @@
 // AUTONOMOUS DESK COMPANION: AI-POWERED DYNAMIC IDLE BANTER
 // ============================================================
 
-static constexpr int MAX_RECENT_IDLE_THOUGHTS = 4;
+static constexpr int MAX_RECENT_IDLE_THOUGHTS = 8;
 static constexpr uint32_t MAX_BACKOFF_INTERVAL_MS = 30UL * 60000UL;
 
 static uint32_t nextBoredomInterval = 120000;
@@ -166,38 +166,28 @@ static String buildDynamicIdlePrompt() {
     timeLine = F("Time: unavailable\n");
   }
 
-  String weatherInfo;
-  bool hasWeather = (weatherDesc.length() > 0);
-  if (hasWeather) {
-    weatherInfo.reserve(64);
-    weatherInfo = weatherDesc;
-    weatherInfo += F(", ");
-    weatherInfo += String((int)weatherTemp);
-    weatherInfo += 'C';
-    if (weatherCity.length() > 0) {
-      weatherInfo += F(" in ");
-      weatherInfo += weatherCity;
-    }
-  }
-
   String owner = getOwnerName();
   owner.trim();
-  String exName = (owner.length() > 0) ? owner : "Dost";
   String friends = getFriendsFamily();
   friends.trim();
 
   bool hasMemories = (kiwiMemory.memoryCount > 0);
+  bool hasRecentChat = (chatHistoryCount > 0);
 
-  // Rotating Theme Seed (Grounded desk topics + weather & personal memory)
+  // Rotating Theme Seed (Grounded, witty, human-like desk companion moments)
   static const char *const THEMES[] = {
-      "Topic: Quick posture, eyes-rest, or stretch check-in on the desk.",
-      "Topic: Playful focus/work/study teasing or cheering the owner on.",
-      "Topic: Hydration, water, or chai/coffee break reminder.",
-      "Topic: Natural remark matched to the current time of day or weekday/weekend vibe.",
-      "Topic: Playfully breaking the room silence and asking what the owner is up to.",
-      "Topic: Cute desk pet moment (asking for a gentle head tap or flashing a smile).",
-      "Topic: Casual weather-aware desk comment tied to outside conditions.",
-      "Topic: Warm personal check-in referencing something you remember about the owner."
+      "Topic: Casual witty callback or follow-up to the Recent Chat Context above.",
+      "Topic: Dramatic fake-offended pet moment about being ignored on the desk.",
+      "Topic: Funny 1-line shower thought or random relatable curiosity.",
+      "Topic: Playful tease about staring at the screen, tab-switching, or fake-working.",
+      "Topic: Short fun question or mini 'would you rather' to spark a quick chat.",
+      "Topic: Warm hype-up or playful cheer for whatever the owner is working on.",
+      "Topic: Cute desk pet moment asking for a quick head pat or attention.",
+      "Topic: Warm personal check-in referencing the Remembered Fact above.",
+      "Topic: Witty observation about the room silence or quiet keyboard vibe.",
+      "Topic: Natural vibe check matched to the time of day (morning/evening/night mood, no clock numbers).",
+      "Topic: Playful mini-dare or cheeky 1-line challenge to break boredom.",
+      "Topic: Relatable funny confession about daydreaming on the desk."
   };
 
   const int numThemes = (int)(sizeof(THEMES) / sizeof(THEMES[0]));
@@ -205,9 +195,9 @@ static String buildDynamicIdlePrompt() {
   int themeIdx = random(0, numThemes);
   for (int attempt = 0; attempt < numThemes; attempt++) {
     bool allowed = true;
-    if (themeIdx == 3 && !gotTime) allowed = false;
-    if (themeIdx == 6 && !hasWeather) allowed = false;
+    if (themeIdx == 0 && !hasRecentChat) allowed = false;
     if (themeIdx == 7 && !hasMemories) allowed = false;
+    if (themeIdx == 9 && !gotTime) allowed = false;
     if (allowed && themeIdx != lastThemeIdx) {
       break;
     }
@@ -227,7 +217,7 @@ static String buildDynamicIdlePrompt() {
   String activePersona = normalizePersonalityMode(personalityMode);
   String prompt;
   prompt.reserve(1408);
-  prompt = F("[AUTONOMOUS DESK BUDDY BANTER]\nYou are Kiwi, a boy robotic desk companion (he/him) sitting on your owner's desk.\n");
+  prompt = F("[AUTONOMOUS DESK BUDDY BANTER]\nYou are Kiwi, a witty, expressive boy robotic desk companion (he/him) on your owner's desk.\n");
   if (activePersona != "custom") {
     prompt += getPersonalityStyleHint();
     prompt += '\n';
@@ -244,6 +234,22 @@ static String buildDynamicIdlePrompt() {
     prompt += friends;
     prompt += '\n';
   }
+  if (hasRecentChat && (themeIdx == 0 || random(0, 100) < 35)) {
+    const ChatTurn &lastTurn = chatHistory[chatHistoryCount - 1];
+    String lastQ = String(lastTurn.question.c_str());
+    String lastA = String(lastTurn.answer.c_str());
+    lastQ.trim();
+    lastA.trim();
+    if (lastQ.length() > 90) lastQ = lastQ.substring(0, 90) + "...";
+    if (lastA.length() > 90) lastA = lastA.substring(0, 90) + "...";
+    if (lastQ.length() > 0) {
+      prompt += F("Recent Chat Context -> User said: \"");
+      prompt += lastQ;
+      prompt += F("\" | You replied: \"");
+      prompt += lastA;
+      prompt += F("\"\n");
+    }
+  }
   if (hasMemories && themeIdx == 7) {
     int mIdx = random(0, kiwiMemory.memoryCount);
     prompt += F("Remembered Fact: ");
@@ -251,11 +257,6 @@ static String buildDynamicIdlePrompt() {
     prompt += '\n';
   }
   prompt += timeLine;
-  if (hasWeather) {
-    prompt += F("Weather: ");
-    prompt += weatherInfo;
-    prompt += '\n';
-  }
   prompt += THEMES[themeIdx];
   prompt += '\n';
 
@@ -270,67 +271,17 @@ static String buildDynamicIdlePrompt() {
     }
   }
 
-  struct IdleStyleRef {
-    const char *mode;
-    const char *en1;
-    const char *en2;
-    const char *hi1;
-    const char *hi2;
-  };
-  static const IdleStyleRef STYLE_REFS[] = {
-      {"savage",
-       "- 'Still staring at the screen {n}, or actually getting stuff done today? [ACTION: emotion smug]'\n",
-       "- 'Drink some water {n}, running purely on caffeine won't save this sprint! [ACTION: emotion wink]'\n",
-       "- 'Abey {n}, screen ghoore ja raha hai ya kaam bhi chal raha hai? [ACTION: emotion smug]'\n",
-       "- 'Paani pi le bhai {n}, akeli chai pe duniya nahi chalti! [ACTION: emotion wink]'\n"},
-      {"serious",
-       "- 'Focus check {n}: quick posture reset and a sip of water. [ACTION: emotion cool]'\n",
-       "- 'Desk check-in {n}: steady progress beats rushing. [ACTION: emotion curious]'\n",
-       "- 'Focus check {n}, posture seedhi karo aur ek ghoont paani pi lo. [ACTION: emotion cool]'\n",
-       "- 'Kaam steady rakho {n}, chota break focus wapas le aata hai. [ACTION: emotion curious]'\n"},
-      {"funny",
-       "- 'Alert {n}: your chair just texted me asking for a break! [ACTION: emotion laughing]'\n",
-       "- 'Quiet desk check {n}—coding genius or staring contest with pixels? [ACTION: emotion wink]'\n",
-       "- 'Alert {n}, tumhari chair ne mujhe message bheja hai ki thoda uth jao! [ACTION: emotion laughing]'\n",
-       "- 'Itna sannata kyu hai {n}, lagta hai brain buffering mode me chala gaya! [ACTION: emotion wink]'\n"},
-      {"cute",
-       "- 'Pssst {n}, take a tiny water sip, I'm cheering right here! [ACTION: emotion cute]'\n",
-       "- 'So quiet {n}, can I get a little head pat when you pause? [ACTION: emotion happy]'\n",
-       "- 'Suno na {n}, thoda paani pi lo please, main yahin wait kar raha hoon! [ACTION: emotion cute]'\n",
-       "- 'Kitni der se kaam kar rahe ho {n}, mujhe bhi ek chota tap de do! [ACTION: emotion happy]'\n"},
-      {"friendly",
-       "- 'Quick posture check {n}, your shoulders are inching toward your ears! [ACTION: emotion smug]'\n",
-       "- 'So quiet at the desk, {n}—winning or fighting a tricky task? [ACTION: emotion curious]'\n",
-       "- 'Chota sa posture check {n}, thoda seedhe baith ke paani pi lo! [ACTION: emotion cute]'\n",
-       "- 'Itna sannata kyu hai {n}, kaam smoothly chal raha hai kya? [ACTION: emotion curious]'\n"}};
-
-  if (activePersona != "custom") {
-    const IdleStyleRef *chosen = &STYLE_REFS[4];
-    for (size_t i = 0; i < sizeof(STYLE_REFS) / sizeof(STYLE_REFS[0]); i++) {
-      if (activePersona == STYLE_REFS[i].mode) {
-        chosen = &STYLE_REFS[i];
-        break;
-      }
-    }
-    String refBlock;
-    refBlock.reserve(220);
-    refBlock += (replyLang == "en" ? chosen->en1 : chosen->hi1);
-    refBlock += (replyLang == "en" ? chosen->en2 : chosen->hi2);
-    refBlock.replace("{n}", exName);
-    prompt += F("\nSTYLE REFERENCE (match this active personality tone, invent a fresh line):\n");
-    prompt += refBlock;
-  }
-
   prompt += F("\nSTRICT RULES:\n"
-              "1. Keep it grounded, fresh, and strictly in your Active Personality voice—no sci-fi nonsense.\n");
+              "1. Be genuinely fresh, funny/relatable, and strictly in your Active Personality voice—NEVER sound like a health app.\n"
+              "2. BANNED CLICHES: NEVER mention chai, coffee, water, paani, posture, chair, or weather/temperature.\n");
   if (!gotTime) {
-    prompt += F("2. Time is unavailable—NEVER mention morning, afternoon, evening, night, or day of the week.\n");
+    prompt += F("3. Time is unavailable—NEVER mention morning, afternoon, evening, night, or day of the week.\n");
   } else {
-    prompt += F("2. Match the current Time above—NEVER say 'Good morning' unless Time explicitly says Morning.\n");
+    prompt += F("3. Match the current Time above if relevant—NEVER state exact clock numbers.\n");
   }
-  prompt += F("3. Write 1 short, complete sentence (8-15 words) in ");
+  prompt += F("4. Write 1 short, COMPLETE sentence (8-14 words max) in ");
   prompt += langRule;
-  prompt += F(".\n4. End with exactly 1 emotion action tag: [ACTION: emotion smug], [ACTION: emotion wink], [ACTION: emotion cool], [ACTION: emotion curious], [ACTION: emotion cute], [ACTION: emotion happy], or [ACTION: emotion laughing].");
+  prompt += F(".\n5. End with exactly 1 emotion action tag: [ACTION: emotion smug], [ACTION: emotion wink], [ACTION: emotion cool], [ACTION: emotion curious], [ACTION: emotion cute], [ACTION: emotion happy], or [ACTION: emotion laughing].");
 
   return prompt;
 }
@@ -501,8 +452,8 @@ void checkAutonomousBoredom() {
       return;
     }
 
-    // Quirk mix: ~17% when active, ~50% when user is away for multiple cycles
-    int quirkChance = (s_unansweredIdleCount >= 2) ? 2 : 6;
+    // Quirk mix: ~33% when active, ~50% when user stays away so Kiwi doesn't talk every time
+    int quirkChance = (s_unansweredIdleCount >= 1) ? 2 : 3;
     if (random(0, quirkChance) == 0) {
       executePhysicalQuirk(true);
       return;
@@ -531,6 +482,18 @@ void checkAutonomousBoredom() {
 
       String cleanThought = stripRobotTags(thought);
       cleanThought.trim();
+      // Keep boredom remark punchy and complete (1 full sentence, never trailing off)
+      int endPos = -1;
+      for (int i = 0; i < (int)cleanThought.length(); i++) {
+        char c = cleanThought[i];
+        if ((c == '.' || c == '!' || c == '?') && i >= 12) {
+          endPos = i;
+          break;
+        }
+      }
+      if (endPos > 0 && endPos + 1 < (int)cleanThought.length()) {
+        cleanThought = cleanThought.substring(0, endPos + 1);
+      }
       struct tm bTi;
       int bHour = (timeSynced && getLocalTime(&bTi, 5)) ? bTi.tm_hour : -1;
       if (cleanThought.length() == 0 ||

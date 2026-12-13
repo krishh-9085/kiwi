@@ -212,17 +212,19 @@ static void drawCloudGlyph(int cx, int cy) {
 static void drawAnimatedWeatherIcon(int cx, int cy, int code, uint32_t now) {
   float t = (float)(now % 3600UL) / 3600.0f;
 
-  // Clear / Mainly clear -> Rotating sun rays
+  // Clear / Mainly clear -> Breathing sun core + alternating long/short rotating rays
   if (code == 0 || code == 1) {
-    display.fillCircle(cx, cy, 5, SSD1306_WHITE);
+    int pulseR = ((now / 700UL) & 1) ? 5 : 4;
+    display.fillCircle(cx, cy, pulseR, SSD1306_WHITE);
     display.drawCircle(cx, cy, 7, SSD1306_BLACK);
     float baseAng = t * 6.283185f;
     for (int i = 0; i < 8; i++) {
       float a = baseAng + (float)i * 0.785398f;
+      float rOut = (i & 1) ? 10.0f : 12.0f;
       int x1 = cx + (int)lroundf(cosf(a) * 8.0f);
       int y1 = cy + (int)lroundf(sinf(a) * 8.0f);
-      int x2 = cx + (int)lroundf(cosf(a) * 11.5f);
-      int y2 = cy + (int)lroundf(sinf(a) * 11.5f);
+      int x2 = cx + (int)lroundf(cosf(a) * rOut);
+      int y2 = cy + (int)lroundf(sinf(a) * rOut);
       display.drawLine(x1, y1, x2, y2, SSD1306_WHITE);
     }
     return;
@@ -238,10 +240,10 @@ static void drawAnimatedWeatherIcon(int cx, int cy, int code, uint32_t now) {
       float a = ang + (float)i * 1.0472f;
       display.drawLine(sx + (int)lroundf(cosf(a) * 6.0f),
                        sy + (int)lroundf(sinf(a) * 6.0f),
-                       sx + (int)lroundf(cosf(a) * 8.0f),
-                       sy + (int)lroundf(sinf(a) * 8.0f), SSD1306_WHITE);
+                       sx + (int)lroundf(cosf(a) * 8.5f),
+                       sy + (int)lroundf(sinf(a) * 8.5f), SSD1306_WHITE);
     }
-    int drift = (int)lroundf(sinf(t * 6.283185f) * 1.5f);
+    int drift = (int)lroundf(sinf(t * 6.283185f) * 1.8f);
     display.fillCircle(cx + 2 + drift, cy + 1, 7, SSD1306_BLACK);
     drawCloudGlyph(cx + 2 + drift, cy + 3);
     return;
@@ -249,7 +251,7 @@ static void drawAnimatedWeatherIcon(int cx, int cy, int code, uint32_t now) {
 
   // Overcast -> Softly drifting cloud
   if (code == 3) {
-    int drift = (int)lroundf(sinf(t * 6.283185f) * 2.0f);
+    int drift = (int)lroundf(sinf(t * 6.283185f) * 2.2f);
     drawCloudGlyph(cx + drift, cy + 1);
     return;
   }
@@ -257,22 +259,26 @@ static void drawAnimatedWeatherIcon(int cx, int cy, int code, uint32_t now) {
   // Fog / Mist -> Drifting layered horizontal lines
   if (code == 45 || code == 48) {
     for (int row = 0; row < 4; row++) {
-      int dx = (int)lroundf(sinf(t * 6.283185f + row * 1.2f) * 2.5f);
+      int dx = (int)lroundf(sinf(t * 6.283185f + row * 1.2f) * 2.8f);
       int ry = cy - 7 + row * 5;
       display.fillRoundRect(cx - 11 + dx, ry, 22, 2, 1, SSD1306_WHITE);
     }
     return;
   }
 
-  // Drizzle / Rain / Showers -> Cloud + falling raindrops
+  // Drizzle / Rain / Showers -> Bobbing cloud + 4 staggered raindrops + splash
   if ((code >= 51 && code <= 65) || (code >= 80 && code <= 82)) {
-    drawCloudGlyph(cx, cy - 4);
-    for (int i = 0; i < 3; i++) {
-      int phase = ((now / 70UL) + (uint32_t)i * 4UL) % 10UL;
-      int rx = cx - 6 + i * 6 - (phase / 3);
-      int ry = cy + 5 + phase;
+    int bob = ((now / 450UL) & 1) ? 0 : -1;
+    drawCloudGlyph(cx, cy - 4 + bob);
+    for (int i = 0; i < 4; i++) {
+      int phase = ((now / 55UL) + (uint32_t)i * 3UL) % 11UL;
+      int rx = cx - 8 + i * 5 - (phase / 3);
+      int ry = cy + 4 + phase;
       if (ry + 3 <= cy + 14) {
         display.drawLine(rx, ry, rx - 1, ry + 3, SSD1306_WHITE);
+      } else if (phase == 10) {
+        display.drawPixel(rx - 1, cy + 14, SSD1306_WHITE);
+        display.drawPixel(rx + 1, cy + 14, SSD1306_WHITE);
       }
     }
     return;
@@ -281,10 +287,10 @@ static void drawAnimatedWeatherIcon(int cx, int cy, int code, uint32_t now) {
   // Snow -> Cloud + twinkling falling flakes
   if (code >= 71 && code <= 75) {
     drawCloudGlyph(cx, cy - 4);
-    for (int i = 0; i < 3; i++) {
-      int phase = ((now / 120UL) + (uint32_t)i * 4UL) % 10UL;
-      int fx = cx - 7 + i * 7 + (((phase + i) & 1) ? 1 : -1);
-      int fy = cy + 5 + phase;
+    for (int i = 0; i < 4; i++) {
+      int phase = ((now / 110UL) + (uint32_t)i * 3UL) % 11UL;
+      int fx = cx - 8 + i * 5 + (((phase + i) & 1) ? 1 : -1);
+      int fy = cy + 4 + phase;
       if (fy + 1 <= cy + 14) {
         display.drawPixel(fx, fy, SSD1306_WHITE);
         display.drawPixel(fx + 1, fy + 1, SSD1306_WHITE);
@@ -293,10 +299,12 @@ static void drawAnimatedWeatherIcon(int cx, int cy, int code, uint32_t now) {
     return;
   }
 
-  // Thunderstorm -> Cloud + flashing lightning bolt
+  // Thunderstorm -> Shaking cloud + flashing lightning bolt
   if (code >= 95 && code <= 99) {
-    drawCloudGlyph(cx, cy - 5);
-    if ((now % 900UL) < 600UL) {
+    uint32_t flashPhase = now % 1100UL;
+    int shake = (flashPhase < 220UL && ((now / 45UL) & 1)) ? 1 : 0;
+    drawCloudGlyph(cx + shake, cy - 5);
+    if (flashPhase < 520UL || (flashPhase > 620UL && flashPhase < 780UL)) {
       display.drawLine(cx + 1, cy + 2, cx - 3, cy + 7, SSD1306_WHITE);
       display.drawLine(cx + 2, cy + 2, cx - 2, cy + 7, SSD1306_WHITE);
       display.drawFastHLine(cx - 3, cy + 7, 6, SSD1306_WHITE);
@@ -341,19 +349,41 @@ void drawWeatherScreen() {
     return;
   }
 
-  // Header: City left + LIVE dot right
+  // Header: Location pin + City left + Pulsing Live Dot + Time/LIVE right
+  display.fillCircle(6, 4, 2, SSD1306_WHITE);
+  display.drawPixel(6, 7, SSD1306_WHITE);
+  display.drawPixel(6, 8, SSD1306_WHITE);
   display.setTextSize(1);
-  display.setCursor(4, 2);
-  display.print(fitText(weatherCity, 92));
-  display.fillCircle(104, 5, 2, SSD1306_WHITE);
-  display.setCursor(109, 2);
-  display.print("NOW");
-  display.drawFastHLine(4, 11, SCREEN_WIDTH - 8, SSD1306_WHITE);
+  display.setCursor(11, 1);
+  display.print(fitText(weatherCity, 76));
 
-  // Left: Animated weather icon centered at (23, 31)
+  bool pulseOn = ((now / 650UL) & 1) == 0;
+  char badgeStr[8] = "LIVE";
+  struct tm ti;
+  if (timeSynced && getLocalTime(&ti, 0)) {
+    snprintf(badgeStr, sizeof(badgeStr), "%02d:%02d", ti.tm_hour, ti.tm_min);
+  }
+  int16_t bx1, by1;
+  uint16_t btw, bth;
+  display.getTextBounds(badgeStr, 0, 0, &bx1, &by1, &btw, &bth);
+  int badgeX = SCREEN_WIDTH - (int)btw - 3;
+  int dotX = badgeX - 6;
+  display.fillCircle(dotX, 4, 1, SSD1306_WHITE);
+  if (pulseOn) {
+    display.drawCircle(dotX, 4, 3, SSD1306_WHITE);
+  }
+  display.setCursor(badgeX, 1);
+  display.print(badgeStr);
+
+  // Left: Rounded Hero Weather Card (42x36) with animated icon
+  bool stormFlash = (weatherCode >= 95 && weatherCode <= 99 && (now % 1100UL) < 160UL);
+  display.drawRoundRect(2, 13, 42, 36, 5, SSD1306_WHITE);
+  if (stormFlash) {
+    display.drawRoundRect(3, 14, 40, 34, 4, SSD1306_WHITE);
+  }
   drawAnimatedWeatherIcon(23, 31, weatherCode, now);
 
-  // Right: Large temperature + condition (x = 46..126)
+  // Right: Big Temperature + Degree Ring + 'C' (x = 48..126)
   char numStr[12];
   int roundedTemp = (int)lroundf(weatherTemp);
   snprintf(numStr, sizeof(numStr), "%d", roundedTemp);
@@ -363,29 +393,64 @@ void drawWeatherScreen() {
   uint16_t tw, th;
   display.getTextBounds(numStr, 0, 0, &x1, &y1, &tw, &th);
   int totalW = (int)tw + 6 + 12; // number + ring + 'C'
-  int sx = 46 + ((80 - totalW) > 0 ? (80 - totalW) / 2 : 0);
-  int ty = compactTemp ? 19 : 15;
+  int sx = 48 + ((78 - totalW) > 0 ? (78 - totalW) / 2 : 0);
+  int ty = compactTemp ? 18 : 14;
   display.setCursor(sx, ty);
   display.print(numStr);
   display.drawCircle(sx + (int)tw + 3, ty + 2, 2, SSD1306_WHITE);
   display.setTextSize(2);
-  display.setCursor(sx + (int)tw + 7, compactTemp ? 19 : 21);
+  display.setCursor(sx + (int)tw + 7, compactTemp ? 18 : 20);
   display.print("C");
 
-  // Condition centered under temperature in right column
+  // Condition text (ping-pong scroll if wider than 76px, else centered)
   display.setTextSize(1);
-  String desc = fitText(weatherDesc, 78);
-  display.getTextBounds(desc, 0, 0, &x1, &y1, &tw, &th);
-  int dx = 46 + ((80 - (int)tw) > 0 ? (80 - (int)tw) / 2 : 0);
-  display.setCursor(dx, 41);
-  display.print(desc);
+  display.getTextBounds(weatherDesc, 0, 0, &x1, &y1, &tw, &th);
+  if ((int)tw <= 76) {
+    int dx = 48 + (78 - (int)tw) / 2;
+    display.setCursor(dx, 40);
+    display.print(weatherDesc);
+  } else {
+    int overflow = (int)tw - 76;
+    float ph = (float)(now % 3200UL) / 3200.0f;
+    float tri = (ph < 0.5f) ? ph * 2.0f : (1.0f - ph) * 2.0f;
+    int offset = (int)lroundf(smooth01(tri) * (float)overflow);
+    display.setCursor(48 - offset, 40);
+    display.print(weatherDesc);
+    // Cleanly mask left side over hero card so scrolling text never bleeds into icon
+    display.fillRect(44, 39, 4, 10, SSD1306_BLACK);
+    display.drawRoundRect(2, 13, 42, 36, 5, SSD1306_WHITE);
+  }
 
-  // Footer divider & Humidity/Wind telemetry strip
-  display.drawFastHLine(4, 51, SCREEN_WIDTH - 8, SSD1306_WHITE);
-  char footStr[32];
-  snprintf(footStr, sizeof(footStr), "HUM %d%%  WIND %.0fkm/h",
-           weatherHumidity, weatherWind);
-  printCentered(fitText(String(footStr), SCREEN_WIDTH - 4), 54);
+  // Bottom Telemetry Pills (Humidity + Mini Bar | Animated Wind + Speed)
+  // Left Pill: Humidity (x=2..61, y=51..62)
+  display.drawRoundRect(2, 51, 60, 12, 3, SSD1306_WHITE);
+  // Tiny water droplet icon at (7, 54..59)
+  display.drawPixel(7, 53, SSD1306_WHITE);
+  display.drawFastHLine(6, 55, 3, SSD1306_WHITE);
+  display.drawFastHLine(5, 56, 5, SSD1306_WHITE);
+  display.drawFastHLine(5, 57, 5, SSD1306_WHITE);
+  display.drawFastHLine(6, 58, 3, SSD1306_WHITE);
+  char humStr[8];
+  snprintf(humStr, sizeof(humStr), "%d%%", constrain(weatherHumidity, 0, 100));
+  display.setCursor(13, 53);
+  display.print(humStr);
+  // Mini dynamic humidity bar (x=37..57, y=55..58)
+  display.drawRect(37, 55, 21, 4, SSD1306_WHITE);
+  int humFill = (constrain(weatherHumidity, 0, 100) * 19) / 100;
+  if (humFill > 0) {
+    display.fillRect(38, 56, humFill, 2, SSD1306_WHITE);
+  }
+
+  // Right Pill: Wind (x=65..125, y=51..62)
+  display.drawRoundRect(65, 51, 61, 12, 3, SSD1306_WHITE);
+  int wShift = (int)((now / 180UL) % 3UL);
+  display.drawFastHLine(69 + wShift, 54, 6, SSD1306_WHITE);
+  display.drawFastHLine(68 + ((wShift + 1) % 3), 57, 7, SSD1306_WHITE);
+  display.drawFastHLine(70 + ((wShift + 2) % 3), 59, 5, SSD1306_WHITE);
+  char windStr[12];
+  snprintf(windStr, sizeof(windStr), "%.0fkm/h", weatherWind);
+  display.setCursor(81, 53);
+  display.print(fitText(String(windStr), 42));
 
   presentDisplay();
 }
@@ -486,35 +551,93 @@ void drawTimerRingingScreen() {
   display.setTextWrap(false);
   display.setTextColor(SSD1306_WHITE);
   uint32_t now = millis();
+  bool beat = ((now / 420UL) & 1) == 0;
 
-  display.fillRoundRect(2, 1, 44, 10, 2, SSD1306_WHITE);
+  // Header: [TIMER] pill left + pulsing [TIME UP!] pill right
+  display.fillRoundRect(2, 1, 42, 10, 2, SSD1306_WHITE);
   display.setTextSize(1);
   display.setTextColor(SSD1306_BLACK);
   display.setCursor(8, 2);
   display.print("TIMER");
-  display.setTextColor(SSD1306_WHITE);
-  display.setCursor(74, 2);
+
+  if (beat) {
+    display.fillRoundRect(74, 1, 52, 10, 2, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK);
+  } else {
+    display.drawRoundRect(74, 1, 52, 10, 2, SSD1306_WHITE);
+    display.setTextColor(SSD1306_WHITE);
+  }
+  display.setCursor(77, 2);
   display.print("TIME UP!");
-  display.drawFastHLine(2, 12, SCREEN_WIDTH - 4, SSD1306_WHITE);
+  display.setTextColor(SSD1306_WHITE);
 
-  int wig = (int)lroundf(sinf((float)(now % 260UL) / 260.0f * 6.283185f) * 2.0f);
-  display.drawCircle(20 + wig, 31, 9, SSD1306_WHITE);
-  display.drawFastVLine(20 + wig, 25, 6, SSD1306_WHITE);
-  display.drawFastHLine(20 + wig, 31, 4, SSD1306_WHITE);
+  // Left: Hero Alarm Card (x=2..44, y=13..49) with ringing alarm clock & sound waves
+  display.drawRoundRect(2, 13, 42, 36, 5, SSD1306_WHITE);
+  if (beat) {
+    display.drawRoundRect(3, 14, 40, 34, 4, SSD1306_WHITE);
+  }
+  int wig = (int)lroundf(sinf((float)(now % 240UL) / 240.0f * 6.283185f) * 1.8f);
+  int cx = 23 + wig;
+  int cy = 32;
+  // Two top alarm bells + hammer
+  display.fillCircle(cx - 7, cy - 9, 3, SSD1306_WHITE);
+  display.fillCircle(cx + 7, cy - 9, 3, SSD1306_WHITE);
+  display.drawFastVLine(cx, cy - 12, 3, SSD1306_WHITE);
+  // Clock body + wiggling hands
+  display.drawCircle(cx, cy, 9, SSD1306_WHITE);
+  display.drawFastVLine(cx, cy - 5, 5, SSD1306_WHITE);
+  display.drawFastHLine(cx, cy, 5, SSD1306_WHITE);
+  // Radiating ring waves on left & right
+  if (((now / 180UL) & 1) == 0) {
+    display.drawFastVLine(cx - 12, cy - 3, 6, SSD1306_WHITE);
+    display.drawFastVLine(cx + 12, cy - 3, 6, SSD1306_WHITE);
+  } else {
+    display.drawFastVLine(cx - 14, cy - 5, 10, SSD1306_WHITE);
+    display.drawFastVLine(cx + 14, cy - 5, 10, SSD1306_WHITE);
+  }
 
+  // Right: Big elapsed overtime (+MM:SS) + Timer Label (x=48..126)
+  uint32_t overSec = getRobotTimerRingingDurationMs() / 1000UL;
+  uint32_t om = overSec / 60UL;
+  uint32_t os = overSec % 60UL;
+  char overStr[12];
+  if (om >= 100) {
+    snprintf(overStr, sizeof(overStr), "DONE!");
+  } else {
+    snprintf(overStr, sizeof(overStr), "+%02lu:%02lu",
+             (unsigned long)om, (unsigned long)os);
+  }
+  display.setTextSize(2);
+  int16_t x1, y1;
+  uint16_t tw, th;
+  display.getTextBounds(overStr, 0, 0, &x1, &y1, &tw, &th);
+  int ox = 48 + ((78 - (int)tw) > 0 ? (78 - (int)tw) / 2 : 0);
+  display.setCursor(ox, 17);
+  display.print(overStr);
+
+  // Label centered below overtime
   String lbl = getRobotTimerLabel();
   lbl.trim();
   if (!lbl.length())
     lbl = "Timer";
-  display.setTextSize(lbl.length() <= 7 ? 2 : 1);
-  display.setCursor(38, lbl.length() <= 7 ? 24 : 28);
-  display.print(fitText(lbl, 86));
+  display.setTextSize(1);
+  String fitLbl = fitText(lbl, 76);
+  display.getTextBounds(fitLbl, 0, 0, &x1, &y1, &tw, &th);
+  int lx = 48 + ((78 - (int)tw) > 0 ? (78 - (int)tw) / 2 : 0);
+  display.setCursor(lx, 38);
+  display.print(fitLbl);
 
-  display.drawFastHLine(2, 51, SCREEN_WIDTH - 4, SSD1306_WHITE);
-  if (((now / 450UL) & 1) == 0) {
-    display.setTextSize(1);
-    printCentered("TAP SENSOR TO STOP", 54);
+  // Bottom: Pulsing interactive dismiss pill (y=51..63)
+  if (beat) {
+    display.fillRoundRect(8, 51, 112, 12, 3, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK);
+  } else {
+    display.drawRoundRect(8, 51, 112, 12, 3, SSD1306_WHITE);
+    display.setTextColor(SSD1306_WHITE);
   }
+  display.setTextSize(1);
+  printCentered("TAP TOP TO STOP", 53);
+  display.setTextColor(SSD1306_WHITE);
   display.setTextWrap(true);
   presentDisplay();
 }

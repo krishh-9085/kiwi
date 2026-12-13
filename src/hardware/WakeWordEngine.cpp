@@ -5,7 +5,7 @@
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
 #include "hardware/alexa_model.h"
-#include "hardware/hey_kiwi_model.h"
+#include "hardware/kiwi_model.h"
 #include "power/PowerManager.h"
 #include "web/WebPortal.h"
 
@@ -60,8 +60,8 @@ struct WakeWordModelEntry {
 static const WakeWordModelEntry WAKE_WORD_MODELS[] = {
     {"alexa", "Alexa", alexa_model, sizeof(alexa_model), 0.90f, 0.10f, 0.99f, 5,
      true},
-    {"hey_kiwi", "Hey Kiwi", hey_kiwi_model, sizeof(hey_kiwi_model), 0.96f,
-     0.10f, 0.99f, 7, true}};
+    {"kiwi", "Kiwi", kiwi_model, sizeof(kiwi_model), 0.85f, 0.10f, 0.99f, 5,
+     true}};
 static const size_t NUM_WAKE_WORD_MODELS =
     sizeof(WAKE_WORD_MODELS) / sizeof(WAKE_WORD_MODELS[0]);
 
@@ -69,8 +69,8 @@ static const size_t NUM_WAKE_WORD_MODELS =
 static SemaphoreHandle_t s_wwMutex = nullptr;
 
 static std::atomic<uint8_t> s_activeModelIndex{WAKE_WORD_HEY_KIWI};
-static size_t s_sliding_window_size = 7;
-static std::atomic<float> s_probability_cutoff{0.96f};
+static size_t s_sliding_window_size = 5;
+static std::atomic<float> s_probability_cutoff{0.85f};
 static std::atomic<float> s_gain{8.0f};
 static std::atomic<bool> s_enable_spike_trigger{false};
 
@@ -934,7 +934,7 @@ void wakeWordProcessSerialCommand(const String &cmd) {
     uint8_t mIdx = WAKE_WORD_ALEXA;
     if (!wakeWordParseModelIndex(c.substring(c.indexOf(' ', 3) + 1), mIdx)) {
       Serial.println(
-          "[WAKEWORD] Invalid model! Available: 0 (Alexa), 1 (Hey Kiwi).");
+          "[WAKEWORD] Invalid model! Available: 0 (Alexa), 1 (Kiwi).");
       return;
     }
     if (wakeWordSetModel(mIdx)) {
@@ -990,7 +990,7 @@ void wakeWordProcessSerialCommand(const String &cmd) {
     Serial.println("  ww status");
     Serial.println("  ww gain <float>       (e.g. ww gain 1.0 or ww gain 8.0)");
     Serial.println("  ww cutoff <float>     (e.g. ww cutoff 0.95)");
-    Serial.println("  ww model <0|1>        (0=Alexa, 1=Hey Kiwi)");
+    Serial.println("  ww model <0|1>        (0=Alexa, 1=Kiwi)");
     Serial.println(
         "  ww spike <0|1>        (0=disable spike trigger, 1=enable)");
     Serial.println("  ww mic <0|1>          (0=Left, 1=Right)");
@@ -1187,7 +1187,6 @@ static void wakeWordTask(void *params) {
     float frameSumAbs = 0.0f;
     int currentSlot = getMicSlot();
     const float gainVal = s_gain.load();
-    const bool feedReactive = soundReactiveEnabled;
 
     for (int i = 0; i < frames; i++) {
       int32_t s32L = raw_i2s[i * 2];
@@ -1212,9 +1211,6 @@ static void wakeWordTask(void *params) {
       if (absY > frameMaxAbs)
         frameMaxAbs = absY;
       frameSumAbs += absY;
-      if (feedReactive) {
-        pre_samples[i] = shapeSttSample(y);
-      }
 
       // Runtime Gain tuning with soft knee compression; bypass soft-knee when 1.0x
       if (gainVal != 1.0f) {
@@ -1264,10 +1260,6 @@ static void wakeWordTask(void *params) {
     s_voiceMeanEnv = fmaxf(s_voiceMeanEnv * 0.980f, frameMeanAbs);
     if (frameMeanAbs < s_noiseMeanEnv * 1.8f + 15.0f) {
       s_noiseMeanEnv = s_noiseMeanEnv * 0.992f + frameMeanAbs * 0.008f;
-    }
-
-    if (feedReactive) {
-      soundLevelFeedSamples(pre_samples, frames);
     }
 
     // Process all `frames` samples by advancing pcm pointer and remaining count
@@ -1397,13 +1389,13 @@ static void wakeWordTask(void *params) {
                   }
                 } else {
                   triggered = (avg_prob >= cutoffNow) &&
-                              (prob_raw >= fmaxf(0.78f, cutoffNow - 0.14f));
+                              (prob_raw >= fmaxf(0.72f, cutoffNow - 0.14f));
                 }
 
                 if (triggered) {
-                  // Reject electronic static, steady room hum, and distant mumble triggers
-                  if (s_voicePeakEnv < 145.0f || s_voiceMeanEnv < 26.0f ||
-                      s_voicePeakEnv < (s_noiseMeanEnv * 2.1f)) {
+                  // Reject electronic static, silent-room glitches, and steady hum
+                  if (s_voicePeakEnv < 180.0f || s_voiceMeanEnv < 32.0f ||
+                      s_voicePeakEnv < (s_noiseMeanEnv * 2.4f)) {
                     static uint32_t lastLowEWarnAt = 0;
                     uint32_t nowMs = millis();
                     if (nowMs - lastLowEWarnAt >= 2000UL) {

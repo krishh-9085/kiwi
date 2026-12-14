@@ -10,6 +10,7 @@
 #include "hardware/AudioEngine.h"
 #include "hardware/WakeWordEngine.h"
 #include "face/FaceEngine.h"
+#include "face/MoodState.h"
 #include "net/WifiManager.h"
 #include "power/PowerManager.h"
 #include "web/WebPortal.h"
@@ -70,6 +71,57 @@ void ttsSetPendingTimelineCues(const TtsTimelineCue *cues, int count) {
     }
   }
   taskEXIT_CRITICAL(&s_emoMux);
+}
+
+TtsProsody ttsComputeProsodyForMood(Emotion e, float valence, float arousal) {
+  TtsProsody p;
+  if (!isfinite(valence)) valence = 0.0f;
+  if (!isfinite(arousal)) arousal = 0.3f;
+
+  // Base rate from continuous arousal (0.90..1.15)
+  float rate = 1.0f + (arousal - 0.40f) * 0.18f;
+  float pitch = valence * 1.2f;
+
+  switch (e) {
+  case EMOTION_EXCITED:
+  case EMOTION_PARTY:
+  case EMOTION_LAUGHING:
+    rate = fmaxf(rate, 1.08f);
+    pitch = fmaxf(pitch, 1.2f);
+    break;
+  case EMOTION_HAPPY:
+  case EMOTION_CUTE:
+  case EMOTION_HEARTS:
+    rate = fmaxf(rate, 1.03f);
+    pitch = fmaxf(pitch, 0.8f);
+    break;
+  case EMOTION_SAD:
+  case EMOTION_CRYING:
+  case EMOTION_BORED:
+  case EMOTION_SLEEPING:
+    rate = fminf(rate, 0.93f);
+    pitch = fminf(pitch, -1.2f);
+    break;
+  case EMOTION_ANGRY:
+    rate = fmaxf(rate, 1.06f);
+    pitch = fminf(pitch, -0.6f);
+    break;
+  default:
+    break;
+  }
+
+  if (rate < 0.90f) rate = 0.90f;
+  if (rate > 1.15f) rate = 1.15f;
+  if (pitch < -2.0f) pitch = -2.0f;
+  if (pitch > 2.0f) pitch = 2.0f;
+  p.rateScale = rate;
+  p.pitchSemitones = pitch;
+  return p;
+}
+
+TtsProsody ttsGetCurrentProsody() {
+  Mood m = moodGetCurrent();
+  return ttsComputeProsodyForMood(currentEmotion.load(), m.valence, m.arousal);
 }
 
 static void ttsQueueTurnEmotionAt(size_t atSample, Emotion emo) {
@@ -1168,10 +1220,11 @@ int ttsSarvam(const String &text) {
     }
   }
 
-  float safePace = constrain(ttsPace, 0.50f, 2.00f);
-  Serial.printf("[TTS/Sarvam] Model=%s Voice=%s Lang=%s Pace=%.2f (replyLang=%s)\n",
+  TtsProsody prosody = ttsGetCurrentProsody();
+  float safePace = constrain(ttsPace * prosody.rateScale, 0.50f, 2.00f);
+  Serial.printf("[TTS/Sarvam] Model=%s Voice=%s Lang=%s Pace=%.2f (prosody=%.2f, replyLang=%s)\n",
                 ttsModel.c_str(), voiceParam.c_str(), langCode.c_str(),
-                safePace, replyLang.c_str());
+                safePace, prosody.rateScale, replyLang.c_str());
 
   String body = "{\"text\":\"" + jsonEscape(text) + "\",";
   if (isV4) {
@@ -1304,6 +1357,8 @@ int ttsGemini(const String &text) {
     url.replace(":generateContent", ":streamGenerateContent?alt=sse");
   }
 
+  // Gemini TTS: prosody hook is a no-op (no speed/pitch JSON field in v1beta schema)
+  (void)ttsGetCurrentProsody();
   Serial.printf("[TTS/Gemini] Model=%s Voice=%s len=%d\n", model.c_str(),
                 voice.c_str(), (int)text.length());
 
@@ -1525,6 +1580,8 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
   }
   body += "}";
 
+  // Fish Audio: inline [tag] cues carry emotion; numeric prosody hook is a no-op
+  (void)ttsGetCurrentProsody();
   Serial.printf("[TTS/Fish] model='%s' ref='%s' len=%d\n",
                 fishModel.c_str(), refId.length() ? refId.c_str() : "(default)",
                 (int)text.length());

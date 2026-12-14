@@ -30,3 +30,11 @@ struct TtsTimelineCue {
   Emotion emo;
 };
 void ttsSetPendingTimelineCues(const TtsTimelineCue *cues, int count);
+
+// API-layer TTS prosody hook (rate 0.90..1.15, pitch +/- semitones; no-op on unsupported providers)
+struct TtsProsody {
+  float rateScale = 1.0f;
+  float pitchSemitones = 0.0f;
+};
+TtsProsody ttsComputeProsodyForMood(Emotion e, float valence, float arousal);
+TtsProsody ttsGetCurrentProsody();

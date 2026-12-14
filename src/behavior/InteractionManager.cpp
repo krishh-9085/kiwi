@@ -796,12 +796,15 @@ static void streamSentenceCallback(const String &sentence, bool isFinal) {
     return;
   }
 
-  // Later sentences: buffer cleanly while askLLM() finishes reading the full
-  // token stream (only flush mid-stream near buffer limit) so the LLM socket
-  // never stalls and full answers are never cut short.
+  // Later sentences: flush once ~450 chars accumulate OR when PSRAM ring dips
+  // below ~2.5s so sentence 2+ plays with zero gap without stalling LLM stream.
   streamSpk.appendPending(sentence);
 
-  if (!streamSpk.ttsFailed && streamSpk.pending.length() >= 3000) {
+  const bool ringRunningLow = ttsIsTurnStreamOpen() &&
+                              (ttsTurnBufferedMs() < 2500UL) &&
+                              (streamSpk.pending.length() >= 60);
+  if (!streamSpk.ttsFailed &&
+      (ringRunningLow || streamSpk.pending.length() >= 450)) {
     if (cancelRequest) {
       streamSpk.pending = "";
       return;

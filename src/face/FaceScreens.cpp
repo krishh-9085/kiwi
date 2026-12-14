@@ -14,7 +14,6 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <WiFi.h>
-#include <Wire.h>
 #include <math.h>
 #include <time.h>
 
@@ -748,12 +747,18 @@ void drawBannerScreen() {
   display.setTextWrap(false);
   display.setTextColor(SSD1306_WHITE);
 
-  // Marquee scrolling text only
+  // Marquee scrolling text only (cache width across frames until text changes)
   display.setTextSize(2);
   display.setTextWrap(false);
-  int16_t x1, y1;
-  uint16_t tw, th;
-  display.getTextBounds(bannerText, 0, 0, &x1, &y1, &tw, &th);
+  static String s_cachedBannerText;
+  static uint16_t s_cachedBannerW = 0;
+  if (bannerText != s_cachedBannerText) {
+    int16_t x1, y1;
+    uint16_t th;
+    display.getTextBounds(bannerText, 0, 0, &x1, &y1, &s_cachedBannerW, &th);
+    s_cachedBannerText = bannerText;
+  }
+  uint16_t tw = s_cachedBannerW;
   display.setCursor((int)lroundf(posF), 24);
   display.print(bannerText);
   display.setTextWrap(true);

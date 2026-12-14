@@ -20,6 +20,7 @@
 #include <WiFiClientSecure.h>
 #include <ctype.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
 std::atomic<uint32_t> emailScreenUntil{0};
@@ -28,7 +29,34 @@ namespace {
 static constexpr size_t kMaxEmailPayloadBytes = 12288;
 static constexpr size_t kEmailTaskStackBytes = 10240;
 
-static portMUX_TYPE s_emailMux = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_emailMutex = nullptr;
+static portMUX_TYPE s_emailInitMux = portMUX_INITIALIZER_UNLOCKED;
+
+static inline bool ensureEmailMutex() {
+  if (s_emailMutex)
+    return true;
+  SemaphoreHandle_t created = xSemaphoreCreateMutex();
+  portENTER_CRITICAL(&s_emailInitMux);
+  if (!s_emailMutex) {
+    s_emailMutex = created;
+    created = nullptr;
+  }
+  portEXIT_CRITICAL(&s_emailInitMux);
+  if (created)
+    vSemaphoreDelete(created);
+  return s_emailMutex != nullptr;
+}
+
+static inline bool emailLock(uint32_t waitMs = 1000) {
+  if (!ensureEmailMutex())
+    return false;
+  return xSemaphoreTake(s_emailMutex, pdMS_TO_TICKS(waitMs)) == pdTRUE;
+}
+
+static inline void emailUnlock() {
+  if (s_emailMutex)
+    xSemaphoreGive(s_emailMutex);
+}
 static std::atomic<bool> s_emailFetchRunning{false};
 static std::atomic<bool> s_pendingNewMailAlert{false};
 static std::atomic<bool> s_baselineReady{false};
@@ -43,65 +71,13 @@ static uint32_t s_lastPollAttemptAt = 0;
 static std::vector<KiwiEmailItem> s_cachedLatestMails;
 static uint32_t s_cachedLatestAt = 0;
 
-class EmailBoundedStream final : public Stream {
-public:
-  EmailBoundedStream(String &out, size_t maxBytes)
-      : out_(out), maxBytes_(maxBytes) {}
-  int available() override { return 0; }
-  int read() override { return -1; }
-  int peek() override { return -1; }
-  void flush() override {}
-  size_t write(uint8_t b) override { return write(&b, 1); }
-  size_t write(const uint8_t *buf, size_t size) override {
-    if (!buf || size == 0)
-      return 0;
-    if (out_.length() + size > maxBytes_) {
-      overflowed_ = true;
-      setWriteError(1);
-      return 0;
-    }
-    out_.concat((const char *)buf, (unsigned int)size);
-    return size;
-  }
-  bool overflowed() const { return overflowed_; }
-
-private:
-  String &out_;
-  size_t maxBytes_;
-  bool overflowed_ = false;
-};
-
-static bool hasEmailFetchHeap() {
-  if (psramFound() && ESP.getFreePsram() >= 65536) {
-    return ESP.getFreeHeap() >= 24000;
-  }
-  return ESP.getFreeHeap() >= 28000;
-}
-
-static String urlEncodeParam(const String &s) {
-  static const char kHex[] = "0123456789ABCDEF";
-  String out;
-  out.reserve(s.length() + 12);
-  for (size_t i = 0; i < s.length(); i++) {
-    unsigned char c = (unsigned char)s[i];
-    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-      out += (char)c;
-    } else {
-      out += '%';
-      out += kHex[(c >> 4) & 0x0F];
-      out += kHex[c & 0x0F];
-    }
-  }
-  return out;
-}
-
 // Neutralizes prompt-injection brackets and masks 4..8 digit codes near OTP keywords
 static String sanitizeEmailText(const String &in, int maxChars) {
   String s = in;
-  s.replace("[", "(");
-  s.replace("]", ")");
-  s.replace("\r", " ");
-  s.replace("\n", " ");
+  s.replace('[', '(');
+  s.replace(']', ')');
+  s.replace('\r', ' ');
+  s.replace('\n', ' ');
   s.trim();
 
   String low = s;
@@ -395,47 +371,48 @@ static void emailPollTask(void *params) {
   // Fetch latest 5 so background poll BOTH checks unread alerts AND warms cache for "2nd/3rd latest"
   bool ok = fetchEmails("latest", 5, mails, unread, &err);
 
-  portENTER_CRITICAL(&s_emailMux);
-  s_lastCheckedAt = millis();
-  if (s_lastCheckedAt == 0)
-    s_lastCheckedAt = 1;
+  if (emailLock()) {
+    s_lastCheckedAt = millis();
+    if (s_lastCheckedAt == 0)
+      s_lastCheckedAt = 1;
 
-  if (ok) {
-    s_lastUnreadCount = unread;
-    s_lastEmailError = "";
+    if (ok) {
+      s_lastUnreadCount = unread;
+      s_lastEmailError = "";
 
-    const KiwiEmailItem *topUnread = nullptr;
-    for (const auto &m : mails) {
-      if (m.unread) {
-        topUnread = &m;
-        break;
+      const KiwiEmailItem *topUnread = nullptr;
+      for (const auto &m : mails) {
+        if (m.unread) {
+          topUnread = &m;
+          break;
+        }
       }
-    }
 
-    if (!topUnread) {
-      s_baselineReady = true;
-      s_lastSeenMailId = "";
-    } else {
-      String sig = topUnread->id.length()
-                       ? topUnread->id
-                       : (topUnread->from + "|" + topUnread->subject);
-      if (!s_baselineReady.load()) {
-        // Silent baseline on first poll so old unread mails don't trigger a false boot alert
-        s_lastSeenMailId = sig;
-        s_cardFrom = topUnread->from;
-        s_cardSubject = topUnread->subject;
+      if (!topUnread) {
         s_baselineReady = true;
-      } else if (sig != s_lastSeenMailId) {
-        s_lastSeenMailId = sig;
-        s_cardFrom = topUnread->from;
-        s_cardSubject = topUnread->subject;
-        s_pendingNewMailAlert = true;
+        s_lastSeenMailId = "";
+      } else {
+        String sig = topUnread->id.length()
+                         ? topUnread->id
+                         : (topUnread->from + "|" + topUnread->subject);
+        if (!s_baselineReady.load()) {
+          // Silent baseline on first poll so old unread mails don't trigger a false boot alert
+          s_lastSeenMailId = sig;
+          s_cardFrom = topUnread->from;
+          s_cardSubject = topUnread->subject;
+          s_baselineReady = true;
+        } else if (sig != s_lastSeenMailId) {
+          s_lastSeenMailId = sig;
+          s_cardFrom = topUnread->from;
+          s_cardSubject = topUnread->subject;
+          s_pendingNewMailAlert = true;
+        }
       }
+    } else {
+      s_lastEmailError = err;
     }
-  } else {
-    s_lastEmailError = err;
+    emailUnlock();
   }
-  portEXIT_CRITICAL(&s_emailMux);
 
   s_emailFetchRunning = false;
   vTaskDelete(NULL);
@@ -474,7 +451,8 @@ bool isEmailBridgeConfigured() {
 bool isEmailFetchRunning() { return s_emailFetchRunning.load(); }
 
 void resetEmailPollBaseline() {
-  portENTER_CRITICAL(&s_emailMux);
+  if (!emailLock())
+    return;
   s_baselineReady = false;
   s_pendingNewMailAlert = false;
   s_lastSeenMailId = "";
@@ -482,7 +460,7 @@ void resetEmailPollBaseline() {
   s_lastEmailError = "";
   s_cachedLatestMails.clear();
   s_cachedLatestAt = 0;
-  portEXIT_CRITICAL(&s_emailMux);
+  emailUnlock();
 }
 
 bool getCachedLatestEmails(uint32_t maxAgeMs, int minCount,
@@ -490,7 +468,8 @@ bool getCachedLatestEmails(uint32_t maxAgeMs, int minCount,
                            int &outUnreadCount) {
   outMails.clear();
   outUnreadCount = 0;
-  portENTER_CRITICAL(&s_emailMux);
+  if (!emailLock())
+    return false;
   uint32_t t = s_cachedLatestAt;
   bool fresh = (t != 0) && ((uint32_t)(millis() - t) <= maxAgeMs) &&
                ((int)s_cachedLatestMails.size() >= minCount);
@@ -498,15 +477,16 @@ bool getCachedLatestEmails(uint32_t maxAgeMs, int minCount,
     outMails = s_cachedLatestMails;
     outUnreadCount = s_lastUnreadCount;
   }
-  portEXIT_CRITICAL(&s_emailMux);
+  emailUnlock();
   return fresh;
 }
 
 void setEmailAlertCardPreview(const String &from, const String &subject) {
-  portENTER_CRITICAL(&s_emailMux);
+  if (!emailLock())
+    return;
   s_cardFrom = from;
   s_cardSubject = subject;
-  portEXIT_CRITICAL(&s_emailMux);
+  emailUnlock();
 }
 
 bool fetchEmails(const char *mode, int limit,
@@ -527,7 +507,7 @@ bool fetchEmails(const char *mode, int limit,
       *outError = "Wi-Fi offline";
     return false;
   }
-  if (!hasEmailFetchHeap()) {
+  if (!hasTlsFetchHeap(28000)) {
     if (outError)
       *outError = "low heap";
     return false;
@@ -552,12 +532,14 @@ bool fetchEmails(const char *mode, int limit,
   fullUrl += String(clampedLimit);
   if (tok.length() > 0) {
     fullUrl += "&token=";
-    fullUrl += urlEncodeParam(tok);
+    fullUrl += urlEncode(tok);
   }
 
   WiFiClientSecure client;
   client.setCACert(kKiwiTrustedRootCas);
   client.setTimeout(9000);
+  client.setHandshakeTimeout(8);
+  client.setNoDelay(true);
 
   HTTPClient http;
   http.setReuse(false);
@@ -599,7 +581,7 @@ bool fetchEmails(const char *mode, int limit,
   payload.reserve(contentLen > 0
                       ? min(contentLen + 1, (int)kMaxEmailPayloadBytes + 1)
                       : 1024);
-  EmailBoundedStream sink(payload, kMaxEmailPayloadBytes);
+  BoundedStringStream sink(payload, kMaxEmailPayloadBytes);
   int written = http.writeToStream(&sink);
   http.end();
   client.stop();
@@ -618,21 +600,22 @@ bool fetchEmails(const char *mode, int limit,
     return false;
   }
 
-  portENTER_CRITICAL(&s_emailMux);
-  s_lastUnreadCount = outUnreadCount;
-  s_lastCheckedAt = millis();
-  if (s_lastCheckedAt == 0)
-    s_lastCheckedAt = 1;
-  s_lastEmailError = "";
-  if (!mode || strcasecmp(mode, "latest") == 0) {
-    s_cachedLatestMails = outMails;
-    s_cachedLatestAt = s_lastCheckedAt;
+  if (emailLock()) {
+    s_lastUnreadCount = outUnreadCount;
+    s_lastCheckedAt = millis();
+    if (s_lastCheckedAt == 0)
+      s_lastCheckedAt = 1;
+    s_lastEmailError = "";
+    if (!mode || strcasecmp(mode, "latest") == 0) {
+      s_cachedLatestMails = outMails;
+      s_cachedLatestAt = s_lastCheckedAt;
+    }
+    if (!outMails.empty()) {
+      s_cardFrom = outMails[0].from;
+      s_cardSubject = outMails[0].subject;
+    }
+    emailUnlock();
   }
-  if (!outMails.empty()) {
-    s_cardFrom = outMails[0].from;
-    s_cardSubject = outMails[0].subject;
-  }
-  portEXIT_CRITICAL(&s_emailMux);
 
   Serial.printf("[EMAIL] Fetched %u item(s), unread=%d\n",
                 (unsigned)outMails.size(), outUnreadCount);
@@ -657,11 +640,16 @@ bool checkEmailNowAsync() {
 }
 
 void getEmailAlertCardData(String &outFrom, String &outSubject, int &outUnread) {
-  portENTER_CRITICAL(&s_emailMux);
+  if (!emailLock()) {
+    outFrom = "";
+    outSubject = "";
+    outUnread = 0;
+    return;
+  }
   outFrom = s_cardFrom;
   outSubject = s_cardSubject;
   outUnread = s_lastUnreadCount;
-  portEXIT_CRITICAL(&s_emailMux);
+  emailUnlock();
 }
 
 String getLastEmailSummaryText() {
@@ -676,23 +664,26 @@ String getLastEmailSummaryText() {
 }
 
 int getLastEmailUnreadCount() {
-  portENTER_CRITICAL(&s_emailMux);
+  if (!emailLock())
+    return 0;
   int u = s_lastUnreadCount;
-  portEXIT_CRITICAL(&s_emailMux);
+  emailUnlock();
   return u;
 }
 
 uint32_t getLastEmailCheckedAt() {
-  portENTER_CRITICAL(&s_emailMux);
+  if (!emailLock())
+    return 0;
   uint32_t t = s_lastCheckedAt;
-  portEXIT_CRITICAL(&s_emailMux);
+  emailUnlock();
   return t;
 }
 
 String getLastEmailError() {
-  portENTER_CRITICAL(&s_emailMux);
+  if (!emailLock())
+    return "";
   String e = s_lastEmailError;
-  portEXIT_CRITICAL(&s_emailMux);
+  emailUnlock();
   return e;
 }
 

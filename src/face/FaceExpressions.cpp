@@ -187,69 +187,71 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
   case EMOTION_THINKING:
     switch (thinkMood.load()) {
     case THINK_CURIOUS_LEFT:
-      // Quizzical look: Left eye subtly squinted, Right eye naturally attentive
-      setFace(30, 23, 29, 29, 6, 4, 2, 1);
-      faceTgt.wR = 1.04f;
+      // Human pondering up-left: thoughtful left squint, open right eye, quiet pensive lip
+      setFace(30, 23, 29, 29, 6, 4, 2, 0);
+      faceTgt.wR = 1.05f;
       faceTgt.hR = 1.24f;
       faceTgt.lidInR = 1.0f;
       faceTgt.lidOutR = 1.0f;
       faceTgt.cheekR = 0.0f;
+      faceTgt.glint = 1;
       faceTgt.headTilt = -1.8f;
-      faceTgt.mouthW = 15;
+      faceTgt.mouthW = 13;
       faceTgt.mouthH = 2;
-      faceTgt.mouthCurve = -0.15f;
-      faceTgt.mouthStyle = MOUTH_WAVY;
+      faceTgt.mouthCurve = 0.08f;
+      faceTgt.mouthStyle = MOUTH_SMIRK;
+      faceTgt.mouthY = 1;
+      faceTgt.pupilScale = 0.96f;
+      break;
+    case THINK_DEEP_CALCULATE:
+      // Deep concentration: relaxed lowered brows, tight focused mouth
+      setFace(34, 22, 30, 29, 6, 4, 2, 1);
+      faceTgt.headTilt = 0.8f;
+      faceTgt.mouthW = 11;
+      faceTgt.mouthH = 1;
+      faceTgt.mouthCurve = -0.06f;
+      faceTgt.mouthStyle = MOUTH_NORMAL;
+      faceTgt.mouthY = 1;
+      faceTgt.pupilScale = 0.88f;
+      break;
+    case THINK_RECALL_SKY:
+      // Memory recall: soft upward stare, calm slightly-pursed lips
+      setFace(32, 27, 29, 29, 7, 2, 1);
+      faceTgt.glint = 1;
+      faceTgt.headTilt = -1.4f;
+      faceTgt.mouthW = 10;
+      faceTgt.mouthH = 2;
+      faceTgt.mouthCurve = 0.06f;
+      faceTgt.mouthStyle = MOUTH_NORMAL;
       faceTgt.mouthY = 1;
       faceTgt.pupilScale = 1.04f;
       break;
-    case THINK_DEEP_CALCULATE:
-      // Focused data-crunching squint scanning side-to-side
-      setFace(34, 21, 30, 29, 6, 4, 2, 2);
-      faceTgt.headTilt = 0.6f;
-      faceTgt.mouthW = 12;
+    case THINK_PUZZLED_TILT:
+      // Hand-on-chin wonder: tilted head, raised left brow, narrowed right brow
+      setFace(33, 31, 30, 28, 6, 0, 2);
+      faceTgt.hR = 0.72f;
+      faceTgt.lidInR = 5.0f;
+      faceTgt.lidOutR = 2.0f;
+      faceTgt.glint = 1;
+      faceTgt.headTilt = -2.6f;
+      faceTgt.mouthW = 13;
       faceTgt.mouthH = 2;
-      faceTgt.mouthCurve = 0.0f;
+      faceTgt.mouthCurve = -0.10f;
       faceTgt.mouthStyle = MOUTH_NORMAL;
       faceTgt.mouthY = 1;
-      faceTgt.pupilScale = 0.86f;
-      break;
-    case THINK_RECALL_SKY:
-      // Upward memory recall with clear top/corner space for sparkle & ':3' mouth
-      setFace(32, 29, 28, 30, 7, 0, 0);
-      faceTgt.glint = 1;
-      faceTgt.headTilt = -1.4f;
-      faceTgt.mouthW = 14;
-      faceTgt.mouthH = 2;
-      faceTgt.mouthCurve = 0.2f;
-      faceTgt.mouthStyle = MOUTH_CAT;
-      faceTgt.mouthY = 1;
-      faceTgt.pupilScale = 1.10f;
-      break;
-    case THINK_PUZZLED_TILT:
-      // Head-tilted wonder with asymmetric brows & wavy mouth
-      setFace(34, 33, 30, 28, 6, 0, 3);
-      faceTgt.hR = 0.68f;
-      faceTgt.lidInR = 5.0f;
-      faceTgt.lidOutR = 1.0f;
-      faceTgt.headTilt = -2.6f;
-      faceTgt.mouthW = 16;
-      faceTgt.mouthH = 2;
-      faceTgt.mouthCurve = -0.25f;
-      faceTgt.mouthStyle = MOUTH_WAVY;
-      faceTgt.mouthY = 1;
-      faceTgt.pupilScale = 1.0f;
+      faceTgt.pupilScale = 0.95f;
       break;
     case THINK_AHA_BREW:
-      // Sly brewing-an-idea expression with glint & cheeky smirk
-      setFace(34, 24, 30, 29, 6, 5, 1, 3, 0.15f);
+      // Quiet realization: focused eyes with bright glint & subtle knowing half-smile
+      setFace(33, 26, 30, 29, 6, 3, 1, 2);
       faceTgt.glint = 1;
-      faceTgt.headTilt = 1.6f;
-      faceTgt.mouthW = 18;
+      faceTgt.headTilt = 1.8f;
+      faceTgt.mouthW = 16;
       faceTgt.mouthH = 2;
-      faceTgt.mouthCurve = 0.45f;
+      faceTgt.mouthCurve = 0.30f;
       faceTgt.mouthStyle = MOUTH_SMIRK;
       faceTgt.mouthY = 1;
-      faceTgt.pupilScale = 0.88f;
+      faceTgt.pupilScale = 0.94f;
       break;
     case THINK_QUIZZICAL_RIGHT:
     default:
@@ -397,8 +399,10 @@ static void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.pupilScale = 0.88f;
     break;
   case EMOTION_LAUGHING:
-    // Happy squinting arch eyes with laughing mouth, tongue peek & rosy blush
-    setFace(34, 30, 30, 28, 6, 0, 0, 14, 0.45f);
+    // Open happy squinted eyes (cheeks pushed up, gleaming pupils visible,
+    // no crinkle lines or closed bars)
+    setFace(35, 25, 30, 28, 6, 0, 0, 8, 0.0f);
+    faceTgt.glint = 1;
     faceTgt.mouthW = 28;
     faceTgt.mouthH = 6;
     faceTgt.mouthCurve = 0.85f;

@@ -20,38 +20,6 @@ static std::atomic<bool> s_weatherFetchError{false};
 static constexpr size_t kMaxWeatherPayloadBytes = 16384;
 static constexpr size_t kWeatherTaskStackBytes = 10240;
 
-class BoundedStringStream final : public Stream {
-public:
-  BoundedStringStream(String &out, size_t maxBytes)
-      : out_(out), maxBytes_(maxBytes) {}
-
-  int available() override { return 0; }
-  int read() override { return -1; }
-  int peek() override { return -1; }
-  void flush() override {}
-
-  size_t write(uint8_t b) override { return write(&b, 1); }
-
-  size_t write(const uint8_t *buf, size_t size) override {
-    if (!buf || size == 0)
-      return 0;
-    if (out_.length() + size > maxBytes_) {
-      overflowed_ = true;
-      setWriteError(1);
-      return 0;
-    }
-    out_.concat((const char *)buf, (unsigned int)size);
-    return size;
-  }
-
-  bool overflowed() const { return overflowed_; }
-
-private:
-  String &out_;
-  size_t maxBytes_;
-  bool overflowed_ = false;
-};
-
 bool isWeatherFetchRunning() { return s_weatherFetchRunning.load(); }
 bool hasWeatherFetchError() { return s_weatherFetchError.load(); }
 
@@ -71,11 +39,13 @@ bool shouldRefreshWeather(uint32_t maxAgeMs) {
   return (uint32_t)(millis() - lastWeatherFetchAt) > maxAgeMs;
 }
 
-static bool hasWeatherFetchHeap(uint32_t minNoPsramHeap) {
-  if (psramFound() && ESP.getFreePsram() >= 65536) {
-    return ESP.getFreeHeap() >= 24000;
+void invalidateWeatherCache() {
+  if (displayLock(100)) {
+    lastWeatherFetchAt = 0;
+    displayUnlock();
+  } else {
+    lastWeatherFetchAt = 0;
   }
-  return ESP.getFreeHeap() >= minNoPsramHeap;
 }
 
 static bool extractCurrentObject(const String &payload, String &outObj) {
@@ -235,7 +205,7 @@ static bool fetchWeatherImpl() {
     return false;
   }
 
-  if (!hasWeatherFetchHeap(26000)) {
+  if (!hasTlsFetchHeap(26000)) {
     Serial.printf("[WEATHER] Low heap (%u B), aborting HTTPS fetch\n",
                   (unsigned)ESP.getFreeHeap());
     return false;
@@ -257,11 +227,13 @@ static bool fetchWeatherImpl() {
   WiFiClientSecure client;
   client.setCACert(kKiwiTrustedRootCas);
   client.setTimeout(6000);
+  client.setHandshakeTimeout(8);
+  client.setNoDelay(true);
 
   HTTPClient http;
   http.setReuse(false);
   http.setAcceptEncoding("identity");
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
   http.setConnectTimeout(5000);
   http.setTimeout(6000);
   if (!http.begin(client, urlBuf)) {
@@ -388,7 +360,7 @@ static void weatherFetchTask(void *param) {
 bool fetchWeatherAsync() {
   if (WiFi.status() != WL_CONNECTED)
     return false;
-  if (!hasWeatherFetchHeap(32000)) {
+  if (!hasTlsFetchHeap(32000)) {
     Serial.printf("[WEATHER] Low heap (%u B), skipping async fetch\n",
                   (unsigned)ESP.getFreeHeap());
     return false;
@@ -396,8 +368,9 @@ bool fetchWeatherAsync() {
   bool expected = false;
   if (!s_weatherFetchRunning.compare_exchange_strong(expected, true))
     return true;
+  // Pin background TLS/JSON fetch to Core 0 so Core 1 loopTask doesn't contend
   BaseType_t ok = xTaskCreatePinnedToCore(weatherFetchTask, "wthr_task",
-                                          kWeatherTaskStackBytes, NULL, 1, NULL, 1);
+                                          kWeatherTaskStackBytes, NULL, 1, NULL, 0);
   if (ok != pdPASS) {
     s_weatherFetchError.store(true);
     s_weatherFetchRunning.store(false);

@@ -212,7 +212,22 @@ function QuickModeTile({ title, on, onToggle, accent, icon, sub }) {
 
 function OledMirrorPanel({ connected, getBaseUrl, compact = false, bento = false }) {
   const [live, setLive] = useState(Boolean(bento))
+  const [inView, setInView] = useState(true)
   const canvasRef = useRef(null)
+  const imgDataRef = useRef(null)
+
+  useEffect(() => {
+    const el = canvasRef.current
+    if (!el || typeof IntersectionObserver === 'undefined') return
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]) setInView(entries[0].isIntersecting)
+      },
+      { threshold: 0.05 }
+    )
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [])
 
   useEffect(() => {
     if (!live || !connected) return
@@ -226,7 +241,10 @@ function OledMirrorPanel({ connected, getBaseUrl, compact = false, bento = false
       if (!canvas || !bytes || bytes.length < 1024) return
       const ctx = canvas.getContext('2d')
       if (!ctx) return
-      const img = ctx.createImageData(128, 64)
+      if (!imgDataRef.current) {
+        imgDataRef.current = ctx.createImageData(128, 64)
+      }
+      const img = imgDataRef.current
       const data = img.data
       for (let y = 0; y < 64; y++) {
         const pageOffset = (y >> 3) * 128
@@ -253,8 +271,8 @@ function OledMirrorPanel({ connected, getBaseUrl, compact = false, bento = false
     let lastGen = 0
 
     const poll = async () => {
-      if (!active || inFlight || document.hidden) {
-        if (active) timer = setTimeout(poll, 220)
+      if (!active || inFlight || document.hidden || !inView) {
+        if (active) timer = setTimeout(poll, 300)
         return
       }
       inFlight = true
@@ -281,7 +299,7 @@ function OledMirrorPanel({ connected, getBaseUrl, compact = false, bento = false
       } finally {
         clearTimeout(timeoutId)
         inFlight = false
-        if (active) timer = setTimeout(poll, 200)
+        if (active) timer = setTimeout(poll, 260)
       }
     }
 
@@ -291,7 +309,7 @@ function OledMirrorPanel({ connected, getBaseUrl, compact = false, bento = false
       if (timer) clearTimeout(timer)
       if (ctrl) ctrl.abort()
     }
-  }, [live, connected, getBaseUrl])
+  }, [live, connected, inView, getBaseUrl])
 
   if (bento) {
     return (

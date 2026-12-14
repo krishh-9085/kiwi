@@ -1,5 +1,6 @@
 #include "memory/MemoryService.h"
 #include "config/AppConfig.h"
+#include "core/NvsHelpers.h"
 #include <Preferences.h>
 #include <esp_rom_crc.h>
 #include <time.h>
@@ -11,35 +12,26 @@ static uint32_t s_followUpDueEpoch = 0;
 static constexpr uint32_t kFollowUpDelaySec = 7200UL;   // 2 hours when NTP synced
 static constexpr uint32_t kFollowUpDelayMs = 1800000UL; // 30 min millis fallback without NTP
 
-static uint32_t memCrcStr(uint32_t crc, const String &s) {
-  uint32_t len = (uint32_t)s.length();
-  crc = esp_rom_crc32_le(crc, (const uint8_t *)&len, sizeof(len));
-  if (len > 0)
-    crc = esp_rom_crc32_le(crc, (const uint8_t *)s.c_str(), len);
-  return crc;
-}
-
 static uint32_t calcMemoryCrc() {
   uint32_t crc = 0;
-  crc = memCrcStr(crc, kiwiMemory.userName);
-  crc = memCrcStr(crc, kiwiMemory.friendsFamily);
+  crc = crcFeedStr(crc, kiwiMemory.userName);
+  crc = crcFeedStr(crc, kiwiMemory.friendsFamily);
   int32_t cnt = kiwiMemory.memoryCount;
   crc = esp_rom_crc32_le(crc, (const uint8_t *)&cnt, sizeof(cnt));
   for (int i = 0; i < kiwiMemory.memoryCount && i < MAX_PERSISTENT_MEMORIES; i++) {
-    crc = memCrcStr(crc, kiwiMemory.memories[i]);
+    crc = crcFeedStr(crc, kiwiMemory.memories[i]);
   }
-  crc = memCrcStr(crc, kiwiMemory.pendingFollowUp);
+  crc = crcFeedStr(crc, kiwiMemory.pendingFollowUp);
   uint8_t fDone = kiwiMemory.followUpTriggered ? 1 : 0;
   crc = esp_rom_crc32_le(crc, &fDone, 1);
   return crc;
 }
 
 static bool containsPromptTag(const String &s) {
-  String lower = s;
-  lower.toLowerCase();
-  return lower.indexOf("[mem:") != -1 || lower.indexOf("[followup:") != -1 ||
-         lower.indexOf("[action:") != -1 ||
-         lower.indexOf("[emotion:") != -1 || lower.indexOf("[mood:") != -1;
+  return findTagNoCase(s, "[mem:") >= 0 ||
+         findTagNoCase(s, "[followup:") >= 0 ||
+         findTagNoCase(s, "[action:") >= 0 ||
+         findTagNoCase(s, "[emotion:") >= 0 || findTagNoCase(s, "[mood:") >= 0;
 }
 
 static String sanitizeMemoryValue(const String &raw, size_t maxBytes) {
@@ -126,68 +118,36 @@ void initMemory() {
 }
 
 bool saveMemory() {
-  if (!memPrefs.begin("kiwimem", false)) {
+  nvs_handle_t h = 0;
+  if (!nvsOpenRw("kiwimem", h)) {
     Serial.println("[MEMORY] ERROR: Failed to open NVS namespace for write!");
     return false;
   }
   bool ok = true;
   bool wroteAny = false;
 
-  auto syncStrKey = [&](const char *k, const String &val) {
-    if (!memPrefs.isKey(k) || memPrefs.getString(k, "") != val) {
-      if (memPrefs.putString(k, val) != val.length()) {
-        ok = false;
-      }
-      wroteAny = true;
-    }
-  };
-  auto syncIntKey = [&](const char *k, int32_t val) {
-    if (!memPrefs.isKey(k) || memPrefs.getInt(k, INT32_MIN) != val) {
-      if (memPrefs.putInt(k, val) != 4) {
-        ok = false;
-      }
-      wroteAny = true;
-    }
-  };
-  auto syncBoolKey = [&](const char *k, bool val) {
-    if (!memPrefs.isKey(k) || memPrefs.getBool(k, !val) != val) {
-      if (memPrefs.putBool(k, val) != 1) {
-        ok = false;
-      }
-      wroteAny = true;
-    }
-  };
-
-  syncIntKey("mem_ver", 1);
-  syncStrKey("name", kiwiMemory.userName);
-  syncStrKey("friends", kiwiMemory.friendsFamily);
-  syncIntKey("count", kiwiMemory.memoryCount);
+  nvsSyncI32(h, "mem_ver", 1, ok, wroteAny);
+  nvsSyncStr(h, "name", kiwiMemory.userName.c_str(), ok, wroteAny);
+  nvsSyncStr(h, "friends", kiwiMemory.friendsFamily.c_str(), ok, wroteAny);
+  nvsSyncI32(h, "count", kiwiMemory.memoryCount, ok, wroteAny);
   for (int i = 0; i < MAX_PERSISTENT_MEMORIES; i++) {
-    String key = "m" + String(i);
+    char key[4];
+    snprintf(key, sizeof(key), "m%d", i);
     if (i < kiwiMemory.memoryCount) {
-      syncStrKey(key.c_str(), kiwiMemory.memories[i]);
-    } else if (memPrefs.isKey(key.c_str())) {
-      memPrefs.remove(key.c_str());
-      wroteAny = true;
+      nvsSyncStr(h, key, kiwiMemory.memories[i].c_str(), ok, wroteAny);
+    } else {
+      nvsEraseIfExists(h, key, wroteAny);
     }
   }
-  syncStrKey("followup", kiwiMemory.pendingFollowUp);
-  syncBoolKey("f_done", kiwiMemory.followUpTriggered);
-  if (!memPrefs.isKey("fup_ep") ||
-      memPrefs.getUInt("fup_ep", 0) != s_followUpDueEpoch) {
-    if (memPrefs.putUInt("fup_ep", s_followUpDueEpoch) != sizeof(uint32_t)) {
-      ok = false;
-    }
-    wroteAny = true;
+  nvsSyncStr(h, "followup", kiwiMemory.pendingFollowUp.c_str(), ok, wroteAny);
+  nvsSyncU8(h, "f_done", kiwiMemory.followUpTriggered ? 1 : 0, ok, wroteAny);
+  nvsSyncU32(h, "fup_ep", s_followUpDueEpoch, ok, wroteAny);
+  nvsSyncU32(h, "mem_crc", calcMemoryCrc(), ok, wroteAny);
+
+  if (wroteAny && nvs_commit(h) != ESP_OK) {
+    ok = false;
   }
-  uint32_t crc = calcMemoryCrc();
-  if (!memPrefs.isKey("mem_crc") || memPrefs.getUInt("mem_crc", 0) != crc) {
-    if (memPrefs.putUInt("mem_crc", crc) != sizeof(uint32_t)) {
-      ok = false;
-    }
-    wroteAny = true;
-  }
-  memPrefs.end();
+  nvs_close(h);
 
   if (!ok) {
     Serial.println("[MEMORY] ERROR: Failed writing to Flash NVS!");
@@ -613,11 +573,9 @@ static bool looksLikeShortFamilyEntry(const String &lowerFact) {
 void parseAndSaveMemoriesFromLlm(String &resp) {
   bool modified = false;
 
-  // Extract all [MEM: ...] or [mem: ...] tags
+  // Extract all [MEM: ...] tags case-insensitively without full response copies
   while (true) {
-    int start = resp.indexOf("[MEM:");
-    if (start < 0) start = resp.indexOf("[mem:");
-    if (start < 0) start = resp.indexOf("[Mem:");
+    int start = findTagNoCase(resp, "[mem:");
     if (start < 0)
       break;
     int end = resp.indexOf(']', start);
@@ -714,11 +672,9 @@ void parseAndSaveMemoriesFromLlm(String &resp) {
     resp.remove(start, (end - start) + 1);
   }
 
-  // Extract all [FOLLOWUP: ...] tags case-insensitively
+  // Extract all [FOLLOWUP: ...] tags case-insensitively without cloning resp
   while (true) {
-    String respLower = resp;
-    respLower.toLowerCase();
-    int fStart = respLower.indexOf("[followup:");
+    int fStart = findTagNoCase(resp, "[followup:");
     if (fStart < 0)
       break;
     int fEnd = resp.indexOf(']', fStart);

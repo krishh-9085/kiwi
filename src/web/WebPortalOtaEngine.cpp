@@ -1,3 +1,4 @@
+#include "ai/AiTextTools.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
 #include "config/RootCaBundle.h"
@@ -639,19 +640,7 @@ void handleOtaStatus() {
   json += "\"bytes_total\":" + String((unsigned long)bytesTotal) + ",";
   json += "\"running\":" + String(running ? "true" : "false") + ",";
   json += "\"error\":\"";
-  for (size_t i = 0; errCopy[i] != '\0'; i++) {
-    unsigned char uc = (unsigned char)errCopy[i];
-    if (uc == '"' || uc == '\\') {
-      json += '\\';
-      json += (char)uc;
-    } else if (uc == '\n') {
-      json += "\\n";
-    } else if (uc == '\t') {
-      json += "\\t";
-    } else if (uc >= 0x20) {
-      json += (char)uc;
-    }
-  }
+  appendJsonEscaped(json, errCopy);
   json += "\"}";
 
   server.send(200, "application/json", json);

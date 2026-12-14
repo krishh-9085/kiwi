@@ -22,6 +22,7 @@ bool ttsIsAsyncActive();
 void ttsTurnStreamBegin();
 void ttsTurnStreamEnd();
 bool ttsIsTurnStreamOpen();
+uint32_t ttsTurnBufferedMs();
 void ttsQueueTurnEmotion(Emotion emo);
 
 struct TtsTimelineCue {

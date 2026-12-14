@@ -129,7 +129,7 @@ static String getSmartActionInstruction() {
          "[ACTION: weather] "
          "[ACTION: pc sleep/wake/lock/play/next/prev/mute/vol_up/vol_dn] "
          "(PC only if laptop/computer asked) "
-         "[ACTION: music SONG_NAME] (use when user asks Kiwi to play a song on Kiwi's speaker!) "
+         "[ACTION: music SONG_NAME] (ONLY when user explicitly asks to play a song/music track; NEVER use for kahani/story, jokes, poem, or prayer/chalisa/mantra/aarti!) "
          "[ACTION: dance] [ACTION: sleep] (Kiwi only).";
 }
 

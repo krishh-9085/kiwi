@@ -16,10 +16,11 @@ def _workaround_gcc14_pack_ice(env, node):
     p = node.srcnode().get_path().replace("\\", "/")
     if not p.endswith("/tensorflow/lite/micro/kernels/pack.cc"):
         return node
+    ccflags = env.get("CCFLAGS", [])
+    if "-O2" not in ccflags:
+        return node
     pack_env = env.Clone()
-    ccflags = [f for f in pack_env.get("CCFLAGS", []) if f != "-O2"]
-    ccflags.append("-Os")
-    pack_env.Replace(CCFLAGS=ccflags)
+    pack_env.Replace(CCFLAGS=[f for f in ccflags if f != "-O2"] + ["-Os"])
     return pack_env.Object(target=node.get_abspath() + ".o", source=node)[0]
 
 

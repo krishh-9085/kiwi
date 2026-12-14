@@ -10,40 +10,9 @@
 #include <WiFi.h>
 #include <esp_mac.h>
 #include <esp_sntp.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
 #include <time.h>
 
 DNSServer dnsServer;
-
-static SemaphoreHandle_t s_mdnsQueryMutex = NULL;
-static portMUX_TYPE s_mdnsInitMux = portMUX_INITIALIZER_UNLOCKED;
-
-static void ensureMdnsQueryMutex() {
-  if (s_mdnsQueryMutex)
-    return;
-  SemaphoreHandle_t created = xSemaphoreCreateMutex();
-  portENTER_CRITICAL(&s_mdnsInitMux);
-  if (!s_mdnsQueryMutex) {
-    s_mdnsQueryMutex = created;
-    created = NULL;
-  }
-  portEXIT_CRITICAL(&s_mdnsInitMux);
-  if (created)
-    vSemaphoreDelete(created);
-}
-
-static bool mdnsQueryLock(uint32_t waitMs = 15000) {
-  ensureMdnsQueryMutex();
-  if (!s_mdnsQueryMutex)
-    return false;
-  return xSemaphoreTake(s_mdnsQueryMutex, pdMS_TO_TICKS(waitMs)) == pdTRUE;
-}
-
-static void mdnsQueryUnlock() {
-  if (s_mdnsQueryMutex)
-    xSemaphoreGive(s_mdnsQueryMutex);
-}
 
 static const wifi_power_t WIFI_TX = WIFI_POWER_15dBm;
 static bool wifiConnecting = false;
@@ -70,8 +39,6 @@ void pumpDns() {
 // mDNS RESPONDER
 // ============================================================
 void initMdns(const char *mode) {
-  ensureMdnsQueryMutex();
-  bool locked = mdnsQueryLock(3000);
   MDNS.end();
   String h = sanitizeHostname(mdnsHostname);
   if (h.length() == 0)
@@ -80,14 +47,10 @@ void initMdns(const char *mode) {
     Serial.printf(
         "[MDNS] WARN: Failed to start mDNS responder for %s.local (%s)\n",
         h.c_str(), mode);
-    if (locked)
-      mdnsQueryUnlock();
     return;
   }
   MDNS.addService("http", "tcp", 80);
   MDNS.addServiceTxt("http", "tcp", "path", "/");
-  if (locked)
-    mdnsQueryUnlock();
   Serial.printf("[MDNS] %s responder active: http://%s.local\n", mode,
                 h.c_str());
 }
@@ -209,7 +172,7 @@ void finalizeWifiConnected() {
   initMdns("STA");
   startNtpAsync();
   lastNtpTryAt = millis();
-  lastWeatherFetchAt = 0;
+  invalidateWeatherCache();
   Serial.printf("[WIFI] Connected! IP: %s\n",
                 WiFi.localIP().toString().c_str());
 }
@@ -284,15 +247,15 @@ void maintainWiFi() {
       }
     }
     static uint32_t lastWeatherAttempt = 0;
-    uint32_t weatherRetryMs =
-        (showWeatherScreen && !hasValidWeatherData()) ? 10000UL : 60000UL;
-    if (bootCompleted && !busyProcessing && !startRecording &&
-        shouldRefreshWeather(30UL * 60UL * 1000UL) &&
-        (lastWeatherAttempt == 0 ||
-         (uint32_t)(millis() - lastWeatherAttempt) > weatherRetryMs)) {
-      if (millis() > 8000) {
-        lastWeatherAttempt = millis();
-        fetchWeatherAsync();
+    uint32_t nowMs = millis();
+    if (bootCompleted && !busyProcessing && !startRecording && nowMs > 8000) {
+      uint32_t weatherRetryMs = showWeatherScreen ? 10000UL : 60000UL;
+      if (lastWeatherAttempt == 0 ||
+          (uint32_t)(nowMs - lastWeatherAttempt) > weatherRetryMs) {
+        lastWeatherAttempt = nowMs;
+        if (shouldRefreshWeather(30UL * 60UL * 1000UL)) {
+          fetchWeatherAsync();
+        }
       }
     }
     return;
@@ -351,15 +314,20 @@ static void onNtpTimeSynced(struct timeval *tv) {
   ntpNeedsRefresh = false;
 }
 
+void applyConfiguredTimezone() {
+  char tzStr[16];
+  int totalMin = tzOffsetMin;
+  int absMin = abs(totalMin);
+  snprintf(tzStr, sizeof(tzStr), "UTC%c%d:%02d", (totalMin >= 0) ? '-' : '+',
+           absMin / 60, absMin % 60);
+  setenv("TZ", tzStr, 1);
+  tzset();
+}
+
 void startNtpAsync() {
   long offsetSec = (long)tzOffsetMin * 60L;
   if (WiFi.status() != WL_CONNECTED) {
-    char tzStr[16];
-    int absMin = abs(tzOffsetMin);
-    snprintf(tzStr, sizeof(tzStr), "UTC%c%d:%02d", (tzOffsetMin >= 0) ? '-' : '+',
-             absMin / 60, absMin % 60);
-    setenv("TZ", tzStr, 1);
-    tzset();
+    applyConfiguredTimezone();
     return;
   }
   sntp_set_time_sync_notification_cb(onNtpTimeSynced);

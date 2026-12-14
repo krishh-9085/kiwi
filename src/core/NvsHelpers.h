@@ -1,0 +1,123 @@
+#pragma once
+#include <Arduino.h>
+#include <ctype.h>
+#include <esp_rom_crc.h>
+#include <math.h>
+#include <nvs.h>
+#include <stdlib.h>
+#include <string.h>
+
+inline uint32_t crcFeedStr(uint32_t crc, const String &s) {
+  uint32_t len = (uint32_t)s.length();
+  crc = esp_rom_crc32_le(crc, (const uint8_t *)&len, sizeof(len));
+  if (len > 0)
+    crc = esp_rom_crc32_le(crc, (const uint8_t *)s.c_str(), len);
+  return crc;
+}
+
+inline int findTagNoCase(const String &hay, const char *needle,
+                         int startPos = 0) {
+  if (!needle)
+    return -1;
+  size_t nlen = strlen(needle);
+  size_t hlen = hay.length();
+  if (nlen == 0 || startPos < 0 || (size_t)startPos + nlen > hlen)
+    return -1;
+  const char *p = hay.c_str();
+  for (size_t i = (size_t)startPos; i + nlen <= hlen; i++) {
+    if (strncasecmp(p + i, needle, nlen) == 0)
+      return (int)i;
+  }
+  return -1;
+}
+
+inline bool nvsOpenRw(const char *ns, nvs_handle_t &out) {
+  return nvs_open(ns, NVS_READWRITE, &out) == ESP_OK;
+}
+
+inline void nvsSyncStr(nvs_handle_t h, const char *key, const char *val,
+                       bool &ok, bool &wroteAny) {
+  const char *target = val ? val : "";
+  size_t targetLen = strlen(target);
+  size_t curSize = 0;
+  bool same = false;
+  if (nvs_get_str(h, key, nullptr, &curSize) == ESP_OK &&
+      curSize == targetLen + 1) {
+    if (curSize <= 192) {
+      char buf[192];
+      if (nvs_get_str(h, key, buf, &curSize) == ESP_OK &&
+          strcmp(buf, target) == 0) {
+        same = true;
+      }
+    } else {
+      char *dyn = (char *)malloc(curSize);
+      if (dyn) {
+        if (nvs_get_str(h, key, dyn, &curSize) == ESP_OK &&
+            strcmp(dyn, target) == 0) {
+          same = true;
+        }
+        free(dyn);
+      }
+    }
+  }
+  if (!same) {
+    if (nvs_set_str(h, key, target) != ESP_OK) {
+      ok = false;
+    }
+    wroteAny = true;
+  }
+}
+
+inline void nvsSyncI32(nvs_handle_t h, const char *key, int32_t val, bool &ok,
+                       bool &wroteAny) {
+  int32_t cur = 0;
+  if (nvs_get_i32(h, key, &cur) != ESP_OK || cur != val) {
+    if (nvs_set_i32(h, key, val) != ESP_OK) {
+      ok = false;
+    }
+    wroteAny = true;
+  }
+}
+
+inline void nvsSyncU32(nvs_handle_t h, const char *key, uint32_t val, bool &ok,
+                       bool &wroteAny) {
+  uint32_t cur = 0;
+  if (nvs_get_u32(h, key, &cur) != ESP_OK || cur != val) {
+    if (nvs_set_u32(h, key, val) != ESP_OK) {
+      ok = false;
+    }
+    wroteAny = true;
+  }
+}
+
+inline void nvsSyncU8(nvs_handle_t h, const char *key, uint8_t val, bool &ok,
+                      bool &wroteAny) {
+  uint8_t cur = 0;
+  if (nvs_get_u8(h, key, &cur) != ESP_OK || cur != val) {
+    if (nvs_set_u8(h, key, val) != ESP_OK) {
+      ok = false;
+    }
+    wroteAny = true;
+  }
+}
+
+// Matches Arduino Preferences::putFloat / getFloat blob format
+inline void nvsSyncFloat(nvs_handle_t h, const char *key, float val, bool &ok,
+                         bool &wroteAny) {
+  float cur = NAN;
+  size_t sz = sizeof(cur);
+  bool same = (nvs_get_blob(h, key, &cur, &sz) == ESP_OK &&
+               sz == sizeof(float) && !isnan(cur) && cur == val);
+  if (!same) {
+    if (nvs_set_blob(h, key, &val, sizeof(float)) != ESP_OK) {
+      ok = false;
+    }
+    wroteAny = true;
+  }
+}
+
+inline void nvsEraseIfExists(nvs_handle_t h, const char *key, bool &wroteAny) {
+  if (nvs_erase_key(h, key) == ESP_OK) {
+    wroteAny = true;
+  }
+}

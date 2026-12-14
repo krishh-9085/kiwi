@@ -4,3 +4,72 @@
     http://192.168.1.50:8765
   ffmpeg: C:\Users\ASUS\AppData\Roaming\Python\Python315\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
 ========================================================
+========================================================
+  Kiwi Laptop Music Relay Bridge
+  Paste this URL in Kiwi Settings -> Music Bridge URL:
+    http://192.168.1.50:8765
+  ffmpeg: C:\Users\ASUS\AppData\Roaming\Python\Python315\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
+========================================================
+========================================================
+  Kiwi Laptop Music Relay Bridge
+  Paste this URL in Kiwi Settings -> Music Bridge URL:
+    http://192.168.1.50:8766
+  ffmpeg: C:\Users\ASUS\AppData\Roaming\Python\Python315\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
+========================================================
+[HTTP] 127.0.0.1 - "GET /ping HTTP/1.1" 200 -
+[HTTP] 192.168.1.50 - "GET /ping HTTP/1.1" 200 -
+========================================================
+  Kiwi Laptop Music Relay Bridge
+  PID: 12412
+  Paste this URL in Kiwi Settings -> Music Bridge URL:
+    http://192.168.1.50:8765
+  ffmpeg: C:\Users\ASUS\AppData\Roaming\Python\Python315\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
+========================================================
+[HTTP] 127.0.0.1 - "GET /ping HTTP/1.1" 200 -
+[HTTP] 192.168.1.50 - "GET /ping HTTP/1.1" 200 -
+[MUSIC] Searching: 'tum hi ho' ...
+[MUSIC] Streaming: "Tum Hi Ho" Aashiqui 2 Full Song With Lyrics | Aditya Roy Kapur, Shraddha Kapoor
+[HTTP] 192.168.1.50 - "GET /stream?q=tum+hi+ho HTTP/1.1" 200 -
+========================================================
+  Kiwi Laptop Music Relay Bridge
+  PID: 22548
+  Paste this URL in Kiwi Settings -> Music Bridge URL:
+    http://192.168.1.50:8765
+  ffmpeg: C:\Users\ASUS\AppData\Roaming\Python\Python315\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
+========================================================
+[HTTP] 127.0.0.1 - "GET /ping HTTP/1.1" 200 -
+[HTTP] 192.168.1.50 - "GET /ping HTTP/1.1" 200 -
+[MUSIC] Searching: 'tum hi ho' ...
+[MUSIC] Streaming: "Tum Hi Ho" Aashiqui 2 Full Song With Lyrics | Aditya Roy Kapur, Shraddha Kapoor
+[HTTP] 192.168.1.50 - "GET /stream?q=tum+hi+ho HTTP/1.1" 200 -
+[MUSIC] Client disconnected (stopped).
+========================================================
+  Kiwi Laptop Music Relay Bridge
+  PID: 25384
+  Paste this URL in Kiwi Settings -> Music Bridge URL:
+    http://192.168.1.50:8765
+  ffmpeg: C:\Users\ASUS\AppData\Roaming\Python\Python315\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
+========================================================
+========================================================
+  Kiwi Laptop Music Relay Bridge
+  PID: 21496
+  Paste this URL in Kiwi Settings -> Music Bridge URL:
+    http://192.168.1.50:8765
+  ffmpeg: C:\Users\ASUS\AppData\Roaming\Python\Python315\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
+========================================================
+[HTTP] 127.0.0.1 - "GET /ping HTTP/1.1" 200 -
+[MUSIC] Searching: 'Kesariya' ...
+[MUSIC] Streaming: Kesariya - Brahmāstra | Ranbir Kapoor, Alia Bhatt | Pritam | Arijit Singh | Amitabh Bhattacharya| 4K
+[HTTP] 192.168.1.3 - "GET /stream?q=Kesariya HTTP/1.0" 200 -
+[MUSIC] Client disconnected (stopped).
+[MUSIC] Searching: 'baron' ...
+[MUSIC] Streaming: Baron 💘 new haryanvi song || song #bairn #baronsongs
+[HTTP] 192.168.1.3 - "GET /stream?q=baron HTTP/1.0" 200 -
+[MUSIC] Client disconnected (stopped).
+========================================================
+  Kiwi Laptop Music Relay Bridge
+  PID: 24692
+  Paste this URL in Kiwi Settings -> Music Bridge URL:
+    http://192.168.1.50:8765
+  ffmpeg: C:\Users\ASUS\AppData\Roaming\Python\Python315\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
+========================================================

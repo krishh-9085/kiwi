@@ -1,6 +1,5 @@
 #include "face/FaceRenderer.h"
 #include "config/AppConfig.h"
-#include "face/BootWakeAnim.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceExpressions.h"
 #include "face/FaceIdle.h"
@@ -10,7 +9,6 @@
 #include "hardware/TouchController.h"
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#include <Wire.h>
 #include <math.h>
 
 // ---------------------------------------------------------------------------
@@ -47,7 +45,28 @@ static inline float approach(float cur, float tgt, float rate, float dt) {
     return isfinite(cur) ? cur : 0.0f;
   if (!isfinite(cur) || !isfinite(rate) || !isfinite(dt))
     return tgt;
+  if (fabsf(tgt - cur) < 1e-4f)
+    return tgt;
   return cur + (tgt - cur) * (1.0f - expf(-rate * dt));
+}
+
+// Fast lookup for sqrt(1 - t^2) on t in [0..1] (avoids ~28 soft sqrtf/frame)
+static inline float semiCircleHeight(float absT) {
+  static const uint16_t kQ15[33] = {
+      32768, 32752, 32704, 32624, 32511, 32365, 32187, 31975, 31730,
+      31451, 31138, 30789, 30404, 29982, 29522, 29021, 28479, 27892,
+      27260, 26579, 25846, 25056, 24205, 23285, 22290, 21208, 20025,
+      18723, 17274, 15639, 13751, 11466, 0};
+  if (absT >= 1.0f)
+    return 0.0f;
+  float pos = absT * 32.0f;
+  int idx = (int)pos;
+  if (idx >= 32)
+    return 0.0f;
+  float frac = pos - (float)idx;
+  float a = (float)kQ15[idx];
+  float b = (float)kQ15[idx + 1];
+  return (a + (b - a) * frac) * (1.0f / 32768.0f);
 }
 
 // Precomputed 256-entry Q15 fixed-point sin lookup table in Flash (0 bytes RAM)
@@ -395,7 +414,7 @@ static void drawMouthShape(int cx, int cy, int w, int h, float curve,
     for (int x = -halfW; x <= halfW; x++) {
       float t = (float)x / (float)halfW;
       int lift = iround(curve * 2.0f * t * t);
-      int depth = iround(h * sqrtf(fmaxf(0.0f, 1.0f - t * t)));
+      int depth = iround(h * semiCircleHeight(fabsf(t)));
       if (depth < 1)
         depth = 1;
       display.drawFastVLine(cx + x, top - lift, depth, SSD1306_WHITE);
@@ -417,7 +436,7 @@ static void drawMouthShape(int cx, int cy, int w, int h, float curve,
     for (int x = -halfW; x <= halfW; x++) {
       float t = (float)x / (float)halfW;
       int lift = iround(curve * 2.0f * t * t); // corners curl upward
-      int depth = iround(h * sqrtf(fmaxf(0.0f, 1.0f - t * t)));
+      int depth = iround(h * semiCircleHeight(fabsf(t)));
       if (depth < 1)
         depth = 1;
       display.drawFastVLine(cx + x, top - lift, depth, SSD1306_WHITE);
@@ -435,7 +454,7 @@ static void drawMouthShape(int cx, int cy, int w, int h, float curve,
     for (int x = -halfW; x <= halfW; x++) {
       float t = (float)x / (float)halfW;
       int drop = iround(-curve * 2.0f * t * t);
-      int depth = iround(h * sqrtf(fmaxf(0.0f, 1.0f - t * t)));
+      int depth = iround(h * semiCircleHeight(fabsf(t)));
       if (depth < 1)
         depth = 1;
       display.drawFastVLine(cx + x, bot + drop - depth, depth, SSD1306_WHITE);
@@ -481,11 +500,6 @@ static void drawMouthShape(int cx, int cy, int w, int h, float curve,
 }
 
 static const uint8_t PROGMEM heartBmp[] = {0x6C, 0xFE, 0xFE, 0x7C, 0x38, 0x10};
-// Tilted 12x16 handheld vocal mic (perforated grille + collar + tapered handle)
-static const uint8_t PROGMEM micBmp[] = {
-    0x1C, 0x00, 0x3E, 0x00, 0x55, 0x00, 0xEB, 0x80, 0xD5, 0x80, 0xFE,
-    0x00, 0x7C, 0xC0, 0x31, 0xC0, 0x03, 0x80, 0x01, 0xC0, 0x00, 0xA0,
-    0x00, 0xE0, 0x00, 0x60, 0x00, 0x60, 0x00, 0x30, 0x00, 0x30};
 
 static void drawSingingMicSprite(int x, int y, bool mirrorRightHand) {
   auto mx = [&](int dx) -> int { return mirrorRightHand ? (x + 30 - dx) : (x + dx); };
@@ -1208,23 +1222,14 @@ static void drawCameoProps(const CameoPose &cp, int mx, int myBase, int eyeLeftO
     break;
   }
 
-  case CAMEO_STRETCH: {
-    if (cp.t < 2450UL && ((cp.t / 180UL) & 1) == 0) {
-      drawOneFlourishGlyph(FL_SPARKLE, 7, 2, false);
-      drawOneFlourishGlyph(FL_SPARKLE, 120, 2, false);
-    }
+  case CAMEO_STRETCH:
     break;
-  }
 
   default:
     break;
   }
 
-  if (cp.showAfterSparkle) {
-    drawOneFlourishGlyph((((now / 280UL) & 1) == 0) ? FL_HEART : FL_SPARKLE,
-                         minI(122, maxI(118, eyeRightOuter + 4)),
-                         3 + iround(swing(now, 320.0f) * 1.5f), false);
-  }
+  (void)cp.showAfterSparkle;
 }
 
 static void drawOneFlourishGlyph(Flourish fl, int x, int y, bool smallOnly) {
@@ -1271,36 +1276,11 @@ static void drawOneFlourishGlyph(Flourish fl, int x, int y, bool smallOnly) {
 }
 
 static void drawFlourishAt(uint32_t now, const FaceRenderState &rs) {
-  if (rs.flourish == FL_NONE)
-    return;
-  uint32_t dt = now - rs.flourishT0;
-  if (dt > 1300) {
+  (void)now;
+  // Lip-originating sparkle/flourish particles intentionally disabled
+  if (rs.flourish != FL_NONE) {
     Flourish expected = rs.flourish;
     flourish.compare_exchange_strong(expected, FL_NONE);
-    return;
-  }
-  if (rs.emotion == EMOTION_SLEEPING)
-    return;
-  float p = dt / 1300.0f;
-  if (p > 0.85f)
-    return;
-  // Ease-out rise with a little side-to-side float
-  float e = 1.0f - (1.0f - p) * (1.0f - p);
-  int y = 50 - iround(e * 26.0f);
-  int dx = iround(swing(dt, 120.0f) * 3.0f * p);
-  // Flicker out near the end instead of vanishing abruptly
-  if (!(p > 0.7f && ((now / 60) & 1))) {
-    drawOneFlourishGlyph(rs.flourish, 64 + dx, y, false);
-  }
-  // Secondary trailing mini-particle for extra sparkle
-  if (dt > 180) {
-    float p2 = (float)(dt - 180) / 1120.0f;
-    if (p2 < 0.80f && !(p2 > 0.65f && (((now + 30) / 60) & 1))) {
-      float e2 = 1.0f - (1.0f - p2) * (1.0f - p2);
-      int y2 = 52 - iround(e2 * 22.0f);
-      int dx2 = -iround(swing(dt, 140.0f) * 4.0f * p2);
-      drawOneFlourishGlyph(rs.flourish, 64 + 7 + dx2, y2, true);
-    }
   }
 }
 
@@ -1494,13 +1474,17 @@ static void drawDizzySpiral(int cx, int cy, int maxR, uint32_t now,
 }
 
 static void drawThickRoundLine(int x0, int y0, int x1, int y1, int rad) {
-  int dx = x1 - x0;
-  int dy = y1 - y0;
-  int steps = maxI(1, maxI(abs(dx), abs(dy)));
-  for (int i = 0; i <= steps; i++) {
-    int px = x0 + (dx * i) / steps;
-    int py = y0 + (dy * i) / steps;
-    display.fillCircle(px, py, rad, SSD1306_WHITE);
+  if (rad <= 0) {
+    display.drawLine(x0, y0, x1, y1, SSD1306_WHITE);
+    return;
+  }
+  const int r2 = rad * rad;
+  for (int dy = -rad; dy <= rad; dy++) {
+    for (int dx = -rad; dx <= rad; dx++) {
+      if (dx * dx + dy * dy <= r2) {
+        display.drawLine(x0 + dx, y0 + dy, x1 + dx, y1 + dy, SSD1306_WHITE);
+      }
+    }
   }
 }
 
@@ -1683,14 +1667,82 @@ void drawFace(float soundLevel) {
   } else if (rs.emotion == EMOTION_DIZZY) {
     spkTilt = swing(now, 180.0f) * 2.2f;
   }
+  static uint32_t s_spkExprNextAt = 0;
+  static uint8_t s_spkExprIdx = 0;
+  static float s_spkScaleL = 1.0f, s_spkScaleR = 1.0f;
+  static float s_spkLidL = 0.0f, s_spkLidR = 0.0f;
+  static float s_spkCheekL = 0.0f, s_spkCheekR = 0.0f;
+  static float s_spkExprTilt = 0.0f;
+
+  const bool allowTalkMicroExpr =
+      !reducedMotionEnabled.load() && !cameo.active && !isSingingMood &&
+      (speechActive || rs.emotion == EMOTION_SPEAKING) &&
+      (rs.emotion == EMOTION_SPEAKING || rs.emotion == EMOTION_IDLE ||
+       rs.emotion == EMOTION_HAPPY || rs.emotion == EMOTION_CURIOUS);
+  {
+    float tgtScaleL = 1.0f, tgtScaleR = 1.0f;
+    float tgtLidL = 0.0f, tgtLidR = 0.0f;
+    float tgtCheekL = 0.0f, tgtCheekR = 0.0f;
+    float tgtExprTilt = 0.0f;
+    if (allowTalkMicroExpr) {
+      if (s_spkExprNextAt == 0 || (int32_t)(now - s_spkExprNextAt) >= 0) {
+        s_spkExprIdx = (uint8_t)((s_spkExprIdx + 1 + random(0, 3)) % 5);
+        s_spkExprNextAt = now + 1400UL + (uint32_t)random(0, 1400);
+      }
+      switch (s_spkExprIdx) {
+      case 1: // One eye softly squinted, other attentive ("ek choti ek badi")
+        tgtScaleL = 0.80f;
+        tgtScaleR = 1.05f;
+        tgtLidL = 2.5f;
+        tgtCheekL = 1.5f;
+        tgtExprTilt = -1.1f;
+        break;
+      case 2: // Gentle earnest squint on both eyes
+        tgtScaleL = 0.84f;
+        tgtScaleR = 0.84f;
+        tgtLidL = 2.0f;
+        tgtLidR = 2.0f;
+        tgtCheekL = 2.2f;
+        tgtCheekR = 2.2f;
+        break;
+      case 3: // Opposite asymmetric squint (right slightly smaller, left open)
+        tgtScaleL = 1.06f;
+        tgtScaleR = 0.78f;
+        tgtLidR = 2.8f;
+        tgtCheekR = 1.5f;
+        tgtExprTilt = 1.1f;
+        break;
+      case 4: // Lightly engaged / soft cheek lift
+        tgtScaleL = 0.96f;
+        tgtScaleR = 0.96f;
+        tgtCheekL = 1.8f;
+        tgtCheekR = 1.8f;
+        break;
+      case 0:
+      default:
+        break;
+      }
+    } else {
+      s_spkExprNextAt = 0;
+    }
+    const float kExpr = 1.0f - expf(-5.0f * dt);
+    s_spkScaleL = approachK(s_spkScaleL, tgtScaleL, kExpr);
+    s_spkScaleR = approachK(s_spkScaleR, tgtScaleR, kExpr);
+    s_spkLidL = approachK(s_spkLidL, tgtLidL, kExpr);
+    s_spkLidR = approachK(s_spkLidR, tgtLidR, kExpr);
+    s_spkCheekL = approachK(s_spkCheekL, tgtCheekL, kExpr);
+    s_spkCheekR = approachK(s_spkCheekR, tgtCheekR, kExpr);
+    s_spkExprTilt = approachK(s_spkExprTilt, tgtExprTilt, kExpr);
+  }
+
   if (speechActive || rs.emotion == EMOTION_SPEAKING) {
     if (rs.emotion == EMOTION_SPEAKING || rs.emotion == EMOTION_HAPPY ||
         rs.emotion == EMOTION_EXCITED || rs.emotion == EMOTION_PROUD ||
         rs.emotion == EMOTION_CURIOUS || rs.emotion == EMOTION_CUTE) {
-      spkTilt = swing(now, 3600.0f) * 0.85f;
+      spkTilt = swing(now, 3600.0f) * 0.75f + s_spkExprTilt;
     }
-    if (s_spkStressEye > 0.12f) {
-      spkEyePerk = clampf((s_spkStressEye - 0.12f) * 1.8f, 0.0f, 1.5f);
+    if (s_spkStressEye > 0.18f) {
+      spkEyePerk = clampf((s_spkStressEye - 0.18f) * 1.1f, 0.0f, 0.8f);
     }
   }
 
@@ -1703,27 +1755,27 @@ void drawFace(float soundLevel) {
     ty += gazeMicroY;
   }
   if (rs.emotion == EMOTION_THINKING) {
-    // Varied thinking gaze choreography matching current ThinkMood
+    // Natural human eye-accessing gaze cues (slow deliberate shifts, never jittery)
     switch (rs.thinkMood) {
     case THINK_CURIOUS_LEFT:
-      tx = -2.6f + swing(now, 2200.0f) * 0.5f;
-      ty = -3.6f + swing(now, 1800.0f) * 0.35f;
+      tx = -2.8f + swing(now, 2400.0f) * 0.45f;
+      ty = -4.0f + swing(now, 1900.0f) * 0.35f;
       break;
     case THINK_DEEP_CALCULATE:
-      tx = swing(now, 900.0f) * 3.8f;
-      ty = -1.6f + cwing(now, 650.0f) * 0.5f;
+      tx = 1.2f + swing(now, 2800.0f) * 1.4f;
+      ty = -2.8f + cwing(now, 2100.0f) * 0.4f;
       break;
     case THINK_RECALL_SKY:
-      tx = swing(now, 1800.0f) * 1.6f;
-      ty = -5.0f + swing(now, 1300.0f) * 0.4f;
+      tx = 1.4f + swing(now, 2500.0f) * 0.9f;
+      ty = -4.8f + swing(now, 1800.0f) * 0.35f;
       break;
     case THINK_PUZZLED_TILT:
-      tx = -1.6f + swing(now, 1250.0f) * 1.8f;
-      ty = -3.2f + cwing(now, 1000.0f) * 0.6f;
+      tx = -2.2f + swing(now, 2600.0f) * 0.8f;
+      ty = -3.4f + cwing(now, 2000.0f) * 0.4f;
       break;
     case THINK_AHA_BREW:
-      tx = 3.2f + swing(now, 1500.0f) * 0.8f;
-      ty = -2.2f + swing(now, 1200.0f) * 0.4f;
+      tx = 2.8f + swing(now, 2000.0f) * 0.6f;
+      ty = -3.6f + swing(now, 1600.0f) * 0.35f;
       break;
     case THINK_QUIZZICAL_RIGHT:
     default:
@@ -1874,10 +1926,9 @@ void drawFace(float soundLevel) {
     }
     break;
   case EMOTION_SPEAKING: {
-    // Calm conversational nod without vertical eyeball jitter
-    offY = swing(now, 1400.0f) * 0.35f + s_spkAmpEye * 0.85f +
-           s_spkStressEye * 0.55f;
-    sc = 1.0f + s_spkAmpEye * 0.015f;
+    // Calm conversational nod without continuously ballooning both eyes
+    offY = swing(now, 1400.0f) * 0.35f + s_spkAmpEye * 0.75f +
+           s_spkStressEye * 0.40f;
     break;
   }
   case EMOTION_EXCITED:
@@ -2091,8 +2142,11 @@ void drawFace(float soundLevel) {
   int cxL = 64 - gap + scleraShiftX + convPx;
   int cxR = 64 + gap + scleraShiftX - convPx;
 
-  float hLf = hBaseReact * openL;
-  float hRf = hBaseReact * clampf(faceNow.hR * (cameo.active ? cameo.hRScale : 1.0f), 0.1f, 2.0f) * openR;
+  float hLf = hBaseReact * openL * s_spkScaleL;
+  float hRf = hBaseReact *
+              clampf(faceNow.hR * (cameo.active ? cameo.hRScale : 1.0f), 0.1f,
+                     2.0f) *
+              openR * s_spkScaleR;
   if (cameo.active) {
     if (cameo.closeAmtL > 0.001f)
       hLf += (5.0f - hLf) * clampf(cameo.closeAmtL, 0.0f, 1.0f);
@@ -2110,10 +2164,12 @@ void drawFace(float soundLevel) {
   float singCheekAdd = isSingingMood ? (singCloseAmt * 11.0f) : 0.0f;
   float cheekL = (cameo.active && cameo.closeAmtL > 0.01f)
                      ? 0.0f
-                     : (faceNow.cheek * speechCheekScale + spkCheekBump + singCheekAdd);
+                     : (faceNow.cheek * speechCheekScale + spkCheekBump +
+                        s_spkCheekL + singCheekAdd);
   float cheekR = (cameo.active && cameo.closeAmtR > 0.01f)
                      ? 0.0f
-                     : (faceNow.cheekR * speechCheekScale + spkCheekBump + singCheekAdd);
+                     : (faceNow.cheekR * speechCheekScale + spkCheekBump +
+                        s_spkCheekR + singCheekAdd);
   if (eyeBlinking) {
     // Arch (happy) eyes never fully disappear while blinking
     if (cheekL >= 5 && hLf < 3)
@@ -2182,10 +2238,10 @@ void drawFace(float soundLevel) {
                                                    : cameo.extraLidIn)
                       : 0.0f;
   float cLidOut = cameo.active ? cameo.extraLidOut : 0.0f;
-  int lidInL = maxI(0, iround(faceNow.lidIn + extraLid + cLidInL));
-  int lidOutL = maxI(0, iround(faceNow.lidOut + extraLid + cLidOut));
-  int lidInR = maxI(0, iround(faceNow.lidInR + extraLid + cLidInR));
-  int lidOutR = maxI(0, iround(faceNow.lidOutR + extraLid + cLidOut));
+  int lidInL = maxI(0, iround(faceNow.lidIn + extraLid + s_spkLidL + cLidInL));
+  int lidOutL = maxI(0, iround(faceNow.lidOut + extraLid + s_spkLidL * 0.5f + cLidOut));
+  int lidInR = maxI(0, iround(faceNow.lidInR + extraLid + s_spkLidR + cLidInR));
+  int lidOutR = maxI(0, iround(faceNow.lidOutR + extraLid + s_spkLidR * 0.5f + cLidOut));
 
   display.clearDisplay();
   bool gl = (faceNow.glint > 0.5f) || (reactNorm > 0.25f) ||
@@ -2228,30 +2284,10 @@ void drawFace(float soundLevel) {
     }
   }
 
-  float effectiveBlush =
-      fmaxf(faceNow.blush, cameo.active ? cameo.blush : 0.0f);
-  if (effectiveBlush > 0.2f) {
-    bool isHeartMood =
-        (rs.emotion == EMOTION_HEARTS) ||
-        (rs.emotion == EMOTION_PETTED && rs.petMood == PET_LOVE);
-    auto calcBlushTopY = [&](int eyeCy, int eyeH, int eyeW, int eyeCheek) {
-      bool isArch = !isHeartMood && eyeH > 3 &&
-                    ((eyeCheek >= 11 && eyeCheek >= (eyeH * 38) / 100) ||
-                     (eyeCheek >= 9 && eyeH <= 16));
-      int eyeBot = isArch ? (eyeCy + maxI(4, minI(6, eyeW / 6)) / 2 + 3)
-                          : (eyeCy + eyeH - eyeH / 2);
-      // Keep >=4px clear gap below rendered eye bottom without hugging screen edge
-      return minI(55, maxI(eyeCy + 8, eyeBot + 4));
-    };
-    int blushYL = calcBlushTopY(cyL, hL, wL, iround(cheekL));
-    int blushYR = calcBlushTopY(cyR, hR, wR, iround(cheekR));
-    int shiftL =
-        (rs.emotion == EMOTION_CRYING) ? maxI(13, wL / 3) : maxI(9, wL / 4);
-    int shiftR =
-        (rs.emotion == EMOTION_CRYING) ? maxI(13, wR / 3) : maxI(9, wR / 4);
-    drawBlushMarks(maxI(9, cxL - shiftL), blushYL, effectiveBlush);
-    drawBlushMarks(minI(118, cxR + shiftR), blushYR, effectiveBlush);
-  }
+  // Under-eye blush/crinkle marks intentionally omitted across all emotions
+  // for clean monochrome OLED eyes.
+  (void)faceNow.blush;
+  (void)drawBlushMarks;
 
   // ---- Mouth (hidden completely in EMO-style EMOTION_SINGING so big mic shines)
   int mx = 64 + iround((headLagX + offX) * 0.35f);
@@ -2410,62 +2446,56 @@ void drawFace(float soundLevel) {
   };
 
   if (rs.emotion == EMOTION_THINKING) {
+    auto drawThoughtTrail = [&](bool onLeft, bool brightTip) {
+      float p = (float)(now % 1200UL) / 1200.0f;
+      if (onLeft) {
+        int bx = minI(10, maxI(7, eyeLeftOuter - 3));
+        if (p > 0.15f && bx + 1 < eyeLeftOuter)
+          display.fillCircle(bx, 13, 1, SSD1306_WHITE);
+        if (p > 0.45f)
+          display.fillCircle(maxI(5, bx - 2), 9, 2, SSD1306_WHITE);
+        if (p > 0.72f) {
+          int b3x = maxI(3, bx - 6);
+          display.fillCircle(b3x, 4, 3, SSD1306_WHITE);
+          if (!brightTip)
+            display.drawPixel(b3x + 1, 3, SSD1306_BLACK);
+        }
+      } else {
+        int bx = maxI(117, minI(120, eyeRightOuter + 3));
+        if (p > 0.15f && bx - 1 > eyeRightOuter)
+          display.fillCircle(bx, 13, 1, SSD1306_WHITE);
+        if (p > 0.45f)
+          display.fillCircle(minI(122, bx + 2), 9, 2, SSD1306_WHITE);
+        if (p > 0.72f) {
+          int b3x = minI(124, bx + 6);
+          display.fillCircle(b3x, 4, 3, SSD1306_WHITE);
+          if (!brightTip)
+            display.drawPixel(b3x - 1, 3, SSD1306_BLACK);
+        }
+      }
+    };
+
     switch (rs.thinkMood) {
     case THINK_CURIOUS_LEFT:
-      if (!eyeBlinking) {
-        int qx = maxI(3, minI(10, eyeLeftOuter - 5));
-        int qy = 2 + iround(swing(now, 240.0f) * 1.5f);
-        drawQuestionMarkGlyph(qx, maxI(1, qy));
-      }
+    case THINK_PUZZLED_TILT:
+      drawThoughtTrail(true, false);
       break;
     case THINK_DEEP_CALCULATE: {
-      int active = (int)((now / 260UL) % 3);
+      int active = (int)((now / 360UL) % 3);
       for (int i = 0; i < 3; i++) {
         display.fillCircle(57 + i * 7, 4, (i == active) ? 2 : 1,
                            SSD1306_WHITE);
       }
       break;
     }
-    case THINK_RECALL_SKY: {
-      int sx = 0, sy = 0;
-      if (placeTopRightBadge(3, 6, 3 + iround(swing(now, 280.0f) * 1.5f), sx,
-                             sy)) {
-        drawOneFlourishGlyph(FL_SPARKLE, sx, sy, (((now / 300UL) & 1) != 0));
-      }
+    case THINK_AHA_BREW:
+      drawThoughtTrail(false, true);
       break;
-    }
-    case THINK_PUZZLED_TILT:
-      if (!eyeBlinking) {
-        int qx = 0, qy = 0;
-        if (placeTopRightBadge(3, 8, 2 + iround(swing(now, 240.0f) * 1.5f), qx,
-                               qy)) {
-          drawQuestionMarkGlyph(qx, qy);
-        }
-      }
-      break;
-    case THINK_AHA_BREW: {
-      bool smallSpark = ((now / 260UL) & 1) != 0;
-      int sx = 0, sy = 0;
-      if (placeTopRightBadge(3, 6, 2, sx, sy)) {
-        drawOneFlourishGlyph(smallSpark ? FL_STAR : FL_SPARKLE, sx, sy, false);
-      }
-      break;
-    }
+    case THINK_RECALL_SKY:
     case THINK_QUIZZICAL_RIGHT:
-    default: {
-      float p = (float)(now % 1200UL) / 1200.0f;
-      int bx = maxI(117, minI(120, eyeRightOuter + 3));
-      if (p > 0.15f && bx - 1 > eyeRightOuter)
-        display.fillCircle(bx, 13, 1, SSD1306_WHITE);
-      if (p > 0.45f)
-        display.fillCircle(minI(122, bx + 2), 9, 2, SSD1306_WHITE);
-      if (p > 0.72f) {
-        int b3x = minI(124, bx + 6);
-        display.fillCircle(b3x, 4, 3, SSD1306_WHITE);
-        display.drawPixel(b3x - 1, 3, SSD1306_BLACK);
-      }
+    default:
+      drawThoughtTrail(false, false);
       break;
-    }
     }
   }
 
@@ -2539,20 +2569,7 @@ void drawFace(float soundLevel) {
     }
   }
 
-  if (rs.emotion == EMOTION_EXCITED) {
-    bool pulse = ((now / 220UL) & 1) == 0;
-    int sxR = 0, syR = 0;
-    if (placeTopRightBadge(3, 6, 4 + iround(swing(now, 320.0f) * 1.5f), sxR,
-                           syR)) {
-      drawOneFlourishGlyph(FL_SPARKLE, sxR, syR, !pulse);
-    }
-    int lx = maxI(3, minI(8, eyeLeftOuter - 4));
-    int ly = maxI(2, 4 - iround(swing(now, 320.0f) * 1.5f));
-    if (lx + 2 < eyeLeftOuter || ly + 6 < eyeTopL) {
-      drawOneFlourishGlyph(FL_SPARKLE, lx, ly, pulse);
-    }
-  }
-
+  // Side/top star & sparkle glyphs removed across all emotions (excited, proud, smug, dizzy)
   if (rs.emotion == EMOTION_CURIOUS && !eyeBlinking) {
     int qx = 0, qy = 0;
     if (placeTopRightBadge(3, 8, 2 + iround(swing(now, 420.0f) * 1.5f), qx,
@@ -2592,27 +2609,6 @@ void drawFace(float soundLevel) {
     display.drawLine(2, 10, 6, 11, SSD1306_WHITE);
     display.drawLine(126, 4, 122, 7, SSD1306_WHITE);
     display.drawLine(125, 10, 121, 11, SSD1306_WHITE);
-  }
-
-  if (rs.emotion == EMOTION_PROUD || rs.emotion == EMOTION_SMUG) {
-    int phase = (int)((now / 350UL) % 3);
-    int sx = 0, sy = 0;
-    int prefY = (phase == 0) ? 2 : (phase == 1 ? 5 : 3);
-    if (placeTopRightBadge(3, 5, prefY, sx, sy)) {
-      drawOneFlourishGlyph(FL_STAR, sx + (phase == 1 ? -1 : 0), sy,
-                           phase == 1);
-    }
-  }
-
-  if (rs.emotion == EMOTION_DIZZY) {
-    // Orbiting cartoon dizzy stars above the bridge between spirals
-    float p = (float)(now % 900UL) / 900.0f;
-    for (int k = 0; k < 2; k++) {
-      float ph = p + (float)k * 0.5f;
-      int sx = 64 + iround(fastSinNorm(ph + 0.25f) * 9.0f);
-      int sy = 7 + iround(fastSinNorm(ph) * 2.5f);
-      drawOneFlourishGlyph(FL_STAR, sx, sy - 2, (k & 1) != 0);
-    }
   }
 
   if (rs.emotion == EMOTION_PARTY) {

@@ -14,8 +14,12 @@ echo.
 echo [OK] Auto-start enabled in Windows Startup:
 echo      %LNK_PATH%
 echo.
+echo Stopping any old Kiwi Music Bridge instance before starting fresh...
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' OR Name='python.exe'\" | Where-Object { $_.CommandLine -like '*kiwi_music_server.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 echo Starting Kiwi Music Bridge in the background now...
 wscript.exe "%VBS_PATH%"
+timeout /t 2 /nobreak >nul
+powershell -NoProfile -Command "try { $r = Invoke-RestMethod -Uri 'http://127.0.0.1:8765/ping' -TimeoutSec 3; if ($r.ok) { Write-Host '[OK] Bridge health check passed: http://127.0.0.1:8765/ping' -ForegroundColor Green } } catch { Write-Host '[WARN] Bridge did not answer /ping yet; check music_bridge.log' -ForegroundColor Yellow }"
 
 for /f "delims=" %%i in ('python -c "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(('8.8.8.8',80)); print(s.getsockname()[0]); s.close()" 2^>nul') do set "LAN_IP=%%i"
 if "%LAN_IP%"=="" set "LAN_IP=127.0.0.1"

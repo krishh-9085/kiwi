@@ -121,7 +121,6 @@ static uint8_t s_sh1106ShadowBuf[kOledMirrorBytes];
 static bool s_sh1106ShadowValid = false;
 
 static bool sh1106WriteCmdList(const uint8_t *cmds, size_t len) {
-  Wire.setClock(s_activeI2cClockHz);
   size_t off = 0;
   while (off < len) {
     size_t chunk = len - off;
@@ -185,10 +184,10 @@ static bool initSh1106Panel() {
 static bool pushSh1106Frame(const uint8_t *buf, bool forceFull) {
   if (!buf)
     return false;
-  Wire.setClock(s_activeI2cClockHz);
   const uint8_t colLo = (uint8_t)(SH1106_COL_OFFSET & 0x0F);
   const uint8_t colHi = (uint8_t)(0x10 | ((SH1106_COL_OFFSET >> 4) & 0x0F));
   const uint8_t pages = (uint8_t)((SCREEN_HEIGHT + 7) / 8);
+  bool anchored = false;
 
   for (uint8_t page = 0; page < pages; page++) {
     const size_t pageOffset = (size_t)page * SCREEN_WIDTH;
@@ -197,6 +196,14 @@ static bool pushSh1106Frame(const uint8_t *buf, bool forceFull) {
     if (!forceFull && s_sh1106ShadowValid &&
         memcmp(row, shadowRow, SCREEN_WIDTH) == 0) {
       continue;
+    }
+    if (!anchored) {
+      const uint8_t anchorCmds[3] = {0x40, 0xD3, 0x00};
+      if (!sh1106WriteCmdList(anchorCmds, sizeof(anchorCmds))) {
+        s_sh1106ShadowValid = false;
+        return false;
+      }
+      anchored = true;
     }
 
     const uint8_t posCmds[3] = {(uint8_t)(0xB0 | page), colLo, colHi};
@@ -356,17 +363,15 @@ bool presentDisplay(bool force) {
     hsh *= 16777619u;
   }
 
-  if (!force && frameHashValid && hsh == lastFrameHash &&
-      (uint32_t)(now - lastPresentAt) < 1000)
+  bool unchanged = frameHashValid && (hsh == lastFrameHash);
+  if (!force && unchanged && (uint32_t)(now - lastPresentAt) < 1000)
     return false;
 
 #if OLED_DRIVER_SH1106
-  // Keep vertical start line & display offset anchored at 0 and flush via SH1106 pages
-  const uint8_t anchorCmds[3] = {0x40, 0xD3, 0x00};
-  bool fullRefresh = force || !s_sh1106ShadowValid ||
-                     (frameHashValid && hsh == lastFrameHash);
-  bool i2cOk = sh1106WriteCmdList(anchorCmds, sizeof(anchorCmds)) &&
-               pushSh1106Frame(buf, fullRefresh);
+  // Only push full 8-page frame when forced or shadow invalid; unchanged
+  // heartbeats use dirty-page comparison without re-sending all 1,024 B.
+  bool fullRefresh = force || !s_sh1106ShadowValid;
+  bool i2cOk = pushSh1106Frame(buf, fullRefresh);
   if (!i2cOk) {
     s_i2cFailCount++;
     frameHashValid = false;

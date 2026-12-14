@@ -583,6 +583,17 @@ static bool parsePctToken(const String &raw, int &outPct) {
   return true;
 }
 
+static void applyRgbColorPresetIdx(int i, String *outHi, String *outEn) {
+  bool wasOff = !rgbLedIsEnabled();
+  rgbLedSetEnabled(true);
+  rgbLedSetOverride(kRgbColorPresets[i].r, kRgbColorPresets[i].g,
+                    kRgbColorPresets[i].b);
+  if (wasOff)
+    saveConfig();
+  setLightOutputs(outHi, outEn, kRgbColorPresets[i].hiReply,
+                  kRgbColorPresets[i].enReply);
+}
+
 bool applyRgbLightAction(const String &paramIn, String *outHi, String *outEn) {
   String p = paramIn;
   p.trim();
@@ -671,14 +682,7 @@ bool applyRgbLightAction(const String &paramIn, String *outHi, String *outEn) {
   for (int i = 0; kRgbColorPresets[i].hiReply != nullptr; i++) {
     for (int k = 0; k < 6 && kRgbColorPresets[i].names[k] != nullptr; k++) {
       if (p == kRgbColorPresets[i].names[k]) {
-        bool wasOff = !rgbLedIsEnabled();
-        rgbLedSetEnabled(true);
-        rgbLedSetOverride(kRgbColorPresets[i].r, kRgbColorPresets[i].g,
-                          kRgbColorPresets[i].b);
-        if (wasOff)
-          saveConfig();
-        setLightOutputs(outHi, outEn, kRgbColorPresets[i].hiReply,
-                        kRgbColorPresets[i].enReply);
+        applyRgbColorPresetIdx(i, outHi, outEn);
         return true;
       }
     }
@@ -777,7 +781,10 @@ bool handleLightCommand(const String &qIn) {
       bool isAsciiWord = ((unsigned char)cname[0] < 0x80);
       bool hit = isAsciiWord ? matchWord(q, cname) : (q.indexOf(cname) >= 0);
       if (hit) {
-        return respond(kRgbColorPresets[i].names[0]);
+        applyRgbColorPresetIdx(i, &hiReply, &enReply);
+        soundPetSparkle();
+        speakText(isHi ? hiReply : enReply);
+        return true;
       }
     }
   }

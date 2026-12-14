@@ -19,7 +19,8 @@ void finalizeWifiConnected();
 void finalizeWifiOffline();
 void maintainWiFi();
 
-// ---------- NTP Time Sync ----------
+// ---------- NTP Time Sync & Timezone ----------
+void applyConfiguredTimezone();
 void startNtpAsync();
 bool checkNtpSync();
 bool syncTimeFromNTP();

@@ -700,6 +700,14 @@ bool executeRobotAction(const String &actionCmd) {
       stopMusicStream();
       return true;
     }
+    KIWI_NORMALIZE_CMD_QUERY(lastTranscribedQuestion, qUser)
+    KIWI_NORMALIZE_CMD_QUERY(q, qParam)
+    if (!hasExplicitMusicKeyword(qUser) &&
+        (isSpokenRecitationOrStoryQuery(qUser) ||
+         isSpokenRecitationOrStoryQuery(qParam))) {
+      addTerminalLog("[ACTION] Ignored music action for recitation/story query: " + q);
+      return false;
+    }
     if (q.length() > 0 && isMusicBridgeConfigured()) {
       bool ok = streamMusicFromBridge(q);
       addTerminalLog("[ACTION] Music stream '" + q + "': " + String(ok ? "OK" : "FAIL"));

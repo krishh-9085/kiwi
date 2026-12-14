@@ -33,7 +33,27 @@ static uint32_t sampleExpMs(uint32_t minMs, uint32_t meanExtraMs,
 }
 
 static inline float idleApproach(float cur, float tgt, float rate, float dt) {
+  if (fabsf(tgt - cur) < 1e-4f)
+    return tgt;
   return cur + (tgt - cur) * (1.0f - expf(-rate * dt));
+}
+
+static inline bool getCachedLocalTm(struct tm &outTm) {
+  static time_t s_lastSec = 0;
+  static struct tm s_cachedTm = {};
+  static bool s_hasCached = false;
+  time_t nowT = time(nullptr);
+  if (nowT <= 0)
+    return false;
+  if (!s_hasCached || nowT != s_lastSec) {
+    localtime_r(&nowT, &s_cachedTm);
+    if (s_cachedTm.tm_year <= (2016 - 1900))
+      return false;
+    s_lastSec = nowT;
+    s_hasCached = true;
+  }
+  outTm = s_cachedTm;
+  return true;
 }
 
 
@@ -421,7 +441,7 @@ static int pickWeightedIdleMood() {
   bool isNight = false;
   if (timeSynced) {
     struct tm ti;
-    if (getLocalTime(&ti, 5)) {
+    if (getCachedLocalTm(ti)) {
       int h = ti.tm_hour;
       isDay = (h >= 7 && h < 19);
       isNight = (h >= 20 || h < 6);
@@ -630,7 +650,7 @@ void updateIdleVariety() {
   float timeRamp = 0.0f;
   if (timeSynced) {
     struct tm ti;
-    if (getLocalTime(&ti, 5)) {
+    if (getCachedLocalTm(ti)) {
       int32_t secOfDay = (int32_t)ti.tm_hour * 3600 +
                          (int32_t)ti.tm_min * 60 + (int32_t)ti.tm_sec;
       // Ramp in 20:30..21:00 (1800s), hold overnight, ease out 06:00..06:30

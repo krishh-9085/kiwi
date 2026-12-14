@@ -376,24 +376,7 @@ static String generateHungerSpeechLlm(HungerEvent event, MealType meal,
   res.replace("\n", " ");
   res.trim();
 
-  auto nextTerminator = [&](int from) -> int {
-    int p = res.indexOf('.', from);
-    int e = res.indexOf('!', from);
-    int q = res.indexOf('?', from);
-    int best = -1;
-    if (p > 0 && (best == -1 || p < best)) best = p;
-    if (e > 0 && (best == -1 || e < best)) best = e;
-    if (q > 0 && (best == -1 || q < best)) best = q;
-    return best;
-  };
-  int cut = nextTerminator(0);
-  if (cut >= 0 && cut < 15) {
-    int secondCut = nextTerminator(cut + 1);
-    if (secondCut > 0) cut = secondCut;
-  }
-  if (cut >= 15 && cut < (int)res.length() - 1) {
-    res = res.substring(0, cut + 1);
-  }
+  trimToFirstSentence(res, 15);
 
   Serial.printf("[HUNGER] Dynamic LLM speech: \"%s\"\n", res.c_str());
   return res;
@@ -817,11 +800,9 @@ void checkHungerBehavior() {
   }
 
   // Night Quiet Hours: 10:00 PM (22:00) to 7:00 AM (07:00) or active sleep
+  // Only clear active hunger states; never wipe user-triggered Angry/Cute!
   if (isNightQuietTime()) {
-    if (s_hungerState != HUNGER_SATISFIED || s_pendingEvent != H_EVENT_NONE ||
-        (!inCircadianSleep.load() && !manualSleep.load() &&
-         (currentEmotion.load() == EMOTION_CUTE ||
-          currentEmotion.load() == EMOTION_ANGRY))) {
+    if (s_hungerState != HUNGER_SATISFIED || s_pendingEvent != H_EVENT_NONE) {
       clearHungerState(false);
     }
     return;

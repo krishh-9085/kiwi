@@ -24,9 +24,12 @@ bool handleEmotionCommand(const String &qIn) {
   // Never hijack explicit personality switch requests, informational
   // questions, or stories/poems/dramas meant for the LLM
   if (hasWord(q, {"personality", "persona", "style", "avatar", "avtar",
-                  "story", "kahani", "kahaani", "drama", "poem", "kavita",
-                  "shayari", "sawal", "question"}) ||
-      hasAny(q, {"पर्सनैलिटी", "कहानी", "कविता", "शायरी",
+                  "story", "kahani", "kahaani", "khani", "drama", "poem",
+                  "kavita", "shayari", "chalisa", "chalisaa", "chalisha",
+                  "mantra", "aarti", "bhajan", "katha", "stotra", "shlok",
+                  "shloka", "padho", "padh", "sunao", "sawal", "question"}) ||
+      hasAny(q, {"पर्सनैलिटी", "कहानी", "कविता", "शायरी", "चालीसा",
+                 "मंत्र", "आरती", "भजन", "कथा", "श्लोक", "पढ़ो", "सुनाओ",
                  "सवाल", "ड्रामा", "why do", "why does", "what is",
                  "who is", "explain", "meaning of", "history of", "recipe",
                  "difference between"})) {

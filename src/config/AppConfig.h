@@ -37,7 +37,7 @@ extern uint32_t bootSetupEnterAt;
 #define PIN_RGB_LED 48     // Built-in WS2812 RGB LED on ESP32-S3
 
 // ---------- Audio Amplifier & Speaker Profile ----------
-// 1 = Coin-size 8-ohm 1W crisp-voice DSP (350 Hz HPF + 450 Hz de-mud + 3.2 kHz crisp boost, calibrated for MAX98357A +15dB)
+// 1 = 20x30x5.5mm 8-ohm 2W micro-speaker DSP (420 Hz HPF + 1.2 kHz loudness + 3.0 kHz crisp boost, MAX98357A +15dB)
 // 0 = Original 4-ohm 3W full-range speaker profile (flat EQ, 2.6x gain, 0.35 tone peak)
 #ifndef SPEAKER_COIN_8OHM_1W
 #define SPEAKER_COIN_8OHM_1W 1
@@ -45,7 +45,7 @@ extern uint32_t bootSetupEnterAt;
 
 #ifndef SPEAKER_MAX_GAIN
 #if SPEAKER_COIN_8OHM_1W
-#define SPEAKER_MAX_GAIN 3.40f // Clean digital makeup gain calibrated for 8-ohm 1W + MAX98357A GAIN->GND (+15 dB) without rail clipping
+#define SPEAKER_MAX_GAIN 3.60f // Loud crisp output tuned for 20x30x5.5mm 8-ohm 2W + MAX98357A (+15 dB)
 #else
 #define SPEAKER_MAX_GAIN 2.6f // Master digital makeup gain for 4-ohm 3W / MAX98357A (2.6x = +8.3 dB)
 #endif
@@ -88,7 +88,7 @@ extern const char *NTP_SERVER_2;
 #define RECORD_SECONDS 15
 #define AUDIO_FRAMES 256
 #define MIC_SLOT_OFFSET 0
-#define MIC_GAIN 4.5f
+#define MIC_GAIN 6.5f
 #define UPLOAD_BATCH 1024
 #define LLM_MAX_TOKENS 3072
 #define TTS_MAX_CHARS 1200

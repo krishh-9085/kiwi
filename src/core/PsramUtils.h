@@ -53,17 +53,20 @@ public:
   }
 
   PsramString(PsramString &&other) noexcept
-      : data_(other.data_), len_(other.len_) {
+      : data_(other.data_), len_(other.len_), cap_(other.cap_) {
     other.data_ = nullptr;
     other.len_ = 0;
+    other.cap_ = 0;
   }
   PsramString &operator=(PsramString &&other) noexcept {
     if (this != &other) {
       clear();
       data_ = other.data_;
       len_ = other.len_;
+      cap_ = other.cap_;
       other.data_ = nullptr;
       other.len_ = 0;
+      other.cap_ = 0;
     }
     return *this;
   }
@@ -72,19 +75,37 @@ public:
     kiwiPsramFree(data_);
     data_ = nullptr;
     len_ = 0;
+    cap_ = 0;
   }
 
   void set(const char *s, size_t n) {
-    clear();
-    if (!s || n == 0)
+    if (!s || n == 0) {
+      if (data_) {
+        data_[0] = '\0';
+      }
+      len_ = 0;
       return;
+    }
+    // Reuse existing buffer when capacity fits, handling self-overlap safely
+    if (data_ && n + 1 <= cap_) {
+      if (s != data_) {
+        memmove(data_, s, n);
+      }
+      data_[n] = '\0';
+      len_ = n;
+      return;
+    }
     char *buf = (char *)kiwiPsramAlloc(n + 1);
-    if (!buf)
+    if (!buf) {
+      clear();
       return;
+    }
     memcpy(buf, s, n);
     buf[n] = '\0';
+    kiwiPsramFree(data_);
     data_ = buf;
     len_ = n;
+    cap_ = n + 1;
   }
 
   void set(const String &s) { set(s.c_str(), s.length()); }
@@ -117,4 +138,5 @@ public:
 private:
   char *data_ = nullptr;
   size_t len_ = 0;
+  size_t cap_ = 0;
 };

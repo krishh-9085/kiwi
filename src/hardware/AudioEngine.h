@@ -23,6 +23,7 @@ bool spkWriteAll(const void *data, size_t bytes);
 bool spkFlush();
 void spkPushSample(int16_t s);
 void spkBeginSpeech();
+void spkBeginMusic();
 void spkEndSpeech();
 void spkAbortSpeech();
 void audioSleepPrepare();
@@ -30,7 +31,7 @@ void audioSleepWake();
 void makeWavHeader(uint8_t *h, uint32_t dataSize);
 
 // ---------- Tone Synthesis Engine ----------
-void playToneQueue(Tone *tones, int count, bool lipSync = false,
+void playToneQueue(const Tone *tones, int count, bool lipSync = false,
                    float gainScale = 1.0f);
 void updateTonePlayer();
 void toneStop();

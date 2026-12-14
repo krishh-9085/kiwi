@@ -205,7 +205,7 @@ void tickFace() {
     return;
   }
   if (showClockScreen) {
-    if (!transActive && (uint32_t)(now - s_lastScreenDrawAt) < 200) {
+    if (!transActive && (uint32_t)(now - s_lastScreenDrawAt) < 500) {
       displayUnlock();
       return;
     }
@@ -268,9 +268,8 @@ static TaskHandle_t s_uiTaskHandle = NULL;
 
 static void uiDisplayTask(void *params) {
   const uint32_t stepMs = activeFaceStepMs();
-  Serial.println("[UI_TASK] Dedicated Display & NeoPixel worker running on Core " +
-                 String(xPortGetCoreID()) + " (" + String(1000UL / stepMs) +
-                 " Hz max)");
+  Serial.printf("[UI_TASK] Dedicated Display & NeoPixel worker running on Core %d (%lu Hz max)\n",
+                (int)xPortGetCoreID(), (unsigned long)(1000UL / stepMs));
   TickType_t xLastWakeTime = xTaskGetTickCount();
   const TickType_t xFrequency = pdMS_TO_TICKS(stepMs);
 

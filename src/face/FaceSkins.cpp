@@ -7,7 +7,6 @@
 #include "hardware/SoundLevel.h"
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#include <Wire.h>
 #include <math.h>
 
 static inline int minI(int a, int b) { return a < b ? a : b; }
@@ -26,58 +25,9 @@ static inline float getDynamicPupilScale(float lo, float hi) {
   return clampf(s, lo, hi);
 }
 
-// Fast 4-way quadrant-symmetric superellipse (|x/a|^4 + |y/b|^4 <= 1).
-// Eliminates full polygon scan and int64 division.
-static void fillSquircle(int x0, int top, int w, int h, int cx, int cy) {
-  if (w < 12 || h < 10) {
-    int rad = minI(w, h) / 3;
-    if (rad < 1)
-      rad = 1;
-    display.fillRoundRect(x0, top, w, h, rad, SSD1306_WHITE);
-    return;
-  }
-
-  const float a = (float)w * 0.5f;
-  const float b = (float)h * 0.5f;
-  const int yMin = top;
-  const int yMax = top + h - 1;
-  const int xMin = x0;
-  const int xMax = x0 + w - 1;
-  const int maxDy = maxI(yMax - cy, cy - yMin);
-
-  for (int dy = 0; dy <= maxDy; dy++) {
-    float v = (float)dy / b;
-    float dxF = 0.0f;
-    if (v < 1.0f) {
-      float v2 = v * v;
-      float rem = 1.0f - v2 * v2;
-      if (rem > 0.0f)
-        dxF = a * sqrtf(sqrtf(rem));
-    }
-    int dx = (int)lroundf(dxF);
-    int lx = maxI(xMin, cx - dx);
-    int rx = minI(xMax, cx + dx);
-    int span = rx - lx + 1;
-    if (span <= 0)
-      continue;
-
-    int yTop = cy - dy;
-    if (yTop >= yMin && yTop <= yMax) {
-      display.drawFastHLine(lx, yTop, span, SSD1306_WHITE);
-    }
-    if (dy > 0) {
-      int yBot = cy + dy;
-      if (yBot >= yMin && yBot <= yMax) {
-        display.drawFastHLine(lx, yBot, span, SSD1306_WHITE);
-      }
-    }
-  }
-}
-
 // Slanted eyelid mask (angry / sad / sleepy / thinking). Two black triangles
 // form a quad that slopes from the left lid height to the right lid height.
-static inline void maskLids(int x0, int x1, int top, int lidIn, int lidOut,
-                            bool isLeft) {
+void maskEyeLids(int x0, int x1, int top, int lidIn, int lidOut, bool isLeft) {
   if (lidIn <= 0 && lidOut <= 0)
     return;
   int lL = isLeft ? lidOut : lidIn;
@@ -89,7 +39,7 @@ static inline void maskLids(int x0, int x1, int top, int lidIn, int lidOut,
 }
 
 // Cheek mask (happy / laughing arch). A big black circle bites the lower edge.
-static inline void maskCheek(int cx, int bot, int w, int cheek) {
+void maskEyeCheek(int cx, int bot, int w, int cheek) {
   if (cheek > 1) {
     int R = w * 7 / 10;
     display.fillCircle(cx, bot - cheek + R, R, SSD1306_BLACK);
@@ -142,73 +92,84 @@ static void drawSkinHeartEye(int cx, int cy, int w, int h, bool pixelated) {
   const int heartH = maxI(12, minI(42, h));
   const int spanRows = minI(44, heartH);
   const int yTop = cy - spanRows / 2;
-  const float halfW = (float)heartW * 0.5f;
 
-  int16_t minDx[44];
-  int16_t maxDx[44];
-  for (int r = 0; r < spanRows; r++) {
-    minDx[r] = -1;
-    maxDx[r] = -1;
-  }
+  // Cache horizontal span table for (heartW, heartH): avoids ~185 sinf/cosf
+  // calls per eye on every frame when heart pulse holds steady.
+  static int s_cachedW = -1;
+  static int s_cachedH = -1;
+  static int s_cachedCleftR = 0;
+  static int16_t s_cachedMinDx[44];
+  static int16_t s_cachedMaxDx[44];
 
-  auto heartPoint = [&](float t, int &outR, int &outDx, float &outYRaw) {
-    float s = sinf(t);
-    float xRaw = 16.0f * s * s * s;
-    float yRaw = -(13.0f * cosf(t) - 5.0f * cosf(2.0f * t) -
-                   2.0f * cosf(3.0f * t) - cosf(4.0f * t));
-    outYRaw = yRaw;
-    float ny = clampf((yRaw + 11.9f) / 28.9f, 0.0f, 1.0f);
-    outR = (int)lroundf(ny * (float)(spanRows - 1));
-    outDx = (int)lroundf((xRaw / 16.0f) * halfW);
-  };
-
-  int prevR = 0, prevDx = 0;
-  float prevYRaw = 0.0f;
-  heartPoint(0.0f, prevR, prevDx, prevYRaw);
-
-  const int STEPS = 36;
-  for (int step = 1; step <= STEPS; step++) {
-    float t = ((float)step / (float)STEPS) * 3.1415927f;
-    int curR = 0, curDx = 0;
-    float curYRaw = 0.0f;
-    heartPoint(t, curR, curDx, curYRaw);
-
-    bool goingUp = (curYRaw <= prevYRaw);
-    int rStart = minI(prevR, curR);
-    int rEnd = maxI(prevR, curR);
-    for (int r = rStart; r <= rEnd; r++) {
-      float frac = (rEnd == rStart) ? 1.0f
-                                    : (float)(r - prevR) / (float)(curR - prevR);
-      int dx = prevDx + (int)lroundf(frac * (float)(curDx - prevDx));
-      if (dx < 0)
-        dx = 0;
-      if (goingUp) {
-        if (minDx[r] < 0 || dx > minDx[r])
-          minDx[r] = (int16_t)dx;
-      } else {
-        if (dx > maxDx[r])
-          maxDx[r] = (int16_t)dx;
-      }
+  if (heartW != s_cachedW || heartH != s_cachedH) {
+    const float halfW = (float)heartW * 0.5f;
+    for (int r = 0; r < spanRows; r++) {
+      s_cachedMinDx[r] = -1;
+      s_cachedMaxDx[r] = -1;
     }
-    prevR = curR;
-    prevDx = curDx;
-    prevYRaw = curYRaw;
+
+    auto heartPoint = [&](float t, int &outR, int &outDx, float &outYRaw) {
+      float s = sinf(t);
+      float xRaw = 16.0f * s * s * s;
+      float yRaw = -(13.0f * cosf(t) - 5.0f * cosf(2.0f * t) -
+                     2.0f * cosf(3.0f * t) - cosf(4.0f * t));
+      outYRaw = yRaw;
+      float ny = clampf((yRaw + 11.9f) / 28.9f, 0.0f, 1.0f);
+      outR = (int)lroundf(ny * (float)(spanRows - 1));
+      outDx = (int)lroundf((xRaw / 16.0f) * halfW);
+    };
+
+    int prevR = 0, prevDx = 0;
+    float prevYRaw = 0.0f;
+    heartPoint(0.0f, prevR, prevDx, prevYRaw);
+
+    const int STEPS = 36;
+    for (int step = 1; step <= STEPS; step++) {
+      float t = ((float)step / (float)STEPS) * 3.1415927f;
+      int curR = 0, curDx = 0;
+      float curYRaw = 0.0f;
+      heartPoint(t, curR, curDx, curYRaw);
+
+      bool goingUp = (curYRaw <= prevYRaw);
+      int rStart = minI(prevR, curR);
+      int rEnd = maxI(prevR, curR);
+      for (int r = rStart; r <= rEnd; r++) {
+        float frac = (rEnd == rStart) ? 1.0f
+                                      : (float)(r - prevR) / (float)(curR - prevR);
+        int dx = prevDx + (int)lroundf(frac * (float)(curDx - prevDx));
+        if (dx < 0)
+          dx = 0;
+        if (goingUp) {
+          if (s_cachedMinDx[r] < 0 || dx > s_cachedMinDx[r])
+            s_cachedMinDx[r] = (int16_t)dx;
+        } else {
+          if (dx > s_cachedMaxDx[r])
+            s_cachedMaxDx[r] = (int16_t)dx;
+        }
+      }
+      prevR = curR;
+      prevDx = curDx;
+      prevYRaw = curYRaw;
+    }
+
+    s_cachedCleftR = (int)lroundf(((-5.0f + 11.9f) / 28.9f) * (float)(spanRows - 1));
+    s_cachedW = heartW;
+    s_cachedH = heartH;
   }
 
-  // Track cleft bottom row (from t=0 height) cleanly
-  int cleftR = (int)lroundf(((-5.0f + 11.9f) / 28.9f) * (float)(spanRows - 1));
   for (int r = 0; r < spanRows; r++) {
-    if (maxDx[r] < 0)
+    if (s_cachedMaxDx[r] < 0)
       continue;
     int y = yTop + r;
-    if (r < cleftR && minDx[r] > 1) {
-      int lobeSpan = maxDx[r] - minDx[r] + 1;
+    if (r < s_cachedCleftR && s_cachedMinDx[r] > 1) {
+      int lobeSpan = s_cachedMaxDx[r] - s_cachedMinDx[r] + 1;
       if (lobeSpan > 0) {
-        display.drawFastHLine(cx - maxDx[r], y, lobeSpan, SSD1306_WHITE);
-        display.drawFastHLine(cx + minDx[r], y, lobeSpan, SSD1306_WHITE);
+        display.drawFastHLine(cx - s_cachedMaxDx[r], y, lobeSpan, SSD1306_WHITE);
+        display.drawFastHLine(cx + s_cachedMinDx[r], y, lobeSpan, SSD1306_WHITE);
       }
     } else {
-      display.drawFastHLine(cx - maxDx[r], y, maxDx[r] * 2 + 1, SSD1306_WHITE);
+      display.drawFastHLine(cx - s_cachedMaxDx[r], y, s_cachedMaxDx[r] * 2 + 1,
+                            SSD1306_WHITE);
     }
   }
 
@@ -288,7 +249,7 @@ static void drawKiwiStyleEye(int cx, int cy, int x0, int x1, int top, int bot,
     }
   }
 
-  maskLids(x0, x1, top, lidIn, lidOut, isLeft);
+  maskEyeLids(x0, x1, top, lidIn, lidOut, isLeft);
   if (cheek > 1) {
     // Flat rectangular lower-cheek rise matching Kiwi's rectangular eye DNA
     display.fillRect(x0 - 1, bot - cheek, w + 2, cheek + 2, SSD1306_BLACK);

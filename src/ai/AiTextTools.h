@@ -5,7 +5,10 @@ void initBase64Lookup();
 int utf8CharLen(uint8_t b);
 String utf8Truncate(const String &s, int maxChars);
 String jsonTextField(const String &json, const char *key);
+void appendJsonEscaped(String &out, const char *s);
 String jsonEscape(const String &s);
+String urlEncode(const String &in);
+void trimToFirstSentence(String &res, int minLen = 15);
 String cleanForSpeech(const String &s, bool keepAudioCues = false);
 String cleanForSpeechForProvider(const String &s, bool keepAudioCues,
                                  bool forFishAudio, int maxChars = 600);

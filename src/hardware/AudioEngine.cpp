@@ -18,8 +18,7 @@
 #ifndef TONE_PEAK_FRACTION
 #if SPEAKER_COIN_8OHM_1W
 #define TONE_PEAK_FRACTION                                                     \
-  0.28f // Clean, crisp chimes paired with 3.40x gain (~0.95 peak at 100%, zero
-        // overdrive)
+  0.34f // Loud, clean chimes tuned for 20x30x5.5mm 8-ohm 2W + 3.60x gain
 #else
 // Calibrated for 4-ohm 3W / 8-ohm speakers: 0.35f provides a clear, warm
 // acoustic presence
@@ -64,8 +63,8 @@ static inline int32_t toFrame32(float x) {
     return 0;
   float n = x * (1.0f / 32768.0f);
 #if SPEAKER_COIN_8OHM_1W
-  constexpr float kKnee = 0.76f;
-  constexpr float kCap = 0.92f;
+  constexpr float kKnee = 0.84f;
+  constexpr float kCap = 0.98f;
   constexpr float kSpan = kCap - kKnee;
   if (n > kKnee) {
     float diff = n - kKnee;
@@ -161,16 +160,14 @@ static void initSpeechDsp() {
     return;
   const float fs = (float)SAMPLE_RATE;
 
-  // 350 Hz HPF strips boxy sub-bass boom inside tiny sealed plastic enclosures
-  s_coinHpf.setHpf(350.0f, fs);
-  // -4.5 dB cut @ 450 Hz removes boxy/muddy low-mid overhang so voices stay
-  // clear
-  s_coinDeMud.setPeaking(450.0f, 0.90f, -4.5f, fs);
-  // +5.5 dB presence & consonant crispness @ 3.2 kHz
-  s_coinPresence.setPeaking(3200.0f, 0.75f, 5.5f, fs);
-  // 6.2 kHz 2nd-order Butterworth LPF softens metallic sibilance/aliasing on
-  // tiny coin speakers
-  s_coinLpf.setLpf(6200.0f, fs);
+  // 420 Hz HPF eliminates wasted sub-excursion/buzz on 20x30x5.5mm micro-speaker
+  s_coinHpf.setHpf(420.0f, fs);
+  // +2.5 dB @ 1.2 kHz boosts core vocal loudness in driver's efficient band
+  s_coinDeMud.setPeaking(1200.0f, 0.75f, 2.5f, fs);
+  // +4.5 dB @ 3.0 kHz for crisp, clear speech intelligibility
+  s_coinPresence.setPeaking(3000.0f, 0.80f, 4.5f, fs);
+  // 6.5 kHz 2nd-order Butterworth LPF keeps top-end clean without metallic fizz
+  s_coinLpf.setLpf(6500.0f, fs);
 
   s_coinDspReady = true;
 }
@@ -189,6 +186,22 @@ static inline float processSpeechDsp(float x) {
   return s_coinLpf.process(
       s_coinPresence.process(s_coinDeMud.process(s_coinHpf.process(x))));
 }
+
+// Fast quadratic sine approximation on radians (<0.001 max error, zero ROM calls)
+static inline float fastSinRad(float x) {
+  constexpr float kTwoPi = 6.28318530718f;
+  constexpr float kInvTwoPi = 0.15915494309f;
+  x -= floorf((x + (float)M_PI) * kInvTwoPi) * kTwoPi;
+  float t = x * (1.0f / (float)M_PI);
+  float y = 4.0f * t * (1.0f - fabsf(t));
+  return 0.225f * (y * fabsf(y) - y) + y;
+}
+
+static inline float fastCosRad(float x) {
+  return fastSinRad(x + 1.57079632679f);
+}
+
+static std::atomic<bool> s_spkMusicMode{false};
 
 // Crisp speech leveler + noise gate + clean limiter tuned for MAX98357A
 // GAIN->GND (+15 dB): keeps quiet speech clear, suppresses pause hiss, and
@@ -217,11 +230,11 @@ static inline float levelAndLimitSpeechSample(float dspSample, float volGain) {
   float effectiveGain = volGain;
   if (s_inAgcEnv > 0.015f) {
     float volNorm = volGain / SPEAKER_MAX_GAIN;
-    float desiredGain = (0.36f * volNorm) / s_inAgcEnv;
+    float desiredGain = (0.38f * volNorm) / s_inAgcEnv;
     float gate = (s_inAgcEnv - 0.015f) * 50.0f;
     if (gate > 1.0f)
       gate = 1.0f;
-    float maxGain = volGain * 1.9f;
+    float maxGain = volGain * 1.85f;
     if (desiredGain > maxGain)
       desiredGain = maxGain;
     if (desiredGain > volGain) {
@@ -230,20 +243,19 @@ static inline float levelAndLimitSpeechSample(float dspSample, float volGain) {
   }
 
   float boosted = dspSample * (effectiveGain * noiseGateMul);
-  float outMag = fabsf(boosted) * (1.0f / 32768.0f);
-  if (outMag > s_outAgcEnv) {
-    s_outAgcEnv += (outMag - s_outAgcEnv) *
-                   0.080f; // Fast <1ms attack catches crisp transients cleanly
-  } else {
-    s_outAgcEnv += (outMag - s_outAgcEnv) * 0.0009f;
+  // Instant sample-by-sample soft-knee limiter (zero AGC volume-ducking or
+  // transient overshoot clipping)
+  constexpr float kSoftKnee = 26870.0f; // 0.82 * 32768
+  constexpr float kSoftCap = 31785.0f;  // 0.97 * 32768
+  constexpr float kSoftSpan = kSoftCap - kSoftKnee;
+  if (boosted > kSoftKnee) {
+    float diff = boosted - kSoftKnee;
+    boosted = kSoftKnee + kSoftSpan * (diff / (kSoftSpan + diff));
+  } else if (boosted < -kSoftKnee) {
+    float diff = -boosted - kSoftKnee;
+    boosted = -(kSoftKnee + kSoftSpan * (diff / (kSoftSpan + diff)));
   }
-
-  constexpr float kLimitThresh = 0.62f;
-  if (s_outAgcEnv > kLimitThresh) {
-    float excess = s_outAgcEnv - kLimitThresh;
-    float targetEnv = kLimitThresh + excess / (1.0f + 3.5f * excess);
-    boosted *= (targetEnv / s_outAgcEnv);
-  }
+  s_outAgcEnv = fabsf(boosted) * (1.0f / 32768.0f);
   return boosted;
 }
 #else
@@ -255,17 +267,27 @@ static inline float levelAndLimitSpeechSample(float dspSample, float volGain) {
 #endif
 
 // Perceptual volume curve: speakerVolume 0..100 -> gain 0..SPEAKER_MAX_GAIN.
+// Cached so 16kHz speech/tone loops never recompute powf()/sqrtf() per sample.
 static inline float volumeGain() {
-  float v = speakerVolume / 100.0f;
-  if (v <= 0.0f)
-    return 0.0f;
-  if (v >= 1.0f)
-    return SPEAKER_MAX_GAIN;
+  static int s_lastVol = -1;
+  static float s_cachedGain = 0.0f;
+  int vol = speakerVolume;
+  if (vol != s_lastVol) {
+    s_lastVol = vol;
+    if (vol <= 0) {
+      s_cachedGain = 0.0f;
+    } else if (vol >= 100) {
+      s_cachedGain = SPEAKER_MAX_GAIN;
+    } else {
+      float v = (float)vol * 0.01f;
 #if SPEAKER_COIN_8OHM_1W
-  return powf(v, 1.10f) * SPEAKER_MAX_GAIN;
+      s_cachedGain = powf(v, 1.10f) * SPEAKER_MAX_GAIN;
 #else
-  return (v * sqrtf(v)) * SPEAKER_MAX_GAIN;
+      s_cachedGain = (v * sqrtf(v)) * SPEAKER_MAX_GAIN;
 #endif
+    }
+  }
+  return s_cachedGain;
 }
 
 // ----------
@@ -305,7 +327,18 @@ static inline uint32_t toneMsToSamples(int ms) {
   return (uint32_t)(((uint64_t)ms * (uint64_t)SAMPLE_RATE + 500ULL) / 1000ULL);
 }
 
-void playToneQueue(Tone *tones, int count, bool lipSync, float gainScale) {
+static inline void clearTonePlayerState() {
+  tonePlaying.store(false);
+  toneCount = 0;
+  toneIndex = 0;
+  toneNoteSamplesWritten = 0;
+  toneNoteTotalSamples = 0;
+  toneTotalSamplesSent = 0;
+  toneTailUntilMs = 0;
+  s_toneMouthAmplitude.store(0.0f);
+}
+
+void playToneQueue(const Tone *tones, int count, bool lipSync, float gainScale) {
   powerNotifyActivity();
   if (spkOwner.load() == SPK_SPEECH) {
     bool speechRecentlyActive = busyProcessing ||
@@ -410,14 +443,7 @@ void updateTonePlayer() {
 
   // Auto-recover if speaker owner changed or hardware was detached
   if (!txHandle || spkOwner.load() != SPK_TONE) {
-    tonePlaying.store(false);
-    toneCount = 0;
-    toneIndex = 0;
-    toneNoteSamplesWritten = 0;
-    toneNoteTotalSamples = 0;
-    toneTotalSamplesSent = 0;
-    toneTailUntilMs = 0;
-    s_toneMouthAmplitude.store(0.0f);
+    clearTonePlayerState();
     return;
   }
 
@@ -437,10 +463,9 @@ void updateTonePlayer() {
     return;
   }
 
-  // Pace synthesis well ahead of OLED frame delays (33-45 ms) while fitting
-  // inside the TX DMA ring (256 ms with PSRAM, 96 ms without).
-  const uint32_t lookaheadMs = psramFound() ? 96UL : 64UL;
-  const int maxBlocks = psramFound() ? 5 : 4;
+  // Pace synthesis cleanly inside the 96 ms (6 x 256) TX DMA ring.
+  constexpr uint32_t lookaheadMs = 64UL;
+  constexpr int maxBlocks = 4;
   uint32_t elapsedMs = now - toneStartTime;
   uint32_t sentMs = (uint32_t)(((uint64_t)toneTotalSamplesSent * 1000ULL) /
                                (uint64_t)SAMPLE_RATE);
@@ -583,7 +608,7 @@ void updateTonePlayer() {
           float rProg = (t - (noteDuration - noteRelease)) * noteInvRelease;
           if (rProg > 1.0f)
             rProg = 1.0f;
-          env = 0.5f * (1.0f + cosf((float)M_PI * rProg));
+          env = 0.5f * (1.0f + fastCosRad((float)M_PI * rProg));
         }
       }
       if (env < 0.0f)
@@ -605,7 +630,7 @@ void updateTonePlayer() {
 
       // Vibrato / FM modulation
       if (noteHasVib) {
-        instFreq += sinf(vibPhase) * cur.vibDepth;
+        instFreq += fastSinRad(vibPhase) * cur.vibDepth;
         vibPhase += noteVibStep;
         if (vibPhase >= 2.0f * (float)M_PI)
           vibPhase -= 2.0f * (float)M_PI;
@@ -616,17 +641,21 @@ void updateTonePlayer() {
       if (tonePhase >= 2.0f * (float)M_PI)
         tonePhase -= 2.0f * (float)M_PI;
 
-      const float s1 = sinf(tonePhase);
+      const bool needBaseSin =
+          (cur.shape != SHAPE_WARBLE && cur.shape != SHAPE_BREATH);
+      const float s1 = needBaseSin ? fastSinRad(tonePhase) : 0.0f;
       bool needSubHarm = false;
 #if SPEAKER_COIN_8OHM_1W
-      needSubHarm = (instFreq < 220.0f);
+      needSubHarm = needBaseSin && (instFreq < 220.0f);
 #endif
       const bool needS2 =
-          needSubHarm ||
-          (cur.shape == SHAPE_WARM_VOCAL || cur.shape == SHAPE_PURR ||
-           cur.shape == SHAPE_CHIRP || cur.shape == SHAPE_BELL);
-      const float s2 = needS2 ? (2.0f * s1 * cosf(tonePhase)) : 0.0f;
-      const bool needS3 = needSubHarm || (cur.shape == SHAPE_WARM_VOCAL);
+          needBaseSin &&
+          (needSubHarm ||
+           (cur.shape == SHAPE_WARM_VOCAL || cur.shape == SHAPE_PURR ||
+            cur.shape == SHAPE_CHIRP || cur.shape == SHAPE_BELL));
+      const float s2 = needS2 ? (2.0f * s1 * fastCosRad(tonePhase)) : 0.0f;
+      const bool needS3 =
+          needBaseSin && (needSubHarm || (cur.shape == SHAPE_WARM_VOCAL));
       const float s3 = needS3 ? (s1 * (3.0f - 4.0f * s1 * s1)) : 0.0f;
 
       // Harmonic & timbre shaping
@@ -639,7 +668,7 @@ void updateTonePlayer() {
         tremPhase += kTwoPiOverSr * 25.0f;
         if (tremPhase >= 2.0f * (float)M_PI)
           tremPhase -= 2.0f * (float)M_PI;
-        float tremolo = 0.55f + 0.45f * sinf(tremPhase);
+        float tremolo = 0.55f + 0.45f * fastSinRad(tremPhase);
         raw = (s1 * 0.75f + s2 * 0.25f) * tremolo;
         break;
       }
@@ -647,12 +676,12 @@ void updateTonePlayer() {
         raw = s1 * 0.82f + s2 * 0.18f;
         break;
       case SHAPE_WARBLE: {
-        float fmMod = sinf(tonePhase * 1.5f) * 1.6f;
-        raw = sinf(tonePhase + fmMod) * 0.85f;
+        float fmMod = fastSinRad(tonePhase * 1.5f) * 1.6f;
+        raw = fastSinRad(tonePhase + fmMod) * 0.85f;
         break;
       }
       case SHAPE_BELL:
-        raw = s1 * 0.74f + s2 * 0.16f + sinf(2.756f * tonePhase) * 0.10f;
+        raw = s1 * 0.74f + s2 * 0.16f + fastSinRad(2.756f * tonePhase) * 0.10f;
         break;
       case SHAPE_BREATH: {
         // Fast xorshift32 noise -> 1-pole resonant air filter tuned by instFreq
@@ -736,7 +765,7 @@ void updateTonePlayer() {
 
 // Affectionate Wall-E Coo ("Awww <3")
 void soundPetLove() {
-  Tone t[] = {{380, 140, 580, SHAPE_WARM_VOCAL, 0, 0},
+  static const Tone t[] = {{380, 140, 580, SHAPE_WARM_VOCAL, 0, 0},
               {0, 25, 0, SHAPE_SINE, 0, 0},
               {720, 220, 480, SHAPE_WARM_VOCAL, 25, 14}};
   playToneQueue(t, 3, false, 0.72f);
@@ -744,7 +773,7 @@ void soundPetLove() {
 
 // Cute Robot Tickle & Giggle (warm, playful chuckles)
 void soundPetGiggle() {
-  Tone t[] = {
+  static const Tone t[] = {
       {540, 35, 680, SHAPE_WARM_VOCAL, 0, 0},   {0, 15, 0, SHAPE_SINE, 0, 0},
       {600, 35, 740, SHAPE_WARM_VOCAL, 0, 0},   {0, 15, 0, SHAPE_SINE, 0, 0},
       {660, 38, 820, SHAPE_WARM_VOCAL, 0, 0},   {0, 15, 0, SHAPE_SINE, 0, 0},
@@ -755,14 +784,14 @@ void soundPetGiggle() {
 
 // Tiny Bashful Squeak / Murmur
 void soundPetShy() {
-  Tone t[] = {{440, 95, 620, SHAPE_WARM_VOCAL, 0, 0},
+  static const Tone t[] = {{440, 95, 620, SHAPE_WARM_VOCAL, 0, 0},
               {620, 160, 400, SHAPE_WARM_VOCAL, 20, 14}};
   playToneQueue(t, 2, false, 0.68f);
 }
 
 // Gentle, soft marimba/glockenspiel sparkle chime without piercing screech
 void soundPetSparkle() {
-  Tone t[] = {
+  static const Tone t[] = {
       {587.3f, 45, 0, SHAPE_BELL, 0, 0},   // D5
       {784.0f, 48, 0, SHAPE_BELL, 0, 0},   // G5
       {987.8f, 55, 0, SHAPE_BELL, 0, 0},   // B5
@@ -773,7 +802,7 @@ void soundPetSparkle() {
 
 // Combined non-blocking coin + sparkle chime when fed
 void soundFeedHappy() {
-  Tone t[] = {
+  static const Tone t[] = {
       {523.3f, 65, 0, SHAPE_BELL, 0, 0},   // C5
       {784.0f, 115, 0, SHAPE_BELL, 10, 7}, // G5
       {587.3f, 45, 0, SHAPE_BELL, 0, 0},   // D5
@@ -786,14 +815,14 @@ void soundFeedHappy() {
 
 // Cute "Mwah / Squeak-Pop"
 void soundPetKiss() {
-  Tone t[] = {{480, 45, 860, SHAPE_WARM_VOCAL, 0, 0},
+  static const Tone t[] = {{480, 45, 860, SHAPE_WARM_VOCAL, 0, 0},
               {860, 50, 560, SHAPE_WARM_VOCAL, 0, 0}};
   playToneQueue(t, 2, false, 0.68f);
 }
 
 // Warm Purring Robot Kitten (low motor rumble + coo)
 void soundPetCuddle() {
-  Tone t[] = {{105, 140, 115, SHAPE_PURR, 0, 0},
+  static const Tone t[] = {{105, 140, 115, SHAPE_PURR, 0, 0},
               {115, 160, 125, SHAPE_PURR, 0, 0},
               {480, 90, 780, SHAPE_WARM_VOCAL, 0, 0}};
   playToneQueue(t, 3, false, 0.72f);
@@ -801,7 +830,7 @@ void soundPetCuddle() {
 
 // Wall-E / BB-8 Excited Warble ("Ta-da!")
 void soundPetPlayful() {
-  Tone t[] = {{490, 60, 640, SHAPE_WARM_VOCAL, 0, 0},
+  static const Tone t[] = {{490, 60, 640, SHAPE_WARM_VOCAL, 0, 0},
               {640, 85, 820, SHAPE_WARM_VOCAL, 22, 14},
               {820, 110, 960, SHAPE_WARM_VOCAL, 16, 12}};
   playToneQueue(t, 3, false, 0.72f);
@@ -809,14 +838,14 @@ void soundPetPlayful() {
 
 // Cute Robot Yawn & Sigh
 void soundPetSleepy() {
-  Tone t[] = {{340, 220, 560, SHAPE_WARM_VOCAL, 0, 0},
+  static const Tone t[] = {{340, 220, 560, SHAPE_WARM_VOCAL, 0, 0},
               {560, 360, 220, SHAPE_WARM_VOCAL, 16, 10}};
   playToneQueue(t, 2, false, 0.65f);
 }
 
 // Chest-Puffed Robot Fanfare
 void soundPetProud() {
-  Tone t[] = {{440, 70, 554, SHAPE_WARM_VOCAL, 0, 0},
+  static const Tone t[] = {{440, 70, 554, SHAPE_WARM_VOCAL, 0, 0},
               {554, 70, 659, SHAPE_WARM_VOCAL, 0, 0},
               {659, 90, 880, SHAPE_WARM_VOCAL, 0, 0},
               {880, 190, 1046, SHAPE_WARM_VOCAL, 20, 12}};
@@ -825,7 +854,7 @@ void soundPetProud() {
 
 // Wall-E Iconic "Whoooa?!"
 void soundPetSurprised() {
-  Tone t[] = {{360, 100, 860, SHAPE_WARM_VOCAL, 0, 0},
+  static const Tone t[] = {{360, 100, 860, SHAPE_WARM_VOCAL, 0, 0},
               {860, 90, 760, SHAPE_WARM_VOCAL, 25, 14}};
   playToneQueue(t, 2, false, 0.72f);
 }
@@ -833,7 +862,7 @@ void soundPetSurprised() {
 // Luxurious Ambient Robot Wakeup Chime (Warm F-Major-9 acoustic marimba/celesta
 // arpeggio)
 void playBootChime() {
-  Tone t[] = {
+  static const Tone t[] = {
       {349.2f, 90, 0, SHAPE_BELL, 0, 0},  // F4 (warm foundational root note)
       {440.0f, 95, 0, SHAPE_BELL, 0, 0},  // A4 (major third warmth)
       {523.3f, 110, 0, SHAPE_BELL, 0, 0}, // C5 (pure fifth clarity)
@@ -845,7 +874,7 @@ void playBootChime() {
 
 // Wall-E Disappointed "Uh-Oh / Sad Wah"
 void soundError() {
-  Tone t[] = {{580, 110, 380, SHAPE_WARM_VOCAL, 0, 0},
+  static const Tone t[] = {{580, 110, 380, SHAPE_WARM_VOCAL, 0, 0},
               {0, 25, 0, SHAPE_SINE, 0, 0},
               {420, 180, 240, SHAPE_WARM_VOCAL, 25, 12}};
   playToneQueue(t, 3);
@@ -853,7 +882,7 @@ void soundError() {
 
 // Elegant Westminster Clock Chime (Classic 3-note antique clock bell motif)
 void soundClock() {
-  Tone t[] = {
+  static const Tone t[] = {
       {392.0f, 110, 0, SHAPE_BELL, 0, 0}, // G4 (deep bell toll)
       {659.3f, 130, 0, SHAPE_BELL, 0, 0}, // E5 (high melodic bell)
       {523.3f, 260, 0, SHAPE_BELL, 6, 5}
@@ -864,7 +893,7 @@ void soundClock() {
 
 // Refreshing Morning Breeze & Wind-Chime (Atmospheric pentatonic weather chime)
 void soundWeather() {
-  Tone t[] = {
+  static const Tone t[] = {
       {587.3f, 90, 0, SHAPE_BELL, 0, 0},  // D5 (gentle airy droplet)
       {784.0f, 110, 0, SHAPE_BELL, 0, 0}, // G5 (bright sunny sky)
       {880.0f, 240, 0, SHAPE_BELL, 14, 8}
@@ -875,19 +904,19 @@ void soundWeather() {
 
 // Inquisitive Wall-E "Hm?"
 void soundListening() {
-  Tone t[] = {{440, 80, 640, SHAPE_WARM_VOCAL, 0, 0}};
+  static const Tone t[] = {{440, 80, 640, SHAPE_WARM_VOCAL, 0, 0}};
   playToneQueue(t, 1, false, 0.65f);
 }
 
 // Soft, silky crystal water-drop tap on touch (gentle gain & warm bell decay)
 void soundTouchBlip() {
-  Tone t[] = {{620, 38, 880, SHAPE_BELL, 0, 0}};
+  static const Tone t[] = {{620, 38, 880, SHAPE_BELL, 0, 0}};
   playToneQueue(t, 1, false, 0.40f);
 }
 
 // Smooth Marimba Volume Cues
 void soundVolUp() {
-  Tone t[] = {
+  static const Tone t[] = {
       {440, 42, 0, SHAPE_BELL, 0, 0}, // A4
       {554, 58, 0, SHAPE_BELL, 0, 0}  // C#5
   };
@@ -895,7 +924,7 @@ void soundVolUp() {
 }
 
 void soundVolDown() {
-  Tone t[] = {
+  static const Tone t[] = {
       {554, 42, 0, SHAPE_BELL, 0, 0}, // C#5
       {440, 58, 0, SHAPE_BELL, 0, 0}  // A4
   };
@@ -906,7 +935,7 @@ void soundVolDown() {
 // INTERACTIVE SOUNDBOARD PRESETS
 // ============================================================
 void soundFart() {
-  Tone t[] = {
+  static const Tone t[] = {
       {135, 60, 95, SHAPE_PURR, 30, 15}, {95, 70, 75, SHAPE_PURR, 25, 12},
       {150, 40, 85, SHAPE_PURR, 20, 10}, {85, 90, 65, SHAPE_PURR, 35, 14},
       {110, 80, 55, SHAPE_PURR, 25, 10}, {65, 140, 45, SHAPE_PURR, 15, 8}};
@@ -914,12 +943,12 @@ void soundFart() {
 }
 
 void soundLaser() {
-  Tone t[] = {{1800, 65, 260, SHAPE_CHIRP, 0, 0}};
+  static const Tone t[] = {{1800, 65, 260, SHAPE_CHIRP, 0, 0}};
   playToneQueue(t, 1);
 }
 
 void soundFanfare() {
-  Tone t[] = {{440, 90, 440, SHAPE_WARM_VOCAL, 0, 0},
+  static const Tone t[] = {{440, 90, 440, SHAPE_WARM_VOCAL, 0, 0},
               {554, 90, 554, SHAPE_WARM_VOCAL, 0, 0},
               {659, 100, 659, SHAPE_WARM_VOCAL, 0, 0},
               {880, 260, 880, SHAPE_WARM_VOCAL, 25, 14}};
@@ -928,7 +957,7 @@ void soundFanfare() {
 
 // Soft, musical acoustic marimba chime for skin and face change
 void soundCoin() {
-  Tone t[] = {
+  static const Tone t[] = {
       {523.3f, 65, 0, SHAPE_BELL, 0, 0},  // C5
       {784.0f, 160, 0, SHAPE_BELL, 10, 7} // G5 resonant chime
   };
@@ -938,7 +967,7 @@ void soundCoin() {
 // Cozy warm ascending chime + gentle satisfied "mmm" purr for Chai / Coffee Sip
 void soundChaiSip() {
   // Synced to CAMEO_CHAI: cup clink -> Sip 1 (~1450ms) -> Sip 2 (~4350ms)
-  Tone t[] = {
+  static const Tone t[] = {
       {1046.5f, 45, 1318.5f, SHAPE_BELL, 0, 0},       // Gentle cup clink
       {0, 1380, 0, SHAPE_SINE, 0, 0},                 // Sniffing steam pause
       {1150.0f, 320, 2150.0f, SHAPE_BREATH, 0, 0},    // Sip 1 airy slurp!
@@ -954,7 +983,7 @@ void soundChaiSip() {
 
 void soundCookieMunch() {
   // Synced to CAMEO_COOKIE: Bite 1 (~1330ms), Bite 2 (~3030ms), Bite 3 (~4730ms)
-  Tone t[] = {
+  static const Tone t[] = {
       {659.3f, 45, 880.0f, SHAPE_BELL, 0, 0},         // Cookie appears!
       {0, 1280, 0, SHAPE_SINE, 0, 0},
       // Bite 1 CRUNCH + chew-chew
@@ -988,7 +1017,7 @@ void soundCookieMunch() {
 void soundSneeze() {
   // Organic human-like sneeze: soft breathy nasal inhales ("h-huh...") ->
   // suspense catch -> airy explosive "HAA-CHOOO!" -> cute soft sniff
-  Tone t[] = {
+  static const Tone t[] = {
       {480.0f, 110, 680.0f, SHAPE_BREATH, 0, 0},
       {0, 85, 0, SHAPE_SINE, 0, 0},
       {580.0f, 125, 920.0f, SHAPE_BREATH, 0, 0},
@@ -1002,7 +1031,7 @@ void soundSneeze() {
 }
 
 void soundBubblePop() {
-  Tone t[] = {
+  static const Tone t[] = {
       {310.0f, 240, 680.0f, SHAPE_SINE, 0, 0},
       {0, 30, 0, SHAPE_SINE, 0, 0},
       {2200.0f, 38, 420.0f, SHAPE_BREATH, 0, 0},
@@ -1013,7 +1042,7 @@ void soundBubblePop() {
 }
 
 void soundBookPage() {
-  Tone t[] = {
+  static const Tone t[] = {
       {2400.0f, 55, 1200.0f, SHAPE_BREATH, 0, 0},
       {0, 35, 0, SHAPE_SINE, 0, 0},
       {784.0f, 60, 0, SHAPE_BELL, 0, 0}
@@ -1022,7 +1051,7 @@ void soundBookPage() {
 }
 
 void soundLofiVibe() {
-  Tone t[] = {
+  static const Tone t[] = {
       {261.6f, 110, 0, SHAPE_BELL, 0, 0},
       {329.6f, 110, 0, SHAPE_BELL, 0, 0},
       {392.0f, 110, 0, SHAPE_BELL, 0, 0},
@@ -1032,7 +1061,7 @@ void soundLofiVibe() {
 }
 
 void soundStretch() {
-  Tone t[] = {
+  static const Tone t[] = {
       {260.0f, 300, 520.0f, SHAPE_WARM_VOCAL, 10, 5},
       {0, 40, 0, SHAPE_SINE, 0, 0},
       {640.0f, 240, 300.0f, SHAPE_BREATH, 0, 0}
@@ -1041,7 +1070,7 @@ void soundStretch() {
 }
 
 void soundWhistle() {
-  Tone t[] = {
+  static const Tone t[] = {
       {1380.0f, 260, 2080.0f, SHAPE_SINE, 18, 7},
       {0, 75, 0, SHAPE_SINE, 0, 0},
       {1820.0f, 160, 2240.0f, SHAPE_SINE, 14, 7},
@@ -1053,7 +1082,7 @@ void soundWhistle() {
 }
 
 void soundSadViolin() {
-  Tone t[] = {{659, 250, 620, SHAPE_WARM_VOCAL, 18, 8},
+  static const Tone t[] = {{659, 250, 620, SHAPE_WARM_VOCAL, 18, 8},
               {620, 250, 554, SHAPE_WARM_VOCAL, 18, 8},
               {554, 320, 494, SHAPE_WARM_VOCAL, 20, 8},
               {494, 450, 440, SHAPE_WARM_VOCAL, 25, 6}};
@@ -1062,7 +1091,7 @@ void soundSadViolin() {
 
 // Infant / Baby Crying Vocalization (~4.3s sobbing wails, breathy gasps & sniffles)
 void soundCrying() {
-  Tone t[] = {// Phase 1: Trembling gasp & initial wail ("Huh... Waaaah...")
+  static const Tone t[] = {// Phase 1: Trembling gasp & initial wail ("Huh... Waaaah...")
               {440, 110, 660, SHAPE_WARM_VOCAL, 14, 10},
               {0, 45, 0, SHAPE_SINE, 0, 0},
               {740, 420, 520, SHAPE_WARM_VOCAL, 40, 13},
@@ -1099,7 +1128,7 @@ void soundCrying() {
 
 // Joyful Baby / Robot Giggle & Belly Laughter ("Hehe-haha-hahahaha-heee!")
 void soundLaughing() {
-  Tone t[] = {// Phase 1: Rising staccato giggles ("He-he-he-he!")
+  static const Tone t[] = {// Phase 1: Rising staccato giggles ("He-he-he-he!")
               {600, 35, 750, SHAPE_WARM_VOCAL, 0, 0},
               {0, 15, 0, SHAPE_SINE, 0, 0},
               {680, 38, 840, SHAPE_WARM_VOCAL, 0, 0},
@@ -1190,8 +1219,8 @@ bool startAudio() {
   ensureRxMutex();
   i2s_chan_config_t chan =
       I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-  chan.dma_desc_num = psramFound() ? 8 : 6;
-  chan.dma_frame_num = psramFound() ? 512 : 256;
+  chan.dma_desc_num = 6;   // 6 * 256 frames = 96 ms DMA ring (saves 40KB internal DMA SRAM vs 8x512)
+  chan.dma_frame_num = 256;
   chan.auto_clear = true;
   if (i2s_new_channel(&chan, &txHandle, &rxHandle) != ESP_OK)
     return false;
@@ -1478,6 +1507,7 @@ bool spkFlush() {
 // Call once before a speech stream starts. Speech takes priority over tones.
 void spkBeginSpeech() {
   powerNotifyActivity();
+  s_spkMusicMode.store(false, std::memory_order_relaxed);
   if (spkOwner.load() != SPK_SPEECH) {
     tonePlaying.store(false);
     s_toneMouthAmplitude.store(0.0f);
@@ -1493,15 +1523,13 @@ void spkBeginSpeech() {
   }
 }
 
+void spkBeginMusic() {
+  spkBeginSpeech();
+  s_spkMusicMode.store(true, std::memory_order_relaxed);
+}
+
 void toneStop() {
-  tonePlaying.store(false);
-  toneCount = 0;
-  toneIndex = 0;
-  toneNoteSamplesWritten = 0;
-  toneNoteTotalSamples = 0;
-  toneTotalSamplesSent = 0;
-  toneTailUntilMs = 0;
-  s_toneMouthAmplitude.store(0.0f);
+  clearTonePlayerState();
   if (spkOwner.load() == SPK_TONE) {
     spkOwner.store(SPK_NONE);
   }
@@ -1565,6 +1593,7 @@ void spkEndSpeech() {
   resetLipSyncState();
   s_speechFadeInIdx = 0;
   s_lastSpeechOut = 0.0f;
+  s_spkMusicMode.store(false, std::memory_order_relaxed);
   if (spkOwner.load() == SPK_SPEECH) {
     spkOwner.store(SPK_NONE);
   }
@@ -1579,20 +1608,14 @@ void spkAbortSpeech() {
   bool hadSpeech =
       (spkOwner.load() == SPK_SPEECH || fabsf(s_lastSpeechOut) > 1.0f);
   txPos = 0;
-  tonePlaying.store(false);
-  toneCount = 0;
-  toneIndex = 0;
-  toneNoteSamplesWritten = 0;
-  toneNoteTotalSamples = 0;
-  toneTotalSamplesSent = 0;
-  toneTailUntilMs = 0;
-  s_toneMouthAmplitude.store(0.0f);
+  clearTonePlayerState();
   if (hadSpeech) {
     spkWriteRampToZero();
   }
   resetLipSyncState();
   s_speechFadeInIdx = 0;
   s_lastSpeechOut = 0.0f;
+  s_spkMusicMode.store(false, std::memory_order_relaxed);
   spkOwner.store(SPK_NONE);
   if (hadSpeech) {
     wakeWordSuppressUntil(millis() + 900UL);
@@ -1603,14 +1626,7 @@ void spkAbortSpeech() {
 // clears queues and disables I2S TX and RX DMA channels.
 void audioSleepPrepare() {
   spkEndSpeech();
-  tonePlaying.store(false);
-  toneCount = 0;
-  toneIndex = 0;
-  toneNoteSamplesWritten = 0;
-  toneNoteTotalSamples = 0;
-  toneTotalSamplesSent = 0;
-  toneTailUntilMs = 0;
-  s_toneMouthAmplitude.store(0.0f);
+  clearTonePlayerState();
   resetLipSyncState();
   spkOwner.store(SPK_NONE);
   cancelRequest = false;
@@ -1663,7 +1679,8 @@ void spkPushSample(int16_t s) {
   if (spkOwner.load() != SPK_SPEECH)
     spkBeginSpeech();
 
-  {
+  const bool musicMode = s_spkMusicMode.load(std::memory_order_relaxed);
+  if (!musicMode) {
     int32_t absRaw = (s < 0) ? -(int32_t)s : (int32_t)s;
     if (!s_ttsSpeechStarted) {
       if (absRaw > TTS_SILENCE_THRESH) {
@@ -1736,7 +1753,7 @@ void spkPushSample(int16_t s) {
     if (s_lipCount < kLipRingSize)
       s_lipCount++;
 
-    int delaySlots = psramFound() ? 15 : 5;
+    int delaySlots = 5; // Matches 96 ms (6x256) TX DMA latency without excessive 240 ms delay
     if (delaySlots >= s_lipCount)
       delaySlots = s_lipCount - 1;
     s_lipDelayActive.store(delaySlots, std::memory_order_relaxed);
@@ -1759,7 +1776,26 @@ void spkPushSample(int16_t s) {
     gain *= (t * t * (3.0f - 2.0f * t));
     s_speechFadeInIdx++;
   }
-  float outSample = levelAndLimitSpeechSample(processSpeechDsp((float)s), gain);
+  float outSample;
+  if (musicMode) {
+    outSample = (float)s * gain;
+    constexpr float kMusicKnee = 26870.0f;
+    constexpr float kMusicCap = 31785.0f;
+    constexpr float kMusicSpan = kMusicCap - kMusicKnee;
+    if (outSample > kMusicKnee) {
+      float diff = outSample - kMusicKnee;
+      outSample = kMusicKnee + kMusicSpan * (diff / (kMusicSpan + diff));
+    } else if (outSample < -kMusicKnee) {
+      float diff = -outSample - kMusicKnee;
+      outSample = -(kMusicKnee + kMusicSpan * (diff / (kMusicSpan + diff)));
+    }
+    if (outSample > 32767.0f)
+      outSample = 32767.0f;
+    else if (outSample < -32768.0f)
+      outSample = -32768.0f;
+  } else {
+    outSample = levelAndLimitSpeechSample(processSpeechDsp((float)s), gain);
+  }
   s_lastSpeechOut = outSample;
   int32_t v = toFrame32(outSample);
   txBuf[txPos * 2] = v;

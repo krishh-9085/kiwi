@@ -1,5 +1,7 @@
 #include "integrations/MusicStreamService.h"
+#include "ai/AiTextTools.h"
 #include "config/AppConfig.h"
+#include "config/RootCaBundle.h"
 #include "core/Timing.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceEngine.h"
@@ -10,8 +12,10 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <WiFiClient.h>
+#include <WiFiClientSecure.h>
 #include <atomic>
 #include <esp_heap_caps.h>
+#include <memory>
 
 // 80,000 samples * 2 bytes = 160 KB (~5.0s audio cushion @ 16 kHz) in PSRAM
 static constexpr size_t kMusicRingSamples = 80000;
@@ -24,27 +28,8 @@ static std::atomic<size_t> s_ringTail{0};
 static std::atomic<bool> s_httpEof{false};
 static std::atomic<bool> s_musicActive{false};
 static std::atomic<bool> s_stopRequested{false};
+static std::atomic<int> s_lastHttpStatus{0};
 static TaskHandle_t s_playerTask = nullptr;
-
-static String urlEncodeQuery(const String &in) {
-  String out;
-  out.reserve(in.length() * 2);
-  const char *hex = "0123456789ABCDEF";
-  for (size_t i = 0; i < in.length(); i++) {
-    uint8_t c = (uint8_t)in[i];
-    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
-      out += (char)c;
-    } else if (c == ' ') {
-      out += "%20";
-    } else {
-      out += '%';
-      out += hex[(c >> 4) & 0x0F];
-      out += hex[c & 0x0F];
-    }
-  }
-  return out;
-}
 
 static inline size_t ringAvailable() {
   size_t h = s_ringHead.load(std::memory_order_acquire);
@@ -95,7 +80,7 @@ static void musicPcmPlayerTask(void *arg) {
   }
 
   toneStop();
-  spkBeginSpeech();
+  spkBeginMusic();
 
   uint32_t popped = 0;
   bool aborted = false;
@@ -155,7 +140,12 @@ bool isMusicStreaming() { return s_musicActive.load(std::memory_order_acquire); 
 
 void stopMusicStream() { s_stopRequested.store(true, std::memory_order_release); }
 
+int getLastMusicStreamStatus() {
+  return s_lastHttpStatus.load(std::memory_order_acquire);
+}
+
 bool streamMusicFromBridge(const String &songQuery) {
+  s_lastHttpStatus.store(0, std::memory_order_release);
   if (!isMusicBridgeConfigured() || WiFi.status() != WL_CONNECTED)
     return false;
   if (!ensureMusicRingAllocated()) {
@@ -168,7 +158,7 @@ bool streamMusicFromBridge(const String &songQuery) {
   while (base.endsWith("/"))
     base.remove(base.length() - 1);
 
-  String url = base + "/stream?q=" + urlEncodeQuery(songQuery);
+  String url = base + "/stream?q=" + urlEncode(songQuery);
   Serial.printf("[MUSIC] Connecting to bridge: %s\n", url.c_str());
 
   s_ringHead.store(0, std::memory_order_relaxed);
@@ -180,20 +170,46 @@ bool streamMusicFromBridge(const String &songQuery) {
   setEmotion(EMOTION_SINGING);
   robotStateDesc = "Playing: " + songQuery;
 
-  WiFiClient client;
+  const bool isHttps = url.startsWith("https://");
+  std::unique_ptr<WiFiClientSecure> tlsClient;
+  WiFiClient plainClient;
+  WiFiClient *clientPtr = &plainClient;
+  if (isHttps) {
+    tlsClient.reset(new WiFiClientSecure());
+    if (!tlsClient) {
+      heap_caps_free(s_musicRing);
+      s_musicRing = nullptr;
+      s_musicActive.store(false, std::memory_order_release);
+      return false;
+    }
+    tlsClient->setCACert(kKiwiTrustedRootCas);
+    tlsClient->setHandshakeTimeout(8);
+    clientPtr = tlsClient.get();
+  }
+  clientPtr->setNoDelay(true);
+
   HTTPClient http;
-  http.setTimeout(15000);
-  http.setConnectTimeout(6000);
-  if (!http.begin(client, url)) {
+  // HTTP/1.0 disables chunked encoding headers in raw PCM streams
+  http.useHTTP10(true);
+  // Allow up to 28s for initial YouTube search + ffmpeg startup before 200 OK headers
+  http.setTimeout(28000);
+  http.setConnectTimeout(4500);
+  if (!http.begin(*clientPtr, url)) {
     Serial.println("[MUSIC] HTTP begin failed");
+    s_lastHttpStatus.store(-1, std::memory_order_release);
+    heap_caps_free(s_musicRing);
+    s_musicRing = nullptr;
     s_musicActive.store(false, std::memory_order_release);
     return false;
   }
 
   int code = http.GET();
+  s_lastHttpStatus.store(code, std::memory_order_release);
   if (code != 200) {
     Serial.printf("[MUSIC] HTTP status %d\n", code);
     http.end();
+    heap_caps_free(s_musicRing);
+    s_musicRing = nullptr;
     s_musicActive.store(false, std::memory_order_release);
     return false;
   }
@@ -204,6 +220,8 @@ bool streamMusicFromBridge(const String &songQuery) {
   if (ok != pdPASS) {
     Serial.println("[MUSIC] Failed to start player task");
     http.end();
+    heap_caps_free(s_musicRing);
+    s_musicRing = nullptr;
     s_musicActive.store(false, std::memory_order_release);
     return false;
   }
@@ -276,6 +294,10 @@ bool streamMusicFromBridge(const String &songQuery) {
     serviceUi();
     vTaskDelay(pdMS_TO_TICKS(20));
   }
+
+  // Free 160 KB PSRAM ring when stream completes so AI/TTS/TLS keeps headroom
+  heap_caps_free(s_musicRing);
+  s_musicRing = nullptr;
 
   audioDrainRxDmaOnly();
   wakeWordSuppressUntil(millis() + 1200UL);

@@ -1,5 +1,6 @@
 #include "commands/ReminderService.h"
 #include "ai/AiService.h"
+#include "ai/AiTextTools.h"
 #include "behavior/CircadianEngine.h"
 #include "commands/ActionExecutor.h"
 #include "config/AppConfig.h"
@@ -382,22 +383,6 @@ String getRemindersSummary(bool hindi) {
   return out;
 }
 
-static void appendJsonStr(String &dst, const char *src) {
-  dst += '"';
-  if (src) {
-    for (const char *p = src; *p; p++) {
-      char c = *p;
-      if (c == '"' || c == '\\') {
-        dst += '\\';
-        dst += c;
-      } else if ((uint8_t)c >= 32) {
-        dst += c;
-      }
-    }
-  }
-  dst += '"';
-}
-
 String buildRemindersJson() {
   if (!s_remindersLoaded)
     initReminders();
@@ -436,9 +421,9 @@ String buildRemindersJson() {
       snprintf(dueStr, sizeof(dueStr), "%um", (unsigned)mins);
     }
 
-    j += "{\"slot\":" + String(i) + ",\"label\":";
-    appendJsonStr(j, s_reminders[i].label);
-    j += ",\"dueStr\":\"" + String(dueStr) + "\"";
+    j += "{\"slot\":" + String(i) + ",\"label\":\"";
+    appendJsonEscaped(j, s_reminders[i].label);
+    j += "\",\"dueStr\":\"" + String(dueStr) + "\"";
     j += ",\"repeatSec\":" + String((unsigned long)s_reminders[i].repeatSec);
     j += ",\"wallClock\":" +
          String(s_reminders[i].hasWallClock ? "true" : "false");

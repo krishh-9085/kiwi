@@ -271,25 +271,7 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
   res.replace("*", "");
   res.trim();
 
-  // Keep a single punchy sentence (allow one short opener like "Hey!" before trimming).
-  auto nextTerminator = [&](int from) -> int {
-    int p = res.indexOf('.', from);
-    int e = res.indexOf('!', from);
-    int q = res.indexOf('?', from);
-    int best = -1;
-    if (p > 0 && (best == -1 || p < best)) best = p;
-    if (e > 0 && (best == -1 || e < best)) best = e;
-    if (q > 0 && (best == -1 || q < best)) best = q;
-    return best;
-  };
-  int cut = nextTerminator(0);
-  if (cut >= 0 && cut < 15) {
-    int secondCut = nextTerminator(cut + 1);
-    if (secondCut > 0) cut = secondCut;
-  }
-  if (cut >= 15 && cut < (int)res.length() - 1) {
-    res = res.substring(0, cut + 1);
-  }
+  trimToFirstSentence(res, 15);
 
   if (res.length() > 0 && isGreetingMismatchForHour(res, hour)) {
     Serial.printf("[GREETING] Rejected mismatched LLM greeting for hour=%d: \"%s\" -> fallback\n",

@@ -4,10 +4,14 @@
 #include "face/SleepyWakeAnim.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
-#include "hardware/alexa_model.h"
-#include "hardware/kiwi_model.h"
+#include "hardware/alexa_model_z.h"
+#include "hardware/kiwi_model_z.h"
 #include "power/PowerManager.h"
 #include "web/WebPortal.h"
+
+extern "C" {
+#include <miniz.h>
+}
 
 #include <Preferences.h>
 #include <atomic>
@@ -41,15 +45,16 @@ static const size_t STEP_SAMPLES =
 static const size_t MAX_SLIDING_WINDOW_SIZE = 8;
 static const uint8_t MIN_PRIME_SLICES_10MS =
     36; // ~360ms frontend/PCAN settle after reset (prevents post-TTS noise spike)
-static const size_t TENSOR_ARENA_SIZE = 24576;
+static const size_t TENSOR_ARENA_SIZE = 22656; // Official manifests require 22,348 B (+308 B margin)
 static const size_t VARIABLE_ARENA_SIZE = 1024;
 
 // Multi-Model Definitions with Official Manifest Specifications
 struct WakeWordModelEntry {
   const char *id;
   const char *name;
-  const unsigned char *data;
-  size_t length;
+  const uint8_t *zData;
+  size_t zLength;
+  size_t rawLength;
   float defaultCutoff;
   float minCutoff;
   float maxCutoff;
@@ -58,10 +63,10 @@ struct WakeWordModelEntry {
 };
 
 static const WakeWordModelEntry WAKE_WORD_MODELS[] = {
-    {"alexa", "Alexa", alexa_model, sizeof(alexa_model), 0.90f, 0.10f, 0.99f, 5,
-     true},
-    {"kiwi", "Kiwi", kiwi_model, sizeof(kiwi_model), 0.85f, 0.10f, 0.99f, 5,
-     true}};
+    {"alexa", "Alexa", alexa_model_z, ALEXA_MODEL_Z_LEN, ALEXA_MODEL_RAW_LEN,
+     0.90f, 0.10f, 0.99f, 5, true},
+    {"kiwi", "Kiwi", kiwi_model_z, KIWI_MODEL_Z_LEN, KIWI_MODEL_RAW_LEN,
+     0.85f, 0.10f, 0.99f, 5, true}};
 static const size_t NUM_WAKE_WORD_MODELS =
     sizeof(WAKE_WORD_MODELS) / sizeof(WAKE_WORD_MODELS[0]);
 
@@ -79,11 +84,22 @@ static FrontendConfig s_frontend_config;
 static FrontendState s_frontend_state;
 static bool s_frontend_initialized = false;
 
-// TFLite Micro Memory Arenas (16-byte aligned; allocated in PSRAM when available to save ~21KB internal SRAM)
+static std::atomic<bool> s_resetPending{false};
+
+// TFLite Micro Memory Arenas & single active decompressed flatbuffer model
+// (Hot arenas prefer internal SRAM for 2-3x faster inference, with PSRAM fallback)
 static uint8_t *s_tensor_arena = nullptr;
 static uint8_t *s_variable_arena = nullptr;
+static uint8_t *s_loadedModelBuf = nullptr;
+static uint8_t s_loadedModelIdx = 0xFF;
 
-static uint8_t *allocAlignedArena(size_t bytes) {
+static uint8_t *allocAlignedArena(size_t bytes, bool preferInternal = false) {
+  if (preferInternal) {
+    void *p = heap_caps_aligned_alloc(16, bytes,
+                                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (p)
+      return (uint8_t *)p;
+  }
   if (psramFound()) {
     void *p = heap_caps_aligned_alloc(16, bytes,
                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -96,10 +112,10 @@ static uint8_t *allocAlignedArena(size_t bytes) {
 
 static bool ensureWakeWordArenas() {
   if (!s_tensor_arena) {
-    s_tensor_arena = allocAlignedArena(TENSOR_ARENA_SIZE);
+    s_tensor_arena = allocAlignedArena(TENSOR_ARENA_SIZE, true);
   }
   if (!s_variable_arena) {
-    s_variable_arena = allocAlignedArena(VARIABLE_ARENA_SIZE);
+    s_variable_arena = allocAlignedArena(VARIABLE_ARENA_SIZE, true);
   }
   return s_tensor_arena != nullptr && s_variable_arena != nullptr;
 }
@@ -188,7 +204,7 @@ bool preWakeBufferInit() {
       s_preWakeCap = PRE_WAKE_RING_SAMPLES;
       memset(s_preWakeRingBuf, 0, s_preWakeCap * sizeof(int16_t));
       Serial.printf(
-          "[PRE-WAKE] 1.5s (48KB) Audio Ring-Buffer allocated in PSRAM!\n");
+          "[PRE-WAKE] 3.0s (96KB) Audio Ring-Buffer allocated in PSRAM!\n");
       return true;
     }
   }
@@ -378,6 +394,11 @@ static void wakeWordCleanupResources() {
     heap_caps_free(s_tensor_arena);
     s_tensor_arena = nullptr;
   }
+  if (s_loadedModelBuf) {
+    heap_caps_free(s_loadedModelBuf);
+    s_loadedModelBuf = nullptr;
+    s_loadedModelIdx = 0xFF;
+  }
   if (s_op_resolver) {
     delete s_op_resolver;
     s_op_resolver = nullptr;
@@ -421,14 +442,38 @@ static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff,
     return false;
   }
 
-  Serial.printf("[WAKEWORD] Loading model '%s' (%zu bytes)...\n", entry.name,
-                entry.length);
+  Serial.printf("[WAKEWORD] Loading model '%s' (%zu B -> %zu B z)...\n",
+                entry.name, entry.rawLength, entry.zLength);
 
-  const tflite::Model *model = tflite::GetModel(entry.data);
+  uint8_t *nextModelBuf = nullptr;
+  const uint8_t *modelPtr = nullptr;
+  if (s_loadedModelBuf && s_loadedModelIdx == modelIndex) {
+    modelPtr = s_loadedModelBuf;
+  } else {
+    nextModelBuf = allocAlignedArena(entry.rawLength, false);
+    if (!nextModelBuf) {
+      Serial.println("[WAKEWORD] ERROR: Out of memory for model inflate!");
+      return false;
+    }
+    size_t decBytes = tinfl_decompress_mem_to_mem(
+        nextModelBuf, entry.rawLength, entry.zData, entry.zLength,
+        TINFL_FLAG_PARSE_ZLIB_HEADER);
+    if (decBytes != entry.rawLength) {
+      Serial.printf("[WAKEWORD] ERROR: Model inflate failed (%zu != %zu)\n",
+                    decBytes, entry.rawLength);
+      heap_caps_free(nextModelBuf);
+      return false;
+    }
+    modelPtr = nextModelBuf;
+  }
+
+  const tflite::Model *model = tflite::GetModel(modelPtr);
   if (!model || model->version() != TFLITE_SCHEMA_VERSION) {
     Serial.printf(
         "[WAKEWORD] ERROR: Model schema mismatch for '%s' (%lu vs %d)\n",
         entry.name, model ? model->version() : 0, TFLITE_SCHEMA_VERSION);
+    if (nextModelBuf)
+      heap_caps_free(nextModelBuf);
     return false;
   }
 
@@ -439,6 +484,10 @@ static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff,
     }
     s_micro_resource_vars = nullptr;
     s_micro_allocator = nullptr;
+    if (nextModelBuf) {
+      heap_caps_free(nextModelBuf);
+      nextModelBuf = nullptr;
+    }
     if (s_variable_arena)
       memset(s_variable_arena, 0, VARIABLE_ARENA_SIZE);
     if (s_tensor_arena)
@@ -455,6 +504,14 @@ static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff,
   if (s_interpreter) {
     delete s_interpreter;
     s_interpreter = nullptr;
+  }
+  if (nextModelBuf) {
+    if (s_loadedModelBuf) {
+      heap_caps_free(s_loadedModelBuf);
+    }
+    s_loadedModelBuf = nextModelBuf;
+    s_loadedModelIdx = modelIndex;
+    nextModelBuf = nullptr;
   }
 
   // Allocate & clear arenas for fresh tensor placement
@@ -644,6 +701,7 @@ bool wakeWordInit() {
 // RESET & TUNING
 // ============================================================
 static void wakeWordResetLocked() {
+  s_resetPending.store(false, std::memory_order_release);
   s_current_stride_step = 0;
   s_sliding_index = 0;
   for (size_t k = 0; k < MAX_SLIDING_WINDOW_SIZE; k++) {
@@ -700,7 +758,9 @@ void wakeWordSuppressUntil(uint32_t untilMs) {
   if (cur == 0 || (int32_t)(cur - now) < 0 || (int32_t)(untilMs - cur) > 0) {
     s_suppressWakeWordUntil.store(untilMs);
   }
-  wakeWordReset();
+  // Defer mutex-guarded reset to wakeWordTask on Core 0 so Core 1 never stalls
+  // on portMAX_DELAY mid-inference at TTS end/abort/tones.
+  s_resetPending.store(true, std::memory_order_release);
   preWakeReset();
 }
 
@@ -1022,7 +1082,9 @@ static void wakeWordTask(void *params) {
     return (int16_t)yStt;
   };
 
+#if !defined(KIWI_DISABLE_SERIAL_LOGS) || !KIWI_DISABLE_SERIAL_LOGS
   uint32_t lastDiagAt = millis();
+#endif
   float maxProbDiag = 0.0f;
   int16_t maxPeakDiag = 0;
   uint8_t slotMismatchCount = 0;
@@ -1132,12 +1194,17 @@ static void wakeWordTask(void *params) {
       wakeWordReset();
       audioDrainRxDmaOnly();
       consecI2sErrors = 0;
+#if !defined(KIWI_DISABLE_SERIAL_LOGS) || !KIWI_DISABLE_SERIAL_LOGS
       lastDiagAt = millis();
+#endif
+    } else if (s_resetPending.exchange(false, std::memory_order_acq_rel)) {
+      wakeWordReset();
     }
 
     // Read 10ms of audio (160 samples at 16kHz) from INMP441 microphone
     size_t bytesRead = 0;
     esp_err_t err = ESP_FAIL;
+    uint32_t rxT0 = millis();
     s_wwInRxRead.store(true, std::memory_order_seq_cst);
     if (!s_sttMicYield.load(std::memory_order_seq_cst) &&
         !powerIsHardwareSleeping() && rxHandle != nullptr) {
@@ -1151,6 +1218,7 @@ static void wakeWordTask(void *params) {
       }
     }
     s_wwInRxRead.store(false, std::memory_order_release);
+    uint32_t rxElapsedMs = millis() - rxT0;
     if (err != ESP_OK || bytesRead == 0) {
       if (!s_sttMicYield.load()) {
         consecI2sErrors++;
@@ -1205,7 +1273,7 @@ static void wakeWordTask(void *params) {
         peakR = sampleR;
 
       int32_t s32 = (currentSlot == 1) ? s32R : s32L;
-      float x = (float)(s32 >> 8) / 256.0f;
+      float x = (float)(s32 >> 8) * (1.0f / 256.0f);
       float y = applyDcFilterSample(x);
       float absY = fabsf(y);
       if (absY > frameMaxAbs)
@@ -1251,13 +1319,14 @@ static void wakeWordTask(void *params) {
       slotMismatchCount = 0;
     }
 
-    int16_t currentPeak = (int16_t)((getMicSlot() == 1) ? peakR : peakL);
+    int16_t currentPeak = (int16_t)((currentSlot == 1) ? peakR : peakL);
     if (currentPeak > maxPeakDiag)
       maxPeakDiag = currentPeak;
 
     float frameMeanAbs = (frames > 0) ? (frameSumAbs / (float)frames) : 0.0f;
-    s_voicePeakEnv = fmaxf(s_voicePeakEnv * 0.985f, frameMaxAbs);
-    s_voiceMeanEnv = fmaxf(s_voiceMeanEnv * 0.980f, frameMeanAbs);
+    // Slightly slower decay keeps peak/mean alive across the 5-stride (~150ms) window
+    s_voicePeakEnv = fmaxf(s_voicePeakEnv * 0.990f, frameMaxAbs);
+    s_voiceMeanEnv = fmaxf(s_voiceMeanEnv * 0.988f, frameMeanAbs);
     if (frameMeanAbs < s_noiseMeanEnv * 1.8f + 15.0f) {
       s_noiseMeanEnv = s_noiseMeanEnv * 0.992f + frameMeanAbs * 0.008f;
     }
@@ -1389,13 +1458,14 @@ static void wakeWordTask(void *params) {
                   }
                 } else {
                   triggered = (avg_prob >= cutoffNow) &&
-                              (prob_raw >= fmaxf(0.72f, cutoffNow - 0.14f));
+                              (prob_raw >= fmaxf(0.55f, cutoffNow - 0.28f));
                 }
 
                 if (triggered) {
                   // Reject electronic static, silent-room glitches, and steady hum
-                  if (s_voicePeakEnv < 180.0f || s_voiceMeanEnv < 32.0f ||
-                      s_voicePeakEnv < (s_noiseMeanEnv * 2.4f)) {
+                  // without blocking normal conversational speech at 1.5-2.5m
+                  if (s_voicePeakEnv < 85.0f || s_voiceMeanEnv < 15.0f ||
+                      s_voicePeakEnv < (s_noiseMeanEnv * 1.9f)) {
                     static uint32_t lastLowEWarnAt = 0;
                     uint32_t nowMs = millis();
                     if (nowMs - lastLowEWarnAt >= 2000UL) {
@@ -1412,7 +1482,7 @@ static void wakeWordTask(void *params) {
                   detAvgProb = avg_prob;
                   detRawProb = prob_raw;
                   detCutoff = cutoffNow;
-                  detSlot = getMicSlot();
+                  detSlot = currentSlot;
 
                   // Reset buffers & ignore future triggers until next
                   // conversation finishes
@@ -1464,6 +1534,7 @@ static void wakeWordTask(void *params) {
           detModelName, detAvgProb, detRawProb, detCutoff, gainVal, detSlot);
     }
 
+#if !defined(KIWI_DISABLE_SERIAL_LOGS) || !KIWI_DISABLE_SERIAL_LOGS
     // Periodic heartbeat log every 3 seconds
     if (millis() - lastDiagAt >= 3000) {
       lastDiagAt = millis();
@@ -1471,12 +1542,15 @@ static void wakeWordTask(void *params) {
                     "cutoff=%.2f (saved=%.2f), gain=%.1f, slot=%d%s\n",
                     wakeWordGetModelName(), maxPeakDiag, maxProbDiag,
                     s_probability_cutoff.load(), wakeWordCutoff, s_gain.load(),
-                    getMicSlot(), isMicSlotLocked() ? " [lock]" : "");
+                    currentSlot, isMicSlotLocked() ? " [lock]" : "");
       maxProbDiag = 0.0f;
       maxPeakDiag = 0;
     }
+#endif
 
-    // Give FreeRTOS IDLE0 task a 1ms window to reset Task Watchdog (TWDT)
-    vTaskDelay(pdMS_TO_TICKS(1));
+    // Only force 1ms IDLE0 TWDT breath when i2s_channel_read returned immediately from buffered DMA
+    if (rxElapsedMs < 2) {
+      vTaskDelay(pdMS_TO_TICKS(1));
+    }
   }
 }

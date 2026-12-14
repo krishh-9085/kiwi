@@ -283,6 +283,12 @@ bool ttsIsTurnStreamOpen() {
   return s_turnStreamMode.load(std::memory_order_acquire) && ttsIsAsyncActive();
 }
 
+uint32_t ttsTurnBufferedMs() {
+  if (!ttsIsTurnStreamOpen())
+    return 0;
+  return (uint32_t)((ttsRingUsed() * 1000ULL) / SAMPLE_RATE);
+}
+
 void ttsQueueTurnEmotion(Emotion emo) {
   if (!ttsIsTurnStreamOpen()) {
     setEmotion(emo);
@@ -818,12 +824,16 @@ static bool performTtsHttpPost(const char *tag, const String &url,
                                uint32_t firstHeaderWaitMs,
                                uint32_t reusedHeaderWaitMs, TtsNetGuard &net,
                                String &host, HttpStream &hs,
-                               bool &serverClosed) {
+                               bool &serverClosed, bool checkRedirect = true,
+                               bool useKeepAlive = true,
+                               uint32_t handshakeTimeoutSec = 8,
+                               const String &extraHeaderLine = "") {
   String path;
   for (int attempt = 0; attempt < 2 && !cancelRequest; attempt++) {
     bool reused = false;
     if (!prepareTtsConnection(tag, url, key, host, path, net, socketTimeoutMs,
-                              8, attempt == 0, &reused)) {
+                              handshakeTimeoutSec,
+                              (attempt == 0) && useKeepAlive, &reused)) {
       return false;
     }
     WiFiClientSecure &client = s_ttsTls.client;
@@ -831,11 +841,17 @@ static bool performTtsHttpPost(const char *tag, const String &url,
     reqHdr.reserve(256);
     reqHdr = "POST " + path + " HTTP/1.1\r\n" +
              "Host: " + host + "\r\n" +
-             authHeaderLine + "\r\n" +
-             "Content-Type: application/json\r\n" +
-             "Content-Length: " + String((unsigned)body.length()) + "\r\n" +
-             "Connection: " + String(psramFound() ? "keep-alive" : "close") +
-             "\r\n\r\n";
+             authHeaderLine + "\r\n";
+    if (extraHeaderLine.length() > 0) {
+      reqHdr += extraHeaderLine;
+      if (!extraHeaderLine.endsWith("\n"))
+        reqHdr += "\r\n";
+    }
+    reqHdr += "Content-Type: application/json\r\n";
+    reqHdr += "Content-Length: " + String((unsigned)body.length()) + "\r\n";
+    reqHdr += "Connection: " +
+              String((psramFound() && useKeepAlive) ? "keep-alive" : "close") +
+              "\r\n\r\n";
     if (!clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) ||
         !clientWriteAll(client, (const uint8_t *)body.c_str(), body.length())) {
       s_ttsTls.reset();
@@ -848,7 +864,7 @@ static bool performTtsHttpPost(const char *tag, const String &url,
     }
     hs = HttpStream();
     serverClosed = false;
-    if (!readTtsHttpResponse(tag, client, hs, true, !reused || attempt > 0,
+    if (!readTtsHttpResponse(tag, client, hs, checkRedirect, !reused || attempt > 0,
                              &serverClosed,
                              reused ? reusedHeaderWaitMs : firstHeaderWaitMs)) {
       s_ttsTls.reset();
@@ -1493,54 +1509,12 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
 
   HttpStream hs;
   bool serverClosed = false;
-  bool gotResponse = false;
-  for (int attempt = 0; attempt < 2 && !cancelRequest; attempt++) {
-    bool reused = false;
-    if (!prepareTtsConnection("TTS/FishAudio", fishEndpoint, fishKey, host, path,
-                              net, 15000, 12, false, &reused)) {
-      return 0;
-    }
-    WiFiClientSecure &client = s_ttsTls.client;
-    String reqHdr;
-    reqHdr.reserve(256);
-    reqHdr = "POST " + path + " HTTP/1.1\r\n" +
-             "Host: " + host + "\r\n" +
-             "Authorization: Bearer " + fishKey + "\r\n";
-    if (fishModel.length() > 0) {
-      reqHdr += "model: " + fishModel + "\r\n";
-    }
-    reqHdr += "Content-Type: application/json\r\n";
-    reqHdr += "Content-Length: " + String((unsigned)body.length()) + "\r\n";
-    reqHdr += "Connection: " +
-              String(psramFound() && maxPlayMs == 0 ? "keep-alive" : "close") +
-              "\r\n\r\n";
-    if (!clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) ||
-        !clientWriteAll(client, (const uint8_t *)body.c_str(), body.length())) {
-      s_ttsTls.reset();
-      if (attempt == 0 && !cancelRequest) {
-        if (!reused)
-          waitMs(150, []() -> bool { return (bool)cancelRequest; });
-        continue;
-      }
-      return 0;
-    }
-    hs = HttpStream();
-    serverClosed = false;
-    if (!readTtsHttpResponse("TTS/FishAudio", client, hs, false,
-                             !reused || attempt > 0, &serverClosed,
-                             reused ? 2500UL : 15000UL)) {
-      s_ttsTls.reset();
-      if (attempt == 0 && !cancelRequest) {
-        if (!reused)
-          waitMs(250, []() -> bool { return (bool)cancelRequest; });
-        continue;
-      }
-      return 0;
-    }
-    gotResponse = true;
-    break;
-  }
-  if (!gotResponse)
+  String extraHdr =
+      (fishModel.length() > 0) ? ("model: " + fishModel + "\r\n") : String("");
+  if (!performTtsHttpPost("TTS/FishAudio", fishEndpoint, fishKey,
+                          "Authorization: Bearer " + fishKey, body, 15000,
+                          15000UL, 2500UL, net, host, hs, serverClosed, false,
+                          (maxPlayMs == 0), 12, extraHdr))
     return 0;
   uint32_t prevFaceMs = gFaceFrameMs.load();
   gFaceFrameMs = FACE_FRAME_MS_ACTIVE;

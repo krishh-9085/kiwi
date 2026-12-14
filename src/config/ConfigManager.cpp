@@ -1,6 +1,7 @@
 #include "config/ConfigManager.h"
 #include "ai/AiChatHistory.h"
 #include "config/AppConfig.h"
+#include "core/NvsHelpers.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/RgbLed.h"
 #include "web/WebPortal.h"
@@ -12,14 +13,6 @@ static Preferences prefs;
 static bool configDirty = false;
 static uint32_t configDirtyAt = 0;
 static const uint32_t CONFIG_DEBOUNCE_MS = 2500; // 2.5 seconds of idle debounce
-
-static uint32_t crcFeedStr(uint32_t crc, const String &s) {
-  uint32_t len = (uint32_t)s.length();
-  crc = esp_rom_crc32_le(crc, (const uint8_t *)&len, sizeof(len));
-  if (len > 0)
-    crc = esp_rom_crc32_le(crc, (const uint8_t *)s.c_str(), len);
-  return crc;
-}
 
 static uint32_t calcConfigCrc() {
   uint32_t crc = 0;
@@ -598,23 +591,27 @@ void loadConfig() {
   sttNoiseK = prefs.getFloat("stt_noise_k", 2.2f);
   if (sttNoiseK < 1.1f || sttNoiseK > 10.0f)
     sttNoiseK = 2.2f;
-  sttRelK = prefs.getFloat("stt_rel_k", 0.20f);
+  sttRelK = prefs.getFloat("stt_rel_k", 0.30f);
   if (sttRelK < 0.0f || sttRelK > 1.0f)
-    sttRelK = 0.20f;
+    sttRelK = 0.30f;
   sttMaxSilenceMs = prefs.getInt("stt_max_sil", 2600);
   if (sttMaxSilenceMs < 300 || sttMaxSilenceMs > 6000)
     sttMaxSilenceMs = 2600;
 
-  if (!prefs.getBool("stt_vad_v2", false)) {
+  if (!prefs.getBool("stt_vad_v3", false)) {
     if (sttTrailingMs < 1000)
       sttTrailingMs = 1400;
     if (sttMaxSilenceMs < 2000)
       sttMaxSilenceMs = 2600;
+    if (sttRelK <= 0.22f)
+      sttRelK = 0.30f;
     prefs.end();
     if (prefs.begin("myrobot", false)) {
       prefs.putInt("stt_trail_ms", sttTrailingMs);
       prefs.putInt("stt_max_sil", sttMaxSilenceMs);
+      prefs.putFloat("stt_rel_k", sttRelK);
       prefs.putBool("stt_vad_v2", true);
+      prefs.putBool("stt_vad_v3", true);
       prefs.end();
     }
     prefs.begin("myrobot", true);
@@ -663,42 +660,54 @@ void saveConfig() {
 }
 
 void savePersonalityNvsOnly() {
-  if (!prefs.begin("myrobot", false)) {
+  nvs_handle_t h = 0;
+  if (!nvsOpenRw("myrobot", h)) {
     saveConfig();
     return;
   }
-  bool ok = (prefs.putString("persona", personalityMode) ==
-             personalityMode.length());
-  if (ok) {
-    uint32_t crc = calcConfigCrc();
-    if (prefs.putUInt("cfg_crc", crc) != sizeof(uint32_t))
+  bool ok = true;
+  bool wroteAny = false;
+  nvsSyncStr(h, "persona", personalityMode.c_str(), ok, wroteAny);
+  if (wroteAny) {
+    if (ok) {
+      nvsSyncU32(h, "cfg_crc", calcConfigCrc(), ok, wroteAny);
+    }
+    if (ok && nvs_commit(h) != ESP_OK) {
       ok = false;
+    }
   }
-  prefs.end();
+  nvs_close(h);
   if (!ok) {
     saveConfig();
   }
 }
 
 void saveVolumeNvsOnly() {
-  if (!prefs.begin("myrobot", false)) {
+  nvs_handle_t h = 0;
+  if (!nvsOpenRw("myrobot", h)) {
     saveConfig();
     return;
   }
-  bool ok = (prefs.putInt("volume", speakerVolume) == 4);
-  if (ok) {
-    uint32_t crc = calcConfigCrc();
-    if (prefs.putUInt("cfg_crc", crc) != sizeof(uint32_t))
+  bool ok = true;
+  bool wroteAny = false;
+  nvsSyncI32(h, "volume", speakerVolume, ok, wroteAny);
+  if (wroteAny) {
+    if (ok) {
+      nvsSyncU32(h, "cfg_crc", calcConfigCrc(), ok, wroteAny);
+    }
+    if (ok && nvs_commit(h) != ESP_OK) {
       ok = false;
+    }
   }
-  prefs.end();
+  nvs_close(h);
   if (!ok) {
     saveConfig();
   }
 }
 
 bool saveConfigImmediate() {
-  if (!prefs.begin("myrobot", false)) {
+  nvs_handle_t h = 0;
+  if (!nvsOpenRw("myrobot", h)) {
     Serial.println("[CONFIG] ERROR: Failed to open NVS namespace for write!");
     configDirty = true;
     configDirtyAt = millis();
@@ -707,174 +716,168 @@ bool saveConfigImmediate() {
 
   bool ok = true;
   bool wroteAny = false;
-  auto putStr = [&](const char *k, const String &v) {
-    if (!prefs.isKey(k) || prefs.getString(k, "") != v) {
-      if (prefs.putString(k, v) != v.length()) {
-        ok = false;
-      }
-      wroteAny = true;
-    }
-  };
-  auto putInt = [&](const char *k, int32_t v) {
-    if (!prefs.isKey(k) || prefs.getInt(k, INT32_MIN) != v) {
-      if (prefs.putInt(k, v) != 4) {
-        ok = false;
-      }
-      wroteAny = true;
-    }
-  };
-  auto putBool = [&](const char *k, bool v) {
-    if (!prefs.isKey(k) || prefs.getBool(k, !v) != v) {
-      if (prefs.putBool(k, v) != 1) {
-        ok = false;
-      }
-      wroteAny = true;
-    }
-  };
-  auto putUChar = [&](const char *k, uint8_t v) {
-    if (!prefs.isKey(k) || prefs.getUChar(k, (uint8_t)(v ^ 0xFF)) != v) {
-      if (prefs.putUChar(k, v) != 1) {
-        ok = false;
-      }
-      wroteAny = true;
-    }
-  };
-  auto putFlt = [&](const char *k, float v) {
-    float cur = prefs.isKey(k) ? prefs.getFloat(k, NAN) : NAN;
-    if (!prefs.isKey(k) || isnan(cur) || cur != v) {
-      if (prefs.putFloat(k, v) != sizeof(float)) {
-        ok = false;
-      }
-      wroteAny = true;
-    }
-  };
 
-  putInt("cfg_ver", 2);
-  putStr("ssid", wifiSSID);
-  putStr("pass", wifiPassword);
-  putStr("ssid_1", (wifiSavedCount > 1) ? wifiSsidList[1] : String(""));
-  putStr("pass_1", (wifiSavedCount > 1) ? wifiPassList[1] : String(""));
-  putStr("ssid_2", (wifiSavedCount > 2) ? wifiSsidList[2] : String(""));
-  putStr("pass_2", (wifiSavedCount > 2) ? wifiPassList[2] : String(""));
-  putStr("sttprov", sttProvider);
-  putStr("sttlang", sttLang);
-  putStr("stturl", sttEndpoint);
-  putStr("sttkey", sttKey);
-  putStr("sttmodel", sttModel);
-  putStr("groqstturl", groqSttEndpoint);
-  putStr("groqsttkey", groqSttKey);
-  putStr("groqsttmodel", groqSttModel);
-  if (prefs.isKey("prompt")) {
-    prefs.remove("prompt");
-    wroteAny = true;
+  struct NvsStrItem {
+    const char *key;
+    const String *val;
+  };
+  static const NvsStrItem kStrFields[] = {
+      {"ssid", &wifiSSID},
+      {"pass", &wifiPassword},
+      {"sttprov", &sttProvider},
+      {"sttlang", &sttLang},
+      {"stturl", &sttEndpoint},
+      {"sttkey", &sttKey},
+      {"sttmodel", &sttModel},
+      {"groqstturl", &groqSttEndpoint},
+      {"groqsttkey", &groqSttKey},
+      {"groqsttmodel", &groqSttModel},
+      {"persona", &personalityMode},
+      {"llmprov", &llmProvider},
+      {"llmurl", &llmEndpoint},
+      {"llmmodel", &llmModel},
+      {"llmkey", &llmKey},
+      {"groqurl", &groqEndpoint},
+      {"groqmodel", &groqModel},
+      {"groqkey", &groqKey},
+      {"ttsprov", &ttsProvider},
+      {"ttsurl", &ttsEndpoint},
+      {"ttsmodel", &ttsModel},
+      {"ttsvoice", &ttsVoice},
+      {"ttskey", &ttsKey},
+      {"fishurl", &fishEndpoint},
+      {"fishmodel", &fishModel},
+      {"fishvoice", &fishVoice},
+      {"fishkey", &fishKey},
+      {"gemttsurl", &geminiTtsEndpoint},
+      {"gemttsmodel", &geminiTtsModel},
+      {"gemttsvoice", &geminiTtsVoice},
+      {"gemttskey", &geminiTtsKey},
+      {"replang", &replyLang},
+      {"mail_url", &emailBridgeUrl},
+      {"mail_tok", &emailBridgeToken},
+      {"music_url", &musicBridgeUrl},
+      {"wthr_city", &weatherCity},
+      {"wthr_lat", &weatherLat},
+      {"wthr_lon", &weatherLon},
+      {"hostname", &mdnsHostname},
+  };
+  for (size_t i = 0; i < sizeof(kStrFields) / sizeof(kStrFields[0]); i++) {
+    nvsSyncStr(h, kStrFields[i].key, kStrFields[i].val->c_str(), ok, wroteAny);
   }
-  if (prefs.isKey("top_hold_v2")) {
-    prefs.remove("top_hold_v2");
-    wroteAny = true;
+
+  struct NvsIntItem {
+    const char *key;
+    const int *val;
+  };
+  static const NvsIntItem kIntFields[] = {
+      {"volume", &speakerVolume},
+      {"disp_bright", &displayBrightness},
+      {"night_mode", &nightMode},
+      {"night_bright", &nightBrightness},
+      {"tz_min", &tzOffsetMin},
+      {"circ_start", &circadianSleepStart},
+      {"circ_smin", &circadianSleepStartMin},
+      {"circ_end", &circadianSleepEnd},
+      {"circ_emin", &circadianSleepEndMin},
+      {"boredom_mins", &boredomMinutes},
+      {"mail_mins", &emailPollMinutes},
+      {"tch_deb", &touchDebounceMs},
+      {"chat_hist", &maxChatHistory},
+      {"stt_trail_ms", &sttTrailingMs},
+      {"stt_max_sil", &sttMaxSilenceMs},
+  };
+  for (size_t i = 0; i < sizeof(kIntFields) / sizeof(kIntFields[0]); i++) {
+    nvsSyncI32(h, kIntFields[i].key, (int32_t)(*kIntFields[i].val), ok,
+               wroteAny);
   }
+
+  struct NvsBoolItem {
+    const char *key;
+    const bool *val;
+  };
+  static const NvsBoolItem kBoolFields[] = {
+      {"idle_dim", &idleDimEnabled},
+      {"circ_en", &circadianSleepEnabled},
+      {"eco_slp", &ecoSleepEnabled},
+      {"greet_en", &greetingsEnabled},
+      {"hunger_en", &hungerEnabled},
+      {"fup_q", &followUpOnQuestion},
+      {"ww_spike", &wakeWordSpikeTrigger},
+      {"boredom", &boredomEnabled},
+      {"mail_alrt", &emailAlertsEnabled},
+      {"mail_spk", &emailReadAloud},
+      {"tch_snd", &touchFeedbackSound},
+  };
+  for (size_t i = 0; i < sizeof(kBoolFields) / sizeof(kBoolFields[0]); i++) {
+    nvsSyncU8(h, kBoolFields[i].key, (*kBoolFields[i].val) ? 1 : 0, ok,
+              wroteAny);
+  }
+
+  struct NvsFloatItem {
+    const char *key;
+    const float *val;
+  };
+  static const NvsFloatItem kFloatFields[] = {
+      {"tts_pace", &ttsPace},
+      {"ww_cutoff", &wakeWordCutoff},
+      {"ww_gain", &wakeWordGain},
+      {"stt_noise_k", &sttNoiseK},
+      {"stt_rel_k", &sttRelK},
+  };
+  for (size_t i = 0; i < sizeof(kFloatFields) / sizeof(kFloatFields[0]); i++) {
+    nvsSyncFloat(h, kFloatFields[i].key, *kFloatFields[i].val, ok, wroteAny);
+  }
+
+  // Remaining computed/atomic/array fields & legacy key cleanups
+  nvsSyncI32(h, "cfg_ver", 2, ok, wroteAny);
+  nvsSyncStr(h, "ssid_1", (wifiSavedCount > 1) ? wifiSsidList[1].c_str() : "",
+             ok, wroteAny);
+  nvsSyncStr(h, "pass_1", (wifiSavedCount > 1) ? wifiPassList[1].c_str() : "",
+             ok, wroteAny);
+  nvsSyncStr(h, "ssid_2", (wifiSavedCount > 2) ? wifiSsidList[2].c_str() : "",
+             ok, wroteAny);
+  nvsSyncStr(h, "pass_2", (wifiSavedCount > 2) ? wifiPassList[2].c_str() : "",
+             ok, wroteAny);
+
+  nvsEraseIfExists(h, "prompt", wroteAny);
+  nvsEraseIfExists(h, "top_hold_v2", wroteAny);
   if (personalityMode == "custom" || systemPrompt != DEFAULT_PROMPT) {
-    putStr("custom_prompt", systemPrompt);
-  } else if (prefs.isKey("custom_prompt")) {
-    prefs.remove("custom_prompt");
-    wroteAny = true;
+    nvsSyncStr(h, "custom_prompt", systemPrompt.c_str(), ok, wroteAny);
+  } else {
+    nvsEraseIfExists(h, "custom_prompt", wroteAny);
   }
-  putStr("persona", personalityMode);
-  putStr("llmprov", llmProvider);
-  putStr("llmurl", llmEndpoint);
-  putStr("llmmodel", llmModel);
-  putStr("llmkey", llmKey);
-  putStr("groqurl", groqEndpoint);
-  putStr("groqmodel", groqModel);
-  putStr("groqkey", groqKey);
-  putStr("ttsprov", ttsProvider);
-  putStr("ttsurl", ttsEndpoint);
-  putStr("ttsmodel", ttsModel);
-  putStr("ttsvoice", ttsVoice);
-  putFlt("tts_pace", ttsPace);
-  putStr("ttskey", ttsKey);
-  putStr("fishurl", fishEndpoint);
-  putStr("fishmodel", fishModel);
-  putStr("fishvoice", fishVoice);
-  putStr("fishkey", fishKey);
-  putStr("gemttsurl", geminiTtsEndpoint);
-  putStr("gemttsmodel", geminiTtsModel);
-  putStr("gemttsvoice", geminiTtsVoice);
-  putStr("gemttskey", geminiTtsKey);
-  putStr("replang", replyLang);
-  putInt("volume", speakerVolume);
-  putInt("disp_bright", displayBrightness);
-  putInt("night_mode", nightMode);
-  putInt("night_bright", nightBrightness);
-  putBool("idle_dim", idleDimEnabled);
-  putBool("circ_en", circadianSleepEnabled);
-  putBool("eco_slp", ecoSleepEnabled);
-  putInt("tz_min", tzOffsetMin);
-  putBool("greet_en", greetingsEnabled);
-  putBool("hunger_en", hungerEnabled);
-  putBool("red_mot", reducedMotionEnabled);
-  putBool("ww_en", wakeWordEnabled);
-  putBool("fup_q", followUpOnQuestion);
-  putFlt("ww_cutoff", wakeWordCutoff);
-  putUChar("ww_model", wakeWordModel);
-  putFlt("ww_gain", wakeWordGain);
-  putBool("ww_spike", wakeWordSpikeTrigger);
-  putBool("rgb_en", rgbLedEnabled);
-  putUChar("rgb_bright", rgbLedBrightness);
-  putInt("circ_start", circadianSleepStart);
-  putInt("circ_smin", circadianSleepStartMin);
-  putInt("circ_end", circadianSleepEnd);
-  putInt("circ_emin", circadianSleepEndMin);
-  putBool("boredom", boredomEnabled);
-  putInt("boredom_mins", boredomMinutes);
-  putStr("mail_url", emailBridgeUrl);
-  putStr("mail_tok", emailBridgeToken);
-  putBool("mail_alrt", emailAlertsEnabled);
-  putBool("mail_spk", emailReadAloud);
-  putInt("mail_mins", emailPollMinutes);
-  putStr("music_url", musicBridgeUrl);
-  putInt("eyeskin", (int)currentEyeSkin);
-  putBool("showmouth", showMouth);
-  putStr("wthr_city", weatherCity);
-  putStr("wthr_lat", weatherLat);
-  putStr("wthr_lon", weatherLon);
-  putInt("tch_deb", touchDebounceMs);
-  putBool("tch_snd", touchFeedbackSound);
-  putInt("act_top_tap", (int)touchActTopTap);
-  putInt("act_top_dbl", (int)touchActTopDbl);
-  putInt("act_top_tpl", (int)touchActTopTpl);
-  putInt("act_top_hld", (int)touchActTopHold);
+
+  nvsSyncU8(h, "red_mot", reducedMotionEnabled.load() ? 1 : 0, ok, wroteAny);
+  nvsSyncU8(h, "ww_en", wakeWordEnabled.load() ? 1 : 0, ok, wroteAny);
+  nvsSyncU8(h, "ww_model", wakeWordModel, ok, wroteAny);
+  nvsSyncU8(h, "rgb_en", rgbLedEnabled.load() ? 1 : 0, ok, wroteAny);
+  nvsSyncU8(h, "rgb_bright", rgbLedBrightness.load(), ok, wroteAny);
+  nvsSyncU8(h, "showmouth", showMouth.load() ? 1 : 0, ok, wroteAny);
+  nvsSyncI32(h, "eyeskin", (int32_t)currentEyeSkin.load(), ok, wroteAny);
+  nvsSyncI32(h, "act_top_tap", (int32_t)touchActTopTap, ok, wroteAny);
+  nvsSyncI32(h, "act_top_dbl", (int32_t)touchActTopDbl, ok, wroteAny);
+  nvsSyncI32(h, "act_top_tpl", (int32_t)touchActTopTpl, ok, wroteAny);
+  nvsSyncI32(h, "act_top_hld", (int32_t)touchActTopHold, ok, wroteAny);
+  nvsSyncI32(h, "face_tween", (int32_t)faceTweenMs.load(), ok, wroteAny);
+  nvsSyncStr(h, "ap_pass", apPasswordBuf, ok, wroteAny);
 
   if (micSlotLocked) {
-    putInt("micslot", micSlot);
-    putBool("micslot_lock", true);
+    nvsSyncI32(h, "micslot", micSlot, ok, wroteAny);
+    nvsSyncU8(h, "micslot_lock", 1, ok, wroteAny);
   } else {
-    if (prefs.isKey("micslot")) {
-      prefs.remove("micslot");
-      wroteAny = true;
-    }
-    putBool("micslot_lock", false);
+    nvsEraseIfExists(h, "micslot", wroteAny);
+    nvsSyncU8(h, "micslot_lock", 0, ok, wroteAny);
   }
-
-  putStr("hostname", mdnsHostname);
-  putInt("face_tween", faceTweenMs);
-  putInt("chat_hist", maxChatHistory);
-  putStr("ap_pass", String(apPasswordBuf));
-
-  // STT Adaptive Endpointer Parameters
-  putInt("stt_trail_ms", sttTrailingMs);
-  putFlt("stt_noise_k", sttNoiseK);
-  putFlt("stt_rel_k", sttRelK);
-  putInt("stt_max_sil", sttMaxSilenceMs);
 
   uint32_t crc = calcConfigCrc();
-  if (wroteAny || !prefs.isKey("cfg_crc") || prefs.getUInt("cfg_crc", 0) != crc) {
-    if (prefs.putUInt("cfg_crc", crc) != sizeof(uint32_t)) {
-      ok = false;
-    }
-    wroteAny = true;
-  }
+  nvsSyncU32(h, "cfg_crc", crc, ok, wroteAny);
 
-  prefs.end();
+  if (wroteAny && nvs_commit(h) != ESP_OK) {
+    ok = false;
+  }
+  nvs_close(h);
+
   if (ok) {
     configDirty = false;
     configDirtyAt = 0;

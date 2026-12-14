@@ -56,8 +56,6 @@
 #include "power/PowerManager.h"
 #include "web/WebPortal.h"
 #include <Arduino.h>
-#include <ESP_TF.h>
-#include <ESPmDNS.h>
 #include <WiFi.h>
 #include <esp_ota_ops.h>
 #include <esp_system.h>
@@ -106,15 +104,14 @@ static bool isCrashResetReason(esp_reset_reason_t r) {
 }
 
 static void confirmOtaRollbackIfReady() {
-  if (s_otaRollbackConfirmed || !bootCompleted || otaInProgress ||
-      isOtaTaskActive()) {
+  if (s_otaRollbackConfirmed || !isOtaPendingVerify() || !bootCompleted ||
+      otaInProgress || isOtaTaskActive()) {
     return;
   }
 
   const esp_partition_t *running = esp_ota_get_running_partition();
-  esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
-  if (!running || esp_ota_get_state_partition(running, &state) != ESP_OK ||
-      state != ESP_OTA_IMG_PENDING_VERIFY) {
+  if (!running) {
+    clearOtaPendingVerify();
     s_otaRollbackConfirmed = true;
     return;
   }
@@ -122,6 +119,7 @@ static void confirmOtaRollbackIfReady() {
   if (isCrashResetReason(esp_reset_reason())) {
     Serial.printf("[OTA] Crash reset (%s) during pending verify on %s; rolling back\n",
                   resetReasonName(esp_reset_reason()), running->label);
+    clearOtaPendingVerify();
     s_otaRollbackConfirmed = true;
     if (esp_ota_check_rollback_is_possible()) {
       esp_ota_mark_app_invalid_rollback_and_reboot();
@@ -139,6 +137,7 @@ static void confirmOtaRollbackIfReady() {
     return;
 
   s_otaRollbackConfirmed = true;
+  clearOtaPendingVerify();
   if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
     Serial.printf(
         "[OTA] App confirmed valid on slot %s after %lus healthy soak (net=%d web=1)\n",
@@ -205,6 +204,7 @@ void setup() {
 
   randomSeed(esp_random());
   initBase64Lookup();
+  initOtaPendingCache();
   loadConfig();
   powerInit();
 
@@ -802,6 +802,7 @@ void loop() {
       setEmotion(EMOTION_IDLE);
   }
 
+#if !defined(KIWI_DISABLE_SERIAL_LOGS) || !KIWI_DISABLE_SERIAL_LOGS
   // Heap monitor: log every 10s, warn once if max alloc drops below 20KB
   static uint32_t lastHeapCheck = 0;
   static bool lowMemWarned = false;
@@ -824,25 +825,31 @@ void loop() {
       lowMemWarned = false;
     }
   }
+#endif
 
-  // Serial console commands for live wake word tuning & diagnostics
+  // Serial console commands for live wake word tuning & diagnostics (zero-heap fixed buffer)
   while (Serial.available()) {
-    static String s_serialCmdBuf = "";
+    static char s_serialCmdBuf[129];
+    static size_t s_serialCmdLen = 0;
     char c = (char)Serial.read();
     if (c == '\n' || c == '\r') {
-      s_serialCmdBuf.trim();
-      if (s_serialCmdBuf.length() > 0) {
-        wakeWordProcessSerialCommand(s_serialCmdBuf);
-        s_serialCmdBuf = "";
+      if (s_serialCmdLen > 0) {
+        s_serialCmdBuf[s_serialCmdLen] = '\0';
+        String cmd(s_serialCmdBuf);
+        cmd.trim();
+        if (cmd.length() > 0) {
+          wakeWordProcessSerialCommand(cmd);
+        }
+        s_serialCmdLen = 0;
       }
-    } else if (s_serialCmdBuf.length() < 128) {
-      s_serialCmdBuf += c;
+    } else if (s_serialCmdLen < sizeof(s_serialCmdBuf) - 1) {
+      s_serialCmdBuf[s_serialCmdLen++] = c;
     }
   }
 
   if (!busyProcessing && !startRecording && !isSpeechPlaying() &&
-      !otaInProgress) {
-    vTaskDelay(pdMS_TO_TICKS(2));
+      !isTonePlaying() && !otaInProgress) {
+    vTaskDelay(pdMS_TO_TICKS((inCircadianSleep || manualSleep) ? 15 : 6));
   } else {
     yield();
   }

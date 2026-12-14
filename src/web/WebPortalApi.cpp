@@ -9,6 +9,7 @@
 #include "hardware/RgbLed.h"
 #include "hardware/WakeWordEngine.h"
 #include "ai/AiService.h"
+#include "ai/AiTextTools.h"
 #include "integrations/EmailService.h"
 #include "memory/MemoryService.h"
 #include "power/PowerManager.h"
@@ -53,27 +54,7 @@ static String buildCircadianJson(bool includeRuntime) {
 }
 
 String escJson(String s) {
-  String out;
-  out.reserve(s.length() + 8);
-  for (size_t i = 0; i < s.length(); i++) {
-    unsigned char uc = (unsigned char)s[i];
-    if (uc == '\\') {
-      out += "\\\\";
-    } else if (uc == '"') {
-      out += "\\\"";
-    } else if (uc == '\n') {
-      out += "\\n";
-    } else if (uc == '\t') {
-      out += "\\t";
-    } else if (uc == '\r') {
-      continue;
-    } else if (uc < 0x20) {
-      continue;
-    } else {
-      out += (char)uc;
-    }
-  }
-  return out;
+  return jsonEscape(s);
 }
 
 static uint32_t lastStatusGen = 0;
@@ -211,7 +192,7 @@ void handleStatus() {
     }
   }
   String j;
-  j.reserve(2048);
+  j.reserve(3072);
   j = "{\"host\":\"" + escJson(mdnsHostname + ".local") + "\",\"emotion\":\"" +
       String(emotionName) + "\",\"busy\":";
   j += (busyProcessing || startRecording) ? "true," : "false,";
@@ -430,7 +411,7 @@ void handleConfigApi() {
     return;
   }
   String j;
-  j.reserve(2048);
+  j.reserve(3072);
   j = "{";
   j += "\"wifi\":{\"ssid\":\"" + escJson(wifiSSID) + "\",\"password\":\"" +
        escJson(maskSecret(wifiPassword)) + "\",\"saved\":[";

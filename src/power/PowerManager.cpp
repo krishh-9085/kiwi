@@ -51,6 +51,31 @@ static uint32_t manualSleepElapsedSec = 0;
 static bool isOledDimmed = false;
 static volatile bool s_inHardwareSleep = false;
 
+static bool isOtaPendingCacheInitialized = false;
+static bool s_otaPendingVerifyCached = false;
+
+void initOtaPendingCache() {
+  const esp_partition_t *running = esp_ota_get_running_partition();
+  esp_ota_img_states_t otaState = ESP_OTA_IMG_UNDEFINED;
+  s_otaPendingVerifyCached =
+      (running != nullptr &&
+       esp_ota_get_state_partition(running, &otaState) == ESP_OK &&
+       otaState == ESP_OTA_IMG_PENDING_VERIFY);
+  isOtaPendingCacheInitialized = true;
+}
+
+bool isOtaPendingVerify() {
+  if (!isOtaPendingCacheInitialized) {
+    initOtaPendingCache();
+  }
+  return s_otaPendingVerifyCached;
+}
+
+void clearOtaPendingVerify() {
+  isOtaPendingCacheInitialized = true;
+  s_otaPendingVerifyCached = false;
+}
+
 bool powerIsHardwareSleeping() { return s_inHardwareSleep; }
 
 // ============================================================
@@ -71,11 +96,7 @@ bool powerIsSleepRequested() {
     return false;
   if (isWeatherFetchRunning())
     return false;
-  const esp_partition_t *running = esp_ota_get_running_partition();
-  esp_ota_img_states_t otaState = ESP_OTA_IMG_UNDEFINED;
-  if (running &&
-      esp_ota_get_state_partition(running, &otaState) == ESP_OK &&
-      otaState == ESP_OTA_IMG_PENDING_VERIFY) {
+  if (isOtaPendingVerify()) {
     return false;
   }
   if (kiwiIsOutputting() || isTonePlaying())
@@ -180,7 +201,9 @@ static void enterLightSleep(uint64_t wakeUs, const char *reason) {
 
 static void enterDeepSleep(uint8_t mode, uint64_t wakeUs, const char *reason) {
   s_inHardwareSleep = true;
-  saveConfigImmediate();
+  if (isConfigDirty()) {
+    saveConfigImmediate();
+  }
   powerSetCpuFreq(160);
   setDisplayPower(false);
   rgbLedShow(0, 0, 0);
@@ -237,15 +260,7 @@ void powerInit() {
                 (int)cause, (unsigned long)rtcMagic);
 
   // Restore configured timezone early so localtime() matches user's zone
-  char tzStr[16];
-  int totalMin = tzOffsetMin;
-  // POSIX TZ sign is inverted relative to UTC offset (e.g. IST +5:30 -> "UTC-5:30")
-  int absMin = abs(totalMin);
-  int h = absMin / 60;
-  int m = absMin % 60;
-  snprintf(tzStr, sizeof(tzStr), "UTC%c%d:%02d", (totalMin >= 0) ? '-' : '+', h, m);
-  setenv("TZ", tzStr, 1);
-  tzset();
+  applyConfiguredTimezone();
 
   if (cause != ESP_SLEEP_WAKEUP_UNDEFINED && rtcMagic == POWER_RTC_MAGIC) {
     uint64_t nowRtcUs = esp_rtc_get_time_us();
@@ -438,6 +453,18 @@ void powerUpdate() {
     if (currentCpuFreq != 160) {
       powerSetCpuFreq(160);
     }
+  }
+
+  // Enable Wi-Fi modem sleep during quiet Desk Sleep to trim idle RX current
+  // without adding latency while awake.
+  static bool s_wifiQuietModemSleep = false;
+  bool wantQuietWifiPs =
+      sleepQuiet && (WiFi.status() == WL_CONNECTED) && !apMode &&
+      !busyProcessing && !startRecording && !otaInProgress &&
+      (now - lastWebRequestAt >= 3000);
+  if (wantQuietWifiPs != s_wifiQuietModemSleep) {
+    s_wifiQuietModemSleep = wantQuietWifiPs;
+    WiFi.setSleep(wantQuietWifiPs);
   }
 }
 

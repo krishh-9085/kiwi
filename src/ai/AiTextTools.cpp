@@ -79,6 +79,21 @@ String utf8Truncate(const String &s, int maxChars) {
   return r;
 }
 
+static inline long parseHex4Inline(const char *p) {
+  long val = 0;
+  for (int k = 0; k < 4; k++) {
+    char c = p[k];
+    int d = (c >= '0' && c <= '9')   ? (c - '0')
+            : (c >= 'a' && c <= 'f') ? (c - 'a' + 10)
+            : (c >= 'A' && c <= 'F') ? (c - 'A' + 10)
+                                     : -1;
+    if (d < 0)
+      return 0;
+    val = (val << 4) | d;
+  }
+  return val;
+}
+
 /**
  * Extracts a top-level or nested JSON string value for exact key while tracking
  * string quotes and escapes so keys inside string literals are ignored.
@@ -163,10 +178,11 @@ String jsonTextField(const String &json, const char *key) {
     if (c == '\\' && e + 1 < (int)n) {
       char esc = json[e + 1];
       if (esc == 'u' && e + 5 < (int)n) {
-        long cp = strtol(json.substring(e + 2, e + 6).c_str(), NULL, 16);
+        const char *p = json.c_str() + e;
+        long cp = parseHex4Inline(p + 2);
         if (cp >= 0xD800 && cp <= 0xDBFF && e + 11 < (int)n &&
-            json[e + 6] == '\\' && json[e + 7] == 'u') {
-          long lo = strtol(json.substring(e + 8, e + 12).c_str(), NULL, 16);
+            p[6] == '\\' && p[7] == 'u') {
+          long lo = parseHex4Inline(p + 8);
           if (lo >= 0xDC00 && lo <= 0xDFFF) {
             cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
             e += 6;
@@ -205,23 +221,76 @@ String jsonTextField(const String &json, const char *key) {
   return "";
 }
 
-String jsonEscape(const String &s) {
-  String o;
-  o.reserve(s.length() + 16);
-  for (size_t i = 0; i < s.length(); i++) {
+void appendJsonEscaped(String &o, const char *s) {
+  if (!s)
+    return;
+  size_t len = strlen(s);
+  o.reserve(o.length() + len + 8);
+  for (size_t i = 0; i < len; i++) {
     char c = s[i];
     if (c == '"')
       o += "\\\"";
     else if (c == '\\')
       o += "\\\\";
+    else if (c == '\b')
+      o += "\\b";
+    else if (c == '\f')
+      o += "\\f";
     else if (c == '\n')
       o += "\\n";
+    else if (c == '\r')
+      o += "\\r";
+    else if (c == '\t')
+      o += "\\t";
     else if ((unsigned char)c < 0x20)
       o += ' ';
     else
       o += c;
   }
+}
+
+String jsonEscape(const String &s) {
+  String o;
+  appendJsonEscaped(o, s.c_str());
   return o;
+}
+
+String urlEncode(const String &in) {
+  static const char kHex[] = "0123456789ABCDEF";
+  String out;
+  out.reserve(in.length() + 12);
+  for (size_t i = 0; i < in.length(); i++) {
+    uint8_t c = (uint8_t)in[i];
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      out += (char)c;
+    } else {
+      out += '%';
+      out += kHex[(c >> 4) & 0x0F];
+      out += kHex[c & 0x0F];
+    }
+  }
+  return out;
+}
+
+void trimToFirstSentence(String &res, int minLen) {
+  auto nextTerminator = [&](int from) -> int {
+    int p = res.indexOf('.', from);
+    int e = res.indexOf('!', from);
+    int q = res.indexOf('?', from);
+    int best = -1;
+    if (p > 0 && (best == -1 || p < best)) best = p;
+    if (e > 0 && (best == -1 || e < best)) best = e;
+    if (q > 0 && (best == -1 || q < best)) best = q;
+    return best;
+  };
+  int cut = nextTerminator(0);
+  if (cut >= 0 && cut < minLen) {
+    int secondCut = nextTerminator(cut + 1);
+    if (secondCut > 0) cut = secondCut;
+  }
+  if (cut >= minLen && cut < (int)res.length() - 1) {
+    res.remove(cut + 1);
+  }
 }
 
 String stripAudioCues(const String &text) {

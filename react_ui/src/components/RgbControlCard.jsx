@@ -98,7 +98,7 @@ function hexToHsv(hex) {
   return rgbToHsv(r, g, b)
 }
 
-export default function RgbControlCard({
+const RgbControlCard = React.memo(function RgbControlCard({
   onColorChange,
   onClearOverride,
   onToggleRgb,
@@ -771,7 +771,9 @@ export default function RgbControlCard({
       })()}
     </div>
   )
-}
+})
+
+export default RgbControlCard
 
 function renderModeBadge({ rgbEnabled, isOverride, badgeBg, badgeColor, compact = false }) {
   return (

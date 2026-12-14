@@ -299,7 +299,7 @@ export default function SettingsView({
     stt_max_sil: 2600,
     ww_en: '1',
     ww_model: '1',
-    ww_cutoff: 0.96,
+    ww_cutoff: 0.85,
     ww_gain: 8.0,
     ww_spike: '0',
     fup_q: '1',
@@ -512,7 +512,7 @@ export default function SettingsView({
         dirtyFieldsRef.current.add('geminittsurl')
       }
       if (name === 'ww_model') {
-        updated.ww_cutoff = val === '1' ? 0.96 : 0.90
+        updated.ww_cutoff = val === '1' ? 0.85 : 0.90
         dirtyFieldsRef.current.add('ww_cutoff')
       }
       return updated
@@ -2046,10 +2046,12 @@ export default function SettingsView({
               <label htmlFor="cfg-mail-mins" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Check Interval (Min)</label>
               <FluxSelect
                 id="cfg-mail-mins"
+                name="mail_mins"
                 value={String(formData.mail_mins)}
-                onChange={(v) => {
+                onChange={(e) => {
+                  const val = (e && typeof e === 'object' && e.target) ? e.target.value : e
                   dirtyFieldsRef.current.add('mail_mins')
-                  setFormData((prev) => ({ ...prev, mail_mins: String(v) }))
+                  setFormData((prev) => ({ ...prev, mail_mins: String(val) }))
                 }}
                 options={[
                   { val: '1', lbl: 'Every 1 min' },

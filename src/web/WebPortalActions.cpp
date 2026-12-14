@@ -1009,9 +1009,8 @@ void handleDoAction() {
       v = 100;
     speakerVolume = v;
     bool isDrag = server.hasArg("drag") && server.arg("drag") == "1";
-    if (isDrag) {
-      saveConfig();
-    } else {
+    // Skip NVS dirty flagging mid-drag; UI sends commit=1 on pointer release.
+    if (!isDrag) {
       saveVolumeNvsOnly();
     }
     Serial.printf("[PORTAL] Speaker volume live set to: %d%% (%s)\n",

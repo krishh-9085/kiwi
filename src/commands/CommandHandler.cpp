@@ -37,19 +37,22 @@ static inline bool isBoundaryChar(char c) {
 bool matchWord(const String &s, const char *word) {
   if (!word || !word[0])
     return false;
-  int wlen = strlen(word);
-  int slen = s.length();
+  const int wlen = (int)strlen(word);
+  const int slen = (int)s.length();
   if (wlen > slen)
     return false;
 
-  int idx = 0;
-  while ((idx = s.indexOf(word, idx)) >= 0) {
-    bool leftBoundary = (idx == 0) || isBoundaryChar(s[idx - 1]);
-    bool rightBoundary = (idx + wlen >= slen) || isBoundaryChar(s[idx + wlen]);
+  // Use C-string strstr directly to avoid temporary String(word) heap/SSO allocs
+  const char *buf = s.c_str();
+  const char *p = buf;
+  while ((p = strstr(p, word)) != nullptr) {
+    const int idx = (int)(p - buf);
+    bool leftBoundary = (idx == 0) || isBoundaryChar(buf[idx - 1]);
+    bool rightBoundary = (idx + wlen >= slen) || isBoundaryChar(buf[idx + wlen]);
     if (leftBoundary && rightBoundary) {
       return true;
     }
-    idx += 1;
+    p += 1;
   }
   return false;
 }
@@ -63,9 +66,11 @@ bool hasWord(const String &s, std::initializer_list<const char *> words) {
 }
 
 bool hasAny(const String &s, std::initializer_list<const char *> words) {
-  for (const char *w : words)
-    if (s.indexOf(w) >= 0)
+  const char *buf = s.c_str();
+  for (const char *w : words) {
+    if (w && strstr(buf, w) != nullptr)
       return true;
+  }
   return false;
 }
 
@@ -977,6 +982,28 @@ static String extractSongQuery(String s) {
   return out;
 }
 
+bool hasExplicitMusicKeyword(const String &qLower) {
+  return hasWord(qLower, {"song", "songs", "music", "track", "gaana", "gana",
+                          "bgm", "lofi"}) ||
+         hasAny(qLower, {"गाना", "गाने", "सॉन्ग", "म्यूजिक", "ट्रैक"});
+}
+
+bool isSpokenRecitationOrStoryQuery(const String &qLower) {
+  return hasWord(qLower, {"padh", "padho", "parh", "parho", "padiye", "read",
+                          "recite", "batao", "bata", "tell", "kahani",
+                          "kahaani", "khani", "story", "stories", "chalisa",
+                          "chalisaa", "chalisha", "mantra", "aarti", "arti",
+                          "bhajan", "stotra", "stotram", "shlok", "shloka",
+                          "sloka", "katha", "paath", "path", "kavita", "poem",
+                          "shayari", "joke", "jokes", "chutkula", "chutkule",
+                          "paheli", "riddle", "pahada", "ginti", "news",
+                          "khabar", "summary"}) ||
+         hasAny(qLower, {"पढ़ो", "पढो", "पढ़", "पढ", "पढ़िए", "बताओ",
+                         "बता", "कहानी", "चालीसा", "मंत्र", "आरती", "भजन",
+                         "स्तोत्र", "श्लोक", "कथा", "पाठ", "कविता", "शायरी",
+                         "चुटकुला", "पहेली", "पहाड़ा", "गिनती"});
+}
+
 bool handleMusicStreamCommand(const String &qIn) {
   KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 
@@ -993,15 +1020,27 @@ bool handleMusicStreamCommand(const String &qIn) {
     return false;
   }
 
-  bool hasPlayVerb =
+  bool hasSongWord = hasExplicitMusicKeyword(q);
+
+  // Never treat stories, jokes, poems, or prayers/chalisas/mantras ("hanuman
+  // chalisa padho", "ek chhoti si kahani sunao") as YouTube music requests
+  // unless an explicit song/music keyword was spoken.
+  if (!hasSongWord && isSpokenRecitationOrStoryQuery(q)) {
+    return false;
+  }
+
+  bool hasDirectPlayVerb =
       hasWord(q, {"play", "chalao", "chala", "bajao", "bajaao", "baja",
-                  "sunao", "suna", "lagao", "laga"}) ||
-      hasAny(q, {"chala do", "baja do", "suna do", "laga do", "प्ले", "चलाओ",
-                 "चला दो", "सुनाओ", "सुना दो", "बजाओ", "बजा दो", "लगाओ",
-                 "लगा दो"});
-  bool hasSongWord =
-      hasWord(q, {"song", "songs", "music", "track", "gaana", "gana"}) ||
-      hasAny(q, {"गाना", "गाने", "सॉन्ग", "म्यूजिक"});
+                  "lagao", "laga"}) ||
+      hasAny(q, {"chala do", "baja do", "laga do", "प्ले", "चलाओ", "चला दो",
+                 "बजाओ", "बजा दो", "लगाओ", "लगा दो"});
+  bool hasListenVerb =
+      hasWord(q, {"sunao", "suna"}) ||
+      hasAny(q, {"suna do", "सुनाओ", "सुना", "सुना दो"});
+
+  // "sunao" is commonly used for stories/prayers/jokes, so require an explicit
+  // music/song keyword when matching "sunao".
+  bool hasPlayVerb = hasDirectPlayVerb || (hasSongWord && hasListenVerb);
 
   if (!hasPlayVerb)
     return false;
@@ -1022,11 +1061,21 @@ bool handleMusicStreamCommand(const String &qIn) {
     return true;
   }
 
-  Serial.printf("[CMD] Streaming song on Kiwi speaker: '%s'\n", song.c_str());
+  Serial.printf("[CMD] Streaming song on Kiwi speaker: '%s' (%s)\n",
+                song.c_str(), musicBridgeUrl.c_str());
   bool ok = streamMusicFromBridge(song);
   if (!ok && !cancelRequest && !startRecording) {
+    int st = getLastMusicStreamStatus();
     setEmotion(EMOTION_CONFUSED);
-    speakText("Laptop music server se connect nahi ho paya — check karo script chal raha hai ya nahi!");
+    if (st == 404) {
+      speakText("Yeh gaana YouTube par nahi mila — koi aur song bol ke dekho!");
+    } else if (st == 500) {
+      speakText("Laptop music bridge par ffmpeg missing hai — setup check karo!");
+    } else if (st == -11) {
+      speakText("Laptop music server se gaana load hone me zyada time lag gaya — phir try karo!");
+    } else {
+      speakText("Laptop music server se connect nahi ho paya — check karo script chal raha hai ya IP sahi hai!");
+    }
   }
   setEmotion(EMOTION_IDLE);
   returnIdleAt = 0;

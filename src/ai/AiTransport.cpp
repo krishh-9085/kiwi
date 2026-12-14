@@ -31,25 +31,58 @@ void initMbedTlsPsram() {
 }
 
 // ============================================================
+bool hasTlsFetchHeap(uint32_t minNoPsramHeap) {
+  if (psramFound() && ESP.getFreePsram() >= 65536) {
+    return ESP.getFreeHeap() >= 24000;
+  }
+  return ESP.getFreeHeap() >= minNoPsramHeap;
+}
+
 bool httpReadLine(WiFiClient &c, String &line, uint32_t timeoutMs) {
   line = "";
+  line.reserve(128);
+  char chunk[64];
+  size_t chunkPos = 0;
   uint32_t start = millis();
   uint32_t idleT0 = start;
   while ((uint32_t)(millis() - start) < timeoutMs) {
     if (cancelRequest)
       return false;
-    if (c.available()) {
-      char ch = c.read();
-      if (ch == '\n') {
-        line.trim();
-        return true;
+    int avail = c.available();
+    if (avail > 0) {
+      while (avail-- > 0) {
+        int r = c.read();
+        if (r < 0)
+          break;
+        char ch = (char)r;
+        if (ch == '\n') {
+          if (chunkPos > 0 && line.length() < 4096) {
+            size_t room = 4096 - line.length();
+            line.concat(chunk, (unsigned int)(chunkPos < room ? chunkPos : room));
+          }
+          line.trim();
+          return true;
+        }
+        if (line.length() + chunkPos < 4096) {
+          chunk[chunkPos++] = ch;
+          if (chunkPos == sizeof(chunk)) {
+            line.concat(chunk, (unsigned int)chunkPos);
+            chunkPos = 0;
+          }
+        }
       }
-      if (line.length() < 4096)
-        line += ch;
+      if (chunkPos > 0) {
+        line.concat(chunk, (unsigned int)chunkPos);
+        chunkPos = 0;
+      }
       idleT0 = millis();
     } else {
-      if (!c.connected())
+      if (!c.connected()) {
+        if (chunkPos > 0) {
+          line.concat(chunk, (unsigned int)chunkPos);
+        }
         return false;
+      }
       if ((uint32_t)(millis() - idleT0) > timeoutMs)
         return false; // Idle gap limit aligned with caller timeout (prevents premature TTS stream cutoff)
       serviceUi();

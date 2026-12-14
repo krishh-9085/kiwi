@@ -727,6 +727,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   uint32_t speechSamples = 0;
   uint32_t liveSpeechSamples = 0;
   uint32_t aboveGateSpikes = 0;
+  uint32_t weakPostSpeechBlocks = 0;
   uint32_t liveSent = 0;
 
   // ---- Noise floor & gate ---------------------------------------------------
@@ -738,22 +739,22 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   float peakSpeechEnergy = 0.0f; // running max over speech blocks
   // EMA alpha for ambient noise adaptation (non-speech blocks only)
   const float NOISE_EMA_ALPHA = 0.08f;
-  // Speech-entry gate: noiseFloor * sttNoiseK (clamped to >=380)
+  // Speech-entry gate: noiseFloor * sttNoiseK (clamped to >=260 for far-field voice)
   auto computeSpeechGate = [&]() -> float {
-    return max(380.0f, noiseFloor * sttNoiseK);
+    return max(260.0f, noiseFloor * sttNoiseK);
   };
   // Silence gate (hysteresis lower bound):
-  //   max(noiseFloor * 1.5,  peakSpeechEnergy * sttRelK + noiseFloor)
-  // If peak is known: use relative threshold so a "hum at 300" that is
+  //   max(noiseFloor * 1.90,  peakSpeechEnergy * sttRelK + noiseFloor)
+  // If peak is known: use relative threshold so a steady hum/fan
   //   well below the speech peak is classified as silence.
-  // Before any speech: same as entry gate * 0.88 (old behaviour).
+  // Before any speech: same as entry gate * 0.85.
   auto computeSilenceGate = [&]() -> float {
     if (peakSpeechEnergy > 0.0f) {
       float relThr = noiseFloor + (peakSpeechEnergy - noiseFloor) * sttRelK;
-      float absThr = noiseFloor * 1.65f;
+      float absThr = noiseFloor * 1.90f;
       return max(absThr, relThr);
     }
-    return max(300.0f, computeSpeechGate() * 0.88f);
+    return max(210.0f, computeSpeechGate() * 0.85f);
   };
 
   float speechActivityGate = computeSpeechGate(); // updated after calib
@@ -825,7 +826,21 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
                       peakSpeechEnergy, noiseFloor);
       }
 
-      if (avg >= silGate) {
+      const float foregroundGate =
+          (speechSamples >= MIN_SPEECH_SAMPLES && peakSpeechEnergy >= 600.0f)
+              ? max(speechActivityGate,
+                    noiseFloor + (peakSpeechEnergy - noiseFloor) * 0.38f)
+              : speechActivityGate;
+      const bool strongSpeech = (avg >= foregroundGate) && (avg >= silGate);
+      const bool sustainedSpeech =
+          (avg >= silGate) && (strongSpeech || weakPostSpeechBlocks < 4);
+
+      if (sustainedSpeech) {
+        if (strongSpeech) {
+          weakPostSpeechBlocks = 0;
+        } else {
+          weakPostSpeechBlocks++;
+        }
         // Block is speech-level
         if (silenceSamples == 0) {
           speechSamples += BLK;
@@ -834,48 +849,62 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
           }
           aboveGateSpikes = 0;
         } else {
-          aboveGateSpikes++;
-          // Strong speech spike (>= speechActivityGate) or 2 consecutive blocks
-          // resets silence counter
-          if (avg >= speechActivityGate || aboveGateSpikes >= 2) {
-            speechSamples += BLK * aboveGateSpikes;
-            if (!inPreWake) {
-              liveSpeechSamples += BLK * aboveGateSpikes;
+          // Once silence has begun, only foreground-level speech can resume
+          // and reset the trailing silence timer (ignores quieter background talk).
+          if (strongSpeech) {
+            aboveGateSpikes++;
+            if (avg >= foregroundGate * 1.15f || aboveGateSpikes >= 2) {
+              speechSamples += BLK * aboveGateSpikes;
+              if (!inPreWake) {
+                liveSpeechSamples += BLK * aboveGateSpikes;
+              }
+              silenceSamples = 0;
+              aboveGateSpikes = 0;
+              weakPostSpeechBlocks = 0;
             }
-            silenceSamples = 0;
+          } else {
             aboveGateSpikes = 0;
+            silenceSamples += BLK;
+            noiseFloor = min(400.0f, noiseFloor * (1.0f - NOISE_EMA_ALPHA * 0.5f) +
+                                         avg * (NOISE_EMA_ALPHA * 0.5f));
           }
         }
       } else {
         aboveGateSpikes = 0;
-        silenceSamples += BLK;
-        // Adapt noise EMA down slowly during post-speech silence
+        // If weak background noise/speech hovered above silGate for 4 blocks
+        // (200ms) without foreground speech, credit those 4 blocks to silence.
+        if (silenceSamples == 0 && weakPostSpeechBlocks >= 4) {
+          silenceSamples += BLK * 4;
+        } else {
+          silenceSamples += BLK;
+        }
+        // Adapt noise EMA during post-speech silence / steady background talk
         noiseFloor = min(400.0f, noiseFloor * (1.0f - NOISE_EMA_ALPHA * 0.5f) +
                                      avg * (NOISE_EMA_ALPHA * 0.5f));
+      }
 
-        // ENDPOINTING CUTOFF ONLY APPLIES TO LIVE MIC AUDIO, NEVER TO PRE-WAKE
-        // DRAIN!
-        if (!inPreWake && speechSamples >= MIN_SPEECH_SAMPLES) {
-          uint32_t activeTailSamples = TRAILING_SILENCE_SAMPLES;
-          if (silenceSamples >= activeTailSamples) {
-            captureStopped = true;
-            Serial.printf(
-                "[STT] Endpoint at %.2fs (speech %.2fs, trailing_sil %lums, "
-                "noise %.0f, peak %.0f, silGate %.0f)\n",
-                (float)sent / SAMPLE_RATE, (float)speechSamples / SAMPLE_RATE,
-                (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
-                noiseFloor, peakSpeechEnergy, silGate);
-          }
-          // Hard cap: stop even if trailing didn't trigger
-          else if (silenceSamples >= MAX_SILENCE_SAMPLES) {
-            captureStopped = true;
-            Serial.printf(
-                "[STT] Endpoint (hard-cap) at %.2fs (speech %.2fs, sil %lums, "
-                "noise %.0f, peak %.0f, silGate %.0f)\n",
-                (float)sent / SAMPLE_RATE, (float)speechSamples / SAMPLE_RATE,
-                (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
-                noiseFloor, peakSpeechEnergy, silGate);
-          }
+      // ENDPOINTING CUTOFF ONLY APPLIES TO LIVE MIC AUDIO, NEVER TO PRE-WAKE
+      // DRAIN!
+      if (!inPreWake && speechSamples >= MIN_SPEECH_SAMPLES) {
+        uint32_t activeTailSamples = TRAILING_SILENCE_SAMPLES;
+        if (silenceSamples >= activeTailSamples) {
+          captureStopped = true;
+          Serial.printf(
+              "[STT] Endpoint at %.2fs (speech %.2fs, trailing_sil %lums, "
+              "noise %.0f, peak %.0f, silGate %.0f)\n",
+              (float)sent / SAMPLE_RATE, (float)speechSamples / SAMPLE_RATE,
+              (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
+              noiseFloor, peakSpeechEnergy, silGate);
+        }
+        // Hard cap: stop even if trailing didn't trigger
+        else if (silenceSamples >= MAX_SILENCE_SAMPLES) {
+          captureStopped = true;
+          Serial.printf(
+              "[STT] Endpoint (hard-cap) at %.2fs (speech %.2fs, sil %lums, "
+              "noise %.0f, peak %.0f, silGate %.0f)\n",
+              (float)sent / SAMPLE_RATE, (float)speechSamples / SAMPLE_RATE,
+              (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
+              noiseFloor, peakSpeechEnergy, silGate);
         }
       }
     }
@@ -930,13 +959,13 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
       }
       if (preWakeNoiseCnt >= 4) {
         float measuredNoise = preWakeNoiseAcc / (float)preWakeNoiseCnt;
-        noiseFloor = constrain(measuredNoise, 80.0f, 400.0f);
+        noiseFloor = constrain(measuredNoise, 50.0f, 400.0f);
         speechActivityGate = computeSpeechGate();
         calibDone = true;
         Serial.printf("[STT] Pre-wake noise floor %.0f -> speech gate %.0f\n",
                       noiseFloor, speechActivityGate);
       } else if (preWakeMinBlk < 500.0f) {
-        noiseFloor = constrain(preWakeMinBlk * 1.05f, 80.0f, 400.0f);
+        noiseFloor = constrain(preWakeMinBlk * 1.05f, 50.0f, 400.0f);
         speechActivityGate = computeSpeechGate();
         calibDone = true;
       } else {
@@ -989,6 +1018,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
         speechSamples = 0;
         silenceSamples = 0;
         aboveGateSpikes = 0;
+        weakPostSpeechBlocks = 0;
         consecutiveSpeechBlocks = 0;
         peakSpeechEnergy = 0.0f;
         maxBlkAvg = 0.0f;
@@ -997,6 +1027,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
       } else {
         silenceSamples = 0;
         aboveGateSpikes = 0;
+        weakPostSpeechBlocks = 0;
       }
     }
   }
@@ -1056,7 +1087,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
                   micSlot, calibSumL / noiseSamples, calibSumR / noiseSamples);
             }
             float measuredNoise = noiseSum / (float)noiseSamples;
-            noiseFloor = constrain(measuredNoise, 80.0f, 400.0f);
+            noiseFloor = constrain(measuredNoise, 50.0f, 400.0f);
             speechActivityGate = computeSpeechGate();
             calibDone = true;
             Serial.printf("[STT] Ambient noise floor %.0f (raw %.0f) -> speech "
@@ -1118,7 +1149,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   const bool hadRealLiveSpeech =
       speechStarted && (speechSamples >= MIN_SPEECH_SAMPLES) &&
       (liveSpeechSamples >= BLK * 3) &&
-      (peakSpeechEnergy >= max(650.0f, noiseFloor * 2.4f));
+      (peakSpeechEnergy >= max(420.0f, noiseFloor * 2.2f));
   if (!hadRealLiveSpeech) {
     Serial.printf("[STT] Silence/noise threshold not met (speech=%.2fs "
                   "live=%.2fs peak=%.0f noise=%.0f), aborting upload\n",

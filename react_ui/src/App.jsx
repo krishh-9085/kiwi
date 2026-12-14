@@ -302,9 +302,6 @@ export default function App() {
   useEffect(() => {
     let timerId = null
     let cancelled = false
-    loadDeviceConfig().then((cfg) => {
-      if (!cancelled && cfg) setConfig(cfg)
-    })
 
     const scheduleNext = (delayMs) => {
       if (cancelled || document.hidden) return

@@ -421,7 +421,7 @@ int bannerLoops = 0;
 // ---------- STT Adaptive Endpointer Parameters ----------
 int sttTrailingMs = 1400;   // 1400 ms trailing silence so mid-sentence thinking pauses don't cut off
 float sttNoiseK = 2.2f;     // speech onset = noiseFloor * sttNoiseK
-float sttRelK = 0.20f;      // silence = peakSpeech * sttRelK above noise
+float sttRelK = 0.30f;      // silence = peakSpeech * sttRelK above noise
 int sttMaxSilenceMs = 2600; // hard cap: stop if silent > 2.6 s after speech
 
 // ---------- Custom OLED Eye Skins ----------

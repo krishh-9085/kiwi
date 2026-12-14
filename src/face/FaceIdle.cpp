@@ -8,6 +8,7 @@
 #include "face/FaceDisplay.h"
 #include "face/FaceExpressions.h"
 #include "face/FaceSkins.h"
+#include "face/MoodState.h"
 #include "face/Noise1D.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
@@ -162,16 +163,40 @@ static uint32_t s_lastVarietyAt = 0;
 static uint16_t blinkIntervalScalePct(Emotion e) {
   if (idleSleepyDroop > 0.5f || (e == EMOTION_PETTED && petMood == PET_SLEEPY))
     return 167U; // 0.60x blink rate when sleepy/drowsy
-  switch (e) {
-  case EMOTION_CURIOUS:
-  case EMOTION_SUSPICIOUS:
-  case EMOTION_NERVOUS:
-    return 77U;  // 1.30x blink rate when alert/inquisitive
-  case EMOTION_BORED:
-    return 143U; // 0.70x blink rate when bored
-  default:
-    return 100U;
+
+  uint32_t pct = 100U;
+  if (isSpeechPlaying() || e == EMOTION_SPEAKING) {
+    pct = 155U; // Fewer blinks mid-speech (pauses handle natural phrase blinks)
+  } else if (e == EMOTION_THINKING || e == EMOTION_LISTENING) {
+    pct = 78U;  // More frequent attentive/cognitive blinks
+  } else {
+    switch (e) {
+    case EMOTION_CURIOUS:
+    case EMOTION_SUSPICIOUS:
+    case EMOTION_NERVOUS:
+      pct = 77U;
+      break;
+    case EMOTION_BORED:
+      pct = 143U;
+      break;
+    default:
+      pct = 100U;
+      break;
+    }
   }
+
+  // Modulate blink rate by continuous mood arousal
+  Mood m = moodGetCurrent();
+  if (m.arousal > 0.65f) {
+    pct = (pct * 85U) / 100U; // Slightly faster blink at high arousal
+  } else if (m.arousal < 0.20f) {
+    pct = (pct * 125U) / 100U; // Slower blink at low arousal
+  }
+  if (pct < 55U)
+    pct = 55U;
+  if (pct > 220U)
+    pct = 220U;
+  return (uint16_t)pct;
 }
 
 static float evalBlinkCurve(int32_t t, uint32_t blinkOpenMs) {

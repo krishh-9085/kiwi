@@ -5,6 +5,7 @@
 #include "face/FaceExpressions.h"
 #include "face/FaceIdle.h"
 #include "face/FaceSkins.h"
+#include "face/MoodState.h"
 #include "face/Noise1D.h"
 #include "face/SpringValue.h"
 #include "hardware/AudioEngine.h"
@@ -2011,45 +2012,47 @@ void drawFace(float soundLevel) {
     ty += gazeMicroY;
   }
   if (rs.emotion == EMOTION_THINKING) {
-    // Natural human eye-accessing gaze cues (slow deliberate shifts, never jittery)
+    // Upward-side drift modulated by smooth low-frequency noise (0.2-0.4 Hz)
+    float tTh = (float)(now % 600000UL) * 0.001f;
+    float nX = noise1D(tTh * 0.30f + 5.0f);
+    float nY = noise1D(tTh * 0.24f + 19.0f);
     switch (rs.thinkMood) {
     case THINK_CURIOUS_LEFT:
-      tx = -2.8f + swing(now, 2400.0f) * 0.45f;
-      ty = -4.0f + swing(now, 1900.0f) * 0.35f;
+      tx = -2.8f + nX * 0.60f;
+      ty = -4.0f + nY * 0.45f;
       break;
     case THINK_DEEP_CALCULATE:
-      tx = 1.2f + swing(now, 2800.0f) * 1.4f;
-      ty = -2.8f + cwing(now, 2100.0f) * 0.4f;
+      tx = 1.2f + nX * 1.45f;
+      ty = -2.8f + nY * 0.45f;
       break;
     case THINK_RECALL_SKY:
-      tx = 1.4f + swing(now, 2500.0f) * 0.9f;
-      ty = -4.8f + swing(now, 1800.0f) * 0.35f;
+      tx = 1.4f + nX * 0.95f;
+      ty = -4.8f + nY * 0.40f;
       break;
     case THINK_PUZZLED_TILT:
-      tx = -2.2f + swing(now, 2600.0f) * 0.8f;
-      ty = -3.4f + cwing(now, 2000.0f) * 0.4f;
+      tx = -2.2f + nX * 0.85f;
+      ty = -3.4f + nY * 0.45f;
       break;
     case THINK_AHA_BREW:
-      tx = 2.8f + swing(now, 2000.0f) * 0.6f;
-      ty = -3.6f + swing(now, 1600.0f) * 0.35f;
+      tx = 2.8f + nX * 0.70f;
+      ty = -3.6f + nY * 0.40f;
       break;
     case THINK_QUIZZICAL_RIGHT:
     default:
-      tx = 2.4f + swing(now, 2400.0f) * 0.5f;
-      ty = -3.8f + swing(now, 1900.0f) * 0.35f;
+      tx = 2.4f + nX * 0.65f;
+      ty = -3.8f + nY * 0.45f;
       break;
     }
   } else if (rs.emotion == EMOTION_LISTENING) {
-    // Attentive listening gaze: scans expectantly, then locks onto user when
-    // speech starts
+    // Steady centered attention (single mic: no directional assumption)
     if (soundLevelIsSpeechLocked()) {
       float liveMic = fmaxf(soundLevel, soundLevelGetListening());
-      tx = swing(now, 1400.0f) * 0.45f;
-      ty = -4.2f - clampf(liveMic * 3.0f, 0.0f, 1.0f);
+      tx = 0.0f;
+      ty = -3.6f - clampf(liveMic * 2.0f, 0.0f, 0.8f);
       eyeOffset += 2.0f;
     } else {
-      tx = swing(now, 500.0f) * 1.5f;
-      ty = -4.5f;
+      tx = 0.0f;
+      ty = -3.6f;
     }
   } else if (isSingingMood) {
     // Gentle musical stage eye groove
@@ -2611,6 +2614,18 @@ void drawFace(float soundLevel) {
       }
       float normSpk =
           powf(linSpk, 0.72f); // Gentle boost so normal speech opens clearly
+      // Blend LipSyncFrame amplitude with current mood (sad = lower cap, excited = wider)
+      Mood curMood = moodGetCurrent();
+      float moodAmpScale = 1.0f;
+      float moodAmpCap = 1.0f;
+      if (curMood.valence < -0.25f) {
+        moodAmpCap = 0.72f;
+        moodAmpScale = 0.82f;
+      } else if (curMood.valence > 0.35f && curMood.arousal > 0.58f) {
+        moodAmpScale = 1.15f;
+        moodAmpCap = 1.05f;
+      }
+      normSpk = clampf(normSpk * moodAmpScale, 0.0f, moodAmpCap);
       float t = (float)(now % 600000UL) / 1000.0f;
       float nuance = 0.90f + 0.10f * sinf(t * 14.5f);
 

@@ -5,6 +5,7 @@
 #include "face/FaceExpressions.h"
 #include "face/FaceIdle.h"
 #include "face/FaceSkins.h"
+#include "face/SpringValue.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
 #include "hardware/TouchController.h"
@@ -169,6 +170,7 @@ static inline float cwing(uint32_t t, float div) {
   return fastSinNorm((float)(t % p) / (float)p + 0.25f);
 }
 
+#if !USE_SPRING_FACE_ANIM
 // Damped spring (semi-implicit Euler, sub-stepped so it is always stable).
 // Gives sizes a lively, slightly elastic "squash & stretch" settle.
 static void springStep(float &x, float &v, float tgt, float omega, float zeta,
@@ -194,13 +196,16 @@ static void springStep(float &x, float &v, float tgt, float omega, float zeta,
     v = 0.0f;
   }
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // Face state integration
 // ---------------------------------------------------------------------------
 static uint32_t lastRenderAt = 0;
 static float velW = 0, velH = 0, velGap = 0, velY = 0;
+#if !USE_SPRING_FACE_ANIM
 static float velGazeX = 0, velGazeY = 0;
+#endif
 static float speakW = 16, speakH = 3;
 static float s_mouthMorphGain = 1.0f;
 static uint8_t s_mouthStyleActive = MOUTH_NORMAL;
@@ -216,7 +221,180 @@ static float s_animOffX = 0.0f, s_animOffY = 0.0f, s_animSc = 1.0f;
 static float s_animTilt = 0.0f;
 static float s_spkAmpEye = 0.0f, s_spkStressEye = 0.0f;
 
+#if USE_SPRING_FACE_ANIM
+struct FaceSpringBank {
+  bool initialized = false;
+  SpringValue w, h, gap, y, r, wR, hR;
+  SpringValue lidIn, lidOut, lidInR, lidOutR;
+  SpringValue cheek, cheekR, blush;
+  SpringValue headTilt, glint, pupilScale;
+  SpringValue mouthW, mouthH, mouthCurve, mouthY;
+  SpringValue gazeX, gazeY;
+
+  void initFrom(const FaceState &s) {
+    w.setOmegaZeta(SPRING_EYE_SIZE_OMEGA, SPRING_EYE_SIZE_ZETA);
+    h.setOmegaZeta(SPRING_EYE_SIZE_OMEGA, SPRING_EYE_SIZE_ZETA);
+    gap.setOmegaZeta(SPRING_EYE_SIZE_OMEGA, SPRING_EYE_SIZE_ZETA);
+    y.setOmegaZeta(SPRING_EYE_SIZE_OMEGA, SPRING_EYE_SIZE_ZETA);
+    r.setOmegaZeta(SPRING_EYE_SIZE_OMEGA, SPRING_EYE_SIZE_ZETA);
+    wR.setOmegaZeta(SPRING_EYE_SIZE_OMEGA, SPRING_EYE_SIZE_ZETA);
+    hR.setOmegaZeta(SPRING_EYE_SIZE_OMEGA, SPRING_EYE_SIZE_ZETA);
+
+    lidIn.setOmegaZeta(SPRING_EYELID_OMEGA, SPRING_EYELID_ZETA);
+    lidOut.setOmegaZeta(SPRING_EYELID_OMEGA, SPRING_EYELID_ZETA);
+    lidInR.setOmegaZeta(SPRING_EYELID_OMEGA, SPRING_EYELID_ZETA);
+    lidOutR.setOmegaZeta(SPRING_EYELID_OMEGA, SPRING_EYELID_ZETA);
+
+    cheek.setOmegaZeta(SPRING_CHEEK_OMEGA, SPRING_CHEEK_ZETA);
+    cheekR.setOmegaZeta(SPRING_CHEEK_OMEGA, SPRING_CHEEK_ZETA);
+    blush.setOmegaZeta(SPRING_BLUSH_OMEGA, SPRING_BLUSH_ZETA);
+
+    headTilt.setOmegaZeta(SPRING_TILT_OMEGA, SPRING_TILT_ZETA);
+    glint.setOmegaZeta(SPRING_EYELID_OMEGA, 0.95f);
+    pupilScale.setOmegaZeta(SPRING_PUPIL_OMEGA, SPRING_PUPIL_ZETA);
+
+    mouthW.setOmegaZeta(SPRING_MOUTH_OMEGA, SPRING_MOUTH_ZETA);
+    mouthH.setOmegaZeta(SPRING_MOUTH_OMEGA, SPRING_MOUTH_ZETA);
+    mouthCurve.setOmegaZeta(SPRING_MOUTH_OMEGA, SPRING_MOUTH_ZETA);
+    mouthY.setOmegaZeta(SPRING_MOUTH_OMEGA, SPRING_MOUTH_ZETA);
+
+    gazeX.setOmegaZeta(SPRING_GAZE_OMEGA, SPRING_GAZE_ZETA);
+    gazeY.setOmegaZeta(SPRING_GAZE_OMEGA, SPRING_GAZE_ZETA);
+
+    snapAll(s);
+    initialized = true;
+  }
+
+  void snapAll(const FaceState &s) {
+    w.snap(s.w);
+    h.snap(s.h);
+    gap.snap(s.gap);
+    y.snap(s.y);
+    r.snap(s.r);
+    wR.snap(s.wR);
+    hR.snap(s.hR);
+    lidIn.snap(s.lidIn);
+    lidOut.snap(s.lidOut);
+    lidInR.snap(s.lidInR);
+    lidOutR.snap(s.lidOutR);
+    cheek.snap(s.cheek);
+    cheekR.snap(s.cheekR);
+    blush.snap(s.blush);
+    headTilt.snap(s.headTilt);
+    glint.snap(s.glint);
+    pupilScale.snap(s.pupilScale);
+    mouthW.snap(s.mouthW);
+    mouthH.snap(s.mouthH);
+    mouthCurve.snap(s.mouthCurve);
+    mouthY.snap(s.mouthY);
+  }
+};
+static FaceSpringBank s_faceSprings;
+#endif
+
 static void stepFace(const FaceRenderState &rs, float dt) {
+  const FaceState &tgt = rs.tgt;
+
+#if USE_SPRING_FACE_ANIM
+  if (!s_faceSprings.initialized) {
+    s_faceSprings.initFrom(tgt);
+    faceNow = tgt;
+    return;
+  }
+
+  // Tune eye-size spring speed by emotion energy while keeping overshoot bounded
+  float sizeOmega = SPRING_EYE_SIZE_OMEGA;
+  float sizeZeta = SPRING_EYE_SIZE_ZETA;
+  if (rs.emotion == EMOTION_SURPRISED || rs.emotion == EMOTION_SCARED ||
+      rs.emotion == EMOTION_EXCITED || rs.emotion == EMOTION_PARTY) {
+    sizeOmega = 18.0f;
+    sizeZeta = 0.86f;
+  } else if (rs.emotion == EMOTION_BORED || rs.emotion == EMOTION_SAD ||
+             rs.emotion == EMOTION_CRYING || rs.emotion == EMOTION_SLEEPING) {
+    sizeOmega = 11.5f;
+    sizeZeta = 0.95f;
+  }
+  s_faceSprings.w.setOmegaZeta(sizeOmega, sizeZeta);
+  s_faceSprings.h.setOmegaZeta(sizeOmega, sizeZeta);
+  s_faceSprings.gap.setOmegaZeta(sizeOmega, sizeZeta);
+  s_faceSprings.y.setOmegaZeta(sizeOmega, sizeZeta);
+
+  s_faceSprings.w.target = tgt.w;
+  s_faceSprings.h.target = tgt.h;
+  s_faceSprings.gap.target = tgt.gap;
+  s_faceSprings.y.target = tgt.y;
+  s_faceSprings.r.target = tgt.r;
+  s_faceSprings.wR.target = tgt.wR;
+  s_faceSprings.hR.target = tgt.hR;
+  s_faceSprings.lidIn.target = tgt.lidIn;
+  s_faceSprings.lidOut.target = tgt.lidOut;
+  s_faceSprings.lidInR.target = tgt.lidInR;
+  s_faceSprings.lidOutR.target = tgt.lidOutR;
+  s_faceSprings.cheek.target = tgt.cheek;
+  s_faceSprings.cheekR.target = tgt.cheekR;
+  s_faceSprings.blush.target = tgt.blush;
+  s_faceSprings.headTilt.target = tgt.headTilt;
+  s_faceSprings.glint.target = tgt.glint;
+  s_faceSprings.pupilScale.target = tgt.pupilScale;
+  s_faceSprings.mouthW.target = tgt.mouthW;
+  s_faceSprings.mouthH.target = tgt.mouthH;
+  s_faceSprings.mouthCurve.target = tgt.mouthCurve;
+  s_faceSprings.mouthY.target = tgt.mouthY;
+
+  s_faceSprings.w.stepClamped(dt, 2.0f, 52.0f);
+  s_faceSprings.h.stepClamped(dt, 0.0f, 52.0f);
+  s_faceSprings.gap.stepClamped(dt, 16.0f, 44.0f);
+  s_faceSprings.y.stepClamped(dt, 10.0f, 48.0f);
+  s_faceSprings.r.stepClamped(dt, 0.0f, 14.0f);
+  s_faceSprings.wR.stepClamped(dt, 0.2f, 2.0f);
+  s_faceSprings.hR.stepClamped(dt, 0.1f, 2.0f);
+  s_faceSprings.lidIn.stepClamped(dt, 0.0f, 24.0f);
+  s_faceSprings.lidOut.stepClamped(dt, 0.0f, 24.0f);
+  s_faceSprings.lidInR.stepClamped(dt, 0.0f, 24.0f);
+  s_faceSprings.lidOutR.stepClamped(dt, 0.0f, 24.0f);
+  s_faceSprings.cheek.stepClamped(dt, 0.0f, 22.0f);
+  s_faceSprings.cheekR.stepClamped(dt, 0.0f, 22.0f);
+  s_faceSprings.blush.stepClamped(dt, 0.0f, 1.0f);
+  s_faceSprings.headTilt.stepClamped(dt, -8.0f, 8.0f);
+  s_faceSprings.glint.stepClamped(dt, 0.0f, 1.0f);
+  s_faceSprings.pupilScale.stepClamped(dt, 0.50f, 1.60f);
+  s_faceSprings.mouthW.stepClamped(dt, 0.0f, 36.0f);
+  s_faceSprings.mouthH.stepClamped(dt, 0.0f, 16.0f);
+  s_faceSprings.mouthCurve.stepClamped(dt, -1.2f, 1.2f);
+  s_faceSprings.mouthY.stepClamped(dt, -6.0f, 6.0f);
+
+  faceNow.w = s_faceSprings.w.value;
+  faceNow.h = s_faceSprings.h.value;
+  faceNow.gap = s_faceSprings.gap.value;
+  faceNow.y = s_faceSprings.y.value;
+  faceNow.r = s_faceSprings.r.value;
+  faceNow.wR = s_faceSprings.wR.value;
+  faceNow.hR = s_faceSprings.hR.value;
+  faceNow.lidIn = s_faceSprings.lidIn.value;
+  faceNow.lidOut = s_faceSprings.lidOut.value;
+  faceNow.lidInR = s_faceSprings.lidInR.value;
+  faceNow.lidOutR = s_faceSprings.lidOutR.value;
+  faceNow.cheek = s_faceSprings.cheek.value;
+  faceNow.cheekR = s_faceSprings.cheekR.value;
+  faceNow.blush = s_faceSprings.blush.value;
+  faceNow.headTilt = s_faceSprings.headTilt.value;
+  faceNow.glint = s_faceSprings.glint.value;
+  faceNow.pupilScale = s_faceSprings.pupilScale.value;
+  faceNow.mouthW = s_faceSprings.mouthW.value;
+  faceNow.mouthH = s_faceSprings.mouthH.value;
+  faceNow.mouthCurve = s_faceSprings.mouthCurve.value;
+  faceNow.mouthY = s_faceSprings.mouthY.value;
+
+  if (s_mouthStyleActive != tgt.mouthStyle) {
+    s_mouthMorphGain = approach(s_mouthMorphGain, 0.0f, 11.0f, dt);
+    if (s_mouthMorphGain <= 0.08f) {
+      s_mouthStyleActive = tgt.mouthStyle;
+    }
+  } else {
+    s_mouthMorphGain = approach(s_mouthMorphGain, 1.0f, 11.0f, dt);
+  }
+  faceNow.mouthStyle = s_mouthStyleActive;
+#else
   float omega = 15.5f;
   float zeta = 0.94f;
   if (rs.emotion == EMOTION_SURPRISED || rs.emotion == EMOTION_SCARED ||
@@ -229,7 +407,6 @@ static void stepFace(const FaceRenderState &rs, float dt) {
     zeta = 0.96f;
   }
 
-  const FaceState &tgt = rs.tgt;
   springStep(faceNow.w, velW, tgt.w, omega, zeta, dt);
   springStep(faceNow.h, velH, tgt.h, omega, zeta, dt);
   springStep(faceNow.gap, velGap, tgt.gap, omega, zeta, dt);
@@ -268,6 +445,7 @@ static void stepFace(const FaceRenderState &rs, float dt) {
   }
   faceNow.mouthStyle = s_mouthStyleActive;
   faceNow.pupilScale = approachK(faceNow.pupilScale, tgt.pupilScale, kR);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1583,16 +1761,23 @@ void drawFace(float soundLevel) {
   float dt =
       (lastRenderAt == 0) ? 0.033f : (float)(now - lastRenderAt) / 1000.0f;
   lastRenderAt = now;
-  dt = clampf(dt, 0.001f, 0.08f);
+  dt = clampf(dt, 0.001f, 0.05f);
 
   if (rs.tweenMs <= 0 || skinChanged) {
     faceNow = rs.tgt;
+#if USE_SPRING_FACE_ANIM
+    if (!s_faceSprings.initialized) {
+      s_faceSprings.initFrom(rs.tgt);
+    } else {
+      s_faceSprings.snapAll(rs.tgt);
+    }
+#endif
     s_mouthStyleActive = rs.tgt.mouthStyle;
     s_mouthMorphGain = 1.0f;
     velW = velH = velGap = velY = 0.0f;
   } else {
     float speedScale = clampf(220.0f / (float)rs.tweenMs, 0.35f, 2.5f);
-    stepFace(rs, dt * speedScale);
+    stepFace(rs, clampf(dt * speedScale, 0.001f, 0.05f));
   }
 
   if (rs.emotion == EMOTION_SLEEPING) {
@@ -1875,12 +2060,21 @@ void drawFace(float soundLevel) {
   if (!rs.tgt.gazeLock && reactNorm > 0.05f) {
     ty -= reactNorm * 2.2f;
   }
+#if USE_SPRING_FACE_ANIM
+  s_faceSprings.gazeX.target = tx;
+  s_faceSprings.gazeY.target = ty;
+  s_faceSprings.gazeX.stepClamped(dt, -12.0f, 12.0f);
+  s_faceSprings.gazeY.stepClamped(dt, -8.0f, 8.0f);
+  gazeX = s_faceSprings.gazeX.value;
+  gazeY = s_faceSprings.gazeY.value;
+#else
   // Ballistic biological saccade spring (omega ~32 rad/s, zeta ~0.68)
   // Rapid acceleration, crisp ~5% micro-overshoot and elastic settle!
   const float SACCADE_OMEGA = 32.0f;
   const float SACCADE_ZETA = 0.68f;
   springStep(gazeX, velGazeX, tx, SACCADE_OMEGA, SACCADE_ZETA, dt);
   springStep(gazeY, velGazeY, ty, SACCADE_OMEGA, SACCADE_ZETA, dt);
+#endif
   // Eye-lead / head-follow lag (~80ms time constant: 1 / 12.5 s)
   headLagX = approach(headLagX, gazeX, 12.5f, dt);
   headLagY = approach(headLagY, gazeY, 12.5f, dt);

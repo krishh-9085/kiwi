@@ -222,6 +222,19 @@ static float s_animTilt = 0.0f;
 static float s_spkAmpEye = 0.0f, s_spkStressEye = 0.0f;
 
 #if USE_SPRING_FACE_ANIM
+static Emotion s_prevGestureEmotion = EMOTION_IDLE;
+static Emotion s_gestureEmotion = EMOTION_IDLE;
+static uint32_t s_gestureStartAt = 0;
+static bool s_gestureActive = false;
+
+static bool isBigGestureEmotion(Emotion e) {
+  return e == EMOTION_HAPPY || e == EMOTION_EXCITED ||
+         e == EMOTION_LAUGHING || e == EMOTION_SURPRISED ||
+         e == EMOTION_SCARED || e == EMOTION_ANGRY || e == EMOTION_PARTY;
+}
+#endif
+
+#if USE_SPRING_FACE_ANIM
 struct FaceSpringBank {
   bool initialized = false;
   SpringValue w, h, gap, y, r, wR, hR;
@@ -314,32 +327,73 @@ static void stepFace(const FaceRenderState &rs, float dt) {
     sizeOmega = 11.5f;
     sizeZeta = 0.95f;
   }
+
+  // Step 3: Anticipation (first 95ms opposite offset) + follow-through (~5-10% overshoot settle)
+  FaceState adjTgt = tgt;
+  float lidZeta = SPRING_EYELID_ZETA;
+  float cheekZeta = SPRING_CHEEK_ZETA;
+  if (s_gestureActive) {
+    uint32_t gElapsed = (uint32_t)(millis() - s_gestureStartAt);
+    if (gElapsed < 95UL) {
+      if (s_gestureEmotion == EMOTION_SURPRISED ||
+          s_gestureEmotion == EMOTION_SCARED) {
+        adjTgt.lidIn += 3.5f;
+        adjTgt.lidOut += 3.5f;
+        adjTgt.lidInR += 3.5f;
+        adjTgt.lidOutR += 3.5f;
+        adjTgt.h = fmaxf(8.0f, adjTgt.h - 4.0f);
+      } else if (s_gestureEmotion == EMOTION_ANGRY) {
+        adjTgt.h += 3.0f;
+        adjTgt.lidIn = fmaxf(0.0f, adjTgt.lidIn - 4.0f);
+        adjTgt.lidInR = fmaxf(0.0f, adjTgt.lidInR - 4.0f);
+      } else {
+        // HAPPY / EXCITED / LAUGHING / PARTY: subtle squash dip before pop
+        adjTgt.h = fmaxf(8.0f, adjTgt.h - 3.0f);
+        adjTgt.cheek = fmaxf(0.0f, adjTgt.cheek - 2.0f);
+        adjTgt.cheekR = fmaxf(0.0f, adjTgt.cheekR - 2.0f);
+        adjTgt.mouthH = fmaxf(1.0f, adjTgt.mouthH - 2.0f);
+      }
+    } else if (gElapsed < 420UL) {
+      // Slightly underdamped follow-through (~5-10% elastic overshoot settle)
+      sizeZeta = 0.68f;
+      lidZeta = 0.72f;
+      cheekZeta = 0.74f;
+    } else {
+      s_gestureActive = false;
+    }
+  }
   s_faceSprings.w.setOmegaZeta(sizeOmega, sizeZeta);
   s_faceSprings.h.setOmegaZeta(sizeOmega, sizeZeta);
   s_faceSprings.gap.setOmegaZeta(sizeOmega, sizeZeta);
   s_faceSprings.y.setOmegaZeta(sizeOmega, sizeZeta);
+  s_faceSprings.lidIn.setOmegaZeta(SPRING_EYELID_OMEGA, lidZeta);
+  s_faceSprings.lidOut.setOmegaZeta(SPRING_EYELID_OMEGA, lidZeta);
+  s_faceSprings.lidInR.setOmegaZeta(SPRING_EYELID_OMEGA, lidZeta);
+  s_faceSprings.lidOutR.setOmegaZeta(SPRING_EYELID_OMEGA, lidZeta);
+  s_faceSprings.cheek.setOmegaZeta(SPRING_CHEEK_OMEGA, cheekZeta);
+  s_faceSprings.cheekR.setOmegaZeta(SPRING_CHEEK_OMEGA, cheekZeta);
 
-  s_faceSprings.w.target = tgt.w;
-  s_faceSprings.h.target = tgt.h;
-  s_faceSprings.gap.target = tgt.gap;
-  s_faceSprings.y.target = tgt.y;
-  s_faceSprings.r.target = tgt.r;
-  s_faceSprings.wR.target = tgt.wR;
-  s_faceSprings.hR.target = tgt.hR;
-  s_faceSprings.lidIn.target = tgt.lidIn;
-  s_faceSprings.lidOut.target = tgt.lidOut;
-  s_faceSprings.lidInR.target = tgt.lidInR;
-  s_faceSprings.lidOutR.target = tgt.lidOutR;
-  s_faceSprings.cheek.target = tgt.cheek;
-  s_faceSprings.cheekR.target = tgt.cheekR;
-  s_faceSprings.blush.target = tgt.blush;
-  s_faceSprings.headTilt.target = tgt.headTilt;
-  s_faceSprings.glint.target = tgt.glint;
-  s_faceSprings.pupilScale.target = tgt.pupilScale;
-  s_faceSprings.mouthW.target = tgt.mouthW;
-  s_faceSprings.mouthH.target = tgt.mouthH;
-  s_faceSprings.mouthCurve.target = tgt.mouthCurve;
-  s_faceSprings.mouthY.target = tgt.mouthY;
+  s_faceSprings.w.target = adjTgt.w;
+  s_faceSprings.h.target = adjTgt.h;
+  s_faceSprings.gap.target = adjTgt.gap;
+  s_faceSprings.y.target = adjTgt.y;
+  s_faceSprings.r.target = adjTgt.r;
+  s_faceSprings.wR.target = adjTgt.wR;
+  s_faceSprings.hR.target = adjTgt.hR;
+  s_faceSprings.lidIn.target = adjTgt.lidIn;
+  s_faceSprings.lidOut.target = adjTgt.lidOut;
+  s_faceSprings.lidInR.target = adjTgt.lidInR;
+  s_faceSprings.lidOutR.target = adjTgt.lidOutR;
+  s_faceSprings.cheek.target = adjTgt.cheek;
+  s_faceSprings.cheekR.target = adjTgt.cheekR;
+  s_faceSprings.blush.target = adjTgt.blush;
+  s_faceSprings.headTilt.target = adjTgt.headTilt;
+  s_faceSprings.glint.target = adjTgt.glint;
+  s_faceSprings.pupilScale.target = adjTgt.pupilScale;
+  s_faceSprings.mouthW.target = adjTgt.mouthW;
+  s_faceSprings.mouthH.target = adjTgt.mouthH;
+  s_faceSprings.mouthCurve.target = adjTgt.mouthCurve;
+  s_faceSprings.mouthY.target = adjTgt.mouthY;
 
   s_faceSprings.w.stepClamped(dt, 2.0f, 52.0f);
   s_faceSprings.h.stepClamped(dt, 0.0f, 52.0f);
@@ -1766,6 +1820,8 @@ void drawFace(float soundLevel) {
   if (rs.tweenMs <= 0 || skinChanged) {
     faceNow = rs.tgt;
 #if USE_SPRING_FACE_ANIM
+    s_gestureActive = false;
+    s_prevGestureEmotion = rs.emotion;
     if (!s_faceSprings.initialized) {
       s_faceSprings.initFrom(rs.tgt);
     } else {
@@ -1776,6 +1832,19 @@ void drawFace(float soundLevel) {
     s_mouthMorphGain = 1.0f;
     velW = velH = velGap = velY = 0.0f;
   } else {
+#if USE_SPRING_FACE_ANIM
+    if (rs.emotion != s_prevGestureEmotion) {
+      s_prevGestureEmotion = rs.emotion;
+      if (!reducedMotionEnabled.load() && isBigGestureEmotion(rs.emotion) &&
+          (uint32_t)(now - s_gestureStartAt) >= 350UL) {
+        s_gestureActive = true;
+        s_gestureEmotion = rs.emotion;
+        s_gestureStartAt = now;
+      } else {
+        s_gestureActive = false;
+      }
+    }
+#endif
     float speedScale = clampf(220.0f / (float)rs.tweenMs, 0.35f, 2.5f);
     stepFace(rs, clampf(dt * speedScale, 0.001f, 0.05f));
   }

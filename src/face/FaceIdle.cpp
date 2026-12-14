@@ -7,6 +7,8 @@
 #include "config/NetworkConfig.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceExpressions.h"
+#include "face/FaceSkins.h"
+#include "face/Noise1D.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
 #include <math.h>
@@ -80,8 +82,6 @@ std::atomic<uint32_t> nextIdleLookAt{0};
 float gazeMicroX = 0.0f;
 float gazeMicroY = 0.0f;
 static float driftX = 0.0f, driftY = 0.0f;
-static float driftTgtX = 0.0f, driftTgtY = 0.0f;
-static uint32_t nextDriftAt = 0;
 
 enum MicroSaccadeState : uint8_t { MS_IDLE = 0, MS_SNAP, MS_HOLD, MS_RETURN };
 static MicroSaccadeState msState = MS_IDLE;
@@ -234,11 +234,10 @@ static void scheduleNextBlink(uint32_t now) {
 void eyesInit(uint32_t now) {
   gazeX = gazeY = gazeTgtX = gazeTgtY = 0;
   gazeMicroX = gazeMicroY = 0;
-  driftX = driftY = driftTgtX = driftTgtY = 0.0f;
+  driftX = driftY = 0.0f;
   msCurX = msCurY = msTgtX = msTgtY = 0.0f;
   msState = MS_IDLE;
   msTimerAt = now + 900;
-  nextDriftAt = now + 450;
   s_lastEyeAnimAt = now;
   eyeOpenAmt = eyeOpenAmtL = eyeOpenAmtR = 1.0f;
   eyeBlinking = false;
@@ -312,13 +311,10 @@ void eyesUpdateAnim(uint32_t now) {
     msCurY = idleApproach(msCurY, 0.0f, 12.0f, dt);
     msState = MS_IDLE;
   } else {
-    if ((int32_t)(now - nextDriftAt) >= 0) {
-      driftTgtX = (float)random(-9, 10) * 0.05f; // +-0.45px smooth drift
-      driftTgtY = (float)random(-9, 10) * 0.03f; // +-0.27px vertical drift
-      nextDriftAt = now + 320 + (uint32_t)random(0, 520);
-    }
-    driftX = idleApproach(driftX, driftTgtX, 2.4f, dt);
-    driftY = idleApproach(driftY, driftTgtY, 2.4f, dt);
+    // Smooth organic Perlin-style drift (0.25-0.32 Hz) instead of random jumps
+    float tSec = (float)(now % 600000UL) * 0.001f;
+    driftX = noise1D(tSec * 0.28f + 3.1f) * 0.55f;
+    driftY = noise1D(tSec * 0.22f + 17.7f) * 0.32f;
 
     switch (msState) {
     case MS_IDLE:
@@ -751,8 +747,9 @@ void updateIdleVariety() {
     uint32_t dur = (uint32_t)random(3000, 5001);
     nextIdleMoodAt = now + sampleExpMs(18000UL, 18000UL, 50000UL);
 
+    float intensity = 0.70f + (float)random(0, 31) * 0.01f;
     s_triggeringIdleMood = true;
-    setEmotion(IDLE_MOOD_POOL[idx].emotion);
+    setEmotionWithIntensity(IDLE_MOOD_POOL[idx].emotion, intensity);
     s_triggeringIdleMood = false;
     emotionAutoReturnAt = now + dur;
 

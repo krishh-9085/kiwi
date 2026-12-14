@@ -5,6 +5,7 @@
 #include "face/FaceExpressions.h"
 #include "face/FaceIdle.h"
 #include "face/FaceSkins.h"
+#include "face/Noise1D.h"
 #include "face/SpringValue.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
@@ -2398,7 +2399,12 @@ void drawFace(float soundLevel) {
   int scleraShiftX = iround((headLagX + offX) * 0.45f);
   int scleraShiftY = iround((headLagY + offY) * 0.45f);
   float headFollowTilt = redMot ? 0.0f : clampf(headLagX * 0.09f, -0.7f, 0.7f);
-  int tiltPx = redMot ? 0 : iround(faceNow.headTilt + spkTilt + headFollowTilt);
+  float tNoiseSec = (float)(now % 600000UL) * 0.001f;
+  float microTiltNoise =
+      redMot ? 0.0f : (noise1D(tNoiseSec * 0.26f + 7.3f) * 0.45f);
+  int tiltPx =
+      redMot ? 0
+             : iround(faceNow.headTilt + spkTilt + headFollowTilt + microTiltNoise);
   int cy = iround(faceNow.y + scleraShiftY);
   int cyL = cy - tiltPx - (cameo.active ? iround(cameo.closeAmtL * 2.5f) : 0);
   int cyR = cy + tiltPx - (cameo.active ? iround(cameo.closeAmtR * 2.5f) : 0);
@@ -2495,7 +2501,12 @@ void drawFace(float soundLevel) {
 
   cy = (cyL + cyR) / 2;
 
-  float extraLid = couplingLid + idleSighLid + idleYawnLid + idleSleepyDroop;
+  float lidBreathNoise =
+      (redMot || rs.emotion != EMOTION_IDLE)
+          ? 0.0f
+          : (0.35f + 0.35f * noise1D(tNoiseSec * 0.35f + 29.1f));
+  float extraLid =
+      couplingLid + idleSighLid + idleYawnLid + idleSleepyDroop + lidBreathNoise;
   float cLidInL = cameo.active ? cameo.extraLidIn : 0.0f;
   float cLidInR = cameo.active
                       ? (cameo.extraLidInR >= 0.0f ? cameo.extraLidInR

@@ -9,6 +9,7 @@
 #include "face/FaceEngine.h"
 #include "face/FaceExpressions.h"
 #include "face/FaceIdle.h"
+#include "face/MoodState.h"
 #include "face/SleepyWakeAnim.h"
 #include "behavior/CircadianEngine.h"
 #include "hardware/AudioEngine.h"
@@ -575,6 +576,7 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       // Instant Audio & Visual Touch Response
       static uint32_t lastTouchBlipAt = 0;
       if (!inCircadianSleep && !manualSleep) {
+        moodOnTouch(1.0f);
         if (touchFeedbackSound && !busyProcessing && !isSpeechPlaying() &&
             !isRobotTimerRinging() && !isReminderRinging() &&
             (now - lastTouchBlipAt >= 200)) {

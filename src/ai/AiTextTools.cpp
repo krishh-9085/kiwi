@@ -309,7 +309,7 @@ String stripAudioCues(const String &text) {
     tagUpper.toUpperCase();
     // Preserve action and memory tags for robot command parser
     if (tagUpper.startsWith("ACTION:") || tagUpper.startsWith("MEM:") ||
-        tagUpper.startsWith("FOLLOWUP:")) {
+        tagUpper.startsWith("FOLLOWUP:") || tagUpper.startsWith("MOOD:")) {
       i = b2 + 1;
       continue;
     }
@@ -333,8 +333,9 @@ String stripRobotTags(const String &text) {
       tail.trim();
       tail.toUpperCase();
       if (tail.startsWith("ACTION:") || tail.startsWith("MEM:") ||
-          tail.startsWith("FOLLOWUP:") || tail == "ACTION" || tail == "MEM" ||
-          tail == "FOLLOWUP") {
+          tail.startsWith("FOLLOWUP:") || tail.startsWith("MOOD:") ||
+          tail == "ACTION" || tail == "MEM" ||
+          tail == "FOLLOWUP" || tail == "MOOD") {
         s.remove(b1);
       }
       break;
@@ -344,7 +345,7 @@ String stripRobotTags(const String &text) {
     String tagUpper = tag;
     tagUpper.toUpperCase();
     if (tagUpper.startsWith("ACTION:") || tagUpper.startsWith("MEM:") ||
-        tagUpper.startsWith("FOLLOWUP:")) {
+        tagUpper.startsWith("FOLLOWUP:") || tagUpper.startsWith("MOOD:")) {
       s.remove(b1, (b2 - b1) + 1);
     } else {
       i = b2 + 1;

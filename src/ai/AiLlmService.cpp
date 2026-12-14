@@ -121,7 +121,10 @@ static String getSmartActionInstruction() {
   return " ACTIONS (append at end only if needed): "
          "[ACTION: emotion happy/sad/angry/cool/surprised/sleepy/wink/laughing/"
          "excited/curious/confused/proud/smug/scared/nervous/cute/crying/hearts/"
-         "dizzy/singing/party/evil] "
+         "dizzy/singing/party/evil] (optional ':0.0-1.0' intensity e.g. happy:0.4) "
+#if LLM_MOOD_JSON_TAG_ENABLED
+         "[MOOD: {\"valence\":-1..1,\"arousal\":0..1}] "
+#endif
          "[ACTION: skin kiwi/emo] "
          "[ACTION: light on/off/auto/red/green/blue/yellow/pink/purple/orange/cyan/white/warm/cool/dim/bright/0-100] "
          "[ACTION: volume 0-100] [ACTION: timer SECS] "
@@ -392,7 +395,7 @@ static String cleanSentenceForSpeech(const String &s) {
   String upper = out;
   upper.toUpperCase();
   if (upper.startsWith("[ACTION:") || upper.startsWith("[MEM:") ||
-      upper.startsWith("[FOLLOWUP:")) {
+      upper.startsWith("[FOLLOWUP:") || upper.startsWith("[MOOD:")) {
     return "";
   }
 

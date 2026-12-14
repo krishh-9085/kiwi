@@ -9,6 +9,7 @@
 #include "face/BootWakeAnim.h"
 #include "face/FaceEngine.h"
 #include "face/FaceExpressions.h"
+#include "face/MoodState.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/RgbLed.h"
 #include "hardware/TouchController.h"
@@ -90,6 +91,7 @@ void triggerPetReaction() {
     flourish = fl;
   }
   setEmotion(EMOTION_PETTED);
+  moodOnPet(1.0f + 0.25f * (float)(s_petStreak - 1));
   emotionAutoReturnAt = millis() + 3500;
 
   switch (pm) {

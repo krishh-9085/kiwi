@@ -11,6 +11,7 @@
 #include "face/FaceDisplay.h"
 #include "face/FaceIdle.h"
 #include "face/FaceScreens.h"
+#include "face/MoodState.h"
 #include "face/SleepyWakeAnim.h"
 #include "hardware/AudioEngine.h"
 
@@ -118,7 +119,63 @@ static bool emotionSkipsTransitionBlink(Emotion e) {
          e == EMOTION_SURPRISED || e == EMOTION_SCARED || e == EMOTION_DEAD;
 }
 
-void setEmotion(Emotion e) {
+void setEmotion(Emotion e) { setEmotionWithIntensity(e, 1.0f); }
+
+static void blendFaceTargetsWithNeutral(float intensity) {
+  if (intensity >= 0.99f)
+    return;
+  if (intensity < 0.0f)
+    intensity = 0.0f;
+  // Neutral reference (IDLE baseline, scaled for SH1106 if active)
+  FaceState neutral = {};
+  float nw = 34.0f, nh = 32.0f, ngap = 30.0f, ny = 29.0f, nr = 6.0f;
+#if OLED_DRIVER_SH1106
+  nw = fminf(40.0f, nw * 1.11f);
+  nh = fminf(40.0f, nh * 1.10f);
+  ngap = fminf(34.0f, ngap + 2.0f);
+  ny = fmaxf(23.0f, ny - 2.0f);
+  nr = fminf(9.0f, nr * 1.12f);
+#endif
+  neutral.w = nw;
+  neutral.h = nh;
+  neutral.gap = ngap;
+  neutral.y = ny;
+  neutral.r = nr;
+  neutral.hR = 1.0f;
+  neutral.wR = 1.0f;
+  neutral.mouthW = 20.0f;
+  neutral.mouthH = 2.0f;
+  neutral.mouthCurve = 0.4f;
+  neutral.pupilScale = 1.0f;
+
+  auto lerpF = [&](float a, float b) { return a + (b - a) * intensity; };
+  faceTgt.w = lerpF(neutral.w, faceTgt.w);
+  faceTgt.h = lerpF(neutral.h, faceTgt.h);
+  faceTgt.gap = lerpF(neutral.gap, faceTgt.gap);
+  faceTgt.y = lerpF(neutral.y, faceTgt.y);
+  faceTgt.r = lerpF(neutral.r, faceTgt.r);
+  faceTgt.lidIn = lerpF(0.0f, faceTgt.lidIn);
+  faceTgt.lidOut = lerpF(0.0f, faceTgt.lidOut);
+  faceTgt.lidInR = lerpF(0.0f, faceTgt.lidInR);
+  faceTgt.lidOutR = lerpF(0.0f, faceTgt.lidOutR);
+  faceTgt.cheek = lerpF(0.0f, faceTgt.cheek);
+  faceTgt.cheekR = lerpF(0.0f, faceTgt.cheekR);
+  faceTgt.blush = lerpF(0.0f, faceTgt.blush);
+  faceTgt.hR = lerpF(1.0f, faceTgt.hR);
+  faceTgt.wR = lerpF(1.0f, faceTgt.wR);
+  faceTgt.headTilt = lerpF(0.0f, faceTgt.headTilt);
+  faceTgt.mouthW = lerpF(neutral.mouthW, faceTgt.mouthW);
+  faceTgt.mouthH = lerpF(neutral.mouthH, faceTgt.mouthH);
+  faceTgt.mouthCurve = lerpF(neutral.mouthCurve, faceTgt.mouthCurve);
+  faceTgt.mouthY = lerpF(0.0f, faceTgt.mouthY);
+  faceTgt.pupilScale = lerpF(1.0f, faceTgt.pupilScale);
+}
+
+void setEmotionWithIntensity(Emotion e, float intensity) {
+  if (intensity < 0.0f)
+    intensity = 0.0f;
+  else if (intensity > 1.0f)
+    intensity = 1.0f;
   if (e == EMOTION_SLEEPING) {
     sleepyWakeCancel();
   } else if (!sleepyFallAsleepIsActive()) {
@@ -139,6 +196,11 @@ void setEmotion(Emotion e) {
     currentEmotion = e;
     emotionStartedAt = now;
     faceTargetsForEmotionUnlocked(e, petMood.load());
+    if (e != EMOTION_IDLE && e != EMOTION_SLEEPING &&
+        e != EMOTION_LISTENING && e != EMOTION_THINKING &&
+        e != EMOTION_SPEAKING && e != EMOTION_ERROR && e != EMOTION_DEAD) {
+      blendFaceTargetsWithNeutral(intensity);
+    }
     if (e == EMOTION_IDLE) {
       emotionAutoReturnAt = 0;
       nextIdleLookAt = now + 300 + lookJitter;
@@ -147,6 +209,7 @@ void setEmotion(Emotion e) {
       emotionAutoReturnAt = now + 3000;
     }
   }
+  moodSetTargetForEmotion(e, intensity);
   // A quick blink hides the face morph, exactly like a person changing
   // expression (only when tweening is disabled).
   if (e != prev && prev != EMOTION_SLEEPING &&
@@ -772,9 +835,13 @@ void showPetMood(PetMood m, uint32_t ms) {
 
 bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
                           bool withSound) {
-  String e = nameIn;
-  e.toLowerCase();
-  e.trim();
+  char parsedName[32];
+  float intensity = 1.0f;
+  if (!parseEmotionIntensityToken(nameIn.c_str(), parsedName,
+                                  sizeof(parsedName), intensity)) {
+    return false;
+  }
+  String e = String(parsedName);
   static const struct EmoteName {
     const char *n;
     Emotion e;
@@ -839,7 +906,7 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
         FaceStateGuard guard;
         thinkMood = pickNextThinkMoodUnlocked();
       }
-      setEmotion(m.e);
+      setEmotionWithIntensity(m.e, intensity);
       if (wasOverlay && m.e == EMOTION_IDLE) {
         updateDisplayBrightnessMode();
       }

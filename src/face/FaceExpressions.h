@@ -37,6 +37,7 @@ public:
 void setFace(float w, float h, float gap, float y, float r, float lidIn = 0,
              float lidOut = 0, float cheek = 0, float blush = 0);
 void setEmotion(Emotion e);
+void setEmotionWithIntensity(Emotion e, float intensity);
 void setFlourish(Flourish fl, uint32_t t0 = 0);
 void faceTargetsForEmotion(Emotion e, PetMood pm);
 void maybeChangeEmotion();

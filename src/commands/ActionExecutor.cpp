@@ -12,6 +12,7 @@
 #include "face/FaceExpressions.h"
 #include "face/FaceIdle.h"
 #include "face/FaceScreens.h"
+#include "face/MoodState.h"
 #include "face/SleepyWakeAnim.h"
 #include "behavior/CircadianEngine.h"
 #include "hardware/AudioEngine.h"
@@ -801,8 +802,10 @@ int parseAndExecuteActions(String &text) {
         int k = i + 1;
         while (k < (int)text.length() && text[k] == ' ')
           k++;
-        if (k + 7 <= (int)text.length() &&
-            text.substring(k, k + 7).equalsIgnoreCase("action:")) {
+        if ((k + 7 <= (int)text.length() &&
+             text.substring(k, k + 7).equalsIgnoreCase("action:")) ||
+            (k + 5 <= (int)text.length() &&
+             text.substring(k, k + 5).equalsIgnoreCase("mood:"))) {
           start = i;
           break;
         }
@@ -814,13 +817,27 @@ int parseAndExecuteActions(String &text) {
     if (end < 0)
       break;
 
-    if (tagsProcessed < kMaxActionsPerTurn) {
-      int colon = text.indexOf(':', start);
-      if (colon > start && colon < end) {
-        String actionCmd = text.substring(colon + 1, end);
-        actionCmd.trim();
-        if (actionCmd.length() > 0) {
-          queuedCmds[tagsProcessed++] = actionCmd;
+  if (tagsProcessed < kMaxActionsPerTurn) {
+      int k = start + 1;
+      while (k < end && text[k] == ' ')
+        k++;
+      if (k + 5 <= end && text.substring(k, k + 5).equalsIgnoreCase("mood:")) {
+#if LLM_MOOD_JSON_TAG_ENABLED
+        String moodPayload = text.substring(k + 5, end);
+        moodPayload.trim();
+        float mv = 0.0f, ma = 0.3f;
+        if (parseMoodJsonTag(moodPayload.c_str(), mv, ma)) {
+          moodSetTargetDirect(mv, ma);
+        }
+#endif
+      } else {
+        int colon = text.indexOf(':', start);
+        if (colon > start && colon < end) {
+          String actionCmd = text.substring(colon + 1, end);
+          actionCmd.trim();
+          if (actionCmd.length() > 0) {
+            queuedCmds[tagsProcessed++] = actionCmd;
+          }
         }
       }
     }

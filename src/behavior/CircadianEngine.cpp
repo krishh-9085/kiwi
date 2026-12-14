@@ -6,6 +6,7 @@
 #include "config/NetworkConfig.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceEngine.h"
+#include "face/MoodState.h"
 #include "face/SleepyWakeAnim.h"
 #include "hardware/AudioEngine.h"
 
@@ -190,6 +191,22 @@ void onCircadianScheduleChanged() {
 
 void checkCircadianSleep() {
   uint32_t now = millis();
+  static uint32_t s_lastMoodEnvSyncAt = 0;
+  if (s_lastMoodEnvSyncAt == 0 || (uint32_t)(now - s_lastMoodEnvSyncAt) >= 5000UL) {
+    s_lastMoodEnvSyncAt = now;
+    int localH = 12;
+    bool gotH = false;
+    if (timeSynced) {
+      struct tm tiEnv;
+      if (getLocalTime(&tiEnv, 5)) {
+        localH = tiEnv.tm_hour;
+        gotH = true;
+      }
+    }
+    bool wValid = (lastWeatherFetchAt != 0 && weatherCode >= 0);
+    moodUpdateEnvironmentBiases(weatherCode, wValid, localH, gotH,
+                                manualSleep || inCircadianSleep);
+  }
   if (circadianTempWakeUntil != 0 &&
       (int32_t)(circadianTempWakeUntil - now) <= 0) {
     circadianTempWakeUntil = 0;

@@ -7,6 +7,7 @@
 #include "face/BootWakeAnim.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceIdle.h"
+#include "face/MoodState.h"
 #include "face/SleepyWakeAnim.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
@@ -260,6 +261,11 @@ void tickFace() {
   }
   if (uiTaskRunning.load()) {
     updateIdleVariety();
+  }
+  {
+    float circA = 0.0f, wV = 0.0f, wA = 0.0f;
+    moodGetEnvironmentBiases(circA, wV, wA);
+    moodStep(now, lastUserInteractionAt.load(), circA, wV, wA);
   }
   eyesUpdateAnim(now);
   drawFace(0.0f);

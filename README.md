@@ -69,17 +69,14 @@ Configured in [AppConfig.h](src/config/AppConfig.h#L30-L39):
 - **Mood-Blended State Syncing:** Syncs LED tints dynamically to Kiwi's active emotion even during speech, alongside state pulses for *Listening* (Cyan), *Thinking* (Purple), *Happy* (Gold), *Sad* (Blue), *Angry* (Crimson), and *Sleeping* (Dim Indigo).
 - **Live Web Color Override:** Pick any static hex color via the Web Console (`/do?rgb_color=#RRGGBB`) or return to autonomous emotion syncing (`/do?rgb_clear=1`).
 
-### 4. OLED Vector Face, Skins & Organic Idle Life
-- **31 Emotion States & 10 Pet Moods:** Expressive faces including dedicated corner badges/overlays (bouncing `?`, anime anger cross-vein, star sparkles, Wayfarer sunglasses on `Cool`, alternating microphone on `Singing`, upgraded `Dizzy`/`Dead`, soft cheek-oval blush pills, and **6 rotating `Thinking` sub-styles**).
-- **6 Curated Procedural Eye Skins:**
-  1. `Kiwi` *(Default Flagship)*: Cute desk-buddy proportions, rounded corners, 3D foreshortened parallax pupil, dynamic pupil dilation, and specular catchlight.
-  2. `Pixel 8-Bit`: Retro stepped arcade pixels.
-  3. `Lumina Spark`: Squircle eye (`SKIN_LUMINA_SPARK`) with dual sparkling glints.
-  4. `Mecha`: Futuristic robotic visor eyes (`SKIN_MECHA`) with floating pupil & glint.
-  5. `EMO-style`: Large rounded-rectangular eyes (`SKIN_EMO`) with expressive procedural eyelids.
-  6. `Kiwi+`: Soft-shouldered plush eyes (`SKIN_KIWI_PLUS`) with upper lash rim and dual anime glints.
-- **Speaking & Lip-Sync Gestures:** Rounded hollow lips calibrated cleanly inside the 64px height, subtle cheek smile squish, conversational head tilt sway, voice-peak nods, and periodic eyebrow lifts during long stories.
-- **Organic Idle Scheduler & Reduced Motion:** Non-uniform log-normal blink timing with refractory guard and subtle L/R asymmetry, dual-harmonic breathing, eye-lead / head-follow gaze drift, boredom accumulator, active-user night droop ramp, and an optional **Reduced Motion** toggle (`red_mot`).
+### 4. OLED Vector Face, Continuous Mood & Spring-Damper Animation
+- **31 Emotion States & 10 Pet Moods:** Expressive faces including dedicated corner badges/overlays (bouncing `?`, anime anger cross-vein, star sparkles, Wayfarer sunglasses on `Cool`, alternating microphone on `Singing`, upgraded `Dizzy`/`Dead`, soft cheek-oval blush pills, and **6 rotating `Thinking` sub-styles**). All public `setEmotion(Emotion)` / `triggerEmotionByName()` APIs remain 100% backward-compatible.
+- **Continuous Mood Vector (`MoodState`):** Tracks a thread-safe 2D `(valence, arousal)` mood vector (`[-1..1]`, `[0..1]`) with spring convergence, inactivity decay toward neutral `(0.0, 0.3)`, 5-bucket hysteresis (`calm`, `happy`, `excited`, `sad`, `angry` with `0.60/0.45` enter/exit thresholds) to prevent mood flipping, and fused inputs from touch, petting, circadian time-of-day, and weather.
+- **Spring-Damper Physics & Anticipation (`SpringValue`):** Replaces fixed-step smoothing (`USE_SPRING_FACE_ANIM 1`) with per-parameter spring-damper physics (fast springs for eyelids/gaze, slower springs for cheeks/blush/mouth/tilt) with post-step bounds clamping, plus 95 ms opposite-direction anticipation and ~5–10% elastic follow-through on major expressions.
+- **Organic Micro-Movement (`Noise1D`):** Uses lightweight Flash-LUT 1D Perlin-style gradient noise (`0.2–0.5 Hz`) for natural gaze drift, head tilt, and eyelid breathing, along with `0.70–1.00` per-expression intensity variation and coordinated blink/gaze/mood-blended `LipSyncFrame` mouth amplitudes.
+- **Curated Procedural Eye Skins:** Supports `Kiwi` *(Default Flagship)* and `EMO-style` (`SKIN_EMO`) with 3D foreshortened parallax pupils, dynamic pupil dilation, and specular catchlights.
+- **Speaking & Lip-Sync Gestures:** Rounded hollow lips calibrated cleanly inside the 64px height, subtle cheek smile squish, conversational head tilt sway, voice-peak nods, and steady centered attention while listening.
+- **Organic Idle Scheduler & Reduced Motion:** Non-uniform log-normal blink timing modulated by speaking/thinking/listening state and arousal, weighted idle mood rotation with 3-slot cooldown, desk sighs/yawns, living-pet cameos, active-user night droop ramp, and an optional **Reduced Motion** toggle (`red_mot`).
 - **Auxiliary Screens & Smooth Curtain Transitions:** 180 ms top-to-bottom curtain wipe switching between Face, large centered 12-hour **Clock**, live **Weather** card, ringing **Reminder Alert** card (`[REMINDER]`, `AM/PM`, bell animation, `TAP SENSOR TO STOP`), and **Marquee** banner.
 
 ### 5. Persistent Voice & Water Reminders (`ReminderService`)
@@ -103,7 +100,7 @@ Configured in [AppConfig.h](src/config/AppConfig.h#L30-L39):
   - Injects live NTP time (`[CLOCK: ...]`), synced local weather (`[WEATHER: ...]`), and saved reminders (`[ACTIVE REMINDERS: ...]`).
   - **5 Polished Personalities + Restored Custom Mode:** `Friendly`, `Funny`, `Serious`, **`Savage`** *(renamed from `bakchod`; legacy voice & NVS aliases supported)*, `Cute`, and **`Custom`** *(pre-populated with the original unfiltered chaotic buddy prompt)*.
 - **Text-to-Speech (TTS):**
-  - Sarvam AI `bulbul:v3` (default `priya`, adjustable `0.75x–1.35x` pace) & Fish Audio `s2.1-pro-free` (inline emotion cues synced to OLED expressions).
+  - Sarvam AI `bulbul:v3` (default `priya`, adjustable `0.75x–1.35x` pace modulated by mood prosody `0.90–1.15x`), Gemini TTS, & Fish Audio `s2.1-pro-free` (inline emotion cues synced to OLED expressions).
   - **Gapless Multi-Chunk Playback:** Persistent TLS Keep-Alive plus background **PSRAM next-chunk pre-fetching** plays multi-paragraph stories or prayers smoothly without inter-chunk stalls, plus Sarvam ↔ Fish Audio automatic failover.
 - **Persistent Memory & History:** Up to **16 diary facts** in NVS flash + up to **16 conversation turns** in PSRAM (`4` without PSRAM).
 
@@ -114,7 +111,7 @@ The LLM can trigger validated local actions per turn (stripped from speech outpu
 | :--- | :--- | :--- |
 | `volume` | `[ACTION: volume 80]` | Adjusts speaker volume (0–100%) |
 | `skin` | `[ACTION: skin mecha]` | Switches eye skin (`kiwi`, `pixel`, `lumina`, `mecha`, `emo`, `kiwi_plus`) |
-| `emotion` | `[ACTION: emotion cool]` | Displays any expressive emotion face |
+| `emotion` | `[ACTION: emotion cool]` or `[ACTION: emotion happy:0.4]` | Displays any expressive emotion face with optional `0..1` intensity |
 | `personality` | `[ACTION: personality savage]` | Switches active personality (`friendly`, `funny`, `serious`, `savage`, `cute`) |
 | `reminder` | `[ACTION: reminder *600 Paani]` | Sets wall-clock (`HH:MM`), countdown (`+SECS`), recurring (`*SECS`), or `cancel` |
 | `timer` | `[ACTION: timer 300 Tea]` | Sets countdown timer (`1..86400 s`) with optional label |
@@ -285,14 +282,20 @@ src/
     shinchan_dance_audio.h   Offline IMA-ADPCM dance music clip
   face/
     FaceEngine.h / .cpp      OLED refresh loop, curtain wipe transitions & Core 0 uiDisplayTask
-    FaceRenderer.h / .cpp    Eye, foreshortened gaze, pupil dilation, lip-sync & overlays
-    FaceExpressions.h / .cpp 31 emotion targets, 6 thinking moods, thread-safe snapshot & tweening
-    FaceIdle.h / .cpp        Log-normal blinks, organic breathing, gaze drift & idle fidgets
-    FaceSkins.h / .cpp       6 procedural eye skins (Kiwi, Pixel 8-Bit, Lumina Spark, Mecha, EMO, Kiwi+)
+    FaceRenderer.h / .cpp    Eye, foreshortened gaze, spring-damper animation, anticipation & lip-sync
+    FaceExpressions.h / .cpp 31 emotion targets, intensity blending, thread-safe snapshot & mood sync
+    FaceIdle.h / .cpp        Arousal-aware blinks, noise gaze drift, weighted idle moods & cameos
+    MoodState.h / .cpp       Continuous (valence, arousal) mood vector, decay, hysteresis & sensor fusion
+    SpringValue.h            Lightweight sub-stepped spring-damper physics scalar (zero heap)
+    Noise1D.h                64-entry Flash-LUT 1D Perlin-style gradient noise for organic micro-motion
+    FaceSkins.h / .cpp       Procedural eye skins (Kiwi & EMO)
     FaceScreens.h / .cpp     Centered 12h Clock, Weather, Reminder Alert card, and Marquee banner
     FaceDisplay.h / .cpp     SH1106 / SSD1306 hardware driver, contrast calibration & I2C recovery
     BootWakeAnim.h / .cpp    Power-on wake animation routine
     SleepyWakeAnim.h / .cpp  Bedtime fall-asleep and morning wake-up animations
+test/
+  emotion_mood_sim/          Host-side C++14 unit tests for MoodState, SpringValue, hysteresis & parsers
+  stt_vad_sim/               Host-side C++14 unit tests for STT adaptive endpointer
   behavior/
     InteractionManager.h/.cpp Voice pipeline, progressive petting bond, hold feedback & gapless TTS turns
     HungerEngine.h / .cpp    Tamagotchi meal scheduling, NVS recovery, feeding & apology flow

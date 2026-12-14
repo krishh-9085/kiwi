@@ -1,6 +1,6 @@
 # MyRobot (Kiwi) — ESP32-S3 Modular AI Desk Companion
 
-**Kiwi** is an expressive, autonomous AI desk companion robot built on the **ESP32-S3** dual-core processor. It features a 1.3" 128x64 SH1106 OLED vector face (with 0.96" SSD1306 compile-time support), an I2S digital microphone (INMP441), an I2S Class-D amplifier (MAX98357A) with coin/full-range speaker DSP, an onboard WS2812 RGB LED (GPIO48), USB HID host PC control, and capacitive touch control.
+**Kiwi** is an expressive, autonomous AI desk companion robot built on the **ESP32-S3** dual-core processor. It features a 1.3" 128x64 SH1106 OLED vector face (with 0.96" SSD1306 compile-time support), an I2S digital microphone (INMP441), an I2S Class-D amplifier (MAX98357A) driving an **8-ohm 2W** speaker with crisp-voice DSP, an onboard WS2812 RGB LED (GPIO48), USB HID host PC control, and capacitive touch control.
 
 Kiwi combines local offline neural wake word detection (`Hey Kiwi` + `Alexa`), dual-core FreeRTOS rendering, a **continuous 2D mood vector + spring-damper animation engine**, NVS-persistent alarms and recurring reminders, an interactive Tamagotchi-style pet hunger system, cloud speech-to-text, multi-provider LLM reasoning (Groq, Google Gemini), gapless multi-chunk streaming text-to-speech (Sarvam, Gemini TTS, Fish Audio), and live integrations for **Weather**, **Gmail alerts**, and **Laptop Music Relay**.
 
@@ -42,7 +42,7 @@ Configured in [HardwareConfig.h](src/config/HardwareConfig.h#L4-L14):
 - **Sample Rate:** `16,000 Hz` (16 kHz mono WAV / 32-bit Philips I2S stereo frames) — matches MicroWakeWord model training.
 - **Recording Buffer:** 15-second maximum capture window (`RECORD_SECONDS 15`) stored in PSRAM with adaptive energy/SNR endpointer (`sttTrailingMs = 1400`, `sttMaxSilenceMs = 2600`).
 - **Microphone Digital Gain:** `6.5x` (`MIC_GAIN 6.5f`) with auto left/right channel detection and NVS flash caching.
-- **Speaker Crisp-Voice DSP (`SPEAKER_COIN_8OHM_1W 1`):** `420 Hz` high-pass filter, `+2.5 dB @ 1.2 kHz` vocal loudness peak, `+4.5 dB @ 3.0 kHz` clarity presence, and `6.5 kHz` low-pass filter calibrated for 8-ohm 1W–2W micro-speakers (`SPEAKER_MAX_GAIN = 3.60f` with soft-knee limiter), or `2.6x` (+8.3 dB) flat mode for 4-ohm 3W drivers.
+- **Speaker Crisp-Voice DSP (`SPEAKER_COIN_8OHM_1W 1`):** `420 Hz` high-pass filter, `+2.5 dB @ 1.2 kHz` vocal loudness peak, `+4.5 dB @ 3.0 kHz` clarity presence, and `6.5 kHz` low-pass filter calibrated for **8-ohm 2W** (`20x30x5.5mm`) speakers (`SPEAKER_MAX_GAIN = 3.60f` with soft-knee limiter), or `2.6x` (+8.3 dB) flat mode for 4-ohm 3W drivers.
 - **PSRAM Offload (`PsramUtils.h`):** mbedTLS dynamic allocations (`CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=1`), 16-turn chat memory, async 448 KB PCM turn ring buffer, 0 ms last-reply replay buffer, and multi-provider AI failover buffers run in PSRAM to preserve internal SRAM.
 - **Default Volume:** `70%` (0–100% scale).
 
@@ -293,7 +293,7 @@ src/
     ConfigManager.h / .cpp   Changed-key NVS flash manager with CRC32 & write debounce
     RootCaBundle.h / .cpp    Bundled PEM Root CA certificates for cloud APIs & GitHub OTA
   hardware/
-    AudioEngine.h / .cpp     I2S driver, coin-speaker crisp-voice DSP, LipSyncFrame & tone synthesizer
+    AudioEngine.h / .cpp     I2S driver, 8-ohm 2W speaker crisp-voice DSP, LipSyncFrame & tone synthesizer
     KiwiUsbHid.h / .cpp      TinyUSB HID host PC/laptop media & power control
     RgbLed.h / .cpp          WS2812 NeoPixel (GPIO 48) mood-blended state & custom color sync
     SoundLevel.h / .cpp      Microphone amplitude & speech-lock detector

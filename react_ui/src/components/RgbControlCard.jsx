@@ -1,5 +1,5 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react'
-import { RotateCcw } from 'lucide-react'
+import { RotateCcw } from './Icons'
 
 // Live emotion-to-color mapping matching C++ RgbLed hardware
 const MOOD_COLOR_MAP = {
@@ -43,8 +43,8 @@ function hexToRgb(hex) {
   if (c.length === 3) c = c.split('').map(x => x + x).join('')
   const num = parseInt(c, 16) || 0
   return {
-    r: (num >> 16) & 255,
-    g: (num >> 8) & 255,
+    r: (num>> 16) & 255,
+    g: (num>> 8) & 255,
     b: num & 255
   }
 }
@@ -148,7 +148,7 @@ const RgbControlCard = React.memo(function RgbControlCard({
     const now = Date.now()
     const elapsed = now - lastSentRef.current
 
-    if (elapsed >= 70) {
+    if (elapsed>= 70) {
       if (pendingTimerRef.current) {
         clearTimeout(pendingTimerRef.current)
         pendingTimerRef.current = null
@@ -304,7 +304,7 @@ const RgbControlCard = React.memo(function RgbControlCard({
 
   const { r, g, b } = hexToRgb(activeHex)
   const luminance = 0.299 * r + 0.587 * g + 0.114 * b
-  const isUltraLight = luminance > 210
+  const isUltraLight = luminance> 210
 
   const cardBgImage = rgbEnabled
     ? `radial-gradient(circle at top right, rgba(${r}, ${g}, ${b}, ${isUltraLight ? 0.14 : 0.24}), transparent 72%)`
@@ -357,7 +357,7 @@ const RgbControlCard = React.memo(function RgbControlCard({
             }),
         ...style
       }}
-    >
+>
       {/* Header */}
       <div
         style={{
@@ -367,8 +367,8 @@ const RgbControlCard = React.memo(function RgbControlCard({
           gap: '6px',
           marginBottom: isEmbedded ? '6px' : '0'
         }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flex: 1, minWidth: 0 }}>
+>
+        <div className="u0 u1 u28 u31 u21">
           <svg
             xmlns="http://www.w3.org/2000/svg"
             width="13"
@@ -381,7 +381,7 @@ const RgbControlCard = React.memo(function RgbControlCard({
               flexShrink: 0,
               transition: 'color 0.3s ease'
             }}
-          >
+>
             <path
               fill="currentColor"
               d="M15 20v-2H9v2c0 1.1.9 2 2 2h2c1.1 0 2-.9 2-2m-6.81-4.92c.13.18.29.53.43.92h6.76c.15-.39.3-.74.43-.92c.35-.5.72-.93 1.08-1.36c1.03-1.21 2.1-2.46 2.1-4.72c0-3.86-3.14-7-7-7s-7 3.14-7 7c0 2.28 1.07 3.53 2.1 4.73c.36.42.73.85 1.09 1.35ZM12 5v2c-1.1 0-2 .9-2 2H8c0-2.21 1.79-4 4-4"
@@ -400,21 +400,21 @@ const RgbControlCard = React.memo(function RgbControlCard({
               letterSpacing: '0.03em',
               textTransform: (showTitle || title || isEmbedded) ? 'none' : 'uppercase'
             }}
-          >
+>
             {(showTitle || title)
               ? (title || 'WS2812 RGB LED')
               : (isEmbedded ? 'Color Customizer' : 'RGB Light')}
           </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+        <div className="u0 u1 u8 u16">
           {(isEmbedded || !onToggleRgb) && renderModeBadge({ rgbEnabled, isOverride, badgeBg, badgeColor })}
           {onToggleRgb && (
             <label
               className="flux-toggle flux-toggle-sm"
               style={{ gap: 0, flexShrink: 0, '--toggle-accent': activeHex }}
               title={rgbEnabled ? 'Turn off RGB LED' : 'Turn on RGB LED'}
-            >
+>
               <input
                 type="checkbox"
                 checked={rgbEnabled}
@@ -428,7 +428,7 @@ const RgbControlCard = React.memo(function RgbControlCard({
       </div>
 
       {/* Lightweight Dependency-Free Color Picker Trigger */}
-      <div style={{ position: 'relative', width: '100%' }}>
+      <div className="u64 u30">
         <button
           type="button"
           onClick={() => {
@@ -459,7 +459,7 @@ const RgbControlCard = React.memo(function RgbControlCard({
             textAlign: 'left',
             fontFamily: 'inherit'
           }}
-        >
+>
           {/* Swatch circle */}
           <span
             style={{
@@ -483,18 +483,13 @@ const RgbControlCard = React.memo(function RgbControlCard({
               textOverflow: 'ellipsis',
               flex: 1
             }}
-          >
+>
             {rgbEnabled ? (isOverride ? 'Change Color' : 'Pick Color') : (onToggleRgb ? 'Tap to Turn On' : 'LED Disabled')}
           </span>
           {(showHex && rgbEnabled) && (
             <span
-              style={{
-                fontSize: '10px',
-                fontFamily: 'monospace',
-                fontWeight: 600,
-                color: 'var(--text-muted)'
-              }}
-            >
+              className="u19 u59 u13 u2"
+>
               {activeHex}
             </span>
           )}
@@ -504,23 +499,8 @@ const RgbControlCard = React.memo(function RgbControlCard({
         {isOpen && rgbEnabled && (
           <div
             ref={popoverRef}
-            style={{
-              position: 'absolute',
-              top: 'calc(100% + 8px)',
-              left: 0,
-              zIndex: 9999,
-              background: 'var(--card-white)',
-              borderRadius: '18px',
-              padding: '14px',
-              boxShadow: '0 20px 40px rgba(0, 0, 0, 0.4)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '12px',
-              width: '240px',
-              border: '1px solid var(--border-light)',
-              boxSizing: 'border-box'
-            }}
-          >
+            className="u75 u25 u125 u0 u15 u36 u6 u54" style={{ top: 'calc(100% + 8px)', left: 0, zIndex: 9999, borderRadius: '18px', boxShadow: '0 20px 40px rgba(0, 0, 0, 0.4)', width: '240px' }}
+>
             {/* 2D Area for Saturation & Brightness */}
             <div
               ref={areaRef}
@@ -538,7 +518,7 @@ const RgbControlCard = React.memo(function RgbControlCard({
                 touchAction: 'none',
                 userSelect: 'none'
               }}
-            >
+>
               {/* Thumb marker */}
               <div
                 style={{
@@ -558,26 +538,16 @@ const RgbControlCard = React.memo(function RgbControlCard({
             </div>
 
             {/* Linear Hue Rainbow Slider */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--text-dark, #4B5563)' }}>Hue</span>
-                <span style={{ fontSize: '10px', fontFamily: 'monospace', color: 'var(--text-muted, #9CA3AF)' }}>{hsv.h}°</span>
+            <div className="u0 u15 u28">
+              <div className="u0 u5 u1">
+                <span className="u18 u3" style={{ color: 'var(--text-dark, #4B5563)' }}>Hue</span>
+                <span className="u19 u59" style={{ color: 'var(--text-muted, #9CA3AF)' }}>{hsv.h}°</span>
               </div>
               <div
                 ref={hueRef}
                 onPointerDown={handleHuePointerDown}
-                style={{
-                  width: '100%',
-                  height: '14px',
-                  borderRadius: '7px',
-                  position: 'relative',
-                  cursor: 'pointer',
-                  background: 'linear-gradient(to right, #ff0000 0%, #ffff00 17%, #00ff00 33%, #00ffff 50%, #0000ff 67%, #ff00ff 83%, #ff0000 100%)',
-                  boxShadow: 'inset 0 0 0 1px rgba(0, 0, 0, 0.15)',
-                  touchAction: 'none',
-                  userSelect: 'none'
-                }}
-              >
+                className="u30 u64 u9" style={{ height: '14px', borderRadius: '7px', background: 'linear-gradient(to right, #ff0000 0%, #ffff00 17%, #00ff00 33%, #00ffff 50%, #0000ff 67%, #ff00ff 83%, #ff0000 100%)', boxShadow: 'inset 0 0 0 1px rgba(0, 0, 0, 0.15)', touchAction: 'none', userSelect: 'none' }}
+>
                 {/* Hue thumb */}
                 <div
                   style={{
@@ -598,16 +568,16 @@ const RgbControlCard = React.memo(function RgbControlCard({
             </div>
 
             {/* Curated Presets Palette */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: '10px', fontWeight: 700, color: 'var(--text-muted, #6B7280)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <div className="u0 u15 u8">
+              <div className="u0 u5 u1">
+                <span className="u19 u3 u130 u56 u46">
                   Presets
                 </span>
-                <span style={{ fontSize: '10px', fontFamily: 'monospace', fontWeight: 600, color: 'var(--text-muted, #6B7280)' }}>
+                <span className="u19 u59 u13 u130">
                   {hexString}
                 </span>
               </div>
-              <div style={{ display: 'flex', gap: '6px', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div className="u0 u8 u1 u5">
                 {PRESET_COLORS.map((p) => {
                   const isActive = hexString.toUpperCase() === p.hex.toUpperCase()
                   return (
@@ -640,24 +610,8 @@ const RgbControlCard = React.memo(function RgbControlCard({
             <button
               type="button"
               onClick={handleResetAuto}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '6px',
-                width: '100%',
-                padding: '7px 0',
-                borderRadius: '8px',
-                background: 'var(--card-muted)',
-                border: '1px solid var(--border-light)',
-                fontSize: '11px',
-                fontWeight: 700,
-                color: 'var(--text-dark)',
-                cursor: 'pointer',
-                marginTop: '2px',
-                fontFamily: 'inherit'
-              }}
-            >
+              className="u0 u1 u33 u8 u30 u42 u20 u6 u18 u3 u4 u9 u17" style={{ padding: '7px 0', marginTop: '2px' }}
+>
               <RotateCcw size={12} />
               <span>Reset to Auto Mood</span>
             </button>
@@ -667,7 +621,7 @@ const RgbControlCard = React.memo(function RgbControlCard({
 
       {/* Inline Quick Color Swatches + Status Footer */}
       {!isEmbedded && rgbEnabled && (
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '4px' }}>
+        <div className="u0 u1 u5 u32">
           {PRESET_COLORS.slice(0, 6).map((p) => {
             const isSel = isOverride && hexString.toUpperCase() === p.hex.toUpperCase()
             return (
@@ -716,8 +670,8 @@ const RgbControlCard = React.memo(function RgbControlCard({
               gap: '6px',
               marginTop: isEmbedded ? '6px' : '0'
             }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flex: 1, minWidth: 0 }}>
+>
+            <div className="u0 u1 u32 u31 u21">
               {compactFooterMode && rgbEnabled && isOverride && renderModeBadge({
                 rgbEnabled,
                 isOverride,
@@ -726,40 +680,18 @@ const RgbControlCard = React.memo(function RgbControlCard({
                 compact: true
               })}
               <span
-                style={{
-                  fontSize: '9.5px',
-                  color: 'var(--text-muted)',
-                  fontWeight: 600,
-                  whiteSpace: 'nowrap',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  minWidth: 0
-                }}
-              >
+                className="u35 u2 u13 u22 u39 u49 u21"
+>
                 {footerLabel}
               </span>
             </div>
             {(rgbEnabled && isOverride) ? (
               <button
                 type="button"
-                className="flux-hit-btn"
+                className="flux-hit-btn u10 u113 u3 u9 u14 u1 u105 u16 u17"
                 onClick={handleResetAuto}
-                style={{
-                  background: 'var(--card-muted)',
-                  border: '1px solid var(--border-light)',
-                  borderRadius: '999px',
-                  color: 'var(--text-dark)',
-                  fontSize: '8.5px',
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '3px',
-                  padding: '2px 5px',
-                  flexShrink: 0,
-                  fontFamily: 'inherit'
-                }}
-              >
+                style={{ background: 'var(--card-muted)', border: '1px solid var(--border-light)', color: 'var(--text-dark)', padding: '2px 5px' }}
+>
                 <RotateCcw size={9} />
                 <span>Auto</span>
               </button>
@@ -790,7 +722,7 @@ function renderModeBadge({ rgbEnabled, isOverride, badgeBg, badgeColor, compact 
         lineHeight: 1.35,
         flexShrink: 0
       }}
-    >
+>
       {!rgbEnabled ? 'OFF' : (isOverride ? 'CUSTOM' : 'AUTO')}
     </span>
   )

@@ -10,7 +10,7 @@ import {
 import {
   Smile, EyeOff, MessageSquare, Send, StopCircle, Clock, CloudSun,
   Eye, Check, Search, RotateCcw, X, AudioLines
-} from 'lucide-react'
+} from './Icons'
 
 const QUICK_BANNERS = ['HELLO KIWI', 'FOCUS MODE', 'COFFEE BREAK', 'GG EZ']
 const SOUND_FX_BUTTONS = [
@@ -30,58 +30,98 @@ const SOUND_FX_BUTTONS = [
   { id: 'fart', label: 'Cheeky' }
 ]
 
-const ALLOWED_SVG_TAGS = new Set(['svg', 'g', 'path', 'circle', 'rect', 'ellipse', 'line', 'polyline', 'polygon'])
-const SVG_ATTR_MAP = {
-  d: 'd', cx: 'cx', cy: 'cy', r: 'r', rx: 'rx', ry: 'ry',
-  x: 'x', y: 'y', width: 'width', height: 'height',
-  x1: 'x1', y1: 'y1', x2: 'x2', y2: 'y2',
-  points: 'points', fill: 'fill', stroke: 'stroke',
-  'stroke-width': 'strokeWidth', 'stroke-linecap': 'strokeLinecap',
-  'stroke-linejoin': 'strokeLinejoin', opacity: 'opacity',
-  transform: 'transform', 'fill-rule': 'fillRule', 'clip-rule': 'clipRule'
-}
-const SVG_AST_CACHE = new Map()
+const SVG_COLORS = ['#07090E', 'currentColor', 'none', '#000']
 
-function parseSafeSvgAst(markup) {
-  if (!markup || typeof DOMParser === 'undefined') return []
-  if (SVG_AST_CACHE.has(markup)) return SVG_AST_CACHE.get(markup)
-  const doc = new DOMParser().parseFromString(
-    `<svg xmlns="http://www.w3.org/2000/svg">${markup}</svg>`,
-    'image/svg+xml'
-  )
-  const root = doc.documentElement
-  if (!root || root.querySelector('parsererror')) return []
-  const walk = (el) => {
-    const tag = el.localName?.toLowerCase()
-    if (!ALLOWED_SVG_TAGS.has(tag)) return null
-    const props = {}
-    for (const attr of Array.from(el.attributes || [])) {
-      const mapped = SVG_ATTR_MAP[attr.name.toLowerCase()]
-      if (mapped) props[mapped] = attr.value
+function renderSvgTuples(items) {
+  if (!Array.isArray(items) || items.length === 0) return null
+  return items.map((t, idx) => {
+    const kind = t[0]
+    if (kind === 'p') {
+      const [, d, fill = 1, sw, flags = 0, st = 1] = t
+      return (
+        <path
+          key={idx}
+          d={d}
+          fill={SVG_COLORS[fill]}
+          stroke={sw ? SVG_COLORS[st] : undefined}
+          strokeWidth={sw}
+          strokeLinecap={(flags & 1) ? 'round' : undefined}
+          strokeLinejoin={(flags & 2) ? 'round' : undefined}
+        />
+      )
     }
-    const children = Array.from(el.children || []).map(walk).filter(Boolean)
-    return { tag, props, children }
-  }
-  const ast = Array.from(root.children || []).map(walk).filter(Boolean)
-  SVG_AST_CACHE.set(markup, ast)
-  return ast
-}
-
-function renderSvgAst(nodes, prefix = 'n') {
-  return nodes.map((node, idx) =>
-    React.createElement(
-      node.tag,
-      { ...node.props, key: `${prefix}-${idx}` },
-      node.children.length > 0 ? renderSvgAst(node.children, `${prefix}-${idx}`) : null
-    )
-  )
+    if (kind === 'r') {
+      const [, x, y, width, height, rx = 0, fill = 1, sw] = t
+      return (
+        <rect
+          key={idx}
+          x={x}
+          y={y}
+          width={width}
+          height={height}
+          rx={rx || undefined}
+          fill={SVG_COLORS[fill]}
+          stroke={sw ? 'currentColor' : undefined}
+          strokeWidth={sw}
+        />
+      )
+    }
+    if (kind === 'c') {
+      const [, cx, cy, r, fill = 1, sw] = t
+      return (
+        <circle
+          key={idx}
+          cx={cx}
+          cy={cy}
+          r={r}
+          fill={SVG_COLORS[fill]}
+          stroke={sw ? 'currentColor' : undefined}
+          strokeWidth={sw}
+        />
+      )
+    }
+    if (kind === 'e') {
+      const [, cx, cy, rx, ry, fill = 1, sw] = t
+      return (
+        <ellipse
+          key={idx}
+          cx={cx}
+          cy={cy}
+          rx={rx}
+          ry={ry}
+          fill={SVG_COLORS[fill]}
+          stroke={sw ? 'currentColor' : undefined}
+          strokeWidth={sw}
+        />
+      )
+    }
+    if (kind === 'l') {
+      const [, x1, y1, x2, y2, sw, cap] = t
+      return (
+        <line
+          key={idx}
+          x1={x1}
+          y1={y1}
+          x2={x2}
+          y2={y2}
+          stroke="currentColor"
+          strokeWidth={sw}
+          strokeLinecap={cap ? 'round' : undefined}
+        />
+      )
+    }
+    if (kind === 'g') {
+      return <polygon key={idx} points={t[1]} fill="currentColor" />
+    }
+    return null
+  })
 }
 
 // Mini OLED Aperture Screen with CRT scanlines & vector glow - Expands to fill outer container
 const FaceAperture = React.memo(function FaceAperture({ svgContent, color = '#38BDF8', width = '100%', height = 'auto', active = false, style = {} }) {
   const isNumericWidth = typeof width === 'number'
   const isNumericHeight = typeof height === 'number'
-  const svgNodes = useMemo(() => parseSafeSvgAst(svgContent), [svgContent])
+  const svgNodes = useMemo(() => renderSvgTuples(svgContent), [svgContent])
 
   return (
     <div
@@ -103,18 +143,12 @@ const FaceAperture = React.memo(function FaceAperture({ svgContent, color = '#38
         padding: '2px',
         ...style
       }}
-    >
+>
       {/* Scanline CRT overlay */}
       <div
-        style={{
-          position: 'absolute',
-          inset: 0,
-          background: 'repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.035) 0px 1px, transparent 1px 3px)',
-          pointerEvents: 'none',
-          zIndex: 2
-        }}
+        className="u75 u93" style={{ inset: 0, background: 'repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.035) 0px 1px, transparent 1px 3px)', zIndex: 2 }}
       />
-      {svgNodes.length > 0 ? (
+      {svgNodes ? (
         <svg
           viewBox="0 0 64 32"
           fill="none"
@@ -128,8 +162,8 @@ const FaceAperture = React.memo(function FaceAperture({ svgContent, color = '#38
             color: 'inherit',
             filter: active ? 'drop-shadow(0 0 3.5px currentColor)' : 'none'
           }}
-        >
-          {renderSvgAst(svgNodes)}
+>
+          {svgNodes}
         </svg>
       ) : null}
     </div>
@@ -169,14 +203,14 @@ const PresetTile = React.memo(function PresetTile({
         boxSizing: 'border-box',
         fontFamily: 'inherit'
       }}
-    >
+>
       <FaceAperture
         svgContent={svgMarkup}
         color={isActive ? '#00E5FF' : '#38BDF8'}
         active={isActive}
         width="100%"
       />
-      <div style={{ textAlign: 'center', width: '100%', minWidth: 0 }}>
+      <div className="u77 u30 u21">
         <div
           style={{
             fontSize: compact ? '11px' : '12px',
@@ -188,38 +222,24 @@ const PresetTile = React.memo(function PresetTile({
             gap: '4px',
             minWidth: 0
           }}
-        >
-          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+>
+          <span className="u39 u49 u22">
             {label}
           </span>
           {isActive && (
             showCheck
-              ? <Check size={11} style={{ color: '#38BDF8', flexShrink: 0 }} />
+              ? <Check size={11} className="u16" style={{ color: '#38BDF8' }} />
               : (
                 <span
-                  style={{
-                    width: '6px',
-                    height: '6px',
-                    borderRadius: '50%',
-                    background: '#38BDF8',
-                    flexShrink: 0
-                  }}
+                  className="u92 u16" style={{ width: '6px', height: '6px', background: '#38BDF8' }}
                 />
               )
           )}
         </div>
         {sub && (
           <div
-            style={{
-              fontSize: '9.5px',
-              color: 'var(--text-muted)',
-              opacity: 0.78,
-              whiteSpace: 'nowrap',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              marginTop: '1px'
-            }}
-          >
+            className="u35 u2 u22 u39 u49" style={{ opacity: 0.78, marginTop: '1px' }}
+>
             {sub}
           </div>
         )}
@@ -368,23 +388,17 @@ export default function FacesStudioView({
   const canSendBanner = Boolean(bannerText.trim())
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+    <div className="u0 u15 u89">
       {/* Title & Display Overlay Modes */}
-      <div className="flux-title-section" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+      <div className="flux-title-section u0 u5 u1 u12 u36">
         <div>
           <h1 className="flux-main-title">Face &amp; Emotion Studio</h1>
         </div>
 
         <div
-          className="flux-title-actions"
-          style={{
-            display: 'grid',
-            gridTemplateColumns: '1fr 1fr auto',
-            gap: '8px',
-            width: '100%',
-            maxWidth: '460px'
-          }}
-        >
+          className="flux-title-actions u63 u7 u30"
+          style={{ gridTemplateColumns: '1fr 1fr auto', maxWidth: '460px' }}
+>
           <Tooltip title={activeScreen === 'clock' ? 'Hide Clock (Restore Normal Face)' : 'Show Live Clock on Kiwi'}>
             <button
               type="button"
@@ -406,7 +420,7 @@ export default function FacesStudioView({
                 boxShadow: activeScreen === 'clock' ? '0 4px 14px rgba(14, 165, 233, 0.36)' : 'none',
                 transition: 'all 0.15s ease'
               }}
-            >
+>
               {activeScreen === 'clock' ? <EyeOff size={14} color="#FFFFFF" /> : <Clock size={14} color="var(--text-muted)" />}
               <span>{activeScreen === 'clock' ? 'Hide Clock' : 'Clock'}</span>
             </button>
@@ -433,7 +447,7 @@ export default function FacesStudioView({
                 boxShadow: activeScreen === 'weather' ? '0 4px 14px rgba(245, 158, 11, 0.34)' : 'none',
                 transition: 'all 0.15s ease'
               }}
-            >
+>
               {activeScreen === 'weather' ? <EyeOff size={14} color="#FFFFFF" /> : <CloudSun size={14} color="var(--text-muted)" />}
               <span>{activeScreen === 'weather' ? 'Hide Weather' : 'Weather'}</span>
             </button>
@@ -444,20 +458,9 @@ export default function FacesStudioView({
               type="button"
               onClick={handleRestoreNormal}
               aria-label="Restore normal face"
-              className="flux-btn"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '5px',
-                padding: '9px 12px',
-                fontSize: '12px',
-                fontWeight: 700,
-                background: 'var(--card-muted)',
-                color: 'var(--text-muted)',
-                border: '1px solid var(--border-light)'
-              }}
-            >
+              className="flux-btn u0 u1 u33 u28 u11 u3"
+              style={{ padding: '9px 12px', background: 'var(--card-muted)', color: 'var(--text-muted)', border: '1px solid var(--border-light)' }}
+>
               <RotateCcw size={13} />
               <span>Reset</span>
             </button>
@@ -466,40 +469,23 @@ export default function FacesStudioView({
       </div>
 
       {/* OLED Marquee Banner Generator Card */}
-      <div className="flux-white-card" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-        <div className="flux-card-header" style={{ marginBottom: 0 }}>
+      <div className="flux-white-card u0 u15 u36">
+        <div className="flux-card-header u57">
           <span className="flux-card-title">
             <MessageSquare size={15} />
             <span>OLED Marquee Banner</span>
           </span>
           <span
-            style={{
-              fontSize: '9.5px',
-              fontWeight: 800,
-              letterSpacing: '0.04em',
-              color: '#0284C7',
-              background: 'rgba(14, 165, 233, 0.1)',
-              border: '1px solid rgba(14, 165, 233, 0.25)',
-              padding: '2px 8px',
-              borderRadius: '999px'
-            }}
-          >
+            className="u35 u50 u46 u72 u126 u90 u66 u10"
+>
             128×64 OLED
           </span>
         </div>
 
         <form
           onSubmit={handleSendBanner}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px',
-            padding: '4px 4px 4px 14px',
-            borderRadius: '999px',
-            background: 'var(--card-muted)',
-            border: '1px solid var(--border-light)'
-          }}
-        >
+          className="u0 u1 u8 u10 u20 u6" style={{ padding: '4px 4px 4px 14px' }}
+>
           <input
             type="text"
             aria-label="OLED banner text"
@@ -507,38 +493,15 @@ export default function FacesStudioView({
             value={bannerText}
             onChange={(e) => setBannerText(e.target.value)}
             placeholder="Enter banner text..."
-            style={{
-              flex: 1,
-              minWidth: 0,
-              height: '40px',
-              background: 'transparent',
-              border: 'none',
-              color: 'var(--text-dark)',
-              fontSize: '13px',
-              fontFamily: 'inherit'
-            }}
+            className="u31 u21 u114 u29 u26 u4 u52 u17"
           />
           <Tooltip title="Stop scrolling OLED banner">
             <button
               type="button"
               onClick={handleStopBanner}
               aria-label="Stop banner"
-              style={{
-                width: '44px',
-                height: '44px',
-                padding: 0,
-                borderRadius: '50%',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexShrink: 0,
-                cursor: 'pointer',
-                background: 'var(--card-white)',
-                color: 'var(--text-muted)',
-                border: '1px solid var(--border-light)',
-                transition: 'color 0.15s ease, border-color 0.15s ease'
-              }}
-            >
+              className="u44 u92 u0 u1 u33 u16 u9 u25 u2 u6" style={{ width: '44px', height: '44px', transition: 'color 0.15s ease, border-color 0.15s ease' }}
+>
               <StopCircle size={15} />
             </button>
           </Tooltip>
@@ -567,7 +530,7 @@ export default function FacesStudioView({
               boxShadow: canSendBanner ? '0 2px 10px rgba(14, 165, 233, 0.28)' : 'none',
               transition: 'all 0.15s ease'
             }}
-          >
+>
             <Send size={13} />
             <span>Scroll</span>
           </button>
@@ -578,22 +541,10 @@ export default function FacesStudioView({
             <button
               key={txt}
               type="button"
-              className="flux-hit-btn"
+              className="flux-hit-btn u80 u10 u24 u13 u17 u9 u22 u16"
               onClick={() => sendBannerText(txt)}
-              style={{
-                padding: '5px 11px',
-                borderRadius: '999px',
-                background: 'var(--card-subtle)',
-                border: '1px solid var(--border-light)',
-                color: 'var(--text-muted)',
-                fontSize: '10.5px',
-                fontWeight: 600,
-                fontFamily: 'inherit',
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-                flexShrink: 0
-              }}
-            >
+              style={{ background: 'var(--card-subtle)', border: '1px solid var(--border-light)', color: 'var(--text-muted)' }}
+>
               {txt}
             </button>
           ))}
@@ -601,13 +552,13 @@ export default function FacesStudioView({
       </div>
 
       {/* Soundboard FX Card */}
-      <div className="flux-white-card" style={{ padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-        <div className="flux-card-header" style={{ marginBottom: 0 }}>
+      <div className="flux-white-card u0 u15 u45" style={{ padding: '12px 16px' }}>
+        <div className="flux-card-header u57">
           <span className="flux-card-title">
             <AudioLines size={15} />
             <span>Soundboard FX</span>
           </span>
-          <span style={{ fontSize: '10px', fontWeight: 700, color: 'var(--text-muted)' }}>
+          <span className="u19 u3 u2">
             Synced face + buzzer
           </span>
         </div>
@@ -616,22 +567,10 @@ export default function FacesStudioView({
             <button
               key={fx.id}
               type="button"
-              className="flux-hit-btn"
+              className="flux-hit-btn u78 u10 u23 u3 u17 u9 u22 u16"
               onClick={() => handleTriggerSoundFx(fx)}
-              style={{
-                padding: '6px 12px',
-                borderRadius: '999px',
-                background: 'var(--card-subtle)',
-                border: '1px solid var(--border-light)',
-                color: 'var(--text-dark)',
-                fontSize: '11.5px',
-                fontWeight: 700,
-                fontFamily: 'inherit',
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-                flexShrink: 0
-              }}
-            >
+              style={{ background: 'var(--card-subtle)', border: '1px solid var(--border-light)', color: 'var(--text-dark)' }}
+>
               {fx.label}
             </button>
           ))}
@@ -639,55 +578,32 @@ export default function FacesStudioView({
       </div>
 
       {/* Eye Skins Card (Responsive grid: 2-col phone, 3-col tablet, 6-up desktop) */}
-      <div className="flux-white-card" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+      <div className="flux-white-card u0 u15 u53">
         <div
-          className="flux-card-header"
-          style={{
-            marginBottom: 0,
-            gap: '8px 12px',
-            flexWrap: 'wrap',
-            alignItems: 'center'
-          }}
-        >
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-            <span className="flux-card-title" style={{ whiteSpace: 'nowrap' }}>
+          className="flux-card-header u57 u12 u1"
+          style={{ gap: '8px 12px' }}
+>
+          <div className="u14 u1 u7 u16">
+            <span className="flux-card-title u22">
               <Eye size={15} />
               <span>Eye Skins</span>
             </span>
             <span
-              style={{
-                fontSize: '10px',
-                fontWeight: 700,
-                color: '#0284C7',
-                background: 'rgba(14, 165, 233, 0.1)',
-                border: '1px solid rgba(14, 165, 233, 0.25)',
-                padding: '2px 8px',
-                borderRadius: '999px',
-                whiteSpace: 'nowrap'
-              }}
-            >
+              className="u19 u3 u72 u126 u90 u66 u10 u22"
+>
               {activeSkinObj?.label || currentSkin}
             </span>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <div className="u0 u1 u7 u12">
             <div
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '8px',
-                padding: '4px 6px 4px 10px',
-                borderRadius: '999px',
-                background: 'var(--card-subtle)',
-                border: '1px solid var(--border-light)',
-                flexShrink: 0
-              }}
-            >
-              <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--text-muted)' }}>
+              className="u14 u1 u7 u127 u10 u34 u6 u16"
+>
+              <span className="u18 u3 u2">
                 Mouth
               </span>
               <Tooltip title={showMouth ? 'Disable OLED animated mouth' : 'Enable OLED animated mouth'}>
-                <label className="flux-toggle flux-toggle-sm" style={{ margin: 0, gap: 0, minHeight: 0, cursor: 'pointer', '--toggle-accent': '#06B6D4' }}>
+                <label className="flux-toggle flux-toggle-sm u58 u128 u129 u9" style={{ '--toggle-accent': '#06B6D4' }}>
                   <input
                     type="checkbox"
                     checked={Boolean(showMouth)}
@@ -700,22 +616,13 @@ export default function FacesStudioView({
             </div>
 
             <div
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '8px',
-                padding: '4px 6px 4px 10px',
-                borderRadius: '999px',
-                background: 'var(--card-subtle)',
-                border: '1px solid var(--border-light)',
-                flexShrink: 0
-              }}
-            >
-              <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--text-muted)' }}>
+              className="u14 u1 u7 u127 u10 u34 u6 u16"
+>
+              <span className="u18 u3 u2">
                 Reduced Motion
               </span>
               <Tooltip title={reducedMotion ? 'Restore sigh, yawn, head tilt & normal blinks' : 'Disable sigh, yawn, head tilt & lower blink rate'}>
-                <label className="flux-toggle flux-toggle-sm" style={{ margin: 0, gap: 0, minHeight: 0, cursor: 'pointer', '--toggle-accent': '#8B5CF6' }}>
+                <label className="flux-toggle flux-toggle-sm u58 u128 u129 u9" style={{ '--toggle-accent': '#8B5CF6' }}>
                   <input
                     type="checkbox"
                     checked={Boolean(reducedMotion)}
@@ -746,50 +653,26 @@ export default function FacesStudioView({
       </div>
 
       {/* Full 42 Expressions Matrix with Category Filters + Search */}
-      <div className="flux-white-card" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+      <div className="flux-white-card u0 u15 u36">
         <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: '10px'
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          className="u0 u5 u1 u12 u45"
+>
+          <div className="u0 u1 u7">
             <span className="flux-card-title">
               <Smile size={15} />
               <span>Expressions</span>
             </span>
             <span
-              style={{
-                fontSize: '10px',
-                fontWeight: 800,
-                color: 'var(--text-muted)',
-                background: 'var(--card-subtle)',
-                border: '1px solid var(--border-light)',
-                padding: '2px 7px',
-                borderRadius: '999px'
-              }}
-            >
+              className="u19 u50 u2 u34 u6 u69 u10"
+>
               {filteredEmotions.length}
             </span>
           </div>
 
           <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              background: 'var(--card-muted)',
-              borderRadius: '999px',
-              padding: '6px 12px',
-              border: '1px solid var(--border-light)',
-              flex: '1 1 170px',
-              maxWidth: '240px'
-            }}
-          >
-            <Search size={13} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+            className="u0 u1 u8 u20 u10 u78 u6 u121" style={{ maxWidth: '240px' }}
+>
+            <Search size={13} className="u2 u16" />
             <input
               type="text"
               aria-label="Filter face presets"
@@ -797,34 +680,16 @@ export default function FacesStudioView({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Filter presets..."
-              style={{
-                border: 'none',
-                background: 'transparent',
-                padding: 0,
-                lineHeight: 1.3,
-                color: 'var(--text-dark)',
-                fontSize: '12px',
-                fontFamily: 'inherit',
-                flex: 1,
-                minWidth: 0
-              }}
+              className="u26 u29 u44 u4 u11 u17 u31 u21" style={{ lineHeight: 1.3 }}
             />
             {searchQuery && (
               <button
                 type="button"
-                className="flux-hit-btn"
+                className="flux-hit-btn u44 u9 u0 u1"
                 onClick={() => setSearchQuery('')}
                 aria-label="Clear search"
-                style={{
-                  border: 'none',
-                  background: 'transparent',
-                  color: 'var(--text-muted)',
-                  padding: 0,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center'
-                }}
-              >
+                style={{ border: 'none', background: 'transparent', color: 'var(--text-muted)' }}
+>
                 <X size={13} />
               </button>
             )}
@@ -855,7 +720,7 @@ export default function FacesStudioView({
                   border: activeCat ? '1px solid rgba(14, 165, 233, 0.38)' : '1px solid var(--border-light)',
                   transition: 'all 0.14s ease'
                 }}
-              >
+>
                 {cat} ({categoryCounts[cat] || 0})
               </button>
             )
@@ -878,7 +743,7 @@ export default function FacesStudioView({
         </div>
 
         {filteredEmotions.length === 0 && (
-          <div style={{ textAlign: 'center', padding: '28px 12px', color: 'var(--text-muted)', fontSize: '12.5px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+          <div className="u77 u2 u27 u0 u15 u1 u7" style={{ padding: '28px 12px' }}>
             <span>No emotions matching "{searchQuery}".</span>
             <button
               type="button"
@@ -886,15 +751,9 @@ export default function FacesStudioView({
                 setSearchQuery('')
                 setSelectedCategory('All')
               }}
-              className="flux-btn"
-              style={{
-                fontSize: '11.5px',
-                padding: '6px 12px',
-                background: 'var(--card-muted)',
-                border: '1px solid var(--border-light)',
-                color: 'var(--text-dark)'
-              }}
-            >
+              className="flux-btn u23 u78"
+              style={{ background: 'var(--card-muted)', border: '1px solid var(--border-light)', color: 'var(--text-dark)' }}
+>
               Reset filters
             </button>
           </div>

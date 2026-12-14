@@ -1,5 +1,6 @@
 #include "face/BootWakeAnim.h"
-#include "config/AppConfig.h"
+#include "config/BehaviorConfig.h"
+#include "config/HardwareConfig.h"
 #include "core/CoreTypes.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceRenderer.h"

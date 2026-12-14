@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react'
-import { LayoutDashboard, Smile, Settings, UploadCloud } from 'lucide-react'
+import { LayoutDashboard, Smile, Settings, UploadCloud } from './Icons'
 
 const LEFT_TABS = [
   { id: 'live', label: 'Home', ariaLabel: 'Dashboard', icon: LayoutDashboard },

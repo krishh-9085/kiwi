@@ -1,6 +1,8 @@
 #include "integrations/MusicStreamService.h"
 #include "ai/AiTextTools.h"
-#include "config/AppConfig.h"
+#include "config/NetworkConfig.h"
+#include "config/HardwareConfig.h"
+#include "config/AiConfig.h"
 #include "config/RootCaBundle.h"
 #include "core/Timing.h"
 #include "face/FaceDisplay.h"
@@ -167,8 +169,8 @@ bool streamMusicFromBridge(const String &songQuery) {
   s_stopRequested.store(false, std::memory_order_relaxed);
   s_musicActive.store(true, std::memory_order_release);
 
-  setEmotion(EMOTION_SINGING);
-  robotStateDesc = "Playing: " + songQuery;
+  setEmotion(EMOTION_THINKING);
+  robotStateDesc = "Loading: " + songQuery;
 
   const bool isHttps = url.startsWith("https://");
   std::unique_ptr<WiFiClientSecure> tlsClient;
@@ -182,7 +184,7 @@ bool streamMusicFromBridge(const String &songQuery) {
       s_musicActive.store(false, std::memory_order_release);
       return false;
     }
-    tlsClient->setCACert(kKiwiTrustedRootCas);
+    tlsClient->setCACert(kKiwiCloudRootCas);
     tlsClient->setHandshakeTimeout(8);
     clientPtr = tlsClient.get();
   }
@@ -231,6 +233,7 @@ bool streamMusicFromBridge(const String &songQuery) {
   uint32_t lastDataAt = millis();
   uint8_t carryByte = 0;
   bool hasCarry = false;
+  bool singingShown = false;
 
   while (http.connected() && !s_stopRequested.load(std::memory_order_acquire) &&
          !cancelRequest && !startRecording) {
@@ -250,6 +253,11 @@ bool streamMusicFromBridge(const String &songQuery) {
 
       int got = stream->readBytes(netBuf, maxBytes);
       if (got > 0) {
+        if (!singingShown) {
+          singingShown = true;
+          setEmotion(EMOTION_SINGING);
+          robotStateDesc = "Playing: " + songQuery;
+        }
         lastDataAt = millis();
         lastProgressAt = lastDataAt;
         size_t head = s_ringHead.load(std::memory_order_relaxed);

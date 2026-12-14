@@ -1,5 +1,5 @@
 #include "ai/AiTransport.h"
-#include "config/AppConfig.h"
+#include "config/AiConfig.h"
 #include "core/Timing.h"
 #include "behavior/InteractionManager.h"
 #include <esp_heap_caps.h>

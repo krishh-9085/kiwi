@@ -1,7 +1,9 @@
 #include "ai/AiTtsService.h"
 #include "ai/AiTransport.h"
 #include "ai/AiTextTools.h"
-#include "config/AppConfig.h"
+#include "config/AiConfig.h"
+#include "config/HardwareConfig.h"
+#include "config/BehaviorConfig.h"
 #include "config/RootCaBundle.h"
 #include "core/PsramUtils.h"
 #include "core/Timing.h"
@@ -730,7 +732,7 @@ static bool prepareTtsConnection(const char *tag, const String &url,
                   s_ttsTls.client.available() == 0;
   if (!canReuse) {
     s_ttsTls.reset();
-    s_ttsTls.client.setCACert(kKiwiTrustedRootCas);
+    s_ttsTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
     s_ttsTls.client.setTimeout(timeoutMs);
     s_ttsTls.client.setHandshakeTimeout(handshakeSec);
     s_ttsTls.client.setNoDelay(true);
@@ -1496,25 +1498,61 @@ int ttsGemini(const String &text) {
   return dec.finishPlayback(net) ? 1 : 0;
 }
 
+static String normalizeFishRefId(const String &raw) {
+  String v = raw;
+  v.trim();
+  if (!v.length() || v.equalsIgnoreCase("default"))
+    return "";
+  int q = v.indexOf('?');
+  if (q >= 0)
+    v = v.substring(0, q);
+  int slash = v.lastIndexOf('/');
+  if (slash >= 0)
+    v = v.substring(slash + 1);
+  v.trim();
+  return v;
+}
+
 int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
   String host, path;
   TtsNetGuard net;
 
+  String refId = normalizeFishRefId(fishVoice);
   String body = "{\"text\":\"" + jsonEscape(text) +
                 "\",\"format\":\"pcm\",\"sample_rate\":16000";
-  if (fishVoice.length() > 0 && fishVoice != "default") {
-    body += ",\"reference_id\":\"" + jsonEscape(fishVoice) + "\"";
+  if (refId.length() > 0) {
+    body += ",\"reference_id\":\"" + jsonEscape(refId) + "\"";
   }
   body += "}";
 
+  Serial.printf("[TTS/Fish] model='%s' ref='%s' len=%d\n",
+                fishModel.c_str(), refId.length() ? refId.c_str() : "(default)",
+                (int)text.length());
+
   HttpStream hs;
   bool serverClosed = false;
+  String activeModel = fishModel;
   String extraHdr =
-      (fishModel.length() > 0) ? ("model: " + fishModel + "\r\n") : String("");
-  if (!performTtsHttpPost("TTS/FishAudio", fishEndpoint, fishKey,
-                          "Authorization: Bearer " + fishKey, body, 15000,
-                          15000UL, 2500UL, net, host, hs, serverClosed, false,
-                          (maxPlayMs == 0), 12, extraHdr))
+      (activeModel.length() > 0) ? ("model: " + activeModel + "\r\n") : String("");
+  bool postOk = performTtsHttpPost("TTS/FishAudio", fishEndpoint, fishKey,
+                                   "Authorization: Bearer " + fishKey, body,
+                                   15000, 15000UL, 2500UL, net, host, hs,
+                                   serverClosed, false, (maxPlayMs == 0), 12,
+                                   extraHdr);
+  if (!postOk && !cancelRequest && activeModel != "s1") {
+    Serial.printf("[TTS/Fish] model '%s' failed, retrying with 's1' (ref='%s')\n",
+                  activeModel.c_str(),
+                  refId.length() ? refId.c_str() : "(default)");
+    addTerminalLog("[TTS/Fish] " + activeModel + " failed -> retrying s1");
+    hs = HttpStream();
+    serverClosed = false;
+    postOk = performTtsHttpPost("TTS/FishAudio", fishEndpoint, fishKey,
+                                "Authorization: Bearer " + fishKey, body,
+                                15000, 15000UL, 2500UL, net, host, hs,
+                                serverClosed, false, (maxPlayMs == 0), 12,
+                                "model: s1\r\n");
+  }
+  if (!postOk)
     return 0;
   uint32_t prevFaceMs = gFaceFrameMs.load();
   gFaceFrameMs = FACE_FRAME_MS_ACTIVE;

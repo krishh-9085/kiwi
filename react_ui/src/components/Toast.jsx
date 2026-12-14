@@ -1,5 +1,5 @@
 import React from 'react'
-import { Check, AlertCircle, Info, X } from 'lucide-react'
+import { Check, AlertCircle, Info, X } from './Icons'
 
 /**
  * Ultra-Clean Sonner / Dynamic Island Style Toast HUD

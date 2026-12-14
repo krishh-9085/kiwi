@@ -298,7 +298,7 @@ static void otaDownloadTask(void *param) {
     }
 
     client.stop();
-    client.setCACert(kKiwiTrustedRootCas);
+    client.setCACert(kKiwiCloudRootCas);
     client.setTimeout(25000);
 
     if (!http.begin(client, currentUrl)) {

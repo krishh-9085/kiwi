@@ -1,6 +1,6 @@
 #include "integrations/WeatherService.h"
 #include "ai/AiTransport.h"
-#include "config/AppConfig.h"
+#include "config/NetworkConfig.h"
 #include "config/RootCaBundle.h"
 #include "core/Timing.h"
 #include "face/FaceDisplay.h"
@@ -225,7 +225,7 @@ static bool fetchWeatherImpl() {
   Serial.printf("[WEATHER] Fetching: %s\n", urlBuf);
 
   WiFiClientSecure client;
-  client.setCACert(kKiwiTrustedRootCas);
+  client.setCACert(kKiwiCloudRootCas);
   client.setTimeout(6000);
   client.setHandshakeTimeout(8);
   client.setNoDelay(true);

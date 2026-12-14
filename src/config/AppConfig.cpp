@@ -332,7 +332,7 @@ bool hungerEnabled = true;         // NVS: hunger_en (default true)
 std::atomic<bool> reducedMotionEnabled{false}; // NVS: red_mot
 std::atomic<bool> wakeWordEnabled{true}; // NVS: ww_en (default true)
 bool followUpOnQuestion = true;   // NVS: fup_q (default true)
-float wakeWordCutoff = 0.85f; // NVS: ww_cutoff (default 0.85 for Kiwi)
+float wakeWordCutoff = 0.86f; // NVS: ww_cutoff (default 0.86 for Kiwi)
 uint8_t wakeWordModel = WAKE_WORD_HEY_KIWI; // NVS: ww_model (0=Alexa, 1=Kiwi)
 float wakeWordGain = 8.0f;         // NVS: ww_gain (default 8.0f)
 bool wakeWordSpikeTrigger = false; // NVS: ww_spike (default false)
@@ -421,7 +421,7 @@ int bannerLoops = 0;
 // ---------- STT Adaptive Endpointer Parameters ----------
 int sttTrailingMs = 1400;   // 1400 ms trailing silence so mid-sentence thinking pauses don't cut off
 float sttNoiseK = 2.2f;     // speech onset = noiseFloor * sttNoiseK
-float sttRelK = 0.30f;      // silence = peakSpeech * sttRelK above noise
+float sttRelK = 0.30f;      // silence = noise + (peakSpeech - noise) * sttRelK
 int sttMaxSilenceMs = 2600; // hard cap: stop if silent > 2.6 s after speech
 
 // ---------- Custom OLED Eye Skins ----------

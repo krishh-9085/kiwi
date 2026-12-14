@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import {
   DownloadCloud, UploadCloud, RefreshCw, FileCode, CheckCircle2, X, RotateCcw
-} from 'lucide-react'
+} from './Icons'
 import { Tooltip } from './Tooltip'
 
 const APP_PARTITION_LIMIT_BYTES = 2031616 // ~1.94 MB (esp32s3 default OTA app partition)
@@ -14,7 +14,7 @@ function compareVersions(v1, v2) {
   for (let i = 0; i < Math.max(p1.length, p2.length); i++) {
     const n1 = p1[i] || 0
     const n2 = p2[i] || 0
-    if (n1 > n2) return 1
+    if (n1> n2) return 1
     if (n1 < n2) return -1
   }
   return 0
@@ -116,7 +116,7 @@ export default function OtaUpdateView({
     const rawTag = data.tag_name || data.name || ''
     const cleanVer = rawTag.replace(/^[vV]/, '')
     const binAsset = data.assets?.find((a) => a.name?.toLowerCase().endsWith('.bin'))
-    const isNewer = compareVersions(cleanVer, currentVer) > 0
+    const isNewer = compareVersions(cleanVer, currentVer)> 0
 
     const parsedRelease = {
       tag: rawTag,
@@ -178,7 +178,7 @@ export default function OtaUpdateView({
           } else if (sData.state === 'downloading') {
             sawActive = true
             const readKb = ((sData.bytes_read || 0) / 1024).toFixed(0)
-            const totalText = sData.bytes_total > 0
+            const totalText = sData.bytes_total> 0
               ? ` (${readKb} KB / ${(sData.bytes_total / 1024).toFixed(0)} KB)`
               : ` (${readKb} KB)`
             setOtaProgressText(`Downloading... ${sData.progress || 0}%${totalText}`)
@@ -202,7 +202,7 @@ export default function OtaUpdateView({
             setInstallingGithub(false)
             onToast(`OTA Error: ${sData.error || 'Failed'}`)
           } else if (sData.state === 'idle') {
-            if (sawActive || disconnectCount >= 2) {
+            if (sawActive || disconnectCount>= 2) {
               clearInterval(pollTimerRef.current)
               pollTimerRef.current = null
               setInstallingGithub(false)
@@ -215,7 +215,7 @@ export default function OtaUpdateView({
               }
             } else {
               idleAfterStartCount += 1
-              if (idleAfterStartCount >= 5) {
+              if (idleAfterStartCount>= 5) {
                 clearInterval(pollTimerRef.current)
                 pollTimerRef.current = null
                 setOtaProgressText('')
@@ -227,7 +227,7 @@ export default function OtaUpdateView({
         }
       } catch {
         disconnectCount += 1
-        if (disconnectCount > MAX_DISCONNECT_POLLS) {
+        if (disconnectCount> MAX_DISCONNECT_POLLS) {
           clearInterval(pollTimerRef.current)
           pollTimerRef.current = null
           setInstallingGithub(false)
@@ -386,14 +386,14 @@ export default function OtaUpdateView({
     onToast('Manual firmware upload cancelled')
   }
 
-  const partitionLimitBytes = (status?.flash?.total > 0) ? status.flash.total : APP_PARTITION_LIMIT_BYTES
+  const partitionLimitBytes = (status?.flash?.total> 0) ? status.flash.total : APP_PARTITION_LIMIT_BYTES
   const partitionLimitMb = (partitionLimitBytes / 1024 / 1024).toFixed(2)
 
   const handleUploadFirmware = async (e) => {
     e.preventDefault()
     if (!file || uploading) return
 
-    if (file.size > partitionLimitBytes) {
+    if (file.size> partitionLimitBytes) {
       const msg = `Firmware (${(file.size / 1024 / 1024).toFixed(2)} MB) exceeds ${partitionLimitMb} MB OTA partition limit!`
       setUploadFailed(true)
       setUploadStatusText(msg)
@@ -525,7 +525,7 @@ export default function OtaUpdateView({
       xhr.addEventListener('error', async () => {
         if (xhrRef.current === xhr) xhrRef.current = null
         if (uploadCancelledRef.current || unmountedRef.current) return
-        if (lastUploadedPct >= 98) {
+        if (lastUploadedPct>= 98) {
           try {
             const probe = await fetch(`${getBaseUrl()}/status`, { signal: AbortSignal.timeout(1500) })
             if (probe.ok) {
@@ -698,7 +698,7 @@ export default function OtaUpdateView({
     : (cloudError || 'Unavailable')
 
   const fileSizeMb = file ? (file.size / 1024 / 1024).toFixed(2) : null
-  const fileOverLimit = file ? file.size > partitionLimitBytes : false
+  const fileOverLimit = file ? file.size> partitionLimitBytes : false
   const partitionPct = file ? Math.min(100, Math.round((file.size / partitionLimitBytes) * 100)) : 0
 
   const activeSlot = status?.flash?.slot || null
@@ -713,20 +713,13 @@ export default function OtaUpdateView({
   ]
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+    <div className="u0 u15 u89">
       {/* Header Row */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'nowrap' }}>
+      <div className="u0 u5 u1 u45" style={{ flexWrap: 'nowrap' }}>
         <h1
-          className="flux-main-title"
-          style={{
-            flex: 1,
-            minWidth: 0,
-            fontSize: 'clamp(19px, 5.2vw, 28px)',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap'
-          }}
-        >
+          className="flux-main-title u31 u21 u39 u49 u22"
+          style={{ fontSize: 'clamp(19px, 5.2vw, 28px)' }}
+>
           OTA Firmware Flasher
         </h1>
         <Tooltip title="Refresh GitHub releases">
@@ -734,18 +727,9 @@ export default function OtaUpdateView({
             type="button"
             onClick={checkGithubReleases}
             disabled={checkingCloud}
-            className="flux-btn"
-            style={{
-              background: 'var(--card-muted)',
-              color: 'var(--text-dark)',
-              border: '1px solid var(--border-light)',
-              boxShadow: 'none',
-              padding: '6px 12px',
-              borderRadius: '999px',
-              fontSize: '11.5px',
-              flexShrink: 0
-            }}
-          >
+            className="flux-btn u78 u10 u23 u16"
+            style={{ background: 'var(--card-muted)', color: 'var(--text-dark)', border: '1px solid var(--border-light)', boxShadow: 'none' }}
+>
             <RefreshCw size={12} className={checkingCloud ? 'spin-fast' : ''} />
             <span>{checkingCloud ? 'Checking...' : 'Check Updates'}</span>
           </button>
@@ -754,14 +738,9 @@ export default function OtaUpdateView({
 
       {/* Compact Centered Firmware Info Strip */}
       <div
-        className="flux-white-card"
-        style={{
-          padding: '12px 8px',
-          display: 'grid',
-          gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-          alignItems: 'center'
-        }}
-      >
+        className="flux-white-card u63 u1"
+        style={{ padding: '12px 8px', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}
+>
         {summaryStats.map((stat, idx) => (
           <div
             key={stat.label}
@@ -775,8 +754,8 @@ export default function OtaUpdateView({
               minWidth: 0,
               borderRight: idx < summaryStats.length - 1 ? '1px solid var(--border-light)' : 'none'
             }}
-          >
-            <div style={{ fontSize: '9.5px', fontWeight: 700, color: 'var(--text-muted)', letterSpacing: '0.04em' }}>
+>
+            <div className="u35 u3 u2 u46">
               {stat.label}
             </div>
             <div style={{
@@ -798,25 +777,18 @@ export default function OtaUpdateView({
       {/* Slot & Boot Safety Bar */}
       {(status?.flash?.canRollback || status?.system?.resetReason || status?.system?.coredump) && (
         <div
-          className="flux-white-card"
-          style={{
-            padding: '10px 14px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '10px',
-            flexWrap: 'wrap'
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', fontSize: '11.5px', color: 'var(--text-muted)' }}>
+          className="flux-white-card u118 u0 u1 u5 u45 u12"
+          
+>
+          <div className="u0 u1 u45 u12 u23 u2">
             {activeSlot && (
               <span>
-                Active slot: <strong style={{ color: 'var(--text-dark)' }}>{activeSlot}</strong>
+                Active slot: <strong className="u4">{activeSlot}</strong>
               </span>
             )}
             {status?.system?.resetReason && (
               <span>
-                Last boot: <strong style={{ color: 'var(--text-dark)' }}>{status.system.resetReason}</strong>
+                Last boot: <strong className="u4">{status.system.resetReason}</strong>
               </span>
             )}
           </div>
@@ -835,7 +807,7 @@ export default function OtaUpdateView({
                 border: confirmRollback ? '1px solid #F59E0B' : '1px solid var(--border-light)',
                 boxShadow: 'none'
               }}
-            >
+>
               <RotateCcw size={12} />
               <span>
                 {rollingBack
@@ -849,16 +821,16 @@ export default function OtaUpdateView({
 
       <div className="flux-grid-2">
         {/* Manual .bin Upload Card */}
-        <div className="flux-white-card" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-          <div className="flux-card-header" style={{ marginBottom: 0 }}>
+        <div className="flux-white-card u0 u15 u53">
+          <div className="flux-card-header u57">
             <span className="flux-card-title">
               <UploadCloud size={16} />
               <span>Manual Upload (.bin)</span>
             </span>
           </div>
 
-          <p style={{ fontSize: '12.5px', color: 'var(--text-muted)', margin: 0, lineHeight: 1.45 }}>
-            Select or drop a compiled binary from <code style={{ color: 'var(--text-dark)' }}>.pio/build/esp32s3/firmware.bin</code>.
+          <p className="u27 u2 u58" style={{ lineHeight: 1.45 }}>
+            Select or drop a compiled binary from <code className="u4">.pio/build/esp32s3/firmware.bin</code>.
           </p>
 
           {/* Drag & Drop Selector */}
@@ -892,7 +864,7 @@ export default function OtaUpdateView({
               position: 'relative',
               transition: 'border-color 0.15s ease, background 0.15s ease'
             }}
-          >
+>
             <input
               ref={fileInputRef}
               type="file"
@@ -904,26 +876,11 @@ export default function OtaUpdateView({
             {file && !uploading && (
               <button
                 type="button"
-                className="flux-hit-btn"
+                className="flux-hit-btn u75 u92 u0 u1 u33 u9 u44"
                 onClick={handleClearFile}
                 aria-label="Clear selected binary"
-                style={{
-                  position: 'absolute',
-                  top: '10px',
-                  right: '10px',
-                  background: 'var(--card-muted)',
-                  border: '1px solid var(--border-light)',
-                  color: 'var(--text-muted)',
-                  borderRadius: '50%',
-                  width: '24px',
-                  height: '24px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  cursor: 'pointer',
-                  padding: 0
-                }}
-              >
+                style={{ top: '10px', right: '10px', background: 'var(--card-muted)', border: '1px solid var(--border-light)', color: 'var(--text-muted)', width: '24px', height: '24px' }}
+>
                 <X size={13} />
               </button>
             )}
@@ -941,15 +898,7 @@ export default function OtaUpdateView({
             </div>
 
             <div style={{ maxWidth: '100%' }}>
-              <p style={{
-                fontSize: '13px',
-                fontWeight: 700,
-                color: 'var(--text-dark)',
-                margin: 0,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap'
-              }}>
+              <p className="u52 u3 u4 u58 u39 u49 u22">
                 {file ? file.name : 'Click or drop firmware .bin file'}
               </p>
               <p style={{ fontSize: '11.5px', color: fileOverLimit ? '#F43F5E' : 'var(--text-muted)', margin: '4px 0 0' }}>
@@ -962,12 +911,12 @@ export default function OtaUpdateView({
 
           {(uploading || uploadStatusText) && (
             <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11.5px', marginBottom: '6px', gap: '8px' }}>
+              <div className="u0 u5 u23 u40 u7">
                 <span style={{ fontWeight: 600, color: uploadFailed ? '#F43F5E' : 'var(--text-dark)' }}>{uploadStatusText}</span>
                 {uploading && <strong>{progress}%</strong>}
               </div>
               {uploading && (
-                <div style={{ height: '7px', background: 'var(--slider-track)', borderRadius: '999px', overflow: 'hidden' }}>
+                <div className="u124 u10 u39" style={{ background: 'var(--slider-track)' }}>
                   <div style={{
                     height: '100%',
                     width: `${progress}%`,
@@ -979,7 +928,7 @@ export default function OtaUpdateView({
             </div>
           )}
 
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          <div className="u0 u7 u12">
             <button
               type="button"
               onClick={handleUploadFirmware}
@@ -993,7 +942,7 @@ export default function OtaUpdateView({
                 color: confirmManual ? '#FFFFFF' : undefined,
                 boxShadow: (!file || uploading || fileOverLimit) ? 'none' : undefined
               }}
-            >
+>
               <UploadCloud size={15} />
               <span>
                 {uploading
@@ -1013,7 +962,7 @@ export default function OtaUpdateView({
                   border: '1px solid rgba(239, 68, 68, 0.3)',
                   boxShadow: 'none'
                 }}
-              >
+>
                 <X size={14} />
                 <span>Cancel</span>
               </button>
@@ -1022,9 +971,9 @@ export default function OtaUpdateView({
         </div>
 
         {/* GitHub Wireless Update Card */}
-        <div className="flux-white-card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '14px' }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            <div className="flux-card-header" style={{ marginBottom: 0, gap: '10px' }}>
+        <div className="flux-white-card u0 u15 u5 u53">
+          <div className="u0 u15 u36">
+            <div className="flux-card-header u57 u45">
               <span className="flux-card-title">
                 <DownloadCloud size={16} />
                 <span>GitHub Cloud Releases</span>
@@ -1044,42 +993,25 @@ export default function OtaUpdateView({
               </span>
             </div>
 
-            <div style={{
-              background: 'var(--card-subtle)',
-              border: '1px solid var(--border-light)',
-              padding: '14px',
-              borderRadius: '14px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '8px'
-            }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', fontSize: '12.5px' }}>
-                <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>Latest Release</span>
+            <div className="u34 u6 u125 u83 u0 u15 u7">
+              <div className="u0 u5 u1 u7 u27">
+                <span className="u2 u13">Latest Release</span>
                 <strong style={{ color: cloudRelease?.updateAvailable ? '#38BDF8' : 'var(--text-dark)', textAlign: 'right' }}>
                   {checkingCloud ? 'Checking GitHub...' : releaseLabel}
                 </strong>
               </div>
 
               {cloudRelease?.binName && (
-                <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between' }}>
+                <div className="u23 u2 u0 u5">
                   <span>Binary Asset</span>
-                  <strong style={{ color: 'var(--text-dark)' }}>
+                  <strong className="u4">
                     {cloudRelease.binName} ({(cloudRelease.binSize / 1024 / 1024).toFixed(2)} MB)
                   </strong>
                 </div>
               )}
 
-              {cloudRelease?.noteLines?.length > 0 && (
-                <div style={{
-                  marginTop: '4px',
-                  paddingTop: '8px',
-                  borderTop: '1px solid var(--border-light)',
-                  maxHeight: '115px',
-                  overflowY: 'auto',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '4px'
-                }}>
+              {cloudRelease?.noteLines?.length> 0 && (
+                <div className="u117 u67 u41 u0 u15 u32" style={{ maxHeight: '115px', overflowY: 'auto' }}>
                   {cloudRelease.noteLines.map((ln, idx) => (
                     <div
                       key={idx}
@@ -1090,7 +1022,7 @@ export default function OtaUpdateView({
                         lineHeight: 1.4,
                         paddingLeft: ln.isBullet ? '8px' : 0
                       }}
-                    >
+>
                       {ln.isBullet ? `• ${ln.text}` : ln.text}
                     </div>
                   ))}
@@ -1100,11 +1032,11 @@ export default function OtaUpdateView({
 
             {installingGithub && (
               <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11.5px', marginBottom: '6px', color: 'var(--text-dark)' }}>
+                <div className="u0 u5 u23 u40 u4">
                   <span>{otaProgressText || 'Downloading firmware from GitHub...'}</span>
                   <strong>{otaProgress?.progress || 0}%</strong>
                 </div>
-                <div style={{ height: '7px', background: 'var(--card-muted)', borderRadius: '999px', overflow: 'hidden' }}>
+                <div className="u124 u20 u10 u39">
                   <div style={{
                     height: '100%',
                     width: `${otaProgress?.progress || 0}%`,
@@ -1116,7 +1048,7 @@ export default function OtaUpdateView({
             )}
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          <div className="u0 u15 u7">
             <button
               type="button"
               onClick={cloudError && !cloudRelease ? checkGithubReleases : handleGithubInstall}
@@ -1149,7 +1081,7 @@ export default function OtaUpdateView({
                 boxShadow: (cloudRelease?.updateAvailable && !confirmInstall) ? '0 3px 12px rgba(14, 165, 233, 0.28)' : 'none',
                 cursor: (!cloudRelease?.updateAvailable && cloudRelease && !confirmInstall) ? 'default' : 'pointer'
               }}
-            >
+>
               {cloudRelease && !cloudRelease.updateAvailable && !confirmInstall ? (
                 <CheckCircle2 size={15} color="#10B981" />
               ) : (
@@ -1171,19 +1103,12 @@ export default function OtaUpdateView({
             </button>
 
             {cloudRelease && !cloudRelease.updateAvailable && cloudRelease.hasBin && !installingGithub && (
-              <div style={{ textAlign: 'center' }}>
+              <div className="u77">
                 <button
                   type="button"
                   onClick={handleGithubInstall}
-                  style={{
-                    background: 'transparent',
-                    border: 'none',
-                    color: 'var(--text-muted)',
-                    fontSize: '11px',
-                    textDecoration: 'underline',
-                    cursor: 'pointer'
-                  }}
-                >
+                  className="u29 u26 u2 u18 u9" style={{ textDecoration: 'underline' }}
+>
                   {confirmInstall ? `Confirm reinstall ${cloudRelease.tag}` : `Reinstall ${cloudRelease.tag} anyway`}
                 </button>
               </div>

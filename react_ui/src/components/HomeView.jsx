@@ -9,7 +9,7 @@ import {
   Radio, Clock, RotateCw, RotateCcw,
   Cpu, Wifi, WifiOff, Utensils, Heart, Timer, Sparkles,
   Bell, Droplets, Plus, X
-} from 'lucide-react'
+} from './Icons'
 
 import FluxSelect from './FluxSelect'
 import RgbControlCard from './RgbControlCard'
@@ -57,7 +57,7 @@ function formatTime24To12(hhmm) {
   const h = Number(hRaw)
   const m = Number(mRaw)
   if (Number.isNaN(h) || Number.isNaN(m)) return '--:--'
-  const ap = h >= 12 ? 'PM' : 'AM'
+  const ap = h>= 12 ? 'PM' : 'AM'
   const h12 = (h % 12) === 0 ? 12 : (h % 12)
   return `${h12}:${String(m).padStart(2, '0')} ${ap}`
 }
@@ -92,7 +92,7 @@ const TZ_OPTIONS = [
 ]
 
 function computeVitals(status) {
-  const hasLiveHeap = Boolean(status?.heap?.total > 0)
+  const hasLiveHeap = Boolean(status?.heap?.total> 0)
   const hasLiveTemp = status?.temp != null
   const freeKb = hasLiveHeap ? Math.round(status.heap.free / 1024) : null
   const totalKb = hasLiveHeap ? Math.round(status.heap.total / 1024) : null
@@ -103,18 +103,18 @@ function computeVitals(status) {
   const cpuMhz = status?.power?.cpuMhz ?? null
   const tempColor = cpuTemp == null
     ? 'var(--text-muted)'
-    : (cpuTemp >= 75 ? '#EF4444' : (cpuTemp >= 60 ? '#F59E0B' : '#10B981'))
+    : (cpuTemp>= 75 ? '#EF4444' : (cpuTemp>= 60 ? '#F59E0B' : '#10B981'))
 
   const psramSrc = status?.psram
-  const hasPsram = Boolean(psramSrc && psramSrc.total > 0)
+  const hasPsram = Boolean(psramSrc && psramSrc.total> 0)
   const psramTotalKb = hasPsram ? Math.round(psramSrc.total / 1024) : 0
   const psramFreeKb = hasPsram ? Math.round(psramSrc.free / 1024) : 0
   const psramUsedKb = hasPsram ? Math.max(0, psramTotalKb - psramFreeKb) : 0
-  const psramPct = hasPsram && psramTotalKb > 0 ? Math.round((psramUsedKb / psramTotalKb) * 100) : 0
+  const psramPct = hasPsram && psramTotalKb> 0 ? Math.round((psramUsedKb / psramTotalKb) * 100) : 0
   const psramFreeMb = hasPsram ? (psramFreeKb / 1024).toFixed(2) : '0'
   const psramTotalMb = hasPsram ? (psramTotalKb / 1024).toFixed(0) : '0'
 
-  const hasLiveFlash = Boolean(status?.flash?.total > 0)
+  const hasLiveFlash = Boolean(status?.flash?.total> 0)
   const flashUsed = hasLiveFlash ? (status.flash.used ?? 0) : null
   const flashFree = hasLiveFlash ? (status.flash.free ?? 0) : null
   const flashTotal = hasLiveFlash ? status.flash.total : null
@@ -148,41 +148,14 @@ function QuickModeTile({ title, on, onToggle, accent, icon, sub }) {
           onToggle?.()
         }
       }}
-      style={{
-        background: 'var(--card-muted)',
-        border: '1px solid var(--border-light)',
-        borderRadius: '11px',
-        padding: '6px 7px',
-        minHeight: '44px',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: '5px',
-        cursor: 'pointer',
-        boxSizing: 'border-box',
-        touchAction: 'manipulation',
-        transition: 'border-color 0.18s ease, background 0.18s ease'
-      }}
-    >
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: '4px',
-          fontSize: '10px',
-          fontWeight: 700,
-          color: 'var(--text-dark)',
-          lineHeight: 1.2
-        }}>
-          <span style={{ display: 'inline-flex', alignItems: 'center', flexShrink: 0 }}>
+      className="u20 u6 u60 u0 u1 u5 u28 u9 u54" style={{ borderRadius: '11px', padding: '6px 7px', touchAction: 'manipulation', transition: 'border-color 0.18s ease, background 0.18s ease' }}
+>
+      <div className="u31 u21">
+        <div className="u0 u1 u32 u19 u3 u4" style={{ lineHeight: 1.2 }}>
+          <span className="u14 u1 u16">
             {icon}
           </span>
-          <span style={{
-            minWidth: 0,
-            whiteSpace: 'nowrap',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis'
-          }}>
+          <span className="u21 u22 u39 u49">
             {title}
           </span>
         </div>
@@ -195,14 +168,14 @@ function QuickModeTile({ title, on, onToggle, accent, icon, sub }) {
         className="flux-toggle flux-toggle-sm"
         style={{ gap: 0, flexShrink: 0, '--toggle-accent': accent, pointerEvents: 'none' }}
         aria-hidden="true"
-      >
+>
         <input
           type="checkbox"
           checked={on}
           onChange={() => {}}
           readOnly
           tabIndex={-1}
-          style={{ pointerEvents: 'none' }}
+          className="u93"
         />
         <span className="flux-toggle-slider" />
       </div>
@@ -247,7 +220,7 @@ function OledMirrorPanel({ connected, getBaseUrl, compact = false, bento = false
       const img = imgDataRef.current
       const data = img.data
       for (let y = 0; y < 64; y++) {
-        const pageOffset = (y >> 3) * 128
+        const pageOffset = (y>> 3) * 128
         const bitMask = 1 << (y & 7)
         for (let x = 0; x < 128; x++) {
           const on = (bytes[pageOffset + x] & bitMask) !== 0
@@ -286,7 +259,7 @@ function OledMirrorPanel({ connected, getBaseUrl, compact = false, bento = false
           cache: 'no-store'
         })
         const nextGen = Number(res.headers.get('X-Frame-Gen') || 0)
-        if (Number.isFinite(nextGen) && nextGen > 0) {
+        if (Number.isFinite(nextGen) && nextGen> 0) {
           lastGen = nextGen
         }
         if (res.status === 204) return
@@ -313,24 +286,8 @@ function OledMirrorPanel({ connected, getBaseUrl, compact = false, bento = false
 
   if (bento) {
     return (
-      <div style={{
-        background: 'var(--card-white)',
-        border: '1px solid var(--border-light)',
-        borderRadius: '22px',
-        padding: '8px',
-        boxShadow: 'var(--shadow-card)',
-        width: '100%',
-        boxSizing: 'border-box'
-      }}>
-        <div style={{
-          background: '#070A10',
-          borderRadius: '15px',
-          padding: '8px',
-          border: '1px solid rgba(56, 189, 248, 0.28)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center'
-        }}>
+      <div className="u25 u6 u94 u79 u95 u30 u54">
+        <div className="u96 u79 u97 u0 u1 u33" style={{ borderRadius: '15px' }}>
           <canvas
             ref={canvasRef}
             width={128}
@@ -357,8 +314,8 @@ function OledMirrorPanel({ connected, getBaseUrl, compact = false, bento = false
       padding: compact ? '10px 12px' : '10px 14px',
       marginBottom: compact ? '0' : '12px'
     }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', fontWeight: 700, color: 'var(--text-dark)' }}>
+      <div className="u0 u1 u5 u7">
+        <span className="u14 u1 u8 u23 u3 u4">
           <Sparkles size={12} color="#38BDF8" />
           <span>Live OLED Mirror (PSRAM)</span>
         </span>
@@ -378,32 +335,17 @@ function OledMirrorPanel({ connected, getBaseUrl, compact = false, bento = false
             fontFamily: 'inherit',
             cursor: connected ? 'pointer' : 'not-allowed'
           }}
-        >
+>
           {live && connected ? 'LIVE · ON' : 'Preview'}
         </button>
       </div>
       {live && (
-        <div style={{
-          marginTop: '8px',
-          background: '#070A10',
-          borderRadius: '10px',
-          padding: '8px',
-          border: '1px solid rgba(56, 189, 248, 0.28)',
-          display: 'flex',
-          justifyContent: 'center'
-        }}>
+        <div className="u55 u96 u98 u79 u97 u0 u33">
           <canvas
             ref={canvasRef}
             width={128}
             height={64}
-            style={{
-              width: '100%',
-              maxWidth: '256px',
-              aspectRatio: '2 / 1',
-              imageRendering: 'pixelated',
-              borderRadius: '4px',
-              display: 'block'
-            }}
+            className="u30 u99 u37" style={{ maxWidth: '256px', aspectRatio: '2 / 1', imageRendering: 'pixelated' }}
           />
         </div>
       )}
@@ -473,7 +415,7 @@ export default function HomeView({
 
   const setSliderDraftHold = useCallback((key, nextVal, holdMs = 1500) => {
     setSliderDrafts((prev) => ({ ...prev, [key]: nextVal }))
-    if (holdMs > 0) {
+    if (holdMs> 0) {
       clearSliderDraftSoon(key, holdMs)
     } else if (sliderDraftTimersRef.current[key]) {
       clearTimeout(sliderDraftTimersRef.current[key])
@@ -520,12 +462,12 @@ export default function HomeView({
   }, [])
 
   const handleToggleMute = useCallback(() => {
-    if (vol > 0) {
+    if (vol> 0) {
       setLastUnmutedVol(vol)
       setSliderDraftHold('vol', 0)
       pushSliderValue('vol', '/do?vol=0&commit=1', true)
     } else {
-      const restoreVol = lastUnmutedVol > 0 ? lastUnmutedVol : 70
+      const restoreVol = lastUnmutedVol> 0 ? lastUnmutedVol : 70
       setSliderDraftHold('vol', restoreVol)
       pushSliderValue('vol', `/do?vol=${restoreVol}&commit=1`, true)
     }
@@ -534,17 +476,17 @@ export default function HomeView({
   const handleSpeakerPreset = useCallback((mode) => {
     let targetVol = 70
     if (mode === 'whisper') {
-      if (vol > 0 && vol <= 30) {
-        targetVol = lastUnmutedVol > 30 ? lastUnmutedVol : 70
+      if (vol> 0 && vol <= 30) {
+        targetVol = lastUnmutedVol> 30 ? lastUnmutedVol : 70
       } else {
-        if (vol > 30) setLastUnmutedVol(vol)
+        if (vol> 30) setLastUnmutedVol(vol)
         targetVol = 25
       }
     } else if (mode === 'loud') {
-      if (vol >= 90) {
+      if (vol>= 90) {
         targetVol = 70
       } else {
-        if (vol > 0 && vol < 90) setLastUnmutedVol(vol)
+        if (vol> 0 && vol < 90) setLastUnmutedVol(vol)
         targetVol = 95
       }
     }
@@ -553,7 +495,7 @@ export default function HomeView({
     onToast?.(
       targetVol <= 30
         ? `Whisper mode (${targetVol}%)`
-        : (targetVol >= 90 ? `Loud boost (${targetVol}%)` : `Normal volume (${targetVol}%)`)
+        : (targetVol>= 90 ? `Loud boost (${targetVol}%)` : `Normal volume (${targetVol}%)`)
     )
   }, [vol, lastUnmutedVol, setSliderDraftHold, pushSliderValue, onToast])
 
@@ -666,7 +608,7 @@ export default function HomeView({
   const remindersList = Array.isArray(status?.reminders) ? status.reminders : []
   const waterReminder = remindersList.find((r) => {
     const l = String(r?.label || '').toLowerCase()
-    return Number(r?.repeatSec) > 0 && (l.includes('paani') || l.includes('water'))
+    return Number(r?.repeatSec)> 0 && (l.includes('paani') || l.includes('water'))
   })
 
   const [remComposerOpen, setRemComposerOpen] = useState(false)
@@ -709,7 +651,7 @@ export default function HomeView({
   const tzOptions = useMemo(() => {
     if (TZ_OPTIONS.some((o) => o.val === tzMin)) return TZ_OPTIONS
     const n = Number(tzMin)
-    const sign = n >= 0 ? '+' : '-'
+    const sign = n>= 0 ? '+' : '-'
     const ah = Math.floor(Math.abs(n) / 60)
     const am = Math.abs(n) % 60
     return [{ val: tzMin, lbl: `UTC${sign}${ah}:${String(am).padStart(2, '0')}` }, ...TZ_OPTIONS]
@@ -1028,8 +970,8 @@ export default function HomeView({
         padding: compact ? '8px 10px' : '9px 11px',
         marginBottom: compact ? '0' : '12px'
       }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', gap: '8px' }}>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '10.5px', fontWeight: 800, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+        <div className="u0 u5 u1 u40 u7">
+          <span className="u14 u1 u28 u24 u50 u2 u56 u46">
             <Sparkles size={11} color={activeMeta.accent} />
             <span>Personality</span>
           </span>
@@ -1066,7 +1008,7 @@ export default function HomeView({
                   flexShrink: 0,
                   transition: 'all 0.14s ease'
                 }}
-              >
+>
                 {p.label}
               </button>
             )
@@ -1188,18 +1130,13 @@ export default function HomeView({
   else if (isSleeping) statusBadge = 'SLEEPING'
 
   const renderQuickSoundboardStrip = () => (
-    <div style={{
-      background: 'var(--card-subtle)',
-      border: '1px solid var(--border-light)',
-      borderRadius: '12px',
-      padding: '10px 12px'
-    }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '7px' }}>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
+    <div className="u34 u6 u61 u65">
+      <div className="u0 u5 u1" style={{ marginBottom: '7px' }}>
+        <span className="u14 u1 u8 u11 u3 u4">
           <AudioLines size={13} color="var(--text-muted)" />
           <span>Audio Soundboard FX</span>
         </span>
-        <span style={{ fontSize: '9.5px', fontWeight: 700, color: 'var(--text-muted)' }}>Quick FX</span>
+        <span className="u35 u3 u2">Quick FX</span>
       </div>
       <div className="flux-chip-row">
         {[
@@ -1224,20 +1161,8 @@ export default function HomeView({
             key={fx.id}
             type="button"
             onClick={() => handleQuickSoundFx(fx.id, fx.lbl)}
-            style={{
-              padding: '4px 10px',
-              borderRadius: '999px',
-              background: 'var(--card-white)',
-              border: '1px solid var(--border-light)',
-              color: 'var(--text-dark)',
-              fontSize: '10.5px',
-              fontWeight: 700,
-              fontFamily: 'inherit',
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
-              flexShrink: 0
-            }}
-          >
+            className="u62 u10 u25 u6 u4 u24 u3 u17 u9 u22 u16"
+>
             {fx.lbl}
           </button>
         ))}
@@ -1249,54 +1174,49 @@ export default function HomeView({
     const isMuted = vol === 0
     const isOledLow = bright <= 25
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+      <div className="u0 u15 u36">
         {/* Speaker Volume */}
-        <div style={{
-          background: 'var(--card-subtle)',
-          border: '1px solid var(--border-light)',
-          borderRadius: '12px',
-          padding: '10px 12px'
-        }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+        <div className="u34 u6 u61 u65">
+          <div className="u0 u5 u1 u38 u7">
+            <div className="u0 u1 u8">
               {isMuted ? <VolumeX size={13} color="#F59E0B" /> : <Volume2 size={13} color="var(--text-muted)" />}
-              <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
+              <span className="u11 u3 u4">
                 Speaker Volume
               </span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+            <div className="u0 u1 u28 u12" style={{ justifyContent: 'flex-end' }}>
               <button
                 type="button"
                 onClick={() => handleSpeakerPreset('whisper')}
                 style={{
-                  border: vol > 0 && vol <= 30 ? '1px solid rgba(168, 85, 247, 0.45)' : '1px solid var(--border-light)',
+                  border: vol> 0 && vol <= 30 ? '1px solid rgba(168, 85, 247, 0.45)' : '1px solid var(--border-light)',
                   borderRadius: '999px',
                   padding: '2px 7px',
                   fontSize: '10px',
                   fontWeight: 700,
                   fontFamily: 'inherit',
                   cursor: 'pointer',
-                  background: vol > 0 && vol <= 30 ? 'rgba(168, 85, 247, 0.16)' : 'var(--card-muted)',
-                  color: vol > 0 && vol <= 30 ? '#A855F7' : 'var(--text-muted)'
+                  background: vol> 0 && vol <= 30 ? 'rgba(168, 85, 247, 0.16)' : 'var(--card-muted)',
+                  color: vol> 0 && vol <= 30 ? '#A855F7' : 'var(--text-muted)'
                 }}
-              >
+>
                 Whisper
               </button>
               <button
                 type="button"
                 onClick={() => handleSpeakerPreset('loud')}
                 style={{
-                  border: vol >= 90 ? '1px solid rgba(14, 165, 233, 0.45)' : '1px solid var(--border-light)',
+                  border: vol>= 90 ? '1px solid rgba(14, 165, 233, 0.45)' : '1px solid var(--border-light)',
                   borderRadius: '999px',
                   padding: '2px 7px',
                   fontSize: '10px',
                   fontWeight: 700,
                   fontFamily: 'inherit',
                   cursor: 'pointer',
-                  background: vol >= 90 ? 'rgba(14, 165, 233, 0.16)' : 'var(--card-muted)',
-                  color: vol >= 90 ? '#0EA5E9' : 'var(--text-muted)'
+                  background: vol>= 90 ? 'rgba(14, 165, 233, 0.16)' : 'var(--card-muted)',
+                  color: vol>= 90 ? '#0EA5E9' : 'var(--text-muted)'
                 }}
-              >
+>
                 Loud
               </button>
               <button
@@ -1313,7 +1233,7 @@ export default function HomeView({
                   background: isMuted ? 'rgba(245, 158, 11, 0.16)' : 'var(--card-muted)',
                   color: isMuted ? '#F59E0B' : 'var(--text-muted)'
                 }}
-              >
+>
                 {isMuted ? 'Unmute' : 'Mute'}
               </button>
               <strong style={{
@@ -1344,12 +1264,12 @@ export default function HomeView({
               clearSliderDraftSoon('vol', 1500)
             }}
             onChange={(v) => {
-              if (v > 0) setLastUnmutedVol(v)
+              if (v> 0) setLastUnmutedVol(v)
               setSliderDraftHold('vol', v, 0)
               pushSliderValue('vol', `/do?vol=${v}&drag=1`, false)
             }}
             onCommit={(v) => {
-              if (v > 0) setLastUnmutedVol(v)
+              if (v> 0) setLastUnmutedVol(v)
               setSliderDraftHold('vol', v, 1500)
               pushSliderValue('vol', `/do?vol=${v}&commit=1`, true)
             }}
@@ -1358,20 +1278,15 @@ export default function HomeView({
         </div>
 
         {/* OLED Brightness */}
-        <div style={{
-          background: 'var(--card-subtle)',
-          border: '1px solid var(--border-light)',
-          borderRadius: '12px',
-          padding: '10px 12px'
-        }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+        <div className="u34 u6 u61 u65">
+          <div className="u0 u5 u1 u38 u7">
+            <div className="u0 u1 u8">
               <Sun size={13} color="var(--text-muted)" />
-              <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
+              <span className="u11 u3 u4">
                 OLED Brightness
               </span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <div className="u0 u1 u8">
               <button
                 type="button"
                 onClick={() => {
@@ -1379,26 +1294,11 @@ export default function HomeView({
                   setSliderDraftHold('bright', nextB, 1500)
                   pushSliderValue('bright', `/do?brightness=${nextB}`, true)
                 }}
-                style={{
-                  border: '1px solid var(--border-light)',
-                  borderRadius: '999px',
-                  padding: '2px 8px',
-                  fontSize: '10px',
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  background: 'var(--card-muted)',
-                  color: 'var(--text-muted)'
-                }}
-              >
+                className="u6 u10 u66 u19 u3 u9 u20 u2"
+>
                 {isOledLow ? 'Bright' : 'Low'}
               </button>
-              <strong style={{
-                fontSize: '12px',
-                fontVariantNumeric: 'tabular-nums',
-                minWidth: '34px',
-                textAlign: 'right',
-                color: 'var(--text-dark)'
-              }}>
+              <strong className="u11 u51 u4" style={{ minWidth: '34px', textAlign: 'right' }}>
                 {bright}%
               </strong>
             </div>
@@ -1431,57 +1331,36 @@ export default function HomeView({
             }}
             ariaLabel="OLED Brightness"
           />
-          <div style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: '8px',
-            marginTop: '10px',
-            paddingTop: '8px',
-            borderTop: '1px solid var(--border-light)'
-          }}>
-            <label className="flux-toggle" style={{ '--toggle-accent': '#0EA5E9' }}>
+          <div className="u0 u5 u1 u7 u100 u67 u41">
+            <label className="flux-toggle u68">
               <input
                 type="checkbox"
                 checked={idleDimEnabled}
                 onChange={(e) => handleIdleDimToggle(e.target.checked)}
               />
               <span className="flux-toggle-slider" />
-              <span style={{ fontSize: '11.5px', fontWeight: 700, color: 'var(--text-dark)' }}>
+              <span className="u23 u3 u4">
                 Auto Dim (60s Idle)
               </span>
             </label>
-            <span style={{ fontSize: '9.5px', fontWeight: 700, color: 'var(--text-muted)' }}>
+            <span className="u35 u3 u2">
               {idleDimEnabled ? 'Eco 10% on Idle' : 'Always Bright'}
             </span>
           </div>
         </div>
 
         {/* NeoPixel RGB Brightness (Slider Only; toggle lives in RGB Light card) */}
-        <div style={{
-          background: 'var(--card-subtle)',
-          border: '1px solid var(--border-light)',
-          borderRadius: '12px',
-          padding: '10px 12px'
-        }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+        <div className="u34 u6 u61 u65">
+          <div className="u0 u5 u1 u38 u7">
+            <div className="u0 u1 u8">
               <Lightbulb size={13} color="var(--text-muted)" />
-              <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
+              <span className="u11 u3 u4">
                 NeoPixel RGB
               </span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <div className="u0 u1 u8">
               {!rgbEnabled && (
-                <span style={{
-                  fontSize: '9.5px',
-                  fontWeight: 700,
-                  padding: '2px 7px',
-                  borderRadius: '999px',
-                  background: 'var(--card-muted)',
-                  color: 'var(--text-muted)',
-                  border: '1px solid var(--border-light)'
-                }}>
+                <span className="u35 u3 u69 u10 u20 u2 u6">
                   OFF
                 </span>
               )}
@@ -1520,7 +1399,7 @@ export default function HomeView({
             }}
             onCommit={(v) => {
               setSliderDraftHold('rgbBright', v, 1500)
-              if (!rgbEnabled && v > 0) {
+              if (!rgbEnabled && v> 0) {
                 onTriggerAction?.('/do?rgb_en=1')
               }
               pushSliderValue('rgbBright', `/do?rgb_bright=${v}`, true)
@@ -1541,8 +1420,8 @@ export default function HomeView({
     sleepBadgeText = circManualActive && !circScheduledActive ? 'MANUAL SLEEP' : 'SCHEDULED SLEEP'
     sleepBadgeColor = '#DC2626'
     sleepBadgeBg = '#FEE2E2'
-  } else if (tempWakeSec > 0) {
-    sleepBadgeText = tempWakeSec >= 60 ? `SNOOZE ${Math.ceil(tempWakeSec / 60)}M` : `PEEK ${tempWakeSec}S`
+  } else if (tempWakeSec> 0) {
+    sleepBadgeText = tempWakeSec>= 60 ? `SNOOZE ${Math.ceil(tempWakeSec / 60)}M` : `PEEK ${tempWakeSec}S`
     sleepBadgeColor = '#B45309'
     sleepBadgeBg = '#FEF3C7'
   } else if (skipTonight) {
@@ -1584,7 +1463,7 @@ export default function HomeView({
         padding: isCompact ? '10px 12px' : 0,
         marginBottom: isCompact ? '10px' : 0
       }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
+        <div className="u0 u5 u1 u7 u40">
           <label className="flux-toggle" style={{ '--toggle-accent': isAngry ? '#EF4444' : '#F59E0B' }}>
             <input
               type="checkbox"
@@ -1592,7 +1471,7 @@ export default function HomeView({
               onChange={(e) => handleHungerToggle(e.target.checked)}
             />
             <span className="flux-toggle-slider" />
-            <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+            <span className="u11 u3 u4 u14 u1 u28">
               <Utensils size={12} color={isAngry ? '#EF4444' : 'var(--text-muted)'} />
               <span>Meal &amp; Hunger</span>
             </span>
@@ -1612,8 +1491,8 @@ export default function HomeView({
           </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-          <span style={{ fontSize: '11px', color: 'var(--text-muted)', lineHeight: 1.35, flex: 1, minWidth: '140px' }}>
+        <div className="u0 u1 u5 u7 u12">
+          <span className="u18 u2 u101 u31" style={{ minWidth: '140px' }}>
             {!hungerEnabled
               ? 'Meal reminders paused.'
               : isAngry
@@ -1628,22 +1507,8 @@ export default function HomeView({
               <button
                 type="button"
                 onClick={handleFeedKiwi}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '5px',
-                  padding: '5px 11px',
-                  borderRadius: '999px',
-                  border: '1px solid rgba(245, 158, 11, 0.45)',
-                  background: 'linear-gradient(135deg, #F59E0B 0%, #D97706 100%)',
-                  color: '#FFFFFF',
-                  fontSize: '11px',
-                  fontWeight: 700,
-                  fontFamily: 'inherit',
-                  cursor: 'pointer',
-                  flexShrink: 0
-                }}
-              >
+                className="u14 u1 u28 u80 u10 u70 u18 u3 u17 u9 u16" style={{ border: '1px solid rgba(245, 158, 11, 0.45)', background: 'linear-gradient(135deg, #F59E0B 0%, #D97706 100%)' }}
+>
                 <Utensils size={11} />
                 <span>Feed Now</span>
               </button>
@@ -1651,22 +1516,8 @@ export default function HomeView({
               <button
                 type="button"
                 onClick={handleApologizeKiwi}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '5px',
-                  padding: '5px 11px',
-                  borderRadius: '999px',
-                  border: '1px solid rgba(239, 68, 68, 0.45)',
-                  background: 'linear-gradient(135deg, #EF4444 0%, #DC2626 100%)',
-                  color: '#FFFFFF',
-                  fontSize: '11px',
-                  fontWeight: 700,
-                  fontFamily: 'inherit',
-                  cursor: 'pointer',
-                  flexShrink: 0
-                }}
-              >
+                className="u14 u1 u28 u80 u10 u102 u103 u70 u18 u3 u17 u9 u16"
+>
                 <Heart size={11} />
                 <span>Apologize</span>
               </button>
@@ -1674,22 +1525,8 @@ export default function HomeView({
               <button
                 type="button"
                 onClick={handleTriggerSnack}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '4px',
-                  padding: '4px 9px',
-                  borderRadius: '999px',
-                  border: '1px solid var(--border-light)',
-                  background: 'var(--card-white)',
-                  color: 'var(--text-dark)',
-                  fontSize: '10.5px',
-                  fontWeight: 700,
-                  fontFamily: 'inherit',
-                  cursor: 'pointer',
-                  flexShrink: 0
-                }}
-              >
+                className="u14 u1 u32 u10 u6 u25 u4 u24 u3 u17 u9 u16" style={{ padding: '4px 9px' }}
+>
                 <Utensils size={10} color="var(--text-muted)" />
                 <span>Ask Snack</span>
               </button>
@@ -1720,8 +1557,8 @@ export default function HomeView({
         flexDirection: 'column',
         gap: '8px'
       }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
+        <div className="u0 u5 u1 u7">
+          <span className="u14 u1 u8 u11 u3 u4">
             <Timer size={13} color={timerRinging ? '#EF4444' : 'var(--text-muted)'} />
             <span>Robot Timer</span>
           </span>
@@ -1738,7 +1575,7 @@ export default function HomeView({
           </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' }}>
+        <div className="u0 u1 u5 u8 u12">
           {(timerActive || timerRinging) ? (
             <>
               <span style={{ fontSize: '11px', color: timerRinging ? '#EF4444' : 'var(--text-muted)', fontWeight: 600 }}>
@@ -1758,14 +1595,14 @@ export default function HomeView({
                   fontFamily: 'inherit',
                   cursor: 'pointer'
                 }}
-              >
+>
                 {timerRinging ? 'Stop Alarm' : 'Cancel Timer'}
               </button>
             </>
           ) : (
             <>
-              <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Quick start:</span>
-              <div style={{ display: 'flex', gap: '5px' }}>
+              <span className="u18 u2">Quick start:</span>
+              <div className="u0 u28">
                 {[
                   { sec: 60, lbl: '1m' },
                   { sec: 300, lbl: '5m' },
@@ -1775,18 +1612,8 @@ export default function HomeView({
                     key={p.sec}
                     type="button"
                     onClick={() => handleStartTimer(p.sec)}
-                    style={{
-                      padding: '3px 9px',
-                      borderRadius: '999px',
-                      border: '1px solid var(--border-light)',
-                      background: 'var(--card-white)',
-                      color: 'var(--text-dark)',
-                      fontSize: '10.5px',
-                      fontWeight: 700,
-                      fontFamily: 'inherit',
-                      cursor: 'pointer'
-                    }}
-                  >
+                    className="u104 u10 u6 u25 u4 u24 u3 u17 u9"
+>
                     {p.lbl}
                   </button>
                 ))}
@@ -1800,16 +1627,16 @@ export default function HomeView({
 
   const renderRemindersPanel = (isCompact = true) => {
     const activeCount = remindersList.length
-    const pillColor = remRinging ? '#DC2626' : (activeCount > 0 ? '#0284C7' : 'var(--text-muted)')
+    const pillColor = remRinging ? '#DC2626' : (activeCount> 0 ? '#0284C7' : 'var(--text-muted)')
     const pillBg = remRinging
       ? 'rgba(239, 68, 68, 0.16)'
-      : (activeCount > 0 ? 'rgba(14, 165, 233, 0.14)' : 'var(--card-muted)')
-    const pillText = remRinging ? 'RINGING' : (activeCount > 0 ? `${activeCount} ACTIVE` : 'NONE')
+      : (activeCount> 0 ? 'rgba(14, 165, 233, 0.14)' : 'var(--card-muted)')
+    const pillText = remRinging ? 'RINGING' : (activeCount> 0 ? `${activeCount} ACTIVE` : 'NONE')
 
     const fmtRepeat = (sec, wallClock, dueStr) => {
       if (!sec) return wallClock ? dueStr : `In ${dueStr}`
       if (wallClock && sec === 86400) return `Daily ${dueStr}`
-      if (sec >= 3600 && sec % 3600 === 0) return `Every ${sec / 3600}h`
+      if (sec>= 3600 && sec % 3600 === 0) return `Every ${sec / 3600}h`
       return `Every ${Math.max(1, Math.round(sec / 60))}m`
     }
 
@@ -1818,7 +1645,7 @@ export default function HomeView({
         background: remRinging ? 'rgba(239, 68, 68, 0.06)' : 'var(--card-subtle)',
         border: remRinging
           ? '1px solid rgba(239, 68, 68, 0.35)'
-          : (activeCount > 0 ? '1px solid rgba(14, 165, 233, 0.30)' : '1px solid var(--border-light)'),
+          : (activeCount> 0 ? '1px solid rgba(14, 165, 233, 0.30)' : '1px solid var(--border-light)'),
         borderRadius: '12px',
         padding: isCompact ? '10px 12px' : '12px 14px',
         marginBottom: isCompact ? '10px' : '0',
@@ -1826,24 +1653,18 @@ export default function HomeView({
         flexDirection: 'column',
         gap: '8px'
       }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
+        <div className="u0 u5 u1 u7">
+          <span className="u14 u1 u8 u11 u3 u4">
             <Bell size={13} color={remRinging ? '#EF4444' : 'var(--text-muted)'} />
             <span>Reminders &amp; Water</span>
           </span>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+          <div className="u14 u1 u8">
             <button
               type="button"
               onClick={() => setRemComposerOpen((v) => !v)}
               title="Add reminder"
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '3px',
-                padding: '2px 7px', borderRadius: '999px',
-                border: '1px solid var(--border-light)', background: 'var(--card-white)',
-                color: 'var(--text-dark)', fontSize: '9.5px', fontWeight: 700,
-                fontFamily: 'inherit', cursor: 'pointer'
-              }}
-            >
+              className="u14 u1 u105 u69 u10 u6 u25 u4 u35 u3 u17 u9"
+>
               <Plus size={10} />
               <span>{remComposerOpen ? 'Close' : 'Add'}</span>
             </button>
@@ -1857,32 +1678,27 @@ export default function HomeView({
         </div>
 
         {remRinging && (
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-            <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#EF4444' }}>
+          <div className="u0 u1 u5 u7">
+            <span className="u23 u3 u106">
               {remRingLabel}
             </span>
             <button
               type="button"
               onClick={handleDismissReminder}
-              style={{
-                padding: '4px 10px', borderRadius: '999px', border: 'none',
-                background: 'linear-gradient(135deg, #EF4444 0%, #DC2626 100%)',
-                color: '#FFFFFF', fontSize: '10.5px', fontWeight: 700,
-                fontFamily: 'inherit', cursor: 'pointer'
-              }}
-            >
+              className="u62 u10 u26 u103 u70 u24 u3 u17 u9"
+>
               Dismiss
             </button>
           </div>
         )}
 
         {/* Quick Water Reminder Strip */}
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' }}>
+        <div className="u0 u1 u5 u8 u12">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: waterReminder ? '#0284C7' : 'var(--text-muted)', fontWeight: waterReminder ? 700 : 500 }}>
             <Droplets size={12} color={waterReminder ? '#0EA5E9' : 'var(--text-muted)'} />
             <span>Water:</span>
           </span>
-          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+          <div className="u0 u32 u12">
             {[
               { sec: 600, lbl: '10m' },
               { sec: 1200, lbl: '20m' },
@@ -1903,7 +1719,7 @@ export default function HomeView({
                     color: activeMatch ? '#0284C7' : 'var(--text-dark)',
                     fontSize: '10px', fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
                   }}
-                >
+>
                   {w.lbl}
                 </button>
               )
@@ -1913,12 +1729,8 @@ export default function HomeView({
                 type="button"
                 disabled={remBusy}
                 onClick={() => handleSetWaterReminder(0)}
-                style={{
-                  padding: '3px 7px', borderRadius: '999px',
-                  border: '1px solid rgba(239, 68, 68, 0.35)', background: 'var(--card-white)',
-                  color: '#DC2626', fontSize: '10px', fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
-                }}
-              >
+                className="u10 u25 u19 u3 u17 u9" style={{ padding: '3px 7px', border: '1px solid rgba(239, 68, 68, 0.35)', color: '#DC2626' }}
+>
                 Off
               </button>
             )}
@@ -1927,34 +1739,21 @@ export default function HomeView({
 
         {/* Inline Add Reminder Composer */}
         {remComposerOpen && (
-          <form onSubmit={handleAddCustomReminder} style={{
-            display: 'flex', flexDirection: 'column', gap: '6px',
-            paddingTop: '6px', borderTop: '1px solid var(--border-light)'
-          }}>
+          <form onSubmit={handleAddCustomReminder} className="u0 u15 u8 u41" style={{ paddingTop: '6px' }}>
             <input
               type="text"
               value={remLabel}
               maxLength={40}
               onChange={(e) => setRemLabel(e.target.value)}
               placeholder="Reminder (e.g. Gym, Medicine)"
-              style={{
-                width: '100%', boxSizing: 'border-box', padding: '6px 9px',
-                borderRadius: '8px', border: '1px solid var(--border-light)',
-                background: 'var(--card-white)', color: 'var(--text-dark)',
-                fontSize: '11px', fontFamily: 'inherit', outline: 'none'
-              }}
+              className="u30 u54 u42 u6 u25 u4 u18 u17" style={{ padding: '6px 9px', outline: 'none' }}
             />
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+            <div className="u0 u1 u8 u12">
               <button
                 type="button"
                 onClick={() => setRemMode((m) => (m === 'in' ? 'at' : 'in'))}
-                style={{
-                  padding: '4px 8px', borderRadius: '8px',
-                  border: '1px solid var(--border-light)', background: 'var(--card-white)',
-                  color: 'var(--text-dark)', fontSize: '10.5px', fontWeight: 700,
-                  fontFamily: 'inherit', cursor: 'pointer'
-                }}
-              >
+                className="u71 u42 u6 u25 u4 u24 u3 u17 u9"
+>
                 {remMode === 'in' ? 'In (min)' : 'At Time'}
               </button>
               {remMode === 'in' ? (
@@ -1964,37 +1763,25 @@ export default function HomeView({
                   max={10080}
                   value={remMins}
                   onChange={(e) => setRemMins(e.target.value)}
-                  style={{
-                    width: '62px', padding: '4px 7px', borderRadius: '8px',
-                    border: '1px solid var(--border-light)', background: 'var(--card-white)',
-                    color: 'var(--text-dark)', fontSize: '11px', fontFamily: 'inherit'
-                  }}
+                  className="u42 u6 u25 u4 u18 u17" style={{ width: '62px', padding: '4px 7px' }}
                 />
               ) : (
                 <input
                   type="time"
                   value={remTimeVal}
                   onChange={(e) => setRemTimeVal(e.target.value)}
-                  style={{
-                    padding: '3px 6px', borderRadius: '8px',
-                    border: '1px solid var(--border-light)', background: 'var(--card-white)',
-                    color: 'var(--text-dark)', fontSize: '11px', fontFamily: 'inherit'
-                  }}
+                  className="u42 u6 u25 u4 u18 u17" style={{ padding: '3px 6px' }}
                 />
               )}
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '10.5px', color: 'var(--text-muted)', cursor: 'pointer' }}>
+              <label className="u14 u1 u32 u24 u2 u9">
                 <input type="checkbox" checked={remRepeat} onChange={(e) => setRemRepeat(e.target.checked)} />
                 <span>{remMode === 'at' ? 'Daily' : 'Repeat'}</span>
               </label>
               <button
                 type="submit"
                 disabled={remBusy}
-                style={{
-                  marginLeft: 'auto', padding: '4px 10px', borderRadius: '8px', border: 'none',
-                  background: '#0284C7', color: '#FFFFFF', fontSize: '10.5px',
-                  fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
-                }}
-              >
+                className="u62 u42 u26 u70 u24 u3 u17 u9" style={{ marginLeft: 'auto', background: '#0284C7' }}
+>
                 Save
               </button>
             </div>
@@ -2002,19 +1789,15 @@ export default function HomeView({
         )}
 
         {/* Active Reminders List */}
-        {activeCount > 0 && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', paddingTop: '2px' }}>
+        {activeCount> 0 && (
+          <div className="u0 u15 u32" style={{ paddingTop: '2px' }}>
             {remindersList.map((r) => (
-              <div key={r.slot} style={{
-                display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px',
-                padding: '4px 8px', borderRadius: '8px',
-                background: 'var(--card-white)', border: '1px solid var(--border-light)'
-              }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
-                  <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--text-dark)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <div key={r.slot} className="u0 u1 u5 u8 u71 u42 u25 u6">
+                <div className="u0 u1 u8 u21">
+                  <span className="u18 u3 u4 u39 u49 u22">
                     {r.label}
                   </span>
-                  <span style={{ fontSize: '9.5px', fontWeight: 700, color: '#0284C7', background: 'rgba(14, 165, 233, 0.12)', padding: '1px 6px', borderRadius: '999px', flexShrink: 0 }}>
+                  <span className="u35 u3 u72 u107 u108 u10 u16">
                     {fmtRepeat(Number(r.repeatSec || 0), Boolean(r.wallClock), r.dueStr)}
                   </span>
                 </div>
@@ -2022,11 +1805,8 @@ export default function HomeView({
                   type="button"
                   onClick={() => handleDeleteReminderSlot(r.slot)}
                   title="Remove reminder"
-                  style={{
-                    border: 'none', background: 'transparent', padding: '2px',
-                    cursor: 'pointer', display: 'inline-flex', color: 'var(--text-muted)'
-                  }}
-                >
+                  className="u26 u29 u81 u9 u14 u2"
+>
                   <X size={12} />
                 </button>
               </div>
@@ -2040,7 +1820,7 @@ export default function HomeView({
   const renderSleepSchedulePanel = (isCompact = true) => (
     <div style={{ display: 'flex', flexDirection: 'column', gap: isCompact ? '8px' : '10px' }}>
       {/* Live Clock Sync & Power State Row */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+      <div className="u0 u5 u1 u8 u12">
         <span style={{
           display: 'inline-flex',
           alignItems: 'center',
@@ -2070,7 +1850,7 @@ export default function HomeView({
       </div>
 
       {/* Put to Sleep / Wake Up + Snooze 15m */}
-      <div style={{ display: 'flex', gap: '6px' }}>
+      <div className="u0 u8">
         <button
           type="button"
           onClick={handleSleepToggle}
@@ -2092,7 +1872,7 @@ export default function HomeView({
             boxShadow: isSleeping ? '0 4px 14px rgba(14, 165, 233, 0.35)' : '0 4px 14px rgba(0, 0, 0, 0.14)',
             transition: 'all 0.2s ease'
           }}
-        >
+>
           {isSleeping ? <Sun size={isCompact ? 14 : 16} /> : <Moon size={isCompact ? 14 : 16} />}
           <span>{isSleeping ? 'Wake Kiwi Up' : 'Put to Sleep'}</span>
         </button>
@@ -2113,7 +1893,7 @@ export default function HomeView({
               whiteSpace: 'nowrap',
               cursor: 'pointer'
             }}
-          >
+>
             +15m
           </button>
         )}
@@ -2129,7 +1909,7 @@ export default function HomeView({
         flexDirection: 'column',
         gap: '8px'
       }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div className="u0 u5 u1">
           <label className="flux-toggle" style={{ '--toggle-accent': '#6366F1' }}>
             <input
               type="checkbox"
@@ -2137,7 +1917,7 @@ export default function HomeView({
               onChange={(e) => handleCircadianToggle(e.target.checked)}
             />
             <span className="flux-toggle-slider" />
-            <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
+            <span className="u11 u3 u4">
               Sleep Schedule
             </span>
           </label>
@@ -2153,9 +1933,9 @@ export default function HomeView({
           </span>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px' }}>
-          <div style={{ minWidth: 0 }}>
-            <label htmlFor={`circ-start-${isCompact ? 'm' : 'd'}`} style={{ fontSize: '10px', color: 'var(--text-muted)', display: 'block', marginBottom: '3px', fontWeight: 600 }}>Sleep At</label>
+        <div className="u63 u7" style={{ gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)' }}>
+          <div className="u21">
+            <label htmlFor={`circ-start-${isCompact ? 'm' : 'd'}`} className="u19 u2 u37 u109 u13">Sleep At</label>
             <FluxSelect
               id={`circ-start-${isCompact ? 'm' : 'd'}`}
               compact={isCompact}
@@ -2165,8 +1945,8 @@ export default function HomeView({
               options={startOptions}
             />
           </div>
-          <div style={{ minWidth: 0 }}>
-            <label htmlFor={`circ-end-${isCompact ? 'm' : 'd'}`} style={{ fontSize: '10px', color: 'var(--text-muted)', display: 'block', marginBottom: '3px', fontWeight: 600 }}>Wake At</label>
+          <div className="u21">
+            <label htmlFor={`circ-end-${isCompact ? 'm' : 'd'}`} className="u19 u2 u37 u109 u13">Wake At</label>
             <FluxSelect
               id={`circ-end-${isCompact ? 'm' : 'd'}`}
               compact={isCompact}
@@ -2179,16 +1959,16 @@ export default function HomeView({
         </div>
 
         {isEqualSchedule && (
-          <div style={{ fontSize: '10px', color: '#B45309', background: '#FEF3C7', padding: '4px 8px', borderRadius: '8px', fontWeight: 600 }}>
+          <div className="u19 u71 u42 u13" style={{ color: '#B45309', background: '#FEF3C7' }}>
             Sleep At and Wake At are identical — schedule is paused until changed.
           </div>
         )}
 
         {/* Night Display Mode */}
-        <div style={{ borderTop: '1px solid var(--border-light)', paddingTop: '8px' }}>
+        <div className="u41 u67">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', marginBottom: nightMode === 1 ? '8px' : '0' }}>
-            <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)' }}>Night Display</span>
-            <div style={{ display: 'flex', gap: '4px', background: 'var(--card-muted)', padding: '2px', borderRadius: '8px', border: '1px solid var(--border-light)' }}>
+            <span className="u18 u13 u2">Night Display</span>
+            <div className="u0 u32 u20 u81 u42 u6">
               {[
                 { m: 0, l: 'Same' },
                 { m: 1, l: 'Dim' },
@@ -2208,7 +1988,7 @@ export default function HomeView({
                     background: nightMode === opt.m ? 'var(--card-dark)' : 'transparent',
                     color: nightMode === opt.m ? '#FFFFFF' : 'var(--text-muted)'
                   }}
-                >
+>
                   {opt.l}
                 </button>
               ))}
@@ -2216,9 +1996,9 @@ export default function HomeView({
           </div>
           {nightMode === 1 && (
             <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10.5px', marginBottom: '4px' }}>
-                <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>Night Brightness</span>
-                <strong style={{ color: 'var(--text-dark)' }}>{nightBright}%</strong>
+              <div className="u0 u5 u24 u110">
+                <span className="u2 u13">Night Brightness</span>
+                <strong className="u4">{nightBright}%</strong>
               </div>
               <WakeSlider
                 value={nightBright}
@@ -2251,8 +2031,8 @@ export default function HomeView({
         </div>
 
         {/* Desk Mode vs Eco Deep Sleep + Timezone */}
-        <div style={{ borderTop: '1px solid var(--border-light)', paddingTop: '8px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+        <div className="u41 u67 u0 u15 u7">
+          <div className="u0 u5 u1 u7">
             <label className="flux-toggle" style={{ '--toggle-accent': '#14B8A6' }}>
               <input
                 type="checkbox"
@@ -2260,18 +2040,18 @@ export default function HomeView({
                 onChange={(e) => handleEcoSleepToggle(e.target.checked)}
               />
               <span className="flux-toggle-slider" />
-              <span style={{ fontSize: '11.5px', fontWeight: 700, color: 'var(--text-dark)' }}>
+              <span className="u23 u3 u4">
                 Eco Deep Sleep
               </span>
             </label>
-            <span style={{ fontSize: '9.5px', fontWeight: 700, color: 'var(--text-muted)' }}>
+            <span className="u35 u3 u2">
               {ecoSleepEnabled ? 'Battery (Wi-Fi Off)' : 'Desk (Zzz + Web)'}
             </span>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-            <span style={{ fontSize: '10.5px', color: 'var(--text-muted)', fontWeight: 600, whiteSpace: 'nowrap' }}>Timezone</span>
-            <div style={{ flex: 1, minWidth: 0, maxWidth: '175px' }}>
+          <div className="u0 u1 u5 u7">
+            <span className="u24 u2 u13 u22">Timezone</span>
+            <div className="u31 u21" style={{ maxWidth: '175px' }}>
               <FluxSelect
                 compact
                 dark={false}
@@ -2287,7 +2067,7 @@ export default function HomeView({
   )
 
   const renderLastChatCard = (extraStyle = {}) => {
-    if (!(status?.question || status?.answer || (status?.history ?? 0) > 0)) return null
+    if (!(status?.question || status?.answer || (status?.history ?? 0)> 0)) return null
     return (
       <div
         style={{
@@ -2306,57 +2086,101 @@ export default function HomeView({
           overflowY: 'auto',
           ...extraStyle
         }}
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-          <span style={{ fontSize: '10px', fontWeight: 800, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+>
+        <div className="u0 u5 u1 u7">
+          <span className="u19 u50 u2 u56 u46">
             Last Chat{status?.history ? ` · ${status.history} turns` : ''}
           </span>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+          <div className="u14 u1 u8">
             {status?.repeatReady && (
               <button
                 type="button"
-                className="flux-hit-btn"
+                className="flux-hit-btn u14 u1 u32 u62 u10 u19 u3 u17 u9"
                 onClick={handleRepeatReply}
                 title="Replay last audio instantly from PSRAM"
-                style={{
-                  display: 'inline-flex', alignItems: 'center', gap: '4px',
-                  padding: '4px 10px', borderRadius: '999px',
-                  border: '1px solid rgba(16, 185, 129, 0.35)',
-                  background: 'rgba(16, 185, 129, 0.12)',
-                  color: '#059669',
-                  fontSize: '10px', fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
-                }}
-              >
+                style={{ border: '1px solid rgba(16, 185, 129, 0.35)', background: 'rgba(16, 185, 129, 0.12)', color: '#059669' }}
+>
                 <Volume2 size={10} />
                 <span>Repeat</span>
               </button>
             )}
             <button
               type="button"
-              className="flux-hit-btn"
+              className="flux-hit-btn u14 u1 u32 u62 u10 u19 u3 u17 u9"
               onClick={handleClearConversation}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '4px',
-                padding: '4px 10px', borderRadius: '999px',
-                border: '1px solid var(--border-light)',
-                background: 'var(--card-white)',
-                color: 'var(--text-muted)',
-                fontSize: '10px', fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer'
-              }}
-            >
+              style={{ border: '1px solid var(--border-light)', background: 'var(--card-white)', color: 'var(--text-muted)' }}
+>
               <RotateCcw size={10} />
               <span>New Topic</span>
             </button>
           </div>
         </div>
         {status?.question && (
-          <div><strong style={{ color: 'var(--text-muted)' }}>You:</strong> {status.question}</div>
+          <div><strong className="u2">You:</strong> {status.question}</div>
         )}
         {status?.answer && (
-          <div><strong style={{ color: 'var(--text-dark)' }}>Kiwi:</strong> {status.answer}</div>
+          <div><strong className="u4">Kiwi:</strong> {status.answer}</div>
         )}
       </div>
     )
+  }
+
+  const renderVitalMeters = (isDark) => {
+    const meters = [
+      {
+        key: 'sram',
+        label: isDark ? 'SRAM (Heap)' : 'SRAM',
+        labelColor: isDark ? undefined : 'var(--text-dark)',
+        freeText: vitals.freeKb != null ? `${vitals.freeKb} KB` : '--',
+        freeColor: '#38BDF8',
+        pct: vitals.ramUsedPct,
+        barColor: vitals.ramUsedPct> 85 ? (isDark ? '#F43F5E' : '#EF4444') : (isDark ? '#38BDF8' : '#0EA5E9'),
+        leftSub: vitals.hasLiveHeap ? `${vitals.ramUsedPct}% used` : '--',
+        rightSub: vitals.totalKb != null ? `${vitals.totalKb} KB${isDark ? ' total' : ''}` : '--'
+      },
+      ...(vitals.hasPsram ? [{
+        key: 'psram',
+        label: isDark ? '2MB PSRAM' : `${vitals.psramTotalMb}MB PSRAM`,
+        labelColor: isDark ? '#34D399' : '#10B981',
+        freeText: vitals.psramFreeKb>= 1024 ? `${vitals.psramFreeMb} MB` : `${vitals.psramFreeKb} KB`,
+        freeColor: isDark ? '#34D399' : '#10B981',
+        pct: vitals.psramPct,
+        barColor: isDark ? '#34D399' : '#10B981',
+        leftSub: isDark ? `${vitals.psramPct}% used (${vitals.psramUsedKb} KB)` : `${vitals.psramPct}% (${vitals.psramUsedKb} KB)`,
+        rightSub: isDark ? `${vitals.psramTotalMb} MB Chip` : `${vitals.psramTotalMb} MB`
+      }] : []),
+      {
+        key: 'flash',
+        label: isDark ? 'Flash App' : 'App Flash',
+        labelColor: isDark ? undefined : 'var(--text-dark)',
+        freeText: vitals.flashFreeKb != null ? (vitals.flashFreeKb>= 1024 ? `${vitals.flashFreeMb} MB` : `${vitals.flashFreeKb} KB`) : '--',
+        freeColor: '#A78BFA',
+        pct: vitals.flashPct,
+        barColor: vitals.flashPct> 90 ? (isDark ? '#F43F5E' : '#EF4444') : (isDark ? '#A78BFA' : '#8B5CF6'),
+        leftSub: vitals.hasLiveFlash ? `${vitals.flashPct}% (${vitals.flashUsedMb}M)` : '--',
+        rightSub: vitals.flashTotalMb != null ? `${vitals.flashTotalMb}M App` : '--'
+      }
+    ]
+    const lblSz = isDark ? '11px' : '10px'
+    const subSz = isDark ? '9px' : '8.5px'
+    const freeWordColor = isDark ? '#FFFFFF' : 'var(--text-muted)'
+    return meters.map((m) => (
+      <div key={m.key} style={isDark ? { minWidth: 0 } : undefined}>
+        <div className="kv-meter-head" style={isDark ? undefined : { marginBottom: '4px' }}>
+          <span style={{ fontSize: lblSz, opacity: isDark ? 0.8 : 1, color: m.labelColor, fontWeight: isDark ? 600 : 700, whiteSpace: isDark ? undefined : 'nowrap' }}>{m.label}</span>
+          <span style={{ fontSize: lblSz, fontWeight: isDark ? 700 : 800, color: m.freeColor, fontVariantNumeric: 'tabular-nums', whiteSpace: isDark ? undefined : 'nowrap' }}>
+            {m.freeText}{m.freeText !== '--' && <span style={{ opacity: isDark ? 0.75 : 0.65, fontWeight: 500, color: freeWordColor }}> free</span>}
+          </span>
+        </div>
+        <div className="kv-meter-track">
+          <div className="kv-meter-fill" style={{ width: `${Math.min(100, Math.max(0, m.pct))}%`, background: m.barColor }} />
+        </div>
+        <div className="kv-meter-sub">
+          <span style={{ fontSize: subSz, opacity: isDark ? 0.7 : 1, color: isDark ? undefined : 'var(--text-muted)' }}>{m.leftSub}</span>
+          <span style={{ fontSize: subSz, opacity: isDark ? 0.7 : 1, color: isDark ? undefined : 'var(--text-muted)' }}>{m.rightSub}</span>
+        </div>
+      </div>
+    ))
   }
 
   return (
@@ -2372,7 +2196,7 @@ export default function HomeView({
 
             {/* ================= COLUMN 1: KIWI CORE & EYES ================= */}
 
-            <div className="flux-white-card" style={{ justifyContent: 'space-between' }}>
+            <div className="flux-white-card u5">
 
               <div>
 
@@ -2411,20 +2235,10 @@ export default function HomeView({
 
 
                 {/* Desktop Vitals Deck (Live Hardware Telemetry) */}
-                <div style={{
-                  background: 'linear-gradient(145deg, #181B24 0%, #101218 100%)',
-                  borderRadius: '18px',
-                  padding: '16px 18px',
-                  color: '#FFFFFF',
-                  border: '1px solid rgba(255, 255, 255, 0.08)',
-                  boxShadow: '0 8px 24px rgba(0, 0, 0, 0.22)',
-                  margin: '14px 0 16px',
-                  position: 'relative',
-                  overflow: 'hidden'
-                }}>
+                <div className="kv-vitals-desk">
                   {/* Header */}
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', opacity: 0.9, fontWeight: 700, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+                  <div className="u0 u1 u5 u30">
+                    <span className="u14 u1 u8 u11 u3 u46 u56" style={{ opacity: 0.9 }}>
                       <Cpu size={13} color="rgba(255, 255, 255, 0.72)" />
                       <span>Vitals</span>
                     </span>
@@ -2446,109 +2260,16 @@ export default function HomeView({
                   </div>
 
                   {/* Stats Grid (2x2 avoids horizontal clipping on narrow laptop widths) */}
-                  <div style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-                    gap: '10px 14px',
-                    marginTop: '12px',
-                    alignItems: 'center'
-                  }}>
+                  <div className="kv-vitals-grid">
                     {/* CPU Core Temp */}
-                    <div style={{ minWidth: 0 }}>
-                      <span style={{ fontSize: '11px', opacity: 0.8, fontWeight: 600, display: 'block' }}>CPU Temp</span>
+                    <div className="u21">
+                      <span className="u18 u13 u37" style={{ opacity: 0.8 }}>CPU Temp</span>
                       <span style={{ fontSize: '22px', fontWeight: 800, letterSpacing: '-0.02em', color: vitals.tempColor, fontVariantNumeric: 'tabular-nums' }}>
-                        {vitals.cpuTemp != null ? <>{vitals.cpuTemp}°<span style={{ fontSize: '13px', fontWeight: 600, opacity: 0.85 }}>C</span></> : '--'}
+                        {vitals.cpuTemp != null ? <>{vitals.cpuTemp}°<span className="u52 u13 u111">C</span></> : '--'}
                       </span>
                     </div>
 
-                    {/* Internal SRAM Usage */}
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '3px' }}>
-                        <span style={{ fontSize: '11px', opacity: 0.8, fontWeight: 600 }}>SRAM (Heap)</span>
-                        <span style={{ fontSize: '11px', fontWeight: 700, color: '#38BDF8', fontVariantNumeric: 'tabular-nums' }}>
-                          {vitals.freeKb != null ? <>{vitals.freeKb} KB <span style={{ opacity: 0.75, fontWeight: 500, color: '#FFFFFF' }}>free</span></> : '--'}
-                        </span>
-                      </div>
-                      <div style={{
-                        width: '100%',
-                        height: '6px',
-                        borderRadius: '999px',
-                        background: 'rgba(255, 255, 255, 0.16)',
-                        overflow: 'hidden'
-                      }}>
-                        <div style={{
-                          height: '100%',
-                          width: `${Math.min(100, Math.max(0, vitals.ramUsedPct))}%`,
-                          background: vitals.ramUsedPct > 85 ? '#F43F5E' : '#38BDF8',
-                          borderRadius: '999px',
-                          transition: 'width 0.4s ease'
-                        }} />
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '3px' }}>
-                        <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.hasLiveHeap ? `${vitals.ramUsedPct}% used` : '--'}</span>
-                        <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.totalKb != null ? `${vitals.totalKb} KB total` : '--'}</span>
-                      </div>
-                    </div>
-
-                    {/* External PSRAM Usage */}
-                    {vitals.hasPsram && (
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '3px' }}>
-                          <span style={{ fontSize: '11px', opacity: 0.8, fontWeight: 600, color: '#34D399' }}>2MB PSRAM</span>
-                          <span style={{ fontSize: '11px', fontWeight: 700, color: '#34D399', fontVariantNumeric: 'tabular-nums' }}>
-                            {vitals.psramFreeKb >= 1024 ? `${vitals.psramFreeMb} MB` : `${vitals.psramFreeKb} KB`} <span style={{ opacity: 0.75, fontWeight: 500, color: '#FFFFFF' }}>free</span>
-                          </span>
-                        </div>
-                        <div style={{
-                          width: '100%',
-                          height: '6px',
-                          borderRadius: '999px',
-                          background: 'rgba(255, 255, 255, 0.16)',
-                          overflow: 'hidden'
-                        }}>
-                          <div style={{
-                            height: '100%',
-                            width: `${Math.min(100, Math.max(0, vitals.psramPct))}%`,
-                            background: '#34D399',
-                            borderRadius: '999px',
-                            transition: 'width 0.4s ease'
-                          }} />
-                        </div>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '3px' }}>
-                          <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.psramPct}% used ({vitals.psramUsedKb} KB)</span>
-                          <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.psramTotalMb} MB Chip</span>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Flash App Partition Usage */}
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '3px' }}>
-                        <span style={{ fontSize: '11px', opacity: 0.8, fontWeight: 600 }}>Flash App</span>
-                        <span style={{ fontSize: '11px', fontWeight: 700, color: '#A78BFA', fontVariantNumeric: 'tabular-nums' }}>
-                          {vitals.flashFreeKb != null ? <>{vitals.flashFreeKb >= 1024 ? `${vitals.flashFreeMb} MB` : `${vitals.flashFreeKb} KB`} <span style={{ opacity: 0.75, fontWeight: 500, color: '#FFFFFF' }}>free</span></> : '--'}
-                        </span>
-                      </div>
-                      <div style={{
-                        width: '100%',
-                        height: '6px',
-                        borderRadius: '999px',
-                        background: 'rgba(255, 255, 255, 0.16)',
-                        overflow: 'hidden'
-                      }}>
-                        <div style={{
-                          height: '100%',
-                          width: `${Math.min(100, Math.max(0, vitals.flashPct))}%`,
-                          background: vitals.flashPct > 90 ? '#F43F5E' : '#A78BFA',
-                          borderRadius: '999px',
-                          transition: 'width 0.4s ease'
-                        }} />
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '3px' }}>
-                        <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.hasLiveFlash ? `${vitals.flashPct}% (${vitals.flashUsedMb}M)` : '--'}</span>
-                        <span style={{ fontSize: '9px', opacity: 0.7 }}>{vitals.flashTotalMb != null ? `${vitals.flashTotalMb}M App` : '--'}</span>
-                      </div>
-                    </div>
+                    {renderVitalMeters(true)}
                   </div>
                 </div>
 
@@ -2558,7 +2279,7 @@ export default function HomeView({
                 {renderPersonalityStrip(false)}
 
                 {/* Prompt Box + Glowing Mic */}
-                <form onSubmit={(e) => { e.preventDefault(); handleSendPrompt(); }} style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
+                <form onSubmit={(e) => { e.preventDefault(); handleSendPrompt(); }} className="u0 u1 u7 u43">
                   <input
                     type="text"
                     aria-label="Ask Kiwi anything"
@@ -2584,15 +2305,8 @@ export default function HomeView({
                     onClick={handleMicToggle}
                     aria-label={isListening ? 'Stop voice listening' : 'Start voice listening'}
                     title={isListening ? 'Stop listening' : 'Tap to speak'}
+                    className="kv-round-btn-44"
                     style={{
-                      width: '44px',
-                      height: '44px',
-                      padding: 0,
-                      borderRadius: '50%',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      flexShrink: 0,
                       cursor: 'pointer',
                       background: isListening ? 'rgba(239, 68, 68, 0.14)' : 'var(--card-muted)',
                       border: `1px solid ${isListening ? 'rgba(239, 68, 68, 0.45)' : 'var(--border-light)'}`,
@@ -2600,25 +2314,15 @@ export default function HomeView({
                       boxShadow: isListening ? '0 0 12px rgba(239, 68, 68, 0.28)' : 'none',
                       transition: 'all 0.16s ease'
                     }}
-                  >
+>
                     {isListening ? <MicOff size={15} /> : <Mic size={15} />}
                   </button>
                   <button
                     type="submit"
                     disabled={sendingPrompt || !promptText.trim()}
-                    className="flux-btn"
+                    className="flux-btn kv-round-btn-44"
                     aria-label="Send prompt"
-                    style={{
-                      width: '44px',
-                      height: '44px',
-                      padding: 0,
-                      borderRadius: '50%',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      flexShrink: 0
-                    }}
-                  >
+>
                     <Send size={14} />
                   </button>
                 </form>
@@ -2632,7 +2336,7 @@ export default function HomeView({
                 <OledMirrorPanel connected={connected} getBaseUrl={getBaseUrl} />
 
                 {/* Desktop WS2812 RGB LED (Pin 48) HeroUI ColorPicker */}
-                <div style={{ marginTop: '14px', marginBottom: '8px' }}>
+                <div className="u82 u38">
                   <RgbControlCard
                     onColorChange={(hex) => onTriggerAction(`/do?rgb_color=${encodeURIComponent(hex.replace('#', ''))}`)}
                     onClearOverride={() => onTriggerAction('/do?rgb_clear=1')}
@@ -2651,7 +2355,7 @@ export default function HomeView({
 
 
               {/* Telemetry Progress Bars */}
-              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: '12px', marginTop: '10px' }}>
+              <div className="u73 u100" style={{ borderTop: '1px solid var(--border-subtle)' }}>
                 <div className="flux-progress-row">
                   <span className="flux-progress-val">{vitals.hasLiveHeap ? `${100 - vitals.ramUsedPct}%` : '--'}</span>
                   <div className="flux-progress-track">
@@ -2699,7 +2403,7 @@ export default function HomeView({
 
             {/* ================= COLUMN 2: WAKE WORD, SPEAKER & LIGHTS ================= */}
 
-            <div className="flux-white-card" style={{ justifyContent: 'space-between' }}>
+            <div className="flux-white-card u5">
 
               <div>
 
@@ -2743,23 +2447,11 @@ export default function HomeView({
 
                 {/* Wake Word Controls Card Panel (UNTITLED UI ROUNDED DROPDOWN) */}
 
-                <div style={{
+                <div className="u34 u6 u83 u84" style={{ padding: '12px 14px' }}>
 
-                  background: 'var(--card-subtle)',
+                  <div className="u0 u5 u1 u47">
 
-                  border: '1px solid var(--border-light)',
-
-                  borderRadius: '14px',
-
-                  padding: '12px 14px',
-
-                  marginBottom: '16px'
-
-                }}>
-
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-
-                    <label className="flux-toggle" style={{ '--toggle-accent': '#0EA5E9' }}>
+                    <label className="flux-toggle u68">
 
                       <input
 
@@ -2773,7 +2465,7 @@ export default function HomeView({
 
                       <span className="flux-toggle-slider" />
 
-                      <span style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text-dark)' }}>
+                      <span className="u52 u3 u4">
 
                         Wake Word ("{currentWakeWordName}")
 
@@ -2786,11 +2478,11 @@ export default function HomeView({
 
 
                   {/* Active Wake Word Model */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', flexShrink: 0 }}>
+                  <div className="u0 u1 u7 u12">
+                    <span className="u18 u13 u2 u16">
                       Model:
                     </span>
-                    <div style={{ display: 'inline-flex', gap: '6px' }}>
+                    <div className="u14 u8">
                       {[
                         { id: 1, label: 'Kiwi' },
                         { id: 0, label: 'Alexa' }
@@ -2812,7 +2504,7 @@ export default function HomeView({
                               color: active ? '#0EA5E9' : 'var(--text-muted)',
                               transition: 'all 0.15s ease'
                             }}
-                          >
+>
                             {m.label}
                           </button>
                         )
@@ -2822,9 +2514,9 @@ export default function HomeView({
 
 
 
-                  <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '8px', lineHeight: 1.4 }}>
+                  <div className="u18 u2 u55" style={{ lineHeight: 1.4 }}>
 
-                    Bina touch kare <strong style={{ color: 'var(--text-dark)' }}>"{currentWakeWordName}"</strong> bol kar Kiwi ko activate karein.
+                    Bina touch kare <strong className="u4">"{currentWakeWordName}"</strong> bol kar Kiwi ko activate karein.
 
                   </div>
 
@@ -2833,7 +2525,7 @@ export default function HomeView({
 
 
                 {/* Hardware Sliders: Volume, OLED Brightness & NeoPixel RGB */}
-                <div style={{ marginBottom: '12px' }}>
+                <div className="u43">
                   {renderHardwareSliders()}
                 </div>
 
@@ -2847,11 +2539,11 @@ export default function HomeView({
 
             {/* ================= COLUMN 3: GREETINGS, CHATTER & SKINS ================= */}
 
-            <div className="flux-white-card" style={{ justifyContent: 'space-between' }}>
+            <div className="flux-white-card u5">
 
               <div>
 
-                <div className="flux-card-header" style={{ marginBottom: '14px' }}>
+                <div className="flux-card-header u48">
 
                   <span className="flux-card-title">
 
@@ -2866,145 +2558,63 @@ export default function HomeView({
 
 
                 {/* Autonomous Idle Chatter (Boredom) Panel (UNTITLED UI ROUNDED DROPDOWN) */}
-
-                <div style={{
-
-                  background: 'var(--card-subtle)',
-
-                  border: '1px solid var(--border-light)',
-
-                  borderRadius: '12px',
-
-                  padding: '10px 12px',
-
-                  marginBottom: '10px'
-
-                }}>
-
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-
+                <div className="kv-subcard">
+                  <div className="kv-row-between u38">
                     <label className="flux-toggle" style={{ '--toggle-accent': '#A855F7' }}>
-
                       <input
-
                         type="checkbox"
-
                         checked={boredomEnabled}
-
                         onChange={(e) => handleBoredomToggle(e.target.checked)}
-
                       />
-
                       <span className="flux-toggle-slider" />
-
-                      <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
-
+                      <span className="u11 u3 u4">
                         Autonomous Idle Chatter
-
                       </span>
-
                     </label>
-
                   </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-
-                    <label htmlFor="home-boredom-int" style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', flexShrink: 0 }}>
-
+                  <div className="u0 u1 u7">
+                    <label htmlFor="home-boredom-int" className="u18 u13 u2 u16">
                       Interval:
-
                     </label>
-
                     <FluxSelect
-
                       id="home-boredom-int"
-
                       value={boredomMins}
-
                       onChange={(e) => handleBoredomInterval(e.target.value)}
-
                       options={BOREDOM_INTERVAL_OPTIONS}
-
                     />
-
                   </div>
-
                 </div>
-
               </div>
 
-
-
               {/* GREETINGS TOGGLE PANEL (PROMINENT - MATCHING LEGACY HTML) */}
-
               {/* GREETINGS & SOUND-REACTIVE FACE PANEL */}
-
-              <div style={{
-
-                background: 'var(--card-subtle)',
-
-                border: '1px solid var(--border-light)',
-
-                borderRadius: '12px',
-
-                padding: '10px 12px',
-
-                marginBottom: '10px'
-
-              }}>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-
+              <div className="kv-subcard">
+                <div className="kv-row-between u110">
                   <label className="flux-toggle" style={{ '--toggle-accent': '#10B981' }}>
-
                     <input
-
                       type="checkbox"
-
                       checked={greetingsEnabled}
-
                       onChange={(e) => handleGreetingsToggle(e.target.checked)}
-
                     />
-
                     <span className="flux-toggle-slider" />
-
-                    <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
-
+                    <span className="u11 u3 u4">
                       Greetings
-
                     </span>
-
                   </label>
-
                   <span style={{
-
                     fontSize: '10px',
-
                     fontWeight: 800,
-
                     padding: '2px 6px',
-
                     borderRadius: '999px',
-
                     background: greetingsEnabled ? 'rgba(52,199,89,0.15)' : 'var(--card-muted)',
-
                     color: greetingsEnabled ? '#15803D' : 'var(--text-muted)'
-
                   }}>
-
                     {greetingsEnabled ? 'ACTIVE' : 'OFF'}
-
                   </span>
-
                 </div>
-
-                <div style={{ fontSize: '11px', color: 'var(--text-muted)', lineHeight: 1.35, marginBottom: '8px' }}>
-
+                <div className="u18 u2 u101 u38">
                   Kiwi bolega Good morning / afternoon / evening / night, har time slot mein ek baar.
-
                 </div>
-
               </div>
 
 
@@ -3030,7 +2640,7 @@ export default function HomeView({
         <div className="mobile-console-layout">
           {/* Hero Greeting: Welcome back, {ownerName} */}
 
-          <div className="mobile-greeting-section" style={{ marginBottom: '16px' }}>
+          <div className="mobile-greeting-section u84">
 
             <h1 className="mobile-greeting-title">
 
@@ -3047,58 +2657,21 @@ export default function HomeView({
             {/* Left Column: Vitals (Top) + Color Picker (Bottom) */}
             <div className="mobile-bento-col">
               {/* Card 1: Live Hardware Telemetry (RAM, Flash & CPU Temp) */}
-              <div style={{
-                background: 'var(--card-white)',
-                border: '1px solid var(--border-light)',
-                borderRadius: '22px',
-                padding: '12px 12px',
-                color: 'var(--text-dark)',
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'space-between',
-                gap: '9px',
-                boxShadow: 'var(--shadow-card)',
-                position: 'relative',
-                boxSizing: 'border-box'
-              }}>
+              <div className="kv-vitals-mob">
                 {/* Header */}
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', width: '100%' }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '10.5px', fontWeight: 800, color: 'var(--text-dark)', letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+                <div className="u0 u1 u5 u8 u30">
+                  <span className="u14 u1 u28 u24 u50 u4 u46 u56">
                     <Cpu size={12} color="var(--text-muted)" />
                     <span>Vitals</span>
                   </span>
-                  <span style={{
-                    fontSize: '8.5px',
-                    fontWeight: 800,
-                    background: 'rgba(16, 185, 129, 0.14)',
-                    color: '#10B981',
-                    border: '1px solid rgba(16, 185, 129, 0.28)',
-                    padding: '2px 7px',
-                    borderRadius: '999px',
-                    letterSpacing: '0.03em',
-                    whiteSpace: 'nowrap'
-                  }}>
+                  <span className="u113 u50 u69 u10 u22" style={{ background: 'rgba(16, 185, 129, 0.14)', color: '#10B981', border: '1px solid rgba(16, 185, 129, 0.28)', letterSpacing: '0.03em' }}>
                     ESP32-S3
                   </span>
                 </div>
 
                 {/* CPU Core Clock & Thermal Pill */}
-                <div style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  gap: '6px',
-                  background: 'var(--card-muted)',
-                  border: '1px solid var(--border-light)',
-                  padding: '5px 8px',
-                  borderRadius: '10px'
-                }}>
-                  <span style={{
-                    fontSize: '9.5px',
-                    color: 'var(--text-muted)',
-                    fontWeight: 700,
-                    fontVariantNumeric: 'tabular-nums'
-                  }}>
+                <div className="u0 u5 u1 u8 u20 u6 u98" style={{ padding: '5px 8px' }}>
+                  <span className="u35 u2 u3 u51">
                     {vitals.cpuMhz != null ? `CPU · ${vitals.cpuMhz} MHz` : 'CPU · --'}
                   </span>
                   <span style={{
@@ -3115,70 +2688,8 @@ export default function HomeView({
                 </div>
 
                 {/* Memory & Storage Meters */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  {[
-                    {
-                      key: 'sram',
-                      label: 'SRAM',
-                      labelColor: 'var(--text-dark)',
-                      freeText: vitals.freeKb != null ? `${vitals.freeKb} KB` : '--',
-                      freeColor: '#38BDF8',
-                      pct: vitals.ramUsedPct,
-                      barColor: vitals.ramUsedPct > 85 ? '#EF4444' : '#0EA5E9',
-                      leftSub: vitals.hasLiveHeap ? `${vitals.ramUsedPct}% used` : '--',
-                      rightSub: vitals.totalKb != null ? `${vitals.totalKb} KB` : '--'
-                    },
-                    ...(vitals.hasPsram ? [{
-                      key: 'psram',
-                      label: `${vitals.psramTotalMb}MB PSRAM`,
-                      labelColor: '#10B981',
-                      freeText: vitals.psramFreeKb >= 1024 ? `${vitals.psramFreeMb} MB` : `${vitals.psramFreeKb} KB`,
-                      freeColor: '#10B981',
-                      pct: vitals.psramPct,
-                      barColor: '#10B981',
-                      leftSub: `${vitals.psramPct}% (${vitals.psramUsedKb} KB)`,
-                      rightSub: `${vitals.psramTotalMb} MB`
-                    }] : []),
-                    {
-                      key: 'flash',
-                      label: 'App Flash',
-                      labelColor: 'var(--text-dark)',
-                      freeText: vitals.flashFreeKb != null ? (vitals.flashFreeKb >= 1024 ? `${vitals.flashFreeMb} MB` : `${vitals.flashFreeKb} KB`) : '--',
-                      freeColor: '#A78BFA',
-                      pct: vitals.flashPct,
-                      barColor: vitals.flashPct > 90 ? '#EF4444' : '#8B5CF6',
-                      leftSub: vitals.hasLiveFlash ? `${vitals.flashPct}% (${vitals.flashUsedMb}M)` : '--',
-                      rightSub: vitals.flashTotalMb != null ? `${vitals.flashTotalMb}M App` : '--'
-                    }
-                  ].map((m) => (
-                    <div key={m.key}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '4px', gap: '4px' }}>
-                        <span style={{ fontSize: '10px', color: m.labelColor, fontWeight: 700, whiteSpace: 'nowrap' }}>{m.label}</span>
-                        <span style={{ fontSize: '10px', fontWeight: 800, color: m.freeColor, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
-                          {m.freeText}{m.freeText !== '--' && <span style={{ opacity: 0.65, fontWeight: 500, color: 'var(--text-muted)' }}> free</span>}
-                        </span>
-                      </div>
-                      <div style={{
-                        width: '100%',
-                        height: '6px',
-                        borderRadius: '999px',
-                        background: 'var(--card-muted)',
-                        overflow: 'hidden'
-                      }}>
-                        <div style={{
-                          height: '100%',
-                          width: `${Math.min(100, Math.max(0, m.pct))}%`,
-                          background: m.barColor,
-                          borderRadius: '999px',
-                          transition: 'width 0.4s ease'
-                        }} />
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '3px', fontVariantNumeric: 'tabular-nums' }}>
-                        <span style={{ fontSize: '8.5px', color: 'var(--text-muted)' }}>{m.leftSub}</span>
-                        <span style={{ fontSize: '8.5px', color: 'var(--text-muted)' }}>{m.rightSub}</span>
-                      </div>
-                    </div>
-                  ))}
+                <div className="u0 u15 u7">
+                  {renderVitalMeters(false)}
                 </div>
               </div>
 
@@ -3193,7 +2704,7 @@ export default function HomeView({
                 rgbEnabled={status?.rgbLed?.enabled ?? true}
                 showTitle={false}
                 showHex={false}
-                style={{ flex: 1, minHeight: '92px', boxSizing: 'border-box' }}
+                className="u31 u54" style={{ minHeight: '92px' }}
               />
             </div>
 
@@ -3203,22 +2714,10 @@ export default function HomeView({
               <OledMirrorPanel connected={connected} getBaseUrl={getBaseUrl} bento />
 
               {/* Card 4: Middle Right - Quick Auto Controls (Greetings & Idle Chatter) */}
-              <div style={{
-                background: 'var(--card-white)',
-                border: '1px solid var(--border-light)',
-                borderRadius: '22px',
-                padding: '11px 11px',
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'center',
-                gap: '7px',
-                boxShadow: 'var(--shadow-card)',
-                width: '100%',
-                boxSizing: 'border-box'
-              }}>
+              <div className="u25 u6 u94 u0 u15 u33 u74 u95 u30 u54" style={{ padding: '11px 11px' }}>
                 {/* Header */}
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '2px' }}>
-                  <span style={{ fontSize: '10.5px', fontWeight: 800, color: 'var(--text-dark)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                <div className="u0 u5 u1" style={{ marginBottom: '2px' }}>
+                  <span className="u24 u50 u4 u56 u46">
                     Quick Modes
                   </span>
                   {(() => {
@@ -3229,9 +2728,9 @@ export default function HomeView({
                         fontWeight: 800,
                         padding: '2px 7px',
                         borderRadius: '999px',
-                        background: activeCount > 0 ? 'rgba(16, 185, 129, 0.14)' : 'var(--card-muted)',
-                        color: activeCount > 0 ? '#10B981' : 'var(--text-muted)',
-                        border: '1px solid ' + (activeCount > 0 ? 'rgba(16, 185, 129, 0.25)' : 'var(--border-light)')
+                        background: activeCount> 0 ? 'rgba(16, 185, 129, 0.14)' : 'var(--card-muted)',
+                        color: activeCount> 0 ? '#10B981' : 'var(--text-muted)',
+                        border: '1px solid ' + (activeCount> 0 ? 'rgba(16, 185, 129, 0.25)' : 'var(--border-light)')
                       }}>
                         {activeCount}/2 ON
                       </span>
@@ -3277,7 +2776,7 @@ export default function HomeView({
                         opacity: boredomEnabled ? 1 : 0.55,
                         transition: 'opacity 0.15s ease'
                       }}
-                    >
+>
                       <FluxSelect
                         micro={true}
                         value={boredomMins}
@@ -3327,9 +2826,9 @@ export default function HomeView({
                   boxSizing: 'border-box',
                   transition: 'all 0.2s cubic-bezier(0.16, 1, 0.3, 1)'
                 }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0 }}>
+>
+                <div className="u0 u1 u5 u8">
+                  <div className="u0 u1 u74 u21">
                     <div style={{
                       width: '26px',
                       height: '26px',
@@ -3345,12 +2844,8 @@ export default function HomeView({
                         ? <Wifi size={13} color="#10B981" />
                         : <WifiOff size={13} color="#EF4444" />}
                     </div>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '5px'
-                      }}>
+                    <div className="u21">
+                      <div className="u0 u1 u28">
                         <span style={{
                           width: '6px',
                           height: '6px',
@@ -3371,50 +2866,16 @@ export default function HomeView({
                     </div>
                   </div>
 
-                  <span style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    width: '22px',
-                    height: '22px',
-                    borderRadius: '8px',
-                    background: 'var(--card-muted)',
-                    border: '1px solid var(--border-light)',
-                    color: 'var(--text-muted)',
-                    flexShrink: 0
-                  }}>
+                  <span className="u14 u1 u33 u42 u20 u6 u2 u16" style={{ width: '22px', height: '22px' }}>
                     <RotateCw size={11} className={linkRefreshing ? 'spin-anim' : ''} />
                   </span>
                 </div>
 
-                <div style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '6px',
-                  background: 'var(--card-muted)',
-                  border: '1px solid var(--border-light)',
-                  borderRadius: '9px',
-                  padding: '4px 8px'
-                }}>
-                  <span style={{
-                    fontSize: '9.5px',
-                    fontWeight: 600,
-                    color: 'var(--text-muted)',
-                    whiteSpace: 'nowrap',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    minWidth: 0
-                  }}>
+                <div className="u0 u1 u5 u8 u20 u6 u71" style={{ borderRadius: '9px' }}>
+                  <span className="u35 u13 u2 u22 u39 u49 u21">
                     {hostName}
                   </span>
-                  <span style={{
-                    fontSize: '9px',
-                    fontWeight: 800,
-                    color: 'var(--text-dark)',
-                    fontVariantNumeric: 'tabular-nums',
-                    flexShrink: 0
-                  }}>
+                  <span className="u50 u4 u51 u16" style={{ fontSize: '9px' }}>
                     {connected && status?.power?.cpuMhz ? `${status.power.cpuMhz} MHz` : (status?.version || 'v2.0')}
                   </span>
                 </div>
@@ -3424,17 +2885,17 @@ export default function HomeView({
 
 
           {/* Mobile Meal & Hunger Routine Card */}
-          <div className="flux-white-card" style={{ padding: '14px 16px' }}>
+          <div className="flux-white-card u85">
             {renderHungerPanel(false)}
           </div>
 
           {/* Mobile Robot Timer Card */}
-          <div className="flux-white-card" style={{ padding: '14px 16px' }}>
+          <div className="flux-white-card u85">
             {renderTimerPanel(false)}
           </div>
 
           {/* Mobile Reminders & Water Card */}
-          <div className="flux-white-card" style={{ padding: '14px 16px' }}>
+          <div className="flux-white-card u85">
             {renderRemindersPanel(false)}
           </div>
 
@@ -3447,13 +2908,13 @@ export default function HomeView({
               { label: 'How are you?', prompt: 'How are you feeling today?' }
             ]
             return (
-              <div className="flux-white-card" style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                <div className="flux-card-header" style={{ marginBottom: 0 }}>
+              <div className="flux-white-card u86 u0 u15 u36">
+                <div className="flux-card-header u57">
                   <span className="flux-card-title">
                     <MessageCircle size={15} />
                     <span>Ask Kiwi</span>
                   </span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <div className="u0 u1 u8">
                     {(isListening || sendingPrompt) && (
                       <span
                         style={{
@@ -3466,7 +2927,7 @@ export default function HomeView({
                           background: sendingPrompt ? 'rgba(14, 165, 233, 0.12)' : 'rgba(16, 185, 129, 0.12)',
                           border: `1px solid ${sendingPrompt ? 'rgba(14, 165, 233, 0.28)' : 'rgba(16, 185, 129, 0.28)'}`
                         }}
-                      >
+>
                         {sendingPrompt ? 'SENDING' : 'LISTENING'}
                       </span>
                     )}
@@ -3491,7 +2952,7 @@ export default function HomeView({
                         border: `1px solid ${isListening ? 'rgba(239, 68, 68, 0.35)' : 'var(--border-light)'}`,
                         transition: 'all 0.15s ease'
                       }}
-                    >
+>
                       {isListening ? <MicOff size={12} color="#EF4444" /> : <Mic size={12} color="var(--text-muted)" />}
                       <span>{isListening ? 'Stop' : 'Voice'}</span>
                     </button>
@@ -3509,7 +2970,7 @@ export default function HomeView({
                     background: 'var(--card-muted)',
                     border: `1px solid ${isListening ? 'rgba(16, 185, 129, 0.42)' : 'var(--border-light)'}`
                   }}
-                >
+>
                   <input
                     type="text"
                     aria-label="Ask Kiwi anything"
@@ -3517,21 +2978,13 @@ export default function HomeView({
                     value={promptText}
                     onChange={(e) => setPromptText(e.target.value)}
                     placeholder={isListening ? 'Listening to you...' : 'Ask Kiwi anything...'}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      height: '40px',
-                      background: 'transparent',
-                      border: 'none',
-                      color: 'var(--text-dark)',
-                      fontSize: '13px',
-                      fontFamily: 'inherit'
-                    }}
+                    className="u31 u21 u114 u29 u26 u4 u52 u17"
                   />
                   <button
                     type="submit"
                     disabled={!canSend}
                     aria-label="Send prompt"
+                    className="kv-round-btn-44"
                     style={{
                       background: canSend
                         ? 'linear-gradient(135deg, #0EA5E9 0%, #0284C7 100%)'
@@ -3540,24 +2993,16 @@ export default function HomeView({
                       border: canSend ? 'none' : '1px solid var(--border-light)',
                       boxShadow: canSend ? '0 2px 10px rgba(14, 165, 233, 0.28)' : 'none',
                       cursor: canSend ? 'pointer' : 'not-allowed',
-                      padding: 0,
-                      borderRadius: '50%',
-                      width: '44px',
-                      height: '44px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      flexShrink: 0,
                       transition: 'all 0.16s ease'
                     }}
-                  >
+>
                     <Send size={15} />
                   </button>
                 </form>
 
                 {renderPersonalityStrip(true)}
 
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                <div className="u0 u12 u8">
                   {quickPrompts.map((chip) => (
                     <button
                       key={chip.label}
@@ -3578,7 +3023,7 @@ export default function HomeView({
                         opacity: sendingPrompt ? 0.55 : 1,
                         transition: 'background 0.15s ease, color 0.15s ease'
                       }}
-                    >
+>
                       {chip.label}
                     </button>
                   ))}
@@ -3592,8 +3037,8 @@ export default function HomeView({
 
 
           {/* Hardware Sliders: Volume, Brightness & NeoPixel RGB */}
-          <div className="flux-white-card" style={{ padding: '16px' }}>
-            <div className="flux-card-header" style={{ marginBottom: '12px' }}>
+          <div className="flux-white-card u86">
+            <div className="flux-card-header u43">
               <span className="flux-card-title">
                 <SlidersHorizontal size={15} />
                 <span>Hardware Controls</span>
@@ -3621,7 +3066,7 @@ export default function HomeView({
 
             {renderHardwareSliders()}
 
-            <div style={{ marginTop: '12px' }}>
+            <div className="u87">
               {renderQuickSoundboardStrip()}
             </div>
           </div>
@@ -3629,7 +3074,7 @@ export default function HomeView({
 
 
           {/* Sleep Engine & Night Schedule for Mobile (Matches Desktop) */}
-          <div className="flux-white-card" style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          <div className="flux-white-card u86 u0 u15 u36">
             <div className="flux-card-header" style={{ marginBottom: '0' }}>
               <span className="flux-card-title">
                 <Moon size={16} color="var(--text-dark)" />

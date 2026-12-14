@@ -1,7 +1,9 @@
 #include "face/FaceDisplay.h"
 #include "commands/ActionExecutor.h"
 #include "commands/ReminderService.h"
-#include "config/AppConfig.h"
+#include "config/BehaviorConfig.h"
+#include "config/HardwareConfig.h"
+#include "config/NetworkConfig.h"
 #include "core/PsramUtils.h"
 #include "web/WebPortal.h"
 #include <Adafruit_GFX.h>

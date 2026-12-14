@@ -2,7 +2,8 @@
 #include "ai/AiTextTools.h"
 #include "ai/AiTransport.h"
 #include "behavior/InteractionManager.h"
-#include "config/AppConfig.h"
+#include "config/AiConfig.h"
+#include "config/HardwareConfig.h"
 #include "config/RootCaBundle.h"
 #include "core/Timing.h"
 #include "face/FaceEngine.h"
@@ -345,7 +346,7 @@ static int uploadSttReplay(const SttCfg &cfg, const String &host,
   if (!ensureDns(host))
     return 0;
   WiFiClientSecure fbClient;
-  fbClient.setCACert(kKiwiTrustedRootCas);
+  fbClient.setCACert(kiwiRootCasForHost(host.c_str()));
   fbClient.setTimeout(8000);
   fbClient.setHandshakeTimeout(8);
   if (!tlsConnect(fbClient, host, "STT-FB"))
@@ -514,7 +515,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   bool useKeepAlive = false;
   s_sttTls.reset();
   WiFiClientSecure &client = s_sttTls.client;
-  client.setCACert(kKiwiTrustedRootCas);
+  client.setCACert(kiwiRootCasForHost(host.c_str()));
   client.setTimeout(8000);
   client.setHandshakeTimeout(8);
   client.setNoDelay(true);
@@ -603,7 +604,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     if (reusedPrimary) {
       s_sttTls.reset();
       reusedPrimary = false;
-      client.setCACert(kKiwiTrustedRootCas);
+      client.setCACert(kiwiRootCasForHost(host.c_str()));
       client.setTimeout(8000);
       client.setHandshakeTimeout(8);
       client.setNoDelay(true);
@@ -724,6 +725,10 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   bool captureStopped = false;
   uint32_t consecutiveSpeechBlocks = 0;
   uint32_t silenceSamples = 0;
+  uint32_t sinceBestSamples = 0;
+  float prevBlkAvg = 0.0f;
+  float prevBlkAvgBeforeOnset = 0.0f;
+  bool hasPrevBlkBeforeOnset = false;
   uint32_t speechSamples = 0;
   uint32_t liveSpeechSamples = 0;
   uint32_t aboveGateSpikes = 0;
@@ -790,8 +795,12 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
           if (!inPreWake) {
             liveSpeechSamples += BLK * consecutiveSpeechBlocks;
           }
-          peakSpeechEnergy = avg;
+          peakSpeechEnergy = hasPrevBlkBeforeOnset
+              ? min(avg, prevBlkAvgBeforeOnset)
+              : (avg * 0.5f);
+          prevBlkAvg = avg;
           silenceSamples = 0;
+          sinceBestSamples = 0;
           aboveGateSpikes = 0;
           Serial.printf("[STT] Speech started at %.2fs (level=%.0f gate=%.0f "
                         "noise=%.0f%s)\n",
@@ -812,10 +821,22 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
               (float)INITIAL_SILENCE_TIMEOUT_SAMPLES / SAMPLE_RATE);
         }
       }
+      if (!speechStarted) {
+        prevBlkAvgBeforeOnset = avg;
+        hasPrevBlkBeforeOnset = true;
+      }
     } else {
       // --- Post-speech: track peak, detect silence, adapt noise ---
-      if (avg > peakSpeechEnergy)
-        peakSpeechEnergy = avg;
+      float smoothAvg = 0.5f * (avg + prevBlkAvg);
+      prevBlkAvg = avg;
+      if (silenceSamples == 0 && smoothAvg > peakSpeechEnergy)
+        peakSpeechEnergy = smoothAvg;
+      // Track time since speaker was last near peak level (70%).
+      // Quiet background / TV below 70% of peak cannot reset this.
+      if (avg >= peakSpeechEnergy * 0.70f)
+        sinceBestSamples = 0;
+      else
+        sinceBestSamples += BLK;
 
       if (currentLogLevel >= LOG_LEVEL_DEBUG) {
         Serial.printf("[STT-BLK] t=%.2fs avg=%.0f silGate=%.0f spGate=%.0f "
@@ -826,10 +847,11 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
                       peakSpeechEnergy, noiseFloor);
       }
 
+      constexpr float FOREGROUND_REL = 0.38f;
       const float foregroundGate =
           (speechSamples >= MIN_SPEECH_SAMPLES && peakSpeechEnergy >= 600.0f)
               ? max(speechActivityGate,
-                    noiseFloor + (peakSpeechEnergy - noiseFloor) * 0.38f)
+                    noiseFloor + (peakSpeechEnergy - noiseFloor) * FOREGROUND_REL)
               : speechActivityGate;
       const bool strongSpeech = (avg >= foregroundGate) && (avg >= silGate);
       const bool sustainedSpeech =
@@ -865,8 +887,6 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
           } else {
             aboveGateSpikes = 0;
             silenceSamples += BLK;
-            noiseFloor = min(400.0f, noiseFloor * (1.0f - NOISE_EMA_ALPHA * 0.5f) +
-                                         avg * (NOISE_EMA_ALPHA * 0.5f));
           }
         }
       } else {
@@ -886,25 +906,18 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
       // ENDPOINTING CUTOFF ONLY APPLIES TO LIVE MIC AUDIO, NEVER TO PRE-WAKE
       // DRAIN!
       if (!inPreWake && speechSamples >= MIN_SPEECH_SAMPLES) {
-        uint32_t activeTailSamples = TRAILING_SILENCE_SAMPLES;
-        if (silenceSamples >= activeTailSamples) {
+        if (silenceSamples >= TRAILING_SILENCE_SAMPLES) {
           captureStopped = true;
-          Serial.printf(
-              "[STT] Endpoint at %.2fs (speech %.2fs, trailing_sil %lums, "
-              "noise %.0f, peak %.0f, silGate %.0f)\n",
-              (float)sent / SAMPLE_RATE, (float)speechSamples / SAMPLE_RATE,
-              (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
-              noiseFloor, peakSpeechEnergy, silGate);
-        }
-        // Hard cap: stop even if trailing didn't trigger
-        else if (silenceSamples >= MAX_SILENCE_SAMPLES) {
+          Serial.printf("[STT] Endpoint at %.2fs (trailing_sil %lums, noise %.0f, peak %.0f)\n",
+                        (float)sent / SAMPLE_RATE,
+                        (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
+                        noiseFloor, peakSpeechEnergy);
+        } else if (sinceBestSamples >= MAX_SILENCE_SAMPLES) {
           captureStopped = true;
-          Serial.printf(
-              "[STT] Endpoint (hard-cap) at %.2fs (speech %.2fs, sil %lums, "
-              "noise %.0f, peak %.0f, silGate %.0f)\n",
-              (float)sent / SAMPLE_RATE, (float)speechSamples / SAMPLE_RATE,
-              (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
-              noiseFloor, peakSpeechEnergy, silGate);
+          Serial.printf("[STT] Endpoint (hard-cap) at %.2fs (since-best %lums, noise %.0f, peak %.0f)\n",
+                        (float)sent / SAMPLE_RATE,
+                        (unsigned long)(sinceBestSamples * 1000UL / SAMPLE_RATE),
+                        noiseFloor, peakSpeechEnergy);
         }
       }
     }
@@ -1017,11 +1030,14 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
         speechStarted = false;
         speechSamples = 0;
         silenceSamples = 0;
+        sinceBestSamples = 0;
         aboveGateSpikes = 0;
         weakPostSpeechBlocks = 0;
         consecutiveSpeechBlocks = 0;
         peakSpeechEnergy = 0.0f;
         maxBlkAvg = 0.0f;
+        prevBlkAvgBeforeOnset = 0.0f;
+        hasPrevBlkBeforeOnset = false;
         Serial.println("[STT] Wake word concluded with pause; waiting for "
                        "command in live audio");
       } else {
@@ -1029,6 +1045,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
         aboveGateSpikes = 0;
         weakPostSpeechBlocks = 0;
       }
+      sinceBestSamples = 0;
     }
   }
 

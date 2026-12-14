@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react'
-import { Globe, RefreshCw } from 'lucide-react'
+import { Globe, RefreshCw } from './Icons'
 import { Tooltip } from './Tooltip'
 import ThemeToggle from './ThemeToggle'
 

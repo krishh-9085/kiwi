@@ -5,7 +5,9 @@
 #include "behavior/CircadianEngine.h"
 #include "commands/ActionExecutor.h"
 #include "commands/ReminderService.h"
-#include "config/AppConfig.h"
+#include "config/BehaviorConfig.h"
+#include "config/NetworkConfig.h"
+#include "config/AiConfig.h"
 #include "config/RootCaBundle.h"
 #include "core/Timing.h"
 #include "face/FaceDisplay.h"
@@ -536,7 +538,7 @@ bool fetchEmails(const char *mode, int limit,
   }
 
   WiFiClientSecure client;
-  client.setCACert(kKiwiTrustedRootCas);
+  client.setCACert(kKiwiGoogleRootCas);
   client.setTimeout(9000);
   client.setHandshakeTimeout(8);
   client.setNoDelay(true);

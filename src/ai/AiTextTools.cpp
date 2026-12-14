@@ -1,5 +1,5 @@
 #include "ai/AiTextTools.h"
-#include "config/AppConfig.h"
+#include "config/AiConfig.h"
 #include "memory/MemoryService.h"
 
 // ============================================================

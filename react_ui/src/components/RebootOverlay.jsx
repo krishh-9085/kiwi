@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { RefreshCw, CheckCircle, AlertTriangle } from 'lucide-react'
+import { RefreshCw, CheckCircle, AlertTriangle } from './Icons'
 
 const MAX_REBOOT_ATTEMPTS = 40
 

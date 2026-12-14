@@ -427,8 +427,20 @@ void handleSave() {
   }
   if (in.has("fishmodel"))
     fishModel = sanitizeField(in.arg("fishmodel"), DEFAULT_FISH_TTS_MODEL);
-  if (in.has("fishvoice"))
+  if (in.has("fishvoice")) {
     fishVoice = sanitizeField(in.arg("fishvoice"));
+    if (fishVoice.equalsIgnoreCase("default")) {
+      fishVoice = "";
+    } else {
+      int q = fishVoice.indexOf('?');
+      if (q >= 0)
+        fishVoice = fishVoice.substring(0, q);
+      int sl = fishVoice.lastIndexOf('/');
+      if (sl >= 0)
+        fishVoice = fishVoice.substring(sl + 1);
+      fishVoice.trim();
+    }
+  }
   if (in.has("geminittsurl"))
     geminiTtsEndpoint =
         sanitizeUrl(in.arg("geminittsurl"), DEFAULT_GEMINI_TTS_URL);

@@ -233,7 +233,15 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
             "-ar",
             str(SAMPLE_RATE),
             "-af",
-            "highpass=f=120,acompressor=threshold=-18dB:ratio=3:attack=5:release=60,volume=1.35",
+            (
+                "highpass=f=180,"
+                "equalizer=f=300:t=q:w=1.0:g=3.5,"
+                "equalizer=f=1500:t=q:w=0.9:g=2.0,"
+                "equalizer=f=5200:t=q:w=1.0:g=4.5,"
+                "lowpass=f=7600,"
+                "acompressor=threshold=-16dB:ratio=3.5:attack=4:release=50:makeup=3dB,"
+                "alimiter=limit=0.92:attack=2:release=25"
+            ),
             "pipe:1",
         ]
 

@@ -44,6 +44,10 @@ struct VadState {
     float speechActivityGate  = 0.0f;
     uint32_t speechSamples    = 0;
     uint32_t silenceSamples   = 0;
+    uint32_t sinceBestSamples = 0;
+    float prevBlkAvg          = 0.0f;
+    float prevBlkAvgBeforeOnset = 0.0f;
+    bool  hasPrevBlkBeforeOnset = false;
     uint32_t consecutiveSpeechBlocks = 0;
     uint32_t aboveGateSpikes  = 0;
     uint32_t sent             = 0;   // total samples processed
@@ -97,8 +101,12 @@ static void processBlock(VadState &s, float avg, bool inPreWake) {
             if (s.consecutiveSpeechBlocks >= 2 || avg >= s.speechActivityGate * ENTRY_HYST) {
                 s.speechStarted = true;
                 s.speechSamples = BLK * s.consecutiveSpeechBlocks;
-                s.peakSpeechEnergy = avg;
+                s.peakSpeechEnergy = s.hasPrevBlkBeforeOnset
+                    ? mymin(avg, s.prevBlkAvgBeforeOnset)
+                    : (avg * 0.5f);
+                s.prevBlkAvg = avg;
                 s.silenceSamples = 0;
+                s.sinceBestSamples = 0;
                 s.aboveGateSpikes = 0;
                 vadLog(s, "  [VAD] Speech started at %.2fs (level=%.0f gate=%.0f noise=%.0f%s)",
                        (float)s.sent / SAMPLE_RATE, avg, s.speechActivityGate, s.noiseFloor,
@@ -115,19 +123,42 @@ static void processBlock(VadState &s, float avg, bool inPreWake) {
                 vadLog(s, "  [VAD] No speech in first %.1fs; timeout", (float)INITIAL_TO / SAMPLE_RATE);
             }
         }
+        if (!s.speechStarted) {
+            s.prevBlkAvgBeforeOnset = avg;
+            s.hasPrevBlkBeforeOnset = true;
+        }
     } else {
-        if (avg > s.peakSpeechEnergy) s.peakSpeechEnergy = avg;
+        float smoothAvg = 0.5f * (avg + s.prevBlkAvg);
+        s.prevBlkAvg = avg;
+        if (s.silenceSamples == 0 && smoothAvg > s.peakSpeechEnergy) s.peakSpeechEnergy = smoothAvg;
+        if (avg >= s.peakSpeechEnergy * 0.70f)
+            s.sinceBestSamples = 0;
+        else
+            s.sinceBestSamples += BLK;
+
+        constexpr float FOREGROUND_REL = 0.38f;
+        const float foregroundGate =
+            (s.speechSamples >= MIN_SPEECH && s.peakSpeechEnergy >= 600.0f)
+                ? mymax(s.speechActivityGate,
+                        s.noiseFloor + (s.peakSpeechEnergy - s.noiseFloor) * FOREGROUND_REL)
+                : s.speechActivityGate;
+        const bool strongSpeech = (avg >= foregroundGate) && (avg >= silGate);
 
         if (avg >= silGate) {
             if (s.silenceSamples == 0) {
                 s.speechSamples += BLK;
                 s.aboveGateSpikes = 0;
             } else {
-                s.aboveGateSpikes++;
-                if (avg >= s.speechActivityGate || s.aboveGateSpikes >= 2) {
-                    s.speechSamples += BLK * s.aboveGateSpikes;
-                    s.silenceSamples = 0;
+                if (strongSpeech) {
+                    s.aboveGateSpikes++;
+                    if (avg >= foregroundGate * 1.15f || s.aboveGateSpikes >= 2) {
+                        s.speechSamples += BLK * s.aboveGateSpikes;
+                        s.silenceSamples = 0;
+                        s.aboveGateSpikes = 0;
+                    }
+                } else {
                     s.aboveGateSpikes = 0;
+                    s.silenceSamples += BLK;
                 }
             }
         } else {
@@ -135,26 +166,26 @@ static void processBlock(VadState &s, float avg, bool inPreWake) {
             s.silenceSamples += BLK;
             s.noiseFloor = mymin(400.0f,
                 s.noiseFloor * (1.0f - NOISE_EMA * 0.5f) + avg * (NOISE_EMA * 0.5f));
+        }
 
-            // Endpointing NEVER triggers inside pre-wake buffer!
-            if (!inPreWake && s.speechSamples >= MIN_SPEECH) {
-                if (s.silenceSamples >= TRAILING) {
-                    s.captureStopped = true;
-                    s.endpointKind = "trailing";
-                    s.endpointAt = s.sent;
-                    vadLog(s, "  [VAD] Endpoint (trailing) at %.2fs speech=%.2fs sil=%lums "
-                           "noise=%.0f peak=%.0f silGate=%.0f",
-                           (float)s.sent / SAMPLE_RATE, (float)s.speechSamples / SAMPLE_RATE,
-                           (unsigned long)(s.silenceSamples * 1000UL / SAMPLE_RATE),
-                           s.noiseFloor, s.peakSpeechEnergy, silGate);
-                } else if (s.silenceSamples >= MAXSIL) {
-                    s.captureStopped = true;
-                    s.endpointKind = "hard-cap";
-                    s.endpointAt = s.sent;
-                    vadLog(s, "  [VAD] Endpoint (hard-cap) at %.2fs sil=%lums",
-                           (float)s.sent / SAMPLE_RATE,
-                           (unsigned long)(s.silenceSamples * 1000UL / SAMPLE_RATE));
-                }
+        // Endpointing NEVER triggers inside pre-wake buffer!
+        if (!inPreWake && s.speechSamples >= MIN_SPEECH) {
+            if (s.silenceSamples >= TRAILING) {
+                s.captureStopped = true;
+                s.endpointKind = "trailing";
+                s.endpointAt = s.sent;
+                vadLog(s, "  [VAD] Endpoint (trailing) at %.2fs speech=%.2fs sil=%lums "
+                       "noise=%.0f peak=%.0f silGate=%.0f",
+                       (float)s.sent / SAMPLE_RATE, (float)s.speechSamples / SAMPLE_RATE,
+                       (unsigned long)(s.silenceSamples * 1000UL / SAMPLE_RATE),
+                       s.noiseFloor, s.peakSpeechEnergy, silGate);
+            } else if (s.sinceBestSamples >= MAXSIL) {
+                s.captureStopped = true;
+                s.endpointKind = "hard-cap";
+                s.endpointAt = s.sent;
+                vadLog(s, "  [VAD] Endpoint (hard-cap) at %.2fs since-best=%lums",
+                       (float)s.sent / SAMPLE_RATE,
+                       (unsigned long)(s.sinceBestSamples * 1000UL / SAMPLE_RATE));
             }
         }
     }
@@ -182,7 +213,7 @@ static VadState runSim(const SimConfig &cfg) {
             samples.push_back(seg.second);
     }
 
-    const int MAX_SAMPLES = SAMPLE_RATE * 7;
+    const int MAX_SAMPLES = SAMPLE_RATE * 15;
     uint32_t total = (uint32_t)samples.size();
     if (total > (uint32_t)MAX_SAMPLES) total = MAX_SAMPLES;
 
@@ -232,13 +263,18 @@ static VadState runSim(const SimConfig &cfg) {
             s.speechStarted = false;
             s.speechSamples = 0;
             s.silenceSamples = 0;
+            s.sinceBestSamples = 0;
             s.aboveGateSpikes = 0;
             s.consecutiveSpeechBlocks = 0;
+            s.peakSpeechEnergy = 0.0f;
+            s.prevBlkAvgBeforeOnset = 0.0f;
+            s.hasPrevBlkBeforeOnset = false;
             vadLog(s, "  [PRE-WAKE] Wake word concluded with pause; waiting for command in live audio");
         } else {
             s.silenceSamples = 0;
             s.aboveGateSpikes = 0;
         }
+        s.sinceBestSamples = 0;
     }
 
     // Live mic recording loop
@@ -433,6 +469,115 @@ int main() {
         c.expectedSilMs_lo = 450;
         c.expectedSilMs_hi = 700;
         runTest(c);
+    }
+
+    // Test 8: TV-like steady background at 50% of speaker peak (10s) with production 1400/2600 defaults
+    {
+        sttTrailingMs   = 1400;
+        sttRelK         = 0.30f;
+        sttMaxSilenceMs = 2600;
+        SimConfig c;
+        c.name = "8. TV-like 50%-peak input (10s) -> endpoint within 1.4s-2.6s (not 15s)";
+        c.usePreWake = false;
+        c.segments = {
+            { SAMPLE_RATE * 250 / 1000, 150.0f },     // 250ms calib noise
+            { SAMPLE_RATE * 1000 / 1000, 3000.0f },   // 1s user speech (peak=3000)
+            { SAMPLE_RATE * 10000 / 1000, 1500.0f }   // 10s steady TV at 50% of peak (1500)
+        };
+        c.expectedKind = "hard-cap";
+        runTest(c);
+        sttTrailingMs   = 450;
+        sttRelK         = 0.20f;
+        sttMaxSilenceMs = 1200;
+    }
+
+    // Test 9 (outlier): quiet calibration, single 4x spike block, 3s normal speech, then silence
+    {
+        sttTrailingMs   = 1400;
+        sttRelK         = 0.30f;
+        sttMaxSilenceMs = 2600;
+        SimConfig c;
+        c.name = "9. Outlier spike + 3s normal speech -> must not cut mid-speech";
+        c.usePreWake = false;
+        c.segments = {
+            { SAMPLE_RATE * 250 / 1000, 150.0f },     // 250ms calib noise (noiseFloor=150)
+            { SAMPLE_RATE * 50 / 1000, 3200.0f },     // single 50ms 4x-ish spike block
+            { SAMPLE_RATE * 3000 / 1000, 1600.0f },   // 3s normal speech (50% of spike)
+            { SAMPLE_RATE * 3000 / 1000, 60.0f }      // 3s silence
+        };
+        c.expectedKind = "trailing";
+        runTest(c);
+        sttTrailingMs   = 450;
+        sttRelK         = 0.20f;
+        sttMaxSilenceMs = 1200;
+    }
+
+    // Test 10 (pre-wake carry): 2.5s pre-wake silence (after brief speech), then live command speech
+    {
+        sttTrailingMs   = 1400;
+        sttRelK         = 0.30f;
+        sttMaxSilenceMs = 2600;
+        SimConfig c;
+        c.name = "10. Pre-wake carry: 2.5s pre-wake silence + live command -> no cut during command";
+        c.usePreWake = true;
+        c.preWakeSamples = (SAMPLE_RATE * 2800) / 1000; // 2.8s pre-wake
+        c.segments = {
+            { SAMPLE_RATE * 300 / 1000, 3000.0f },    // brief pre-wake speech
+            { SAMPLE_RATE * 2500 / 1000, 120.0f },    // 2.5s pre-wake silence
+            { SAMPLE_RATE * 1500 / 1000, 2500.0f },   // 1.5s live command speech
+            { SAMPLE_RATE * 2500 / 1000, 80.0f }      // 2.5s silence after command
+        };
+        c.expectedKind = "trailing";
+        runTest(c);
+        sttTrailingMs   = 450;
+        sttRelK         = 0.20f;
+        sttMaxSilenceMs = 1200;
+    }
+
+    // Test 11 (TV dominates peak): calib + loud TV (3000) + 1s user speech (1000) + steady TV silence (3000)
+    {
+        sttTrailingMs   = 1400;
+        sttRelK         = 0.30f;
+        sttMaxSilenceMs = 2600;
+        SimConfig c;
+        c.name = "11. TV dominates peak [KNOWN LIMITATION: energy-only TV dominance]";
+        c.usePreWake = false;
+        c.segments = {
+            { SAMPLE_RATE * 250 / 1000, 150.0f },     // 250ms calib noise
+            { SAMPLE_RATE * 500 / 1000, 3000.0f },    // loud steady TV (~3000) sets peak
+            { SAMPLE_RATE * 1000 / 1000, 1000.0f },   // 1s quieter user speech (~1000)
+            { SAMPLE_RATE * 10000 / 1000, 3000.0f }   // silence where steady TV stays loud
+        };
+        c.expectedKind = "hard-cap";
+        printf("  KNOWN LIMITATION: energy-only TV dominance\n");
+        runTest(c);
+        sttTrailingMs   = 450;
+        sttRelK         = 0.20f;
+        sttMaxSilenceMs = 1200;
+    }
+
+    // Test 12 (real pause stays): 1s speech, 1.0s silence pause, 1s speech, 2.5s final silence -> only ends at end
+    {
+        sttTrailingMs   = 1400;
+        sttRelK         = 0.30f;
+        sttMaxSilenceMs = 2600;
+        SimConfig c;
+        c.name = "12. Real 1.0s mid-utterance pause -> no cut mid-speech, ends at final silence";
+        c.usePreWake = false;
+        c.segments = {
+            { SAMPLE_RATE * 250 / 1000, 150.0f },     // 250ms calib noise
+            { SAMPLE_RATE * 1000 / 1000, 2000.0f },   // 1.0s speech part 1
+            { SAMPLE_RATE * 1000 / 1000, 100.0f },    // 1.0s real pause (< 1.4s trailing)
+            { SAMPLE_RATE * 1000 / 1000, 2000.0f },   // 1.0s speech part 2
+            { SAMPLE_RATE * 2500 / 1000, 100.0f }     // 2.5s final silence
+        };
+        c.expectedKind = "trailing";
+        c.expectedSilMs_lo = 1350;
+        c.expectedSilMs_hi = 1500;
+        runTest(c);
+        sttTrailingMs   = 450;
+        sttRelK         = 0.20f;
+        sttMaxSilenceMs = 1200;
     }
 
     printf("===== Results: %d passed, %d failed =====\n", gPass, gFail);

@@ -1,5 +1,5 @@
 #include "hardware/AudioEngine.h"
-#include "config/AppConfig.h"
+#include "config/HardwareConfig.h"
 #include "core/Timing.h"
 #include "hardware/WakeWordEngine.h"
 #include "hardware/shinchan_dance_audio.h"

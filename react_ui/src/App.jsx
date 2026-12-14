@@ -11,7 +11,7 @@ import MobileBottomDock from './components/MobileBottomDock'
 import Toast from './components/Toast'
 import KiwiLogo from './components/KiwiLogo'
 import ThemeToggle from './components/ThemeToggle'
-import { RotateCw } from 'lucide-react'
+import { RotateCw } from './components/Icons'
 
 class TabErrorBoundary extends React.Component {
   constructor(props) {
@@ -33,26 +33,19 @@ class TabErrorBoundary extends React.Component {
     if (this.state.error) {
       return (
         <div
-          style={{
-            padding: '24px',
-            margin: '16px 0',
-            borderRadius: '16px',
-            border: '1px solid rgba(239, 68, 68, 0.45)',
-            background: 'rgba(239, 68, 68, 0.10)',
-            color: 'var(--text-primary, #f8fafc)',
-          }}
-        >
-          <div style={{ fontWeight: 700, fontSize: '15px', marginBottom: '6px' }}>
+          className="u102" style={{ padding: '24px', margin: '16px 0', borderRadius: '16px', background: 'rgba(239, 68, 68, 0.10)', color: 'var(--text-primary, #f8fafc)' }}
+>
+          <div className="u3 u122 u40">
             Something went wrong rendering this tab
           </div>
-          <div style={{ fontSize: '13px', opacity: 0.85, marginBottom: '12px', fontFamily: 'monospace' }}>
+          <div className="u52 u111 u43 u59">
             {String(this.state.error?.message || this.state.error)}
           </div>
           <button
             type="button"
             className="btn-secondary"
             onClick={() => this.setState({ error: null })}
-          >
+>
             Retry
           </button>
         </div>
@@ -346,7 +339,7 @@ export default function App() {
       actionSeqRef.current += 1
       fastPollUntilRef.current = Date.now() + 2500
       const qIdx = endpointAndQuery.indexOf('?')
-      const params = new URLSearchParams(qIdx >= 0 ? endpointAndQuery.slice(qIdx + 1) : '')
+      const params = new URLSearchParams(qIdx>= 0 ? endpointAndQuery.slice(qIdx + 1) : '')
       const timeoutMs =
         (extraBodyParams && extraBodyParams.ask != null) || params.has('ask') ? 15000 : 8000
       let encodedBody = null
@@ -372,7 +365,7 @@ export default function App() {
           method: 'POST',
           signal: AbortSignal.timeout(timeoutMs)
         }
-        if (Object.keys(headers).length > 0) fetchOpts.headers = headers
+        if (Object.keys(headers).length> 0) fetchOpts.headers = headers
         if (encodedBody !== null) fetchOpts.body = encodedBody
         return fetch(`${getBaseUrl()}${endpointAndQuery}`, fetchOpts)
       }
@@ -665,7 +658,7 @@ export default function App() {
     try {
       const results = await Promise.allSettled([fetchStatus(), fetchConfig()])
       const okCount = results.filter((r) => r.status === 'fulfilled' && r.value).length
-      showToast(okCount > 0 ? 'Telemetry refreshed!' : 'Could not reach Kiwi — device offline')
+      showToast(okCount> 0 ? 'Telemetry refreshed!' : 'Could not reach Kiwi — device offline')
     } finally {
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
       refreshTimerRef.current = setTimeout(() => {
@@ -743,7 +736,7 @@ export default function App() {
               className="mobile-user-pill"
               aria-label="Hard Refresh Page"
               title="Tap to hard refresh page"
-            >
+>
               <div className="mobile-avatar">
                 <KiwiLogo size={26} />
               </div>
@@ -763,7 +756,7 @@ export default function App() {
                 className="mobile-icon-circle-btn"
                 aria-label="Refresh Telemetry"
                 title="Refresh telemetry"
-              >
+>
                 <RotateCw size={15} className={refreshing ? 'spin-anim' : ''} />
               </button>
             </div>
@@ -772,9 +765,9 @@ export default function App() {
           {/* Active View Switcher */}
           <div
             key={activeTab}
-            className="flux-tab-enter"
-            style={{ width: '100%', flex: 1, display: 'flex', flexDirection: 'column' }}
-          >
+            className="flux-tab-enter u30 u31 u0 u15"
+            
+>
             <TabErrorBoundary>
               {activeTab === 'live' && (
                 <HomeView

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react'
 import {
   Wifi, Key, Mic, Brain, Volume2, Hand, CloudSun, Mail, Sparkles, User, Save, RefreshCw,
   Plus, Trash2, CheckCircle2, Eye, EyeOff, ChevronDown, X
-} from 'lucide-react'
+} from './Icons'
 import FluxSelect from './FluxSelect'
 import { Tooltip } from './Tooltip'
 import WakeSlider from './ui/WakeSlider'
@@ -32,7 +32,7 @@ const API_KEY_FIELDS = [
 const VAD_FIELDS = [
   { name: 'stt_trail_ms', label: 'Trailing Silence Cutoff', min: 100, max: 4000, step: 50, unit: 'ms', decimals: 0, hint: 'Default 1400 ms wait after speech finishes.' },
   { name: 'stt_noise_k', label: 'Noise Floor Multiplier (K_noise)', min: 1.1, max: 10.0, step: 0.1, unit: 'x', decimals: 1, hint: 'Default 2.2x. Speech gate = noiseFloor * K.' },
-  { name: 'stt_rel_k', label: 'Relative Peak Multiplier (K_rel)', min: 0.05, max: 1.0, step: 0.05, unit: '', decimals: 2, hint: 'Default 0.20 (20%) silence threshold.' },
+  { name: 'stt_rel_k', label: 'Relative Peak Multiplier (K_rel)', min: 0.05, max: 1.0, step: 0.05, unit: '', decimals: 2, hint: 'Default 0.30 silence threshold (fraction of peak above noise).' },
   { name: 'stt_max_sil', label: 'Max Silence Hard-Cap', min: 300, max: 6000, step: 100, unit: 'ms', decimals: 0, hint: 'Default 2600 ms hard cutoff.' }
 ]
 
@@ -206,6 +206,8 @@ const TTS_SARVAM_VOICES = [
 
 const TTS_FISH_MODELS = [
   { val: 's2.1-pro-free', lbl: 's2.1-pro-free' },
+  { val: 's3-pro-free', lbl: 's3-pro-free' },
+  { val: 's3-pro', lbl: 's3-pro' },
   { val: 's1', lbl: 's1' },
   { val: 'speech-1.5', lbl: 'speech-1.5' }
 ]
@@ -248,23 +250,8 @@ function PasswordEyeBtn({ visible, onClick, label }) {
       type="button"
       onClick={onClick}
       aria-label={label}
-      style={{
-        position: 'absolute',
-        right: 0,
-        top: '50%',
-        transform: 'translateY(-50%)',
-        background: 'transparent',
-        border: 'none',
-        color: 'var(--text-muted)',
-        cursor: 'pointer',
-        minWidth: '44px',
-        minHeight: '44px',
-        padding: 0,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center'
-      }}
-    >
+      className="u75 u29 u26 u2 u9 u88 u60 u44 u0 u1 u33" style={{ right: 0, top: '50%', transform: 'translateY(-50%)' }}
+>
       {visible ? <EyeOff size={15} /> : <Eye size={15} />}
     </button>
   )
@@ -664,11 +651,11 @@ export default function SettingsView({
     const entry = rel ? `${name} (${rel})` : name
     const key = name.toLowerCase()
     const nextList = [...familyMembers]
-    const existingIdx = (editingFamIdx !== null && editingFamIdx >= 0 && editingFamIdx < nextList.length)
+    const existingIdx = (editingFamIdx !== null && editingFamIdx>= 0 && editingFamIdx < nextList.length)
       ? editingFamIdx
       : nextList.findIndex((item) => formatFamilyMember(item).name.toLowerCase() === key)
 
-    if (existingIdx >= 0) nextList[existingIdx] = entry
+    if (existingIdx>= 0) nextList[existingIdx] = entry
     else nextList.push(entry)
 
     const updated = nextList.join(', ')
@@ -682,7 +669,7 @@ export default function SettingsView({
     dirtyFieldsRef.current.add('mem_friends')
     setFormData((prev) => ({ ...prev, mem_friends: updated }))
     resetFamilyDraft()
-    onToast(existingIdx >= 0 ? 'Updated family/friend!' : 'Added to family & friends!')
+    onToast(existingIdx>= 0 ? 'Updated family/friend!' : 'Added to family & friends!')
   }
 
   const handleRemoveFamily = async (idx) => {
@@ -845,11 +832,11 @@ export default function SettingsView({
   const showTab = (tabId) => activeSection === 'all' || activeSection === tabId
 
   return (
-    <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+    <form onSubmit={handleSubmit} className="u0 u15 u89">
 
       {/* Top Header Bar & Filter Tabs */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+      <div className="u0 u15 u36">
+        <div className="u0 u5 u1 u36 u12">
           <h1 className="flux-main-title">System Settings</h1>
           <button
             type="submit"
@@ -862,7 +849,7 @@ export default function SettingsView({
               fontWeight: 700,
               borderColor: 'var(--border-dark)'
             }}
-          >
+>
             {saved ? <CheckCircle2 size={14} /> : (saving ? <RefreshCw size={14} className="spin-fast" /> : <Save size={14} />)}
             <span>{saved ? 'Saved' : (saving ? 'Saving...' : 'Save')}</span>
           </button>
@@ -891,7 +878,7 @@ export default function SettingsView({
                   border: active ? '1px solid var(--border-dark)' : '1px solid var(--border-light)',
                   transition: 'all 0.14s ease'
                 }}
-              >
+>
                 {tab.lbl}
               </button>
             )
@@ -914,40 +901,29 @@ export default function SettingsView({
                 disabled={scanningWifi}
                 className="flux-btn"
                 style={{ ...neutralBtnStyle, padding: '6px 13px', fontSize: '11.5px' }}
-              >
+>
                 <RefreshCw size={12} className={scanningWifi ? 'spin-fast' : ''} />
                 <span>{scanningWifi ? 'Scanning...' : 'Scan'}</span>
               </button>
             </Tooltip>
           </div>
 
-          {wifiNetworks.length > 0 && (
+          {wifiNetworks.length> 0 && (
             <div style={{ ...subPanelStyle, marginBottom: '14px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: '10.5px', fontWeight: 700, color: 'var(--text-muted)' }}>
+              <div className="u0 u5 u1">
+                <span className="u24 u3 u2">
                   DETECTED 2.4GHz NETWORKS
                 </span>
                 <button
                   type="button"
                   onClick={() => setWifiNetworks([])}
-                  style={{
-                    background: 'transparent',
-                    border: 'none',
-                    color: 'var(--text-muted)',
-                    cursor: 'pointer',
-                    padding: 0,
-                    minWidth: '44px',
-                    minHeight: '44px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center'
-                  }}
+                  className="u29 u26 u2 u9 u44 u88 u60 u0 u1 u33"
                   aria-label="Clear scan results"
-                >
+>
                   <X size={13} />
                 </button>
               </div>
-              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+              <div className="u0 u8 u12">
                 {(() => {
                   const seenWifi = new Map()
                   return wifiNetworks.map((net) => {
@@ -971,9 +947,9 @@ export default function SettingsView({
                           color: 'var(--text-dark)',
                           border: net.ssid === formData.ssid ? '1px solid var(--border-dark)' : '1px solid var(--border-light)'
                         }}
-                      >
+>
                         <span>{net.ssid}</span>
-                        <span style={{ fontSize: '10px', color: 'var(--text-muted)' }}>({net.rssi} dBm)</span>
+                        <span className="u19 u2">({net.rssi} dBm)</span>
                       </button>
                     )
                   })
@@ -1000,7 +976,7 @@ export default function SettingsView({
 
             <div>
               <label htmlFor="cfg-pass" style={fieldLabelStyle}>WI-FI PASSWORD</label>
-              <div style={{ position: 'relative' }}>
+              <div className="u64">
                 <input
                   id="cfg-pass"
                   type={showPass ? 'text' : 'password'}
@@ -1010,8 +986,8 @@ export default function SettingsView({
                   autoComplete="new-password"
                   maxLength={63}
                   placeholder="Enter password"
-                  className="flux-field-input"
-                  style={{ paddingRight: '44px' }}
+                  className="flux-field-input u115"
+                  
                 />
                 <PasswordEyeBtn
                   visible={showPass}
@@ -1022,12 +998,12 @@ export default function SettingsView({
             </div>
           </div>
 
-          {savedWifis.length > 0 && (
-            <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px solid var(--border-light)' }}>
-              <div style={{ fontSize: '10.5px', fontWeight: 700, color: 'var(--text-muted)', letterSpacing: '0.04em', marginBottom: '6px' }}>
+          {savedWifis.length> 0 && (
+            <div className="u87 u116 u41">
+              <div className="u24 u3 u2 u46 u40">
                 SAVED WI-FI NETWORKS (AUTO-SWITCH · UP TO 3)
               </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+              <div className="u0 u12 u8">
                 {savedWifis.map((s, idx) => (
                   <span
                     key={s + idx}
@@ -1043,7 +1019,7 @@ export default function SettingsView({
                       color: idx === 0 ? '#0EA5E9' : 'var(--text-dark)',
                       border: idx === 0 ? '1px solid rgba(14, 165, 233, 0.4)' : '1px solid var(--border-light)'
                     }}
-                  >
+>
                     <span>{idx === 0 ? '★ ' : ''}{s}</span>
                     <button
                       type="button"
@@ -1089,7 +1065,7 @@ export default function SettingsView({
                         fontSize: '13px',
                         lineHeight: 1
                       }}
-                    >
+>
                       ×
                     </button>
                   </span>
@@ -1115,7 +1091,7 @@ export default function SettingsView({
                 onChange={(e) => setShowAllKeys(e.target.checked)}
               />
               <span className="flux-toggle-slider" />
-              <span style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--text-muted)' }}>
+              <span className="u23 u13 u2">
                 Show All
               </span>
             </label>
@@ -1127,7 +1103,7 @@ export default function SettingsView({
               return (
                 <div key={field.name}>
                   <label htmlFor={`cfg-${field.name}`} style={fieldLabelStyle}>{field.label}</label>
-                  <div style={{ position: 'relative' }}>
+                  <div className="u64">
                     <input
                       id={`cfg-${field.name}`}
                       type={isVisible ? 'text' : 'password'}
@@ -1166,7 +1142,7 @@ export default function SettingsView({
             </span>
           </div>
 
-          <div className="flux-grid-2" style={{ marginBottom: '14px' }}>
+          <div className="flux-grid-2 u48">
             <div>
               <label htmlFor="cfg-sttprovider" style={fieldLabelStyle}>STT PROVIDER</label>
               <FluxSelect
@@ -1193,7 +1169,7 @@ export default function SettingsView({
           <div style={{ ...subPanelStyle, marginBottom: '12px' }}>
             {formData.sttprovider === 'sarvam' && (
               <div>
-                <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Sarvam AI Settings</h3>
+                <h3 className="u27 u3 u4 u47">Sarvam AI Settings</h3>
                 <div className="flux-grid-2">
                   <div>
                     <label htmlFor="cfg-stturl" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
@@ -1217,7 +1193,7 @@ export default function SettingsView({
 
             {formData.sttprovider === 'groq' && (
               <div>
-                <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Groq Whisper Settings</h3>
+                <h3 className="u27 u3 u4 u47">Groq Whisper Settings</h3>
                 <div className="flux-grid-2">
                   <div>
                     <label htmlFor="cfg-groqstturl" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
@@ -1241,11 +1217,11 @@ export default function SettingsView({
           </div>
 
           <div style={{ ...subPanelStyle, marginBottom: '12px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: '12px', flexWrap: 'wrap' }}>
-              <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', margin: 0 }}>
+            <div className="u0 u5 u1 u45 u43 u12">
+              <h3 className="u27 u3 u4 u58">
                 Microphone &amp; Wake-Word Sensitivity
               </h3>
-              <label className="flux-toggle flux-toggle-sm" style={{ margin: 0, '--toggle-accent': '#0EA5E9' }}>
+              <label className="flux-toggle flux-toggle-sm u58 u68">
                 <input
                   type="checkbox"
                   name="ww_en"
@@ -1258,9 +1234,9 @@ export default function SettingsView({
                 </span>
               </label>
             </div>
-            <div style={{ marginBottom: '12px' }}>
+            <div className="u43">
               <span style={{ ...fieldLabelStyle, display: 'block', marginBottom: '6px', fontWeight: 600 }}>Wake Word Phrase (ww_model)</span>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+              <div className="u63 u7" style={{ gridTemplateColumns: '1fr 1fr' }}>
                 {WAKE_WORD_MODEL_OPTIONS.map((opt) => {
                   const active = String(formData.ww_model) === opt.val
                   return (
@@ -1281,18 +1257,18 @@ export default function SettingsView({
                         border: active ? '1px solid rgba(14, 165, 233, 0.45)' : '1px solid var(--border-light)',
                         transition: 'all 0.14s ease'
                       }}
-                    >
+>
                       {opt.val === '1' ? 'Kiwi' : 'Alexa'}
                     </button>
                   )
                 })}
               </div>
             </div>
-            <div className="flux-grid-2" style={{ gap: '14px', marginBottom: '12px' }}>
+            <div className="flux-grid-2 u53 u43">
               <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11.5px', marginBottom: '6px' }}>
-                  <span style={{ fontWeight: 600, color: 'var(--text-muted)' }}>Mic Boost Gain (ww_gain)</span>
-                  <strong style={{ color: 'var(--text-dark)', fontVariantNumeric: 'tabular-nums' }}>
+                <div className="u0 u5 u23 u40">
+                  <span className="u13 u2">Mic Boost Gain (ww_gain)</span>
+                  <strong className="u4 u51">
                     {Number(formData.ww_gain).toFixed(1)}x
                   </strong>
                 </div>
@@ -1317,9 +1293,9 @@ export default function SettingsView({
               </div>
 
               <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11.5px', marginBottom: '6px' }}>
-                  <span style={{ fontWeight: 600, color: 'var(--text-muted)' }}>Wake Threshold (ww_cutoff)</span>
-                  <strong style={{ color: 'var(--text-dark)', fontVariantNumeric: 'tabular-nums' }}>
+                <div className="u0 u5 u23 u40">
+                  <span className="u13 u2">Wake Threshold (ww_cutoff)</span>
+                  <strong className="u4 u51">
                     {Number(formData.ww_cutoff).toFixed(2)}
                   </strong>
                 </div>
@@ -1344,14 +1320,14 @@ export default function SettingsView({
               </div>
             </div>
 
-            <div className="flux-grid-2" style={{ alignItems: 'center', gap: '12px' }}>
+            <div className="flux-grid-2 u1 u36">
               <div>
                 <label htmlFor="cfg-mic_mode" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Microphone Channel (micslot)</label>
                 <FluxSelect id="cfg-mic_mode" name="mic_mode" value={formData.mic_mode} onChange={handleChange} options={MIC_MODE_OPTIONS} />
               </div>
 
-              <div style={{ paddingTop: '14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                <label className="flux-toggle" style={{ '--toggle-accent': '#0EA5E9' }}>
+              <div className="u0 u15 u45" style={{ paddingTop: '14px' }}>
+                <label className="flux-toggle u68">
                   <input
                     type="checkbox"
                     name="fup_q"
@@ -1359,7 +1335,7 @@ export default function SettingsView({
                     onChange={handleChange}
                   />
                   <span className="flux-toggle-slider" />
-                  <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
+                  <span className="u11 u3 u4">
                     Listen on ? (4s Follow-up)
                   </span>
                 </label>
@@ -1372,7 +1348,7 @@ export default function SettingsView({
                     onChange={handleChange}
                   />
                   <span className="flux-toggle-slider" />
-                  <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>
+                  <span className="u11 u3 u4">
                     Secondary Spike Trigger (ww_spike)
                   </span>
                 </label>
@@ -1384,22 +1360,10 @@ export default function SettingsView({
             <button
               type="button"
               onClick={() => setShowVad(!showVad)}
-              style={{
-                width: '100%',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '8px',
-                background: 'transparent',
-                border: 'none',
-                padding: 0,
-                cursor: 'pointer',
-                color: 'var(--text-dark)',
-                fontFamily: 'inherit'
-              }}
-            >
-              <span style={{ fontSize: '12.5px', fontWeight: 700 }}>Adaptive Voice Detection (VAD)</span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--text-muted)', fontWeight: 600 }}>
+              className="u30 u0 u1 u5 u7 u29 u26 u44 u9 u4 u17"
+>
+              <span className="u27 u3">Adaptive Voice Detection (VAD)</span>
+              <span className="u14 u1 u8 u18 u2 u13">
                 <span>{formData.stt_trail_ms} ms</span>
                 <ChevronDown
                   size={14}
@@ -1409,15 +1373,15 @@ export default function SettingsView({
             </button>
 
             {showVad && (
-              <div className="flux-grid-2" style={{ gap: '14px', marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--border-light)' }}>
+              <div className="flux-grid-2 u53 u87 u73 u41">
                 {VAD_FIELDS.map((v) => {
                   const numVal = Number(formData[v.name])
-                  const dispVal = v.decimals > 0 ? numVal.toFixed(v.decimals) : Math.round(numVal)
+                  const dispVal = v.decimals> 0 ? numVal.toFixed(v.decimals) : Math.round(numVal)
                   return (
                     <div key={v.name}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11.5px', marginBottom: '6px', gap: '6px' }}>
-                        <span style={{ fontWeight: 600, color: 'var(--text-muted)' }}>{v.label}</span>
-                        <strong style={{ color: 'var(--text-dark)', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
+                      <div className="u0 u5 u23 u40 u8">
+                        <span className="u13 u2">{v.label}</span>
+                        <strong className="u4 u51 u22">
                           {dispVal}{v.unit ? ` ${v.unit}` : ''}
                         </strong>
                       </div>
@@ -1434,13 +1398,13 @@ export default function SettingsView({
                         trackColor="var(--slider-track)"
                         crestColor="#38BDF8"
                         onChange={(nextVal) => {
-                          const normalized = v.decimals > 0 ? Number(nextVal.toFixed(v.decimals)) : Math.round(nextVal)
+                          const normalized = v.decimals> 0 ? Number(nextVal.toFixed(v.decimals)) : Math.round(nextVal)
                           dirtyFieldsRef.current.add(v.name)
                           setFormData((prev) => ({ ...prev, [v.name]: normalized }))
                         }}
                         ariaLabel={v.label}
                       />
-                      <span style={{ fontSize: '10px', color: 'var(--text-muted)', display: 'block', marginTop: '4px' }}>{v.hint}</span>
+                      <span className="u19 u2 u37 u117">{v.hint}</span>
                     </div>
                   )
                 })}
@@ -1460,7 +1424,7 @@ export default function SettingsView({
             </span>
           </div>
 
-          <div className="flux-grid-2" style={{ marginBottom: '14px' }}>
+          <div className="flux-grid-2 u48">
             <div>
               <label htmlFor="cfg-llmprovider" style={fieldLabelStyle}>LLM PROVIDER</label>
               <FluxSelect
@@ -1498,7 +1462,7 @@ export default function SettingsView({
           <div style={subPanelStyle}>
             {formData.llmprovider === 'gemini' && (
               <div>
-                <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Gemini Model &amp; Settings</h3>
+                <h3 className="u27 u3 u4 u47">Gemini Model &amp; Settings</h3>
                 <div className="flux-grid-2">
                   <div>
                     <label htmlFor="cfg-llmmodel" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
@@ -1521,7 +1485,7 @@ export default function SettingsView({
 
             {formData.llmprovider === 'groq' && (
               <div>
-                <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Groq Model &amp; Settings</h3>
+                <h3 className="u27 u3 u4 u47">Groq Model &amp; Settings</h3>
                 <div className="flux-grid-2">
                   <div>
                     <label htmlFor="cfg-groqmodel" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Model</label>
@@ -1555,7 +1519,7 @@ export default function SettingsView({
             </span>
           </div>
 
-          <div style={{ marginBottom: '14px' }}>
+          <div className="u48">
             <label htmlFor="cfg-ttsprovider" style={fieldLabelStyle}>TTS PROVIDER</label>
             <FluxSelect
               id="cfg-ttsprovider"
@@ -1569,7 +1533,7 @@ export default function SettingsView({
           <div style={subPanelStyle}>
             {formData.ttsprovider === 'sarvam' && (
               <div>
-                <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Sarvam TTS Settings</h3>
+                <h3 className="u27 u3 u4 u47">Sarvam TTS Settings</h3>
                 <div className="flux-grid-autofit">
                   <div>
                     <label htmlFor="cfg-ttsurl" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
@@ -1593,15 +1557,15 @@ export default function SettingsView({
                 </div>
 
                 {/* Sarvam Voice Speed (Pace: 0.75x - 1.35x) */}
-                <div style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px solid var(--border-light)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px', flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-muted)' }}>
+                <div className="u82 u73 u41">
+                  <div className="u0 u5 u1 u38 u7 u12">
+                    <span className="u11 u13 u2">
                       Voice Speed (Pace):{' '}
-                      <strong style={{ color: 'var(--text-dark)', fontVariantNumeric: 'tabular-nums' }}>
+                      <strong className="u4 u51">
                         {Number(formData.tts_pace ?? 1.0).toFixed(2)}x
                       </strong>
                     </span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                    <div className="u0 u1 u28 u12">
                       {[
                         { val: 0.85, lbl: 'Slow 0.85x' },
                         { val: 1.0, lbl: 'Normal 1.0x' },
@@ -1635,7 +1599,7 @@ export default function SettingsView({
                               border: active ? '1px solid #0EA5E9' : '1px solid var(--border-light)',
                               color: active ? '#0284C7' : 'var(--text-muted)'
                             }}
-                          >
+>
                             {preset.lbl}
                           </button>
                         )
@@ -1677,7 +1641,7 @@ export default function SettingsView({
 
             {formData.ttsprovider === 'fish' && (
               <div>
-                <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Fish Audio Settings</h3>
+                <h3 className="u27 u3 u4 u47">Fish Audio Settings</h3>
                 <div className="flux-grid-autofit">
                   <div>
                     <label htmlFor="cfg-fishurl" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
@@ -1719,39 +1683,24 @@ export default function SettingsView({
                     />
 
                     {TTS_FISH_VOICES.some((v) => v.val === formData.fishvoice && v.val !== '' && v.val !== '__custom__') && !customFishVoice && (
-                      <div style={{
-                        marginTop: '6px',
-                        fontSize: '10px',
-                        fontFamily: 'monospace',
-                        color: 'var(--text-muted)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '4px',
-                        wordBreak: 'break-all'
-                      }}>
-                        <span style={{ fontWeight: 700 }}>ID:</span>
-                        <span style={{
-                          color: 'var(--text-dark)',
-                          background: 'var(--card-muted)',
-                          padding: '1px 6px',
-                          borderRadius: '4px',
-                          border: '1px solid var(--border-light)'
-                        }}>
+                      <div className="u76 u19 u59 u2 u0 u1 u32" style={{ wordBreak: 'break-all' }}>
+                        <span className="u3">ID:</span>
+                        <span className="u4 u20 u108 u99 u6">
                           {formData.fishvoice}
                         </span>
                       </div>
                     )}
 
                     {(customFishVoice || (!TTS_FISH_VOICES.some((v) => v.val === formData.fishvoice) && formData.fishvoice && formData.fishvoice !== 'default')) && (
-                      <div style={{ marginTop: '8px' }}>
+                      <div className="u55">
                         <input
                           type="text"
                           name="fishvoice"
                           value={formData.fishvoice === 'default' ? '' : formData.fishvoice}
                           onChange={handleChange}
                           placeholder="Paste 32-character reference ID hex..."
-                          className="flux-field-input flux-field-input-card"
-                          style={{ fontFamily: 'monospace', fontSize: '11.5px' }}
+                          className="flux-field-input flux-field-input-card u59 u23"
+                          
                         />
                       </div>
                     )}
@@ -1762,7 +1711,7 @@ export default function SettingsView({
 
             {formData.ttsprovider === 'gemini' && (
               <div>
-                <h3 style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)', marginBottom: '10px' }}>Google Gemini TTS Settings</h3>
+                <h3 className="u27 u3 u4 u47">Google Gemini TTS Settings</h3>
                 <div className="flux-grid-autofit">
                   <div>
                     <label htmlFor="cfg-geminittsurl" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Endpoint</label>
@@ -1784,7 +1733,7 @@ export default function SettingsView({
                     <FluxSelect id="cfg-geminittsvoice" name="geminittsvoice" value={formData.geminittsvoice} onChange={handleChange} options={TTS_GEMINI_VOICES} />
                   </div>
                 </div>
-                <p style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '8px' }}>
+                <p className="u18 u2 u55">
                   Uses your Google Gemini API key automatically unless Gemini TTS API is set above.
                 </p>
               </div>
@@ -1809,17 +1758,17 @@ export default function SettingsView({
                 onChange={handleChange}
               />
               <span className="flux-toggle-slider" />
-              <span style={{ fontSize: '11.5px', fontWeight: 700, color: 'var(--text-dark)', whiteSpace: 'nowrap' }}>
+              <span className="u23 u3 u4 u22">
                 Touch Sound
               </span>
             </label>
           </div>
 
-          <div className="flux-grid-2" style={{ marginBottom: '16px', gap: '14px' }}>
+          <div className="flux-grid-2 u84 u53">
             <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '8px' }}>
-                <span style={{ fontWeight: 600, color: 'var(--text-muted)' }}>
-                  Debounce Sensitivity: <strong style={{ color: 'var(--text-dark)' }}>{formData.tch_deb} ms</strong>
+              <div className="u0 u5 u11 u38">
+                <span className="u13 u2">
+                  Debounce Sensitivity: <strong className="u4">{formData.tch_deb} ms</strong>
                 </span>
               </div>
               <WakeSlider
@@ -1843,10 +1792,10 @@ export default function SettingsView({
             </div>
 
             <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '8px' }}>
-                <span style={{ fontWeight: 600, color: 'var(--text-muted)' }}>
+              <div className="u0 u5 u11 u38">
+                <span className="u13 u2">
                   Eye Tween Speed (faceTweenMs):{' '}
-                  <strong style={{ color: 'var(--text-dark)' }}>
+                  <strong className="u4">
                     {Number(formData.face_tween) === 0 ? '0 ms (Instant)' : `${formData.face_tween} ms`}
                   </strong>
                 </span>
@@ -1873,21 +1822,13 @@ export default function SettingsView({
           </div>
 
           <div style={{ ...subPanelStyle, display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-              <span style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-dark)' }}>Top Head Sensor (GPIO 12)</span>
-              <span style={{
-                fontSize: '10px',
-                fontWeight: 700,
-                padding: '2px 8px',
-                borderRadius: '999px',
-                background: 'rgba(14, 165, 233, 0.12)',
-                color: '#0284C7',
-                border: '1px solid rgba(14, 165, 233, 0.25)'
-              }}>
+            <div className="u0 u1 u5 u7 u12">
+              <span className="u27 u3 u4">Top Head Sensor (GPIO 12)</span>
+              <span className="u19 u3 u66 u10 u107 u72 u90">
                 1-Sensor Mode
               </span>
             </div>
-            <div className="flux-grid-2" style={{ gap: '12px' }}>
+            <div className="flux-grid-2 u36">
               {TOP_TOUCH_FIELDS.map((f) => (
                 <div key={f.name}>
                   <label htmlFor={`cfg-${f.name}`} style={{ ...fieldLabelStyle, marginBottom: '4px', fontSize: '11px', fontWeight: 600 }}>{f.label}</label>
@@ -1895,13 +1836,7 @@ export default function SettingsView({
                 </div>
               ))}
             </div>
-            <div style={{
-              borderTop: '1px solid var(--border-light)',
-              paddingTop: '10px',
-              display: 'flex',
-              flexWrap: 'wrap',
-              gap: '6px'
-            }}>
+            <div className="u41 u116 u0 u12 u8">
               {[
                 '1× Busy: Stop / Dismiss',
                 '4× Tap: Tickle Laugh',
@@ -1910,16 +1845,8 @@ export default function SettingsView({
               ].map((tip) => (
                 <span
                   key={tip}
-                  style={{
-                    fontSize: '10.5px',
-                    fontWeight: 600,
-                    color: 'var(--text-muted)',
-                    background: 'var(--card-white)',
-                    border: '1px solid var(--border-light)',
-                    borderRadius: '999px',
-                    padding: '3px 9px'
-                  }}
-                >
+                  className="u24 u13 u2 u25 u6 u10 u104"
+>
                   {tip}
                 </span>
               ))}
@@ -1938,7 +1865,7 @@ export default function SettingsView({
             </span>
           </div>
 
-          <div style={{ marginBottom: '12px' }}>
+          <div className="u43">
             <label htmlFor="cfg-wthr-city" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>City Name</label>
             <input
               id="cfg-wthr-city"
@@ -1985,7 +1912,7 @@ export default function SettingsView({
             </div>
           </div>
 
-          <small style={{ display: 'block', marginTop: '8px', color: 'var(--text-muted)', fontSize: '12px' }}>
+          <small className="u37 u55 u2 u11">
             Used for Kiwi&apos;s OLED weather screen and local weather updates.
           </small>
         </div>
@@ -1994,19 +1921,19 @@ export default function SettingsView({
       {/* ================= CARD 7B: GMAIL BRIDGE ================= */}
       {showTab('gmail') && (
         <div className="flux-white-card">
-          <div className="flux-card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <div className="flux-card-header u0 u5 u1 u7 u12">
             <span className="flux-card-title">
               <Mail size={16} />
               <span>Gmail Bridge</span>
             </span>
-            {config?.email?.unread > 0 && (
-              <span style={{ fontSize: '11px', fontWeight: 700, padding: '2px 9px', borderRadius: '999px', background: 'rgba(14,165,233,0.14)', color: 'var(--accent-sky)' }}>
+            {config?.email?.unread> 0 && (
+              <span className="u18 u3 u10" style={{ padding: '2px 9px', background: 'rgba(14,165,233,0.14)', color: 'var(--accent-sky)' }}>
                 {config.email.unread} unread
               </span>
             )}
           </div>
 
-          <div style={{ marginBottom: '12px' }}>
+          <div className="u43">
             <label htmlFor="cfg-mail-url" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Apps Script Web App URL (or Deployment ID)</label>
             <input
               id="cfg-mail-url"
@@ -2019,10 +1946,10 @@ export default function SettingsView({
             />
           </div>
 
-          <div className="flux-grid-2" style={{ marginBottom: '12px' }}>
+          <div className="flux-grid-2 u43">
             <div>
               <label htmlFor="cfg-mail-tok" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Secret Token</label>
-              <div style={{ position: 'relative' }}>
+              <div className="u64">
                 <input
                   id="cfg-mail-tok"
                   type={showMailTok ? 'text' : 'password'}
@@ -2031,8 +1958,8 @@ export default function SettingsView({
                   onChange={handleChange}
                   autoComplete="off"
                   placeholder="kiwi_secret_9876"
-                  className="flux-field-input"
-                  style={{ paddingRight: '44px' }}
+                  className="flux-field-input u115"
+                  
                 />
                 <PasswordEyeBtn
                   visible={showMailTok}
@@ -2065,9 +1992,9 @@ export default function SettingsView({
             </div>
           </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px' }}>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12.5px', fontWeight: 600, cursor: 'pointer', color: 'var(--text-dark)' }}>
+          <div className="u0 u12 u1 u5 u45">
+            <div className="u0 u12 u53">
+              <label className="u14 u1 u74 u27 u13 u9 u4">
                 <input
                   type="checkbox"
                   name="mail_alrt"
@@ -2076,7 +2003,7 @@ export default function SettingsView({
                 />
                 Auto New-Mail Alerts
               </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12.5px', fontWeight: 600, cursor: 'pointer', color: 'var(--text-dark)' }}>
+              <label className="u14 u1 u74 u27 u13 u9 u4">
                 <input
                   type="checkbox"
                   name="mail_spk"
@@ -2114,7 +2041,7 @@ export default function SettingsView({
               }}
               className="flux-btn"
               style={{ ...neutralBtnStyle, padding: '6px 13px', fontSize: '12px' }}
-            >
+>
               {checkingMail ? <RefreshCw size={13} className="spin-fast" /> : <Mail size={13} />}
               <span>{checkingMail ? 'Checking...' : 'Check Mail Now'}</span>
             </button>
@@ -2137,12 +2064,12 @@ export default function SettingsView({
             </div>
           )}
 
-          <small style={{ display: 'block', marginTop: '8px', color: 'var(--text-muted)', fontSize: '12px' }}>
+          <small className="u37 u55 u2 u11">
             Ask Kiwi &ldquo;latest mail padh ke batao&rdquo; or &ldquo;koi naya email aaya kya?&rdquo; (OTP codes stay masked).
           </small>
 
-          <div style={{ borderTop: '1px solid var(--border-light)', marginTop: '14px', paddingTop: '12px' }}>
-            <label className="flux-label" style={{ display: 'block', marginBottom: '6px' }}>
+          <div className="u41 u82 u73">
+            <label className="flux-label u37 u40">
               Laptop Music Relay URL (Stream Songs on Kiwi Speaker)
             </label>
             <input
@@ -2152,7 +2079,7 @@ export default function SettingsView({
               value={formData.music_url}
               onChange={(e) => setFormData({ ...formData, music_url: e.target.value })}
             />
-            <small style={{ display: 'block', marginTop: '6px', color: 'var(--text-muted)', fontSize: '12px' }}>
+            <small className="u37 u76 u2 u11">
               Run <code>tools/music_bridge/start_music_bridge.bat</code> on your laptop, paste its URL here, then say &ldquo;Kiwi Kesariya chalao&rdquo;.
             </small>
           </div>
@@ -2164,7 +2091,7 @@ export default function SettingsView({
         const activePersonaMeta = getPersonalityMeta(formData.personality)
         return (
           <div className="flux-white-card">
-            <div className="flux-card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <div className="flux-card-header u0 u5 u1 u7 u12">
               <span className="flux-card-title">
                 <Sparkles size={16} />
                 <span>Personality</span>
@@ -2181,9 +2108,9 @@ export default function SettingsView({
               </span>
             </div>
 
-            <div style={{ marginBottom: '14px' }}>
+            <div className="u48">
               <div style={{ ...fieldLabelStyle, marginBottom: '8px', fontWeight: 600 }}>Preset Mode</div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(128px, 1fr))', gap: '8px' }}>
+              <div className="u63 u7" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(128px, 1fr))' }}>
                 {PERSONALITY_PRESETS.map((p) => {
                   const active = formData.personality === p.id
                   return (
@@ -2204,11 +2131,11 @@ export default function SettingsView({
                         gap: '2px',
                         transition: 'all 0.14s ease'
                       }}
-                    >
+>
                       <span style={{ fontSize: '12.5px', fontWeight: 800, color: active ? p.accent : 'var(--text-dark)' }}>
                         {p.label}
                       </span>
-                      <span style={{ fontSize: '10.5px', fontWeight: 600, color: 'var(--text-muted)' }}>
+                      <span className="u24 u13 u2">
                         {p.badge}
                       </span>
                     </button>
@@ -2229,10 +2156,10 @@ export default function SettingsView({
                 value={formData.prompt}
                 onChange={handleChange}
                 placeholder="You are Kiwi, an autonomous companion robot..."
-                className="flux-field-input"
-                style={{ borderRadius: '14px', resize: 'vertical', lineHeight: 1.5, minHeight: '116px' }}
+                className="flux-field-input u83"
+                style={{ resize: 'vertical', lineHeight: 1.5, minHeight: '116px' }}
               />
-              <small style={{ display: 'block', marginTop: '6px', color: 'var(--text-muted)', fontSize: '12px' }}>
+              <small className="u37 u76 u2 u11">
                 Switch live above or by voice (&quot;Kiwi savage mode on&quot;, &quot;serious mode me aao&quot;). Editing text switches to Custom.
               </small>
             </div>
@@ -2243,7 +2170,7 @@ export default function SettingsView({
       {/* ================= CARD 9: PERSONAL LIFE DIARY & LONG-TERM MEMORY ================= */}
       {showTab('diary') && (
         <div className="flux-white-card">
-          <div className="flux-card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <div className="flux-card-header u0 u5 u1 u7 u12">
             <span className="flux-card-title">
               <User size={16} />
               <span>Personal Life Diary &amp; Memory</span>
@@ -2264,42 +2191,32 @@ export default function SettingsView({
                 border: confirmClearMem ? '1px solid #F43F5E' : '1px solid var(--border-light)',
                 color: confirmClearMem ? '#F43F5E' : 'var(--text-muted)'
               }}
-            >
+>
               <Trash2 size={12} />
               <span>{confirmClearMem ? 'Confirm Clear?' : 'Clear Memory'}</span>
             </button>
           </div>
 
           {pendingFollowUp && (
-            <div style={{
-              marginBottom: '14px',
-              padding: '10px 14px',
-              borderRadius: '12px',
-              background: 'var(--card-subtle)',
-              border: '1px solid var(--border-light)',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: '10px'
-            }}>
-              <div style={{ fontSize: '12px', color: 'var(--text-dark)' }}>
-                <span style={{ fontWeight: 700, color: 'var(--text-muted)', marginRight: '6px' }}>Next Check-In:</span>
+            <div className="u48 u118 u61 u34 u6 u0 u5 u1 u45">
+              <div className="u11 u4">
+                <span className="u3 u2 u119">Next Check-In:</span>
                 <span>{pendingFollowUp}</span>
               </div>
               <button
                 type="button"
-                className="flux-hit-btn"
+                className="flux-hit-btn u9 u16 u0"
                 onClick={handleClearFollowUp}
                 aria-label="Dismiss follow-up"
                 title="Dismiss follow-up"
-                style={{ background: 'transparent', border: 'none', color: '#F43F5E', cursor: 'pointer', padding: '2px 4px', flexShrink: 0, display: 'flex' }}
-              >
+                style={{ background: 'transparent', border: 'none', color: '#F43F5E', padding: '2px 4px' }}
+>
                 <X size={14} />
               </button>
             </div>
           )}
 
-          <div style={{ marginBottom: '14px' }}>
+          <div className="u48">
             <label htmlFor="cfg-mem-name" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Your Name (Owner)</label>
             <input
               id="cfg-mem-name"
@@ -2313,13 +2230,13 @@ export default function SettingsView({
             />
           </div>
 
-          <div style={{ marginBottom: '14px' }}>
+          <div className="u48">
             <label htmlFor="cfg-mem-friends" style={{ ...fieldLabelStyle, fontWeight: 600 }}>
               Friends &amp; Family Members ({familyMembers.length})
             </label>
 
-            {familyMembers.length > 0 ? (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '10px' }}>
+            {familyMembers.length> 0 ? (
+              <div className="u0 u12 u8 u47">
                 {(() => {
                   const seenFam = new Map()
                   return familyMembers.map((member, idx) => {
@@ -2344,47 +2261,26 @@ export default function SettingsView({
                           border: isEditing ? '1px solid var(--border-dark)' : '1px solid var(--border-light)',
                           color: 'var(--text-dark)'
                         }}
-                      >
+>
                         <button
                           type="button"
                           onClick={() => handleEditFamily(idx)}
                           aria-label={`Edit ${name}`}
                           title="Tap to edit"
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '5px',
-                            flexWrap: 'wrap',
-                            background: 'transparent',
-                            border: 'none',
-                            padding: 0,
-                            cursor: 'pointer',
-                            color: 'inherit',
-                            fontSize: 'inherit',
-                            textAlign: 'left'
-                          }}
-                        >
-                          <span style={{ fontWeight: 600 }}>{name}</span>
-                          {baseRel && <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>({baseRel})</span>}
-                          {linkNote && <span style={{ color: 'var(--text-muted)', fontSize: '10px', fontWeight: 600 }}>· {linkNote}</span>}
+                          className="u14 u1 u28 u12 u29 u26 u44 u9" style={{ color: 'inherit', fontSize: 'inherit', textAlign: 'left' }}
+>
+                          <span className="u13">{name}</span>
+                          {baseRel && <span className="u2 u18">({baseRel})</span>}
+                          {linkNote && <span className="u2 u19 u13">· {linkNote}</span>}
                         </button>
                         <button
                           type="button"
-                          className="flux-hit-btn"
+                          className="flux-hit-btn u9 u81 u0 u1 u33"
                           onClick={() => handleRemoveFamily(idx)}
                           aria-label={`Remove ${name}`}
                           title="Remove member"
-                          style={{
-                            background: 'transparent',
-                            border: 'none',
-                            color: '#F43F5E',
-                            cursor: 'pointer',
-                            padding: '2px',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center'
-                          }}
-                        >
+                          style={{ background: 'transparent', border: 'none', color: '#F43F5E' }}
+>
                           <X size={13} />
                         </button>
                       </span>
@@ -2393,12 +2289,12 @@ export default function SettingsView({
                 })()}
               </div>
             ) : (
-              <div style={{ color: 'var(--text-muted)', fontSize: '12px', marginBottom: '8px' }}>
+              <div className="u2 u11 u38">
                 No family/friends added yet — add below or tell Kiwi in voice!
               </div>
             )}
 
-            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+            <div className="u0 u7 u12 u38">
               <input
                 type="text"
                 aria-label="Family member name"
@@ -2410,8 +2306,8 @@ export default function SettingsView({
                   if (e.key === 'Escape' && editingFamIdx !== null) { e.preventDefault(); resetFamilyDraft() }
                 }}
                 placeholder="Name (e.g. Yunay)"
-                className="flux-field-input"
-                style={{ flex: '1 1 120px', borderRadius: '999px', padding: '9px 14px', fontSize: '12px' }}
+                className="flux-field-input u10 u120 u11"
+                style={{ flex: '1 1 120px' }}
               />
               <input
                 type="text"
@@ -2424,15 +2320,15 @@ export default function SettingsView({
                   if (e.key === 'Escape' && editingFamIdx !== null) { e.preventDefault(); resetFamilyDraft() }
                 }}
                 placeholder="Relation (e.g. Bhatija - Yash's son)"
-                className="flux-field-input"
-                style={{ flex: '1 1 170px', borderRadius: '999px', padding: '9px 14px', fontSize: '12px' }}
+                className="flux-field-input u121 u10 u120 u11"
+                
               />
               <button
                 type="button"
                 onClick={handleAddFamily}
                 className="flux-btn"
                 style={{ ...neutralBtnStyle, padding: '0 16px', minHeight: '44px' }}
-              >
+>
                 <Plus size={14} />
                 <span>{editingFamIdx !== null ? 'Update' : 'Add'}</span>
               </button>
@@ -2440,18 +2336,8 @@ export default function SettingsView({
                 <button
                   type="button"
                   onClick={resetFamilyDraft}
-                  style={{
-                    padding: '0 12px',
-                    borderRadius: '999px',
-                    minHeight: '44px',
-                    fontSize: '12px',
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                    background: 'var(--card-muted)',
-                    border: '1px solid var(--border-light)',
-                    color: 'var(--text-muted)'
-                  }}
-                >
+                  className="u10 u60 u11 u13 u9 u20 u6 u2" style={{ padding: '0 12px' }}
+>
                   Cancel
                 </button>
               )}
@@ -2468,12 +2354,12 @@ export default function SettingsView({
                 handleChange(e)
               }}
               placeholder="Comma-separated: Rohan (best friend), Priya (sister), Papa"
-              className="flux-field-input"
-              style={{ fontSize: '12px', color: 'var(--text-muted)' }}
+              className="flux-field-input u11"
+              style={{ color: 'var(--text-muted)' }}
             />
           </div>
 
-          <div style={{ marginBottom: '14px' }}>
+          <div className="u48">
             <div style={{ ...fieldLabelStyle, fontWeight: 600 }}>
               Facts Kiwi Remembers About You ({facts.length}/16)
             </div>
@@ -2487,7 +2373,7 @@ export default function SettingsView({
               gap: '4px'
             }}>
               {facts.length === 0 ? (
-                <div style={{ color: 'var(--text-muted)', fontSize: '12px', padding: '6px 0' }}>
+                <div className="u2 u11" style={{ padding: '6px 0' }}>
                   No memory facts stored yet.
                 </div>
               ) : (
@@ -2498,11 +2384,11 @@ export default function SettingsView({
                     seenFacts.set(fact, count)
                     const dm = String(fact).match(/^(\[\d{1,2}\s+[A-Za-z]{3}\])\s*(.+)$/)
                     return (
-                      <div key={`${fact}#${count}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', fontSize: '12px', color: 'var(--text-dark)' }}>
+                      <div key={`${fact}#${count}`} className="u0 u5 u1 u7 u11 u4">
                         <span>
                           {dm ? (
                             <>
-                              <span style={{ fontSize: '10px', fontWeight: 700, color: 'var(--text-muted)', marginRight: '6px' }}>{dm[1]}</span>
+                              <span className="u19 u3 u2 u119">{dm[1]}</span>
                               <span>{dm[2]}</span>
                             </>
                           ) : (
@@ -2513,20 +2399,8 @@ export default function SettingsView({
                           type="button"
                           aria-label={`Delete memory fact: ${fact}`}
                           onClick={() => handleDeleteFact(idx)}
-                          style={{
-                            background: 'transparent',
-                            border: 'none',
-                            color: '#F43F5E',
-                            cursor: 'pointer',
-                            minWidth: '44px',
-                            minHeight: '44px',
-                            padding: 0,
-                            flexShrink: 0,
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center'
-                          }}
-                        >
+                          className="u29 u26 u91 u9 u88 u60 u44 u16 u0 u1 u33"
+>
                           <X size={14} />
                         </button>
                       </div>
@@ -2539,7 +2413,7 @@ export default function SettingsView({
 
           <div>
             <label htmlFor="cfg-new-mem" style={{ ...fieldLabelStyle, marginBottom: '4px', fontWeight: 600 }}>Add New Memory Fact / Event</label>
-            <div style={{ display: 'flex', gap: '8px' }}>
+            <div className="u0 u7">
               <input
                 id="cfg-new-mem"
                 type="text"
@@ -2549,20 +2423,20 @@ export default function SettingsView({
                 onChange={handleChange}
                 onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddFact() } }}
                 placeholder="e.g. Coding test tomorrow / Loves chai"
-                className="flux-field-input"
-                style={{ flex: 1, borderRadius: '999px' }}
+                className="flux-field-input u31 u10"
+                
               />
               <button
                 type="button"
                 onClick={handleAddFact}
                 className="flux-btn"
                 style={{ ...neutralBtnStyle, padding: '0 16px', minHeight: '44px' }}
-              >
+>
                 <Plus size={14} />
                 <span>Add Fact</span>
               </button>
             </div>
-            <small style={{ display: 'block', marginTop: '6px', color: 'var(--text-muted)', fontSize: '12px' }}>
+            <small className="u37 u76 u2 u11">
               Kiwi auto-stamps dates and uses follow-up check-ins during natural conversations!
             </small>
           </div>
@@ -2570,14 +2444,14 @@ export default function SettingsView({
       )}
 
       {/* Bottom Save Button */}
-      <div style={{ textAlign: 'center', padding: '6px 0 30px' }}>
+      <div className="u77" style={{ padding: '6px 0 30px' }}>
         <Tooltip title={saved ? 'Settings Saved!' : (saving ? 'Saving...' : 'Save Configuration & Apply')} placement="top">
           <button
             type="submit"
             disabled={saving}
             className={`flux-save-btn ${saved ? 'is-success' : ''}`}
             style={{ padding: '14px 42px', fontSize: '15px' }}
-          >
+>
             {saved ? (
               <>
                 <CheckCircle2 size={18} />

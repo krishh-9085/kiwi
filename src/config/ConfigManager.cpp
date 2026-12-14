@@ -447,24 +447,21 @@ void loadConfig() {
   if (wakeWordModel > WAKE_WORD_HEY_KIWI)
     wakeWordModel = WAKE_WORD_HEY_KIWI;
 
-  wakeWordCutoff = prefs.getFloat("ww_cutoff", 0.85f);
-  if (!prefs.getBool("ww_kiwi_v8", false)) {
-    // One-time upgrade to balanced anti-FP Kiwi wake-word tuning (cutoff=0.85, window=5)
+  wakeWordCutoff = prefs.getFloat("ww_cutoff", 0.86f);
+  if (!prefs.getBool("ww_kiwi_v9", false)) {
+    // One-time upgrade to custom Kiwi v9 wake-word tuning (cutoff=0.86, window=7)
     wakeWordModel = WAKE_WORD_HEY_KIWI;
-    wakeWordCutoff = 0.85f;
+    wakeWordCutoff = 0.86f;
     prefs.end();
     if (prefs.begin("myrobot", false)) {
       prefs.putUChar("ww_model", wakeWordModel);
       prefs.putFloat("ww_cutoff", wakeWordCutoff);
-      prefs.putBool("ww_kiwi_v4", true);
-      prefs.putBool("ww_kiwi_v5", true);
-      prefs.putBool("ww_kiwi_v6", true);
-      prefs.putBool("ww_kiwi_v7", true);
       prefs.putBool("ww_kiwi_v8", true);
+      prefs.putBool("ww_kiwi_v9", true);
       prefs.end();
     }
     prefs.begin("myrobot", true);
-    Serial.printf("[CONFIG] Wake word upgraded to Kiwi (cutoff=%.2f)\n",
+    Serial.printf("[CONFIG] Wake word upgraded to Kiwi v9 (cutoff=%.2f)\n",
                   wakeWordCutoff);
   }
 

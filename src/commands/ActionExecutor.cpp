@@ -562,9 +562,9 @@ bool executeRobotAction(const String &actionCmd) {
     return false;
   }
 
-  // 3. FACIAL EMOTION CHANGE
+  // 3. FACIAL EMOTION CHANGE (face only; avoid extra chime/charm before or after speech)
   if (actionType == "emotion" || actionType == "face" || actionType == "mood") {
-    if (triggerEmotionByName(param, 4000, !s_deferSoundActions)) {
+    if (triggerEmotionByName(param, 4000, false)) {
       addTerminalLog("[ACTION] Facial emotion set to: " + param);
       return true;
     }

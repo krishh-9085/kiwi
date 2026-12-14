@@ -1,6 +1,7 @@
 #include "net/WifiManager.h"
 #include "behavior/OfflineBrain.h"
-#include "config/AppConfig.h"
+#include "config/BehaviorConfig.h"
+#include "config/NetworkConfig.h"
 #include "config/ConfigManager.h"
 #include "core/Timing.h"
 #include "integrations/WeatherService.h"

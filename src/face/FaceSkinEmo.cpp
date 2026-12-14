@@ -1,5 +1,5 @@
 #include "face/FaceSkinEmo.h"
-#include "config/AppConfig.h"
+#include "config/HardwareConfig.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceExpressions.h"
 #include "face/FaceSkins.h"

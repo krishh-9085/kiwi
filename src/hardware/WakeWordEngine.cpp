@@ -1,5 +1,7 @@
 #include "hardware/WakeWordEngine.h"
-#include "config/AppConfig.h"
+#include "config/BehaviorConfig.h"
+#include "config/HardwareConfig.h"
+#include "config/NetworkConfig.h"
 #include "face/FaceEngine.h"
 #include "face/SleepyWakeAnim.h"
 #include "hardware/AudioEngine.h"
@@ -66,7 +68,7 @@ static const WakeWordModelEntry WAKE_WORD_MODELS[] = {
     {"alexa", "Alexa", alexa_model_z, ALEXA_MODEL_Z_LEN, ALEXA_MODEL_RAW_LEN,
      0.90f, 0.10f, 0.99f, 5, true},
     {"kiwi", "Kiwi", kiwi_model_z, KIWI_MODEL_Z_LEN, KIWI_MODEL_RAW_LEN,
-     0.85f, 0.10f, 0.99f, 5, true}};
+     0.86f, 0.10f, 0.99f, 7, true}};
 static const size_t NUM_WAKE_WORD_MODELS =
     sizeof(WAKE_WORD_MODELS) / sizeof(WAKE_WORD_MODELS[0]);
 
@@ -75,7 +77,7 @@ static SemaphoreHandle_t s_wwMutex = nullptr;
 
 static std::atomic<uint8_t> s_activeModelIndex{WAKE_WORD_HEY_KIWI};
 static size_t s_sliding_window_size = 5;
-static std::atomic<float> s_probability_cutoff{0.85f};
+static std::atomic<float> s_probability_cutoff{0.86f};
 static std::atomic<float> s_gain{8.0f};
 static std::atomic<bool> s_enable_spike_trigger{false};
 
@@ -422,6 +424,25 @@ static void wakeWordCleanupResources() {
   }
 }
 
+// Decompress zlib model using heap-allocated tinfl_decompressor (~10.5KB) so
+// calling wakeWordSetModel() from loopTask (/save or /do) never overflows stack.
+static size_t inflateModelHeap(uint8_t *outBuf, size_t outLen,
+                               const uint8_t *srcBuf, size_t srcLen) {
+  tinfl_decompressor *decomp =
+      (tinfl_decompressor *)malloc(sizeof(tinfl_decompressor));
+  if (!decomp)
+    return 0;
+  tinfl_init(decomp);
+  size_t inBytes = srcLen;
+  size_t outBytes = outLen;
+  tinfl_status st = tinfl_decompress(
+      decomp, (const mz_uint8 *)srcBuf, &inBytes, (mz_uint8 *)outBuf,
+      (mz_uint8 *)outBuf, &outBytes,
+      TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+  free(decomp);
+  return (st == TINFL_STATUS_DONE) ? outBytes : 0;
+}
+
 static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff,
                               bool allowRollback) {
   if (!s_op_resolver) {
@@ -446,37 +467,6 @@ static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff,
                 entry.name, entry.rawLength, entry.zLength);
 
   uint8_t *nextModelBuf = nullptr;
-  const uint8_t *modelPtr = nullptr;
-  if (s_loadedModelBuf && s_loadedModelIdx == modelIndex) {
-    modelPtr = s_loadedModelBuf;
-  } else {
-    nextModelBuf = allocAlignedArena(entry.rawLength, false);
-    if (!nextModelBuf) {
-      Serial.println("[WAKEWORD] ERROR: Out of memory for model inflate!");
-      return false;
-    }
-    size_t decBytes = tinfl_decompress_mem_to_mem(
-        nextModelBuf, entry.rawLength, entry.zData, entry.zLength,
-        TINFL_FLAG_PARSE_ZLIB_HEADER);
-    if (decBytes != entry.rawLength) {
-      Serial.printf("[WAKEWORD] ERROR: Model inflate failed (%zu != %zu)\n",
-                    decBytes, entry.rawLength);
-      heap_caps_free(nextModelBuf);
-      return false;
-    }
-    modelPtr = nextModelBuf;
-  }
-
-  const tflite::Model *model = tflite::GetModel(modelPtr);
-  if (!model || model->version() != TFLITE_SCHEMA_VERSION) {
-    Serial.printf(
-        "[WAKEWORD] ERROR: Model schema mismatch for '%s' (%lu vs %d)\n",
-        entry.name, model ? model->version() : 0, TFLITE_SCHEMA_VERSION);
-    if (nextModelBuf)
-      heap_caps_free(nextModelBuf);
-    return false;
-  }
-
   auto cleanupAndRollback = [&]() -> bool {
     if (s_interpreter) {
       delete s_interpreter;
@@ -500,6 +490,49 @@ static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff,
     }
     return false;
   };
+
+  const uint8_t *modelPtr = nullptr;
+  if (s_loadedModelBuf && s_loadedModelIdx == modelIndex) {
+    modelPtr = s_loadedModelBuf;
+  } else {
+    // Free previous interpreter & decompressed model buffer BEFORE inflating the
+    // new model so ESP32-S3 (No PSRAM) never holds two ~55-65KB models at once.
+    if (s_interpreter) {
+      delete s_interpreter;
+      s_interpreter = nullptr;
+    }
+    s_micro_resource_vars = nullptr;
+    s_micro_allocator = nullptr;
+    if (s_loadedModelBuf) {
+      heap_caps_free(s_loadedModelBuf);
+      s_loadedModelBuf = nullptr;
+      s_loadedModelIdx = 0xFF;
+    }
+    nextModelBuf = allocAlignedArena(entry.rawLength, false);
+    if (!nextModelBuf) {
+      Serial.println("[WAKEWORD] ERROR: Out of memory for model inflate!");
+      return cleanupAndRollback();
+    }
+    size_t decBytes =
+        inflateModelHeap(nextModelBuf, entry.rawLength, entry.zData, entry.zLength);
+    if (decBytes != entry.rawLength) {
+      Serial.printf("[WAKEWORD] ERROR: Model inflate failed (%zu != %zu)\n",
+                    decBytes, entry.rawLength);
+      heap_caps_free(nextModelBuf);
+      return cleanupAndRollback();
+    }
+    modelPtr = nextModelBuf;
+  }
+
+  const tflite::Model *model = tflite::GetModel(modelPtr);
+  if (!model || model->version() != TFLITE_SCHEMA_VERSION) {
+    Serial.printf(
+        "[WAKEWORD] ERROR: Model schema mismatch for '%s' (%lu vs %d)\n",
+        entry.name, model ? model->version() : 0, TFLITE_SCHEMA_VERSION);
+    if (nextModelBuf)
+      heap_caps_free(nextModelBuf);
+    return cleanupAndRollback();
+  }
 
   if (s_interpreter) {
     delete s_interpreter;
@@ -1324,11 +1357,12 @@ static void wakeWordTask(void *params) {
       maxPeakDiag = currentPeak;
 
     float frameMeanAbs = (frames > 0) ? (frameSumAbs / (float)frames) : 0.0f;
-    // Slightly slower decay keeps peak/mean alive across the 5-stride (~150ms) window
-    s_voicePeakEnv = fmaxf(s_voicePeakEnv * 0.990f, frameMaxAbs);
-    s_voiceMeanEnv = fmaxf(s_voiceMeanEnv * 0.988f, frameMeanAbs);
-    if (frameMeanAbs < s_noiseMeanEnv * 1.8f + 15.0f) {
-      s_noiseMeanEnv = s_noiseMeanEnv * 0.992f + frameMeanAbs * 0.008f;
+    // Track short-term voice energy across the ~150-400ms wake window without
+    // letting brief clicks linger for seconds.
+    s_voicePeakEnv = fmaxf(s_voicePeakEnv * 0.965f, frameMaxAbs);
+    s_voiceMeanEnv = fmaxf(s_voiceMeanEnv * 0.960f, frameMeanAbs);
+    if (frameMeanAbs < s_noiseMeanEnv * 1.6f + 12.0f) {
+      s_noiseMeanEnv = s_noiseMeanEnv * 0.990f + frameMeanAbs * 0.010f;
     }
 
     // Process all `frames` samples by advancing pcm pointer and remaining count
@@ -1462,17 +1496,19 @@ static void wakeWordTask(void *params) {
                 }
 
                 if (triggered) {
-                  // Reject electronic static, silent-room glitches, and steady hum
-                  // without blocking normal conversational speech at 1.5-2.5m
-                  if (s_voicePeakEnv < 85.0f || s_voiceMeanEnv < 15.0f ||
-                      s_voicePeakEnv < (s_noiseMeanEnv * 1.9f)) {
+                  // Reject silent-room hiss/PCAN spikes & steady hum (compare mean-to-mean
+                  // against adaptive noise floor) while allowing speech at 1.5-2.5m.
+                  const float minMeanForSpeech =
+                      fmaxf(32.0f, s_noiseMeanEnv * 2.1f + 10.0f);
+                  if (s_voicePeakEnv < 165.0f || s_voiceMeanEnv < minMeanForSpeech) {
                     static uint32_t lastLowEWarnAt = 0;
                     uint32_t nowMs = millis();
                     if (nowMs - lastLowEWarnAt >= 2000UL) {
                       lastLowEWarnAt = nowMs;
                       Serial.printf("[WAKEWORD] Ignored low-energy trigger "
-                                    "(avg=%.3f, peak=%.0f, mean=%.0f)\n",
-                                    avg_prob, s_voicePeakEnv, s_voiceMeanEnv);
+                                    "(avg=%.3f, peak=%.0f, mean=%.0f, noise=%.0f)\n",
+                                    avg_prob, s_voicePeakEnv, s_voiceMeanEnv,
+                                    s_noiseMeanEnv);
                     }
                     wakeWordResetLocked();
                     break;

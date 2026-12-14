@@ -1,5 +1,6 @@
 #include "hardware/RgbLed.h"
-#include "config/AppConfig.h"
+#include "config/BehaviorConfig.h"
+#include "config/HardwareConfig.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
 #include "integrations/MusicStreamService.h"

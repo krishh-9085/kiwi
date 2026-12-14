@@ -1,5 +1,6 @@
 #include "face/FaceRenderer.h"
-#include "config/AppConfig.h"
+#include "config/BehaviorConfig.h"
+#include "config/HardwareConfig.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceExpressions.h"
 #include "face/FaceIdle.h"

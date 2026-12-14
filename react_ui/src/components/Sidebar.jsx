@@ -1,5 +1,5 @@
 import React from 'react'
-import { LayoutDashboard, Smile, Settings, UploadCloud } from 'lucide-react'
+import { LayoutDashboard, Smile, Settings, UploadCloud } from './Icons'
 import { Tooltip } from './Tooltip'
 import KiwiLogo from './KiwiLogo'
 

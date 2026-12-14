@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
-#include "config/AppConfig.h"
+#include "config/BehaviorConfig.h"
+#include "config/HardwareConfig.h"
 
 void checkCircadianSleep();
 bool isCircadianScheduleActiveNow();

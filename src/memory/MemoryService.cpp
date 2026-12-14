@@ -1,5 +1,5 @@
 #include "memory/MemoryService.h"
-#include "config/AppConfig.h"
+#include "config/AiConfig.h"
 #include "core/NvsHelpers.h"
 #include <Preferences.h>
 #include <esp_rom_crc.h>

@@ -10,7 +10,8 @@
 
 #include "memory/MemoryService.h"
 
-#include "config/AppConfig.h"
+#include "config/AiConfig.h"
+#include "config/NetworkConfig.h"
 #include "config/RootCaBundle.h"
 #include "face/FaceDisplay.h"
 #include "face/FaceEngine.h"
@@ -819,7 +820,7 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
                     s_llmTls.client.connected();
     if (!canReuse) {
       s_llmTls.reset();
-      s_llmTls.client.setCACert(kKiwiTrustedRootCas);
+      s_llmTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
     }
     uint16_t readTimeoutMs = canReuse ? 5500 : 10000;
     int32_t connTimeoutMs = 5000;

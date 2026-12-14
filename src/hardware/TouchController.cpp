@@ -46,6 +46,9 @@ bool isTickleActive() {
   return s_inTickleSpeech;
 }
 
+constexpr uint32_t TOP_HUNGER_HOLD_MS = 950;
+constexpr uint32_t HUNGER_BAR_START_MS = 200;
+
 float getTopTouchHoldProgress() {
   portENTER_CRITICAL(&s_touchMux);
   bool tState = touchT.state;
@@ -61,10 +64,13 @@ float getTopTouchHoldProgress() {
   uint32_t held = millis() - tStarted;
   if (tSleep)
     return 0.0f;
-  if ((isKiwiHungry() || isKiwiAngry()) && !tHold && held < 1200) {
-    if (held < 250)
+  if ((isKiwiHungry() || isKiwiAngry()) && !tHold && !s_sleepHoldArmed) {
+    if (held < HUNGER_BAR_START_MS)
       return 0.0f;
-    return (float)(held - 250) / (float)(1200 - 250);
+    if (held >= TOP_HUNGER_HOLD_MS)
+      return 1.0f;
+    return (float)(held - HUNGER_BAR_START_MS) /
+           (float)(TOP_HUNGER_HOLD_MS - HUNGER_BAR_START_MS);
   }
   if (held < 350)
     return 0.0f;
@@ -172,7 +178,7 @@ void resyncTouch() {
 // ---------- Touch Gesture Action Dispatcher ----------
 // Calibrated multi-tap window & single-sensor top-hold thresholds.
 constexpr uint32_t DOUBLE_TAP_WINDOW_MS = 430;
-constexpr uint32_t TOP_HUNGER_HOLD_MS = 950;
+// TOP_HUNGER_HOLD_MS defined above getTopTouchHoldProgress()
 static bool s_topHoldCuePlayed = false;
 
 TouchAction getSingleTapAction(uint8_t pin) {
@@ -674,8 +680,9 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       return;
     }
 
-    // Gentle blip cue when normal Top hold crosses 1.5s (Listen)
+    // Gentle blip cue when normal Top hold crosses TOUCH_HOLD_TOP_MS (Listen)
     if (ts.pin == PIN_TOUCH_TOP && !s_sleepHoldArmed &&
+        !(isKiwiHungry() || isKiwiAngry()) &&
         held >= TOUCH_HOLD_TOP_MS && !ts.holdHandled && !ts.sleepHandled &&
         !s_topHoldCuePlayed && !busyProcessing && !inCircadianSleep &&
         !manualSleep && !sleepyFallAsleepIsActive()) {

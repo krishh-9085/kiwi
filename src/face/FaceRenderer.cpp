@@ -320,20 +320,32 @@ static void stepFace(const FaceRenderState &rs, float dt) {
   // Tune eye-size spring speed by emotion energy while keeping overshoot bounded
   float sizeOmega = SPRING_EYE_SIZE_OMEGA;
   float sizeZeta = SPRING_EYE_SIZE_ZETA;
+  float lidZeta = SPRING_EYELID_ZETA;
+  float cheekZeta = SPRING_CHEEK_ZETA;
   if (rs.emotion == EMOTION_SURPRISED || rs.emotion == EMOTION_SCARED ||
       rs.emotion == EMOTION_EXCITED || rs.emotion == EMOTION_PARTY) {
     sizeOmega = 18.0f;
     sizeZeta = 0.86f;
   } else if (rs.emotion == EMOTION_BORED || rs.emotion == EMOTION_SAD ||
              rs.emotion == EMOTION_CRYING || rs.emotion == EMOTION_SLEEPING) {
+#if FACE_MOVEMENT_POLISH
+    if (rs.emotion == EMOTION_SAD || rs.emotion == EMOTION_CRYING) {
+      sizeOmega = 9.5f;
+      sizeZeta = 1.02f;
+      lidZeta = 1.00f;
+      cheekZeta = 1.00f;
+    } else {
+      sizeOmega = 11.5f;
+      sizeZeta = 0.95f;
+    }
+#else
     sizeOmega = 11.5f;
     sizeZeta = 0.95f;
+#endif
   }
 
   // Step 3: Anticipation (first 95ms opposite offset) + follow-through (~5-10% overshoot settle)
   FaceState adjTgt = tgt;
-  float lidZeta = SPRING_EYELID_ZETA;
-  float cheekZeta = SPRING_CHEEK_ZETA;
   if (s_gestureActive) {
     uint32_t gElapsed = (uint32_t)(millis() - s_gestureStartAt);
     if (gElapsed < 95UL) {
@@ -357,9 +369,23 @@ static void stepFace(const FaceRenderState &rs, float dt) {
       }
     } else if (gElapsed < 420UL) {
       // Slightly underdamped follow-through (~5-10% elastic overshoot settle)
+#if FACE_MOVEMENT_POLISH
+      if (s_gestureEmotion == EMOTION_HAPPY ||
+          s_gestureEmotion == EMOTION_EXCITED ||
+          s_gestureEmotion == EMOTION_PARTY) {
+        sizeZeta = 0.62f;
+        lidZeta = 0.68f;
+        cheekZeta = 0.68f;
+      } else {
+        sizeZeta = 0.68f;
+        lidZeta = 0.72f;
+        cheekZeta = 0.74f;
+      }
+#else
       sizeZeta = 0.68f;
       lidZeta = 0.72f;
       cheekZeta = 0.74f;
+#endif
     } else {
       s_gestureActive = false;
     }
@@ -2405,9 +2431,17 @@ void drawFace(float soundLevel) {
   float tNoiseSec = (float)(now % 600000UL) * 0.001f;
   float microTiltNoise =
       redMot ? 0.0f : (noise1D(tNoiseSec * 0.26f + 7.3f) * 0.45f);
+#if FACE_MOVEMENT_POLISH
+  float blinkTilt = (eyeBlinking && !redMot)
+                        ? (0.65f * (1.0f - clampf(eyeOpenAmt, 0.0f, 1.0f)))
+                        : 0.0f;
+#else
+  float blinkTilt = 0.0f;
+#endif
   int tiltPx =
       redMot ? 0
-             : iround(faceNow.headTilt + spkTilt + headFollowTilt + microTiltNoise);
+             : iround(faceNow.headTilt + spkTilt + headFollowTilt +
+                      microTiltNoise + blinkTilt);
   int cy = iround(faceNow.y + scleraShiftY);
   int cyL = cy - tiltPx - (cameo.active ? iround(cameo.closeAmtL * 2.5f) : 0);
   int cyR = cy + tiltPx - (cameo.active ? iround(cameo.closeAmtR * 2.5f) : 0);
@@ -2426,6 +2460,13 @@ void drawFace(float soundLevel) {
     if (cameo.closeAmtR > 0.001f)
       hRf += (5.0f - hRf) * clampf(cameo.closeAmtR, 0.0f, 1.0f);
   }
+#if FACE_NIGHT_YAWN
+  if (idleYawnLid > 0.01f) {
+    float yawnShrink = idleYawnLid * NIGHT_YAWN_HEIGHT_SHRINK_RATIO;
+    hLf = fmaxf(5.0f, hLf - yawnShrink);
+    hRf = fmaxf(5.0f, hRf - yawnShrink);
+  }
+#endif
   float speechCheekScale =
       (speechActive && rs.emotion == EMOTION_HAPPY) ? 0.45f : 1.0f;
   float spkCheekBump = 0.0f;
@@ -2516,10 +2557,15 @@ void drawFace(float soundLevel) {
                                                    : cameo.extraLidIn)
                       : 0.0f;
   float cLidOut = cameo.active ? cameo.extraLidOut : 0.0f;
+#if FACE_NIGHT_YAWN
+  float yawnAsymOut = idleYawnLid * NIGHT_YAWN_ASYM_OUT_RATIO;
+#else
+  float yawnAsymOut = 0.0f;
+#endif
   int lidInL = maxI(0, iround(faceNow.lidIn + extraLid + s_spkLidL + cLidInL));
-  int lidOutL = maxI(0, iround(faceNow.lidOut + extraLid + s_spkLidL * 0.5f + cLidOut));
+  int lidOutL = maxI(0, iround(faceNow.lidOut + extraLid + yawnAsymOut + s_spkLidL * 0.5f + cLidOut));
   int lidInR = maxI(0, iround(faceNow.lidInR + extraLid + s_spkLidR + cLidInR));
-  int lidOutR = maxI(0, iround(faceNow.lidOutR + extraLid + s_spkLidR * 0.5f + cLidOut));
+  int lidOutR = maxI(0, iround(faceNow.lidOutR + extraLid + yawnAsymOut + s_spkLidR * 0.5f + cLidOut));
 
   display.clearDisplay();
   bool gl = (faceNow.glint > 0.5f) || (reactNorm > 0.25f) ||

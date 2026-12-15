@@ -1,0 +1,58 @@
+#pragma once
+#include <stdint.h>
+
+enum TouchGestureEvent : uint8_t {
+  GESTURE_NONE = 0,
+  GESTURE_PRESS,
+  GESTURE_RELEASE,
+  GESTURE_SINGLE_TAP,
+  GESTURE_DOUBLE_TAP,
+  GESTURE_TRIPLE_TAP,
+  GESTURE_QUAD_TAP,
+  GESTURE_BARGE_IN_OR_BUSY_TAP,
+  GESTURE_ASLEEP_TAP,
+  GESTURE_HOLD_FEED,
+  GESTURE_HOLD_CUE,
+  GESTURE_HOLD_LISTEN,
+  GESTURE_HOLD_SLEEP_TOGGLE
+};
+
+struct TouchGestureState {
+  bool state = false;
+  bool lastRaw = false;
+  uint32_t changedAt = 0;
+  uint32_t startedAt = 0;
+  uint32_t lastReleaseAt = 0;
+  uint8_t tapCount = 0;
+  bool holdHandled = false;
+  bool sleepHandled = false;
+  bool sleepHoldArmed = false;
+  bool holdCuePlayed = false;
+};
+
+struct TouchGestureInput {
+  bool raw = false;
+  uint32_t nowMs = 0;
+  uint32_t debounceMs = 65;
+  uint32_t doubleTapWindowMs = 430;
+  uint32_t holdTopMs = 1000;
+  uint32_t hungerHoldMs = 950;
+  uint32_t sleepHoldMs = 5000;
+  uint32_t sleepWakeHoldMs = 2000;
+  uint32_t tapCountResetMs = 400;
+  bool isAsleep = false;
+  bool isHungryOrAngry = false;
+  bool isBusyOrOutputting = false;
+  bool bootReady = true;
+};
+
+struct TouchGestureOutput {
+  TouchGestureEvent event = GESTURE_NONE;
+  uint8_t tapCount = 0;
+  uint32_t heldMs = 0;
+  bool sleepHoldArmed = false;
+};
+
+// Pure, heap-free gesture state machine step (no Arduino dependencies).
+void touchGestureStep(TouchGestureState &st, const TouchGestureInput &in,
+                      TouchGestureOutput &out);

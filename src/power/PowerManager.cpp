@@ -404,12 +404,11 @@ void powerUpdate() {
   } else {
     bool faceActivity =
         ((now - lastUserInteractionAt) < 60000) || kiwiIsOutputting() ||
-        isTonePlaying() ||
+        busyProcessing || startRecording ||
         sleepyWakeIsActive() || sleepyFallAsleepIsActive() ||
         showClockScreen || showWeatherScreen || showEmailScreen ||
         showReminderScreen || isReminderRinging() || isRobotTimerRinging() ||
-        bannerActive ||
-        (currentEmotion != EMOTION_IDLE && currentEmotion != EMOTION_SLEEPING);
+        bannerActive;
 
     if (faceActivity) {
       if (isOledDimmed) {

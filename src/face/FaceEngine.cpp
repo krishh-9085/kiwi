@@ -262,6 +262,7 @@ void tickFace() {
   if (uiTaskRunning.load()) {
     updateIdleVariety();
   }
+  checkHoldFaceExpiry(now);
   {
     float circA = 0.0f, wV = 0.0f, wA = 0.0f;
     moodGetEnvironmentBiases(circA, wV, wA);

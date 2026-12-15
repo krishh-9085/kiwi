@@ -1,6 +1,7 @@
 #include "face/FaceIdle.h"
 #include "behavior/BoredomBehavior.h"
 #include "behavior/HungerEngine.h"
+#include "commands/ActionExecutor.h"
 #include "commands/ReminderService.h"
 #include "config/BehaviorConfig.h"
 #include "config/HardwareConfig.h"
@@ -9,7 +10,9 @@
 #include "face/FaceExpressions.h"
 #include "face/FaceSkins.h"
 #include "face/MoodState.h"
+#include "face/NightYawnLogic.h"
 #include "face/Noise1D.h"
+#include "face/SleepyWakeAnim.h"
 #include "hardware/AudioEngine.h"
 #include "hardware/SoundLevel.h"
 #include <math.h>
@@ -111,6 +114,13 @@ float idleSleepyDroop = 0.0f;
 static uint32_t nextIdleYawnAt = 0;
 static uint32_t idleYawnStartAt = 0;
 static const uint32_t YAWN_DURATION = 2400; // 2.4s cute idle yawn
+#if FACE_NIGHT_YAWN
+static uint32_t nextNightYawnAt = 0;
+static uint32_t nightYawnStartAt = 0;
+static bool s_nightYawnSoundPlayed = false;
+static bool s_nightYawnBlinkTriggered = false;
+static float s_nightYawnTiltDir = 1.0f;
+#endif
 
 std::atomic<uint8_t> idleCameoType{CAMEO_NONE};
 std::atomic<uint32_t> idleCameoStartAt{0};
@@ -297,8 +307,13 @@ void eyesUpdateAnim(uint32_t now) {
           (!eyeDoubleBlinkPending && lastGazeShiftAt != 0 &&
            (uint32_t)(now - lastGazeShiftAt) < BLINK_REFRACTORY_MS);
       bool midWordSpeech = (isSpeechPlaying() && getSpeechAmplitude() >= 0.025f);
-      if (idleYawnStartAt != 0 || inRefractory || rightAfterGaze ||
-          midWordSpeech) {
+#if FACE_NIGHT_YAWN
+      bool nightYawnBusy = (nightYawnStartAt != 0);
+#else
+      bool nightYawnBusy = false;
+#endif
+      if (idleYawnStartAt != 0 || nightYawnBusy || inRefractory ||
+          rightAfterGaze || midWordSpeech) {
         // Yield to active yawn/refractory/word-speaking window instead of colliding
         eyeNextBlink = now + (midWordSpeech ? 120UL : 180UL);
       } else {
@@ -341,6 +356,16 @@ void eyesUpdateAnim(uint32_t now) {
     driftX = noise1D(tSec * 0.28f + 3.1f) * 0.55f;
     driftY = noise1D(tSec * 0.22f + 17.7f) * 0.32f;
 
+#if FACE_MOVEMENT_POLISH
+    const bool allowIdleSaccade =
+        (currentEmotion.load() == EMOTION_IDLE) && !isSpeechPlaying() &&
+        !busyProcessing;
+    if (!allowIdleSaccade) {
+      msState = MS_IDLE;
+      msCurX = idleApproach(msCurX, 0.0f, 18.0f, dt);
+      msCurY = idleApproach(msCurY, 0.0f, 18.0f, dt);
+    } else
+#endif
     switch (msState) {
     case MS_IDLE:
       msCurX = idleApproach(msCurX, 0.0f, 18.0f, dt);
@@ -348,10 +373,17 @@ void eyesUpdateAnim(uint32_t now) {
       if ((int32_t)(now - msTimerAt) >= 0) {
         float dirX = (random(0, 2) == 0) ? -1.0f : 1.0f;
         float dirY = (random(0, 2) == 0) ? -1.0f : 1.0f;
+#if FACE_MOVEMENT_POLISH
+        msTgtX = dirX * (1.00f + (float)random(0, 160) * 0.01f); // 1.0..2.6 px
+        msTgtY = dirY * (0.40f + (float)random(0, 100) * 0.01f); // 0.4..1.4 px
+        msState = MS_SNAP;
+        msTimerAt = now + 30 + (uint32_t)random(0, 25); // 30-55ms snap
+#else
         msTgtX = dirX * (0.65f + (float)random(0, 70) * 0.01f);
         msTgtY = dirY * (0.25f + (float)random(0, 45) * 0.01f);
         msState = MS_SNAP;
         msTimerAt = now + 30 + (uint32_t)random(0, 20); // 30-50ms snap
+#endif
       }
       break;
     case MS_SNAP:
@@ -359,7 +391,11 @@ void eyesUpdateAnim(uint32_t now) {
       msCurY = idleApproach(msCurY, msTgtY, 55.0f, dt);
       if ((int32_t)(now - msTimerAt) >= 0) {
         msState = MS_HOLD;
+#if FACE_MOVEMENT_POLISH
+        msTimerAt = now + 70 + (uint32_t)random(0, 110); // 70-180ms fixation hold (100-300ms total)
+#else
         msTimerAt = now + 55 + (uint32_t)random(0, 65); // 55-120ms fixation hold
+#endif
       }
       break;
     case MS_HOLD:
@@ -650,6 +686,11 @@ void updateIdleVariety() {
       idleSqueezeEnd = 0;
       deskSighStartAt = 0;
       idleYawnStartAt = 0;
+#if FACE_NIGHT_YAWN
+      nightYawnStartAt = 0;
+      s_nightYawnSoundPlayed = false;
+      s_nightYawnBlinkTriggered = false;
+#endif
       idleCameoStartAt.store(0);
       idleCameoType.store(CAMEO_NONE);
       rawSighY = rawSighLid = 0.0f;
@@ -835,7 +876,11 @@ void updateIdleVariety() {
     }
     if (deskSighStartAt == 0 && (int32_t)(now - nextDeskSighAt) >= 0 &&
         !eyeBlinking && idleSqueezeEnd == 0 && idleYawnStartAt == 0 &&
-        idleCameoStartAt.load() == 0) {
+        idleCameoStartAt.load() == 0
+#if FACE_NIGHT_YAWN
+        && nightYawnStartAt == 0
+#endif
+    ) {
       deskSighStartAt = now ? now : 1;
       uint32_t sighMean = (getBoredomNormalized() > 0.35f) ? 8000UL : 12000UL;
       nextDeskSighAt = now + sampleExpMs(14000UL, sighMean, 34000UL);
@@ -886,7 +931,11 @@ void updateIdleVariety() {
     }
     if (idleYawnStartAt == 0 && (int32_t)(now - nextIdleYawnAt) >= 0 &&
         !eyeBlinking && idleSqueezeEnd == 0 && deskSighStartAt == 0 &&
-        idleCameoStartAt.load() == 0) {
+        idleCameoStartAt.load() == 0
+#if FACE_NIGHT_YAWN
+        && nightYawnStartAt == 0
+#endif
+    ) {
       idleYawnStartAt = now ? now : 1;
       nextIdleYawnAt = now + sampleExpMs(36000UL, 25000UL, 80000UL);
       if (nextIdleYawnAt == 0)
@@ -922,6 +971,93 @@ void updateIdleVariety() {
     }
   }
 
+#if FACE_NIGHT_YAWN
+  // 5b. Night-time Human-like Yawn (21:00..05:59 local time when synced)
+  if (nightYawnStartAt > 0) {
+    uint32_t yt = now - nightYawnStartAt;
+    NightYawnFrame ny = evaluateNightYawnPhase(yt, NIGHT_YAWN_DURATION_MS,
+                                               s_nightYawnTiltDir);
+    if (ny.active) {
+      if (!s_nightYawnSoundPlayed && yt >= NIGHT_YAWN_SOUND_DELAY_MS) {
+        s_nightYawnSoundPlayed = true;
+        if (yawnSound && !isSpeechPlaying() && !busyProcessing &&
+            !startRecording) {
+          soundYawn();
+        }
+      }
+      if (!redMot) {
+        rawYawnMouth = ny.mouthOpen;
+        rawYawnLid = ny.lidSquint * NIGHT_YAWN_LID_BASE;
+        {
+          FaceStateGuard g;
+          faceTgt.headTilt = ny.tiltDeg * 0.5f;
+        }
+        if (!s_nightYawnBlinkTriggered && yt >= 2200UL) {
+          s_nightYawnBlinkTriggered = true;
+          if (!eyeBlinking && !emotionSuppressesBlink(currentEmotion)) {
+            startBlinkCycle(now);
+          }
+        }
+      }
+    } else {
+      nightYawnStartAt = 0;
+      s_nightYawnSoundPlayed = false;
+      s_nightYawnBlinkTriggered = false;
+      rawYawnMouth = 0.0f;
+      rawYawnLid = 0.0f;
+      if (!redMot && idleSqueezeEnd == 0) {
+        FaceStateGuard g;
+        faceTgt.headTilt = 0.0f;
+      }
+    }
+  } else {
+    struct tm ti;
+    bool isNight = timeSynced && getCachedLocalTm(ti) &&
+                   isNightYawnHour(true, ti.tm_hour, NIGHT_YAWN_START_HOUR,
+                                   NIGHT_YAWN_END_HOUR);
+    if (!isNight) {
+      nextNightYawnAt = 0;
+    } else {
+      if (nextNightYawnAt == 0) {
+        nextNightYawnAt =
+            now + nightYawnSampleGapMs(NIGHT_YAWN_MIN_GAP_MS,
+                                       NIGHT_YAWN_MEAN_GAP_MS,
+                                       NIGHT_YAWN_MAX_GAP_MS,
+                                       (uint8_t)random(0, 64));
+        if (nextNightYawnAt == 0)
+          nextNightYawnAt = 1;
+      }
+      if ((int32_t)(now - nextNightYawnAt) >= 0) {
+        bool blocked = eyeBlinking || (deskSighStartAt != 0) ||
+                       (idleYawnStartAt != 0) ||
+                       (idleCameoStartAt.load() != 0) ||
+                       (idleSqueezeEnd != 0) || sleepyWakeIsActive() ||
+                       sleepyFallAsleepIsActive() || inCircadianSleep ||
+                       manualSleep || busyProcessing || isSpeechPlaying() ||
+                       startRecording || isRobotTimerRinging() ||
+                       isReminderRinging();
+        if (blocked) {
+          nextNightYawnAt = now + NIGHT_YAWN_RETRY_MS;
+          if (nextNightYawnAt == 0)
+            nextNightYawnAt = 1;
+        } else {
+          nightYawnStartAt = now ? now : 1;
+          s_nightYawnSoundPlayed = false;
+          s_nightYawnBlinkTriggered = false;
+          s_nightYawnTiltDir = (random(0, 2) == 0) ? -1.0f : 1.0f;
+          nextNightYawnAt =
+              now + nightYawnSampleGapMs(NIGHT_YAWN_MIN_GAP_MS,
+                                         NIGHT_YAWN_MEAN_GAP_MS,
+                                         NIGHT_YAWN_MAX_GAP_MS,
+                                         (uint8_t)random(0, 64));
+          if (nextNightYawnAt == 0)
+            nextNightYawnAt = 1;
+        }
+      }
+    }
+  }
+#endif
+
   // 6. Living-Pet Idle Cameo Rotation (Chai, Cookie, Sneeze, Bubble, Book, Lo-Fi, Stretch)
   if (redMot || isKiwiAngry() || isKiwiHungry()) {
     idleCameoStartAt.store(0);
@@ -935,7 +1071,11 @@ void updateIdleVariety() {
     }
     uint32_t cameoT0 = idleCameoStartAt.load();
     if (cameoT0 == 0 && (int32_t)(now - nextIdleCameoAt) >= 0 && !eyeBlinking &&
-        idleSqueezeEnd == 0 && deskSighStartAt == 0 && idleYawnStartAt == 0) {
+        idleSqueezeEnd == 0 && deskSighStartAt == 0 && idleYawnStartAt == 0
+#if FACE_NIGHT_YAWN
+        && nightYawnStartAt == 0
+#endif
+    ) {
       uint8_t nextT = (uint8_t)random((int)CAMEO_CHAI, (int)CAMEO_COUNT);
       if ((CAMEO_COUNT - 1) > 1 && nextT == s_lastAutonomousCameo) {
         nextT = (uint8_t)(CAMEO_CHAI +

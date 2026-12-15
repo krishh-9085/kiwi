@@ -680,8 +680,18 @@ void handleSave() {
 
   if (in.has("tch_deb")) {
     int td = 0;
-    if (parseStrictInt(in.arg("tch_deb"), td) && td >= 10 && td <= 200) {
+    if (parseStrictInt(in.arg("tch_deb"), td) &&
+        td >= (int)TOUCH_TOP_MIN_DEBOUNCE_MS &&
+        td <= (int)TOUCH_DEBOUNCE_MAX_MS) {
       touchDebounceMs = td;
+    }
+  }
+  if (in.has("tap_win")) {
+    int tw = 0;
+    if (parseStrictInt(in.arg("tap_win"), tw) &&
+        tw >= (int)TOUCH_DOUBLE_TAP_MIN_MS &&
+        tw <= (int)TOUCH_DOUBLE_TAP_MAX_MS) {
+      touchDoubleTapWindowMs = tw;
     }
   }
   if (in.has("tch_snd")) {

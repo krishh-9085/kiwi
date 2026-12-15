@@ -67,6 +67,7 @@ static uint32_t calcConfigCrc() {
       boredomMinutes,
       (int32_t)currentEyeSkin.load(),
       touchDebounceMs,
+      touchDoubleTapWindowMs,
       (int32_t)touchActTopTap,
       (int32_t)touchActTopDbl,
       (int32_t)touchActTopTpl,
@@ -90,6 +91,7 @@ static uint32_t calcConfigCrc() {
                      (uint8_t)boredomEnabled,
                      (uint8_t)showMouth.load(),
                      (uint8_t)touchFeedbackSound,
+                     (uint8_t)yawnSound,
                      (uint8_t)reducedMotionEnabled.load()};
   crc = esp_rom_crc32_le(crc, flags, sizeof(flags));
   float flts[] = {ttsPace, wakeWordCutoff, wakeWordGain, sttNoiseK, sttRelK};
@@ -512,15 +514,21 @@ void loadConfig() {
   emailPollMinutes = constrain(prefs.getInt("mail_mins", 2), 1, 30);
   musicBridgeUrl = sanitizeField(prefs.getString("music_url", ""));
 
-  touchDebounceMs = prefs.getInt("tch_deb", 35);
+  touchDebounceMs = prefs.getInt("tch_deb", (int)TOUCH_TOP_MIN_DEBOUNCE_MS);
+  if (touchDebounceMs < (int)TOUCH_TOP_MIN_DEBOUNCE_MS)
+    touchDebounceMs = (int)TOUCH_TOP_MIN_DEBOUNCE_MS;
+  if (touchDebounceMs > (int)TOUCH_DEBOUNCE_MAX_MS)
+    touchDebounceMs = (int)TOUCH_DEBOUNCE_MAX_MS;
 
-  if (touchDebounceMs < 10)
-    touchDebounceMs = 10;
-
-  if (touchDebounceMs > 200)
-    touchDebounceMs = 200;
+  touchDoubleTapWindowMs =
+      prefs.getInt("tap_win", (int)DEFAULT_DOUBLE_TAP_WINDOW_MS);
+  if (touchDoubleTapWindowMs < (int)TOUCH_DOUBLE_TAP_MIN_MS)
+    touchDoubleTapWindowMs = (int)TOUCH_DOUBLE_TAP_MIN_MS;
+  if (touchDoubleTapWindowMs > (int)TOUCH_DOUBLE_TAP_MAX_MS)
+    touchDoubleTapWindowMs = (int)TOUCH_DOUBLE_TAP_MAX_MS;
 
   touchFeedbackSound = prefs.getBool("tch_snd", true);
+  yawnSound = prefs.getBool("yawn_snd", true);
 
   touchActTopTap = (TouchAction)prefs.getInt("act_top_tap", (int)TOUCH_ACT_PET);
   if ((int)touchActTopTap < 0 || (int)touchActTopTap > (int)TOUCH_ACT_CAMEO) {
@@ -780,6 +788,7 @@ bool saveConfigImmediate() {
       {"boredom_mins", &boredomMinutes},
       {"mail_mins", &emailPollMinutes},
       {"tch_deb", &touchDebounceMs},
+      {"tap_win", &touchDoubleTapWindowMs},
       {"chat_hist", &maxChatHistory},
       {"stt_trail_ms", &sttTrailingMs},
       {"stt_max_sil", &sttMaxSilenceMs},
@@ -805,6 +814,7 @@ bool saveConfigImmediate() {
       {"mail_alrt", &emailAlertsEnabled},
       {"mail_spk", &emailReadAloud},
       {"tch_snd", &touchFeedbackSound},
+      {"yawn_snd", &yawnSound},
   };
   for (size_t i = 0; i < sizeof(kBoolFields) / sizeof(kBoolFields[0]); i++) {
     nvsSyncU8(h, kBoolFields[i].key, (*kBoolFields[i].val) ? 1 : 0, ok,

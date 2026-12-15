@@ -42,6 +42,8 @@ void setFlourish(Flourish fl, uint32_t t0 = 0);
 void faceTargetsForEmotion(Emotion e, PetMood pm);
 void maybeChangeEmotion();
 void holdFace(uint32_t ms);
+void holdFaceBlocking(uint32_t ms);
+void checkHoldFaceExpiry(uint32_t now);
 void showEmotionFor(Emotion e, uint32_t ms = 4000);
 void showPetMood(PetMood m, uint32_t ms = 4000);
 bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,

@@ -1081,6 +1081,16 @@ void soundWhistle() {
   playToneQueue(t, 6, false, 0.56f);
 }
 
+void soundYawn() {
+  // Soft human-like night yawn: gentle inhale -> slow 300->180 Hz glide -> soft "aaaaah" tail
+  static const Tone t[] = {
+      {240.0f, 220, 300.0f, SHAPE_BREATH, 0, 0},
+      {300.0f, 1180, 180.0f, SHAPE_WARM_VOCAL, 8, 4},
+      {180.0f, 450, 130.0f, SHAPE_BREATH, 0, 0}
+  };
+  playToneQueue(t, 3, false, 0.42f);
+}
+
 void soundSadViolin() {
   static const Tone t[] = {{659, 250, 620, SHAPE_WARM_VOCAL, 18, 8},
               {620, 250, 554, SHAPE_WARM_VOCAL, 18, 8},

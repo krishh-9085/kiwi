@@ -1,5 +1,6 @@
 #include "face/MoodState.h"
 #include "config/BehaviorConfig.h"
+#include "face/SpringValue.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -217,52 +218,77 @@ MoodBucket updateMoodBucketHysteresis(MoodBucket current, const Mood &m,
   return best;
 }
 
-Emotion emotionForMood(const Mood &m, MoodBucket bucket) {
+Emotion emotionForMood(const Mood &m, MoodBucket bucket, Emotion prevEmotion) {
   Mood clamped = m;
   clamped.clamp();
   float v = clamped.valence;
   float a = clamped.arousal;
+  constexpr float kHyst = 0.04f;
 
   switch (bucket) {
-  case MOOD_EXCITED:
-    if (v > 0.85f && a > 0.88f)
+  case MOOD_EXCITED: {
+    bool partyHold = (prevEmotion == EMOTION_PARTY);
+    if (v > (partyHold ? 0.85f - kHyst : 0.85f + kHyst) &&
+        a > (partyHold ? 0.88f - kHyst : 0.88f + kHyst))
       return EMOTION_PARTY;
-    if (a > 0.72f)
+    bool excHold = (prevEmotion == EMOTION_EXCITED);
+    if (a > (excHold ? 0.72f - kHyst : 0.72f + kHyst))
       return EMOTION_EXCITED;
     return EMOTION_LAUGHING;
-  case MOOD_HAPPY:
-    if (v > 0.78f && a < 0.55f)
+  }
+  case MOOD_HAPPY: {
+    bool cuteHold = (prevEmotion == EMOTION_CUTE);
+    if (v > (cuteHold ? 0.78f - kHyst : 0.78f + kHyst) &&
+        a < (cuteHold ? 0.55f + kHyst : 0.55f - kHyst))
       return EMOTION_CUTE;
-    if (v > 0.55f)
+    bool happyHold = (prevEmotion == EMOTION_HAPPY);
+    if (v > (happyHold ? 0.55f - kHyst : 0.55f + kHyst))
       return EMOTION_HAPPY;
     return EMOTION_PROUD;
-  case MOOD_ANGRY:
-    if (v < -0.70f && a > 0.70f)
+  }
+  case MOOD_ANGRY: {
+    bool angryHold = (prevEmotion == EMOTION_ANGRY);
+    if (v < (angryHold ? -0.70f + kHyst : -0.70f - kHyst) &&
+        a > (angryHold ? 0.70f - kHyst : 0.70f + kHyst))
       return EMOTION_ANGRY;
-    if (a > 0.78f)
+    bool scaredHold = (prevEmotion == EMOTION_SCARED);
+    if (a > (scaredHold ? 0.78f - kHyst : 0.78f + kHyst))
       return EMOTION_SCARED;
-    if (v < -0.45f)
+    bool evilHold = (prevEmotion == EMOTION_EVIL);
+    if (v < (evilHold ? -0.45f + kHyst : -0.45f - kHyst))
       return EMOTION_EVIL;
     return EMOTION_SUSPICIOUS;
-  case MOOD_SAD:
-    if (v < -0.82f)
+  }
+  case MOOD_SAD: {
+    bool cryHold = (prevEmotion == EMOTION_CRYING);
+    if (v < (cryHold ? -0.82f + kHyst : -0.82f - kHyst))
       return EMOTION_CRYING;
-    if (a < 0.18f)
+    bool boredHold = (prevEmotion == EMOTION_BORED);
+    if (a < (boredHold ? 0.18f + kHyst : 0.18f - kHyst))
       return EMOTION_BORED;
     return EMOTION_SAD;
+  }
   case MOOD_CALM:
-  default:
-    if (a < 0.12f)
+  default: {
+    bool sleepHold = (prevEmotion == EMOTION_SLEEPING);
+    if (a < (sleepHold ? 0.12f + kHyst : 0.12f - kHyst))
       return EMOTION_SLEEPING;
-    if (a < 0.22f && v < -0.10f)
+    bool boredHold = (prevEmotion == EMOTION_BORED);
+    if (a < (boredHold ? 0.22f + kHyst : 0.22f - kHyst) &&
+        v < (boredHold ? -0.10f + kHyst : -0.10f - kHyst))
       return EMOTION_BORED;
-    if (a > 0.52f && v >= 0.0f)
+    bool curHold = (prevEmotion == EMOTION_CURIOUS);
+    if (a > (curHold ? 0.52f - kHyst : 0.52f + kHyst) &&
+        v >= (curHold ? -kHyst : kHyst))
       return EMOTION_CURIOUS;
-    if (v > 0.25f)
+    bool happyHold = (prevEmotion == EMOTION_HAPPY);
+    if (v > (happyHold ? 0.25f - kHyst : 0.25f + kHyst))
       return EMOTION_HAPPY;
-    if (v < -0.25f)
+    bool confHold = (prevEmotion == EMOTION_CONFUSED);
+    if (v < (confHold ? -0.25f + kHyst : -0.25f - kHyst))
       return EMOTION_CONFUSED;
     return EMOTION_IDLE;
+  }
   }
 }
 
@@ -365,38 +391,26 @@ bool parseMoodJsonTag(const char *raw, float &outValence, float &outArousal) {
 // ---------------------------------------------------------------------------
 static Mood s_curMood{MOOD_NEUTRAL_VALENCE, MOOD_NEUTRAL_AROUSAL};
 static Mood s_tgtMood{MOOD_NEUTRAL_VALENCE, MOOD_NEUTRAL_AROUSAL};
-static float s_velValence = 0.0f;
-static float s_velArousal = 0.0f;
+static SpringValue s_springValence;
+static SpringValue s_springArousal;
 static MoodBucket s_bucket = MOOD_CALM;
+static Emotion s_mappedEmotion = EMOTION_IDLE;
 static uint32_t s_lastStepAt = 0;
 
 static float s_circadianArousalBias = 0.0f;
 static float s_weatherValenceBias = 0.0f;
 static float s_weatherArousalBias = 0.0f;
 
-static void stepSpringFloat(float &x, float &v, float tgt, float omega,
-                            float zeta, float dt) {
-  float left = dt;
-  while (left > 0.0001f) {
-    float h = (left > 0.008f) ? 0.008f : left;
-    float a = omega * omega * (tgt - x) - 2.0f * zeta * omega * v;
-    v += a * h;
-    x += v * h;
-    left -= h;
-  }
-  if (!isfinite(x) || !isfinite(v)) {
-    x = tgt;
-    v = 0.0f;
-  }
-}
-
 void moodInit(uint32_t nowMs) {
   MOOD_LOCK();
   s_curMood = {MOOD_NEUTRAL_VALENCE, MOOD_NEUTRAL_AROUSAL};
   s_tgtMood = {MOOD_NEUTRAL_VALENCE, MOOD_NEUTRAL_AROUSAL};
-  s_velValence = 0.0f;
-  s_velArousal = 0.0f;
+  s_springValence.setOmegaZeta(MOOD_SPRING_OMEGA, MOOD_SPRING_ZETA);
+  s_springArousal.setOmegaZeta(MOOD_SPRING_OMEGA, MOOD_SPRING_ZETA);
+  s_springValence.snap(MOOD_NEUTRAL_VALENCE);
+  s_springArousal.snap(MOOD_NEUTRAL_AROUSAL);
   s_bucket = MOOD_CALM;
+  s_mappedEmotion = EMOTION_IDLE;
   s_lastStepAt = nowMs;
   MOOD_UNLOCK();
 }
@@ -404,10 +418,17 @@ void moodInit(uint32_t nowMs) {
 void moodStep(uint32_t nowMs, uint32_t lastInteractionAtMs,
               float circadianArousalShift, float weatherValenceBias,
               float weatherArousalBias) {
+  SpringValue spV;
+  SpringValue spA;
+  Mood tgt;
+  MoodBucket curB;
+  Emotion prevE;
+  float dt = 0.033f;
+
   MOOD_LOCK();
-  float dt = (s_lastStepAt == 0)
-                 ? 0.033f
-                 : (float)(uint32_t)(nowMs - s_lastStepAt) / 1000.0f;
+  dt = (s_lastStepAt == 0)
+           ? 0.033f
+           : (float)(uint32_t)(nowMs - s_lastStepAt) / 1000.0f;
   s_lastStepAt = nowMs;
   dt = clampfLocal(dt, 0.001f, 0.05f);
 
@@ -428,15 +449,37 @@ void moodStep(uint32_t nowMs, uint32_t lastInteractionAtMs,
     s_tgtMood.clamp();
   }
 
-  stepSpringFloat(s_curMood.valence, s_velValence, s_tgtMood.valence,
-                  MOOD_SPRING_OMEGA, MOOD_SPRING_ZETA, dt);
-  stepSpringFloat(s_curMood.arousal, s_velArousal, s_tgtMood.arousal,
-                  MOOD_SPRING_OMEGA, MOOD_SPRING_ZETA, dt);
-  s_curMood.clamp();
+  if (s_springValence.k <= 0.1f) {
+    s_springValence.setOmegaZeta(MOOD_SPRING_OMEGA, MOOD_SPRING_ZETA);
+    s_springArousal.setOmegaZeta(MOOD_SPRING_OMEGA, MOOD_SPRING_ZETA);
+    s_springValence.snap(s_curMood.valence);
+    s_springArousal.snap(s_curMood.arousal);
+  }
+  spV = s_springValence;
+  spA = s_springArousal;
+  tgt = s_tgtMood;
+  curB = s_bucket;
+  prevE = s_mappedEmotion;
+  MOOD_UNLOCK();
 
-  s_bucket = updateMoodBucketHysteresis(s_bucket, s_curMood,
-                                        MOOD_BUCKET_ENTER_THRESH,
-                                        MOOD_BUCKET_EXIT_THRESH);
+  // Compute spring integration, hysteresis, and sub-emotion mapping outside MOOD_LOCK
+  spV.target = tgt.valence;
+  spA.target = tgt.arousal;
+  spV.stepClamped(dt, -1.0f, 1.0f);
+  spA.stepClamped(dt, 0.0f, 1.0f);
+
+  Mood nextMood{spV.value, spA.value};
+  nextMood.clamp();
+  MoodBucket nextBucket = updateMoodBucketHysteresis(
+      curB, nextMood, MOOD_BUCKET_ENTER_THRESH, MOOD_BUCKET_EXIT_THRESH);
+  Emotion nextEmotion = emotionForMood(nextMood, nextBucket, prevE);
+
+  MOOD_LOCK();
+  s_springValence = spV;
+  s_springArousal = spA;
+  s_curMood = nextMood;
+  s_bucket = nextBucket;
+  s_mappedEmotion = nextEmotion;
   MOOD_UNLOCK();
 
 #if defined(ARDUINO) && (defined(IDLE_DEBUG) || defined(MOOD_DEBUG))
@@ -509,10 +552,9 @@ MoodBucket moodGetBucket() {
 
 Emotion moodGetMappedEmotion() {
   MOOD_LOCK();
-  Mood m = s_curMood;
-  MoodBucket b = s_bucket;
+  Emotion e = s_mappedEmotion;
   MOOD_UNLOCK();
-  return emotionForMood(m, b);
+  return e;
 }
 
 void moodUpdateEnvironmentBiases(int weatherCode, bool weatherValid,

@@ -94,6 +94,8 @@ extern bool wakeWordSpikeTrigger;
 // TOUCH TIMING & GESTURE MAPPING
 // ============================================================
 constexpr uint32_t TOUCH_DEBOUNCE = 30;
+constexpr uint32_t TOUCH_TOP_MIN_DEBOUNCE_MS = 65; // Minimum effective press debounce on PIN_TOUCH_TOP (RF/amp glitch guard)
+constexpr uint32_t TOUCH_DEBOUNCE_MAX_MS = 200;
 constexpr uint32_t TOUCH_CLOCK_MS = 1500;
 constexpr uint32_t TOUCH_HOLD_TOP_MS = 1000;
 constexpr uint32_t TICKLE_COOLDOWN_MS = 6000;
@@ -104,7 +106,9 @@ constexpr uint32_t FACE_FRAME_MS_ACTIVE = 25;
 constexpr uint32_t FACE_FRAME_MS_IDLE = 50;
 
 extern int touchDebounceMs;
+extern int touchDoubleTapWindowMs;
 extern bool touchFeedbackSound;
+extern bool yawnSound;
 extern TouchAction touchActTopTap;
 extern TouchAction touchActTopDbl;
 extern TouchAction touchActTopTpl;

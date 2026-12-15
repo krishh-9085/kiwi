@@ -253,8 +253,10 @@ int speakerVolume = 70; // 0-100
 float ttsPace = 1.0f;   // Sarvam TTS speech speed (0.75 - 1.35)
 
 // ---------- Touch Accessibility & Sensitivity ----------
-int touchDebounceMs = 35;       // Default 35ms debounce filter
+int touchDebounceMs = (int)TOUCH_TOP_MIN_DEBOUNCE_MS; // Clamped to [TOUCH_TOP_MIN_DEBOUNCE_MS..TOUCH_DEBOUNCE_MAX_MS]
+int touchDoubleTapWindowMs = (int)DEFAULT_DOUBLE_TAP_WINDOW_MS;
 bool touchFeedbackSound = true; // Instant audio/visual feedback on touch
+bool yawnSound = true;          // Soft vocal yawn sound during night yawns
 
 // ---------- Touch Gesture Remapping ----------
 TouchAction touchActTopTap = TOUCH_ACT_PET;

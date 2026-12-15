@@ -165,6 +165,75 @@ static void testNoise1D() {
   std::printf("[PASS] testNoise1D\n");
 }
 
+static void testSubEmotionHysteresis() {
+  // MOOD_HAPPY: threshold around v=0.55 (+/-0.04 -> enter 0.59, exit 0.51)
+  Emotion e = EMOTION_PROUD;
+  e = emotionForMood({0.60f, 0.60f}, MOOD_HAPPY, e);
+  CHECK(e == EMOTION_HAPPY);
+  // Oscillate inside dead-band [0.52 .. 0.58] -> MUST stay HAPPY
+  e = emotionForMood({0.52f, 0.60f}, MOOD_HAPPY, e);
+  CHECK(e == EMOTION_HAPPY);
+  e = emotionForMood({0.58f, 0.60f}, MOOD_HAPPY, e);
+  CHECK(e == EMOTION_HAPPY);
+  // Drop below 0.51 -> switches to PROUD
+  e = emotionForMood({0.50f, 0.60f}, MOOD_HAPPY, e);
+  CHECK(e == EMOTION_PROUD);
+  // Oscillate inside dead-band [0.52 .. 0.58] -> MUST stay PROUD
+  e = emotionForMood({0.58f, 0.60f}, MOOD_HAPPY, e);
+  CHECK(e == EMOTION_PROUD);
+
+  // MOOD_CALM: curious threshold around a=0.52 (+/-0.04 -> enter 0.56, exit 0.48)
+  Emotion ec = EMOTION_IDLE;
+  ec = emotionForMood({0.05f, 0.57f}, MOOD_CALM, ec);
+  CHECK(ec == EMOTION_CURIOUS);
+  ec = emotionForMood({0.02f, 0.49f}, MOOD_CALM, ec);
+  CHECK(ec == EMOTION_CURIOUS);
+  ec = emotionForMood({0.02f, 0.47f}, MOOD_CALM, ec);
+  CHECK(ec == EMOTION_IDLE);
+
+  std::printf("[PASS] testSubEmotionHysteresis\n");
+}
+
+static void legacyStepSpringFloat(float &x, float &v, float tgt, float omega,
+                                  float zeta, float dt) {
+  float left = dt;
+  while (left > 0.0001f) {
+    float h = (left > 0.008f) ? 0.008f : left;
+    float a = omega * omega * (tgt - x) - 2.0f * zeta * omega * v;
+    v += a * h;
+    x += v * h;
+    left -= h;
+  }
+}
+
+static void testSpringValueVsLegacyStep() {
+  const float omegas[2] = {2.8f, 10.0f};
+  const float zetas[2] = {0.85f, 0.92f};
+  const float dts[3] = {0.025f, 0.033f, 0.050f};
+
+  for (float omega : omegas) {
+    for (float zeta : zetas) {
+      for (float dt : dts) {
+        SpringValue sp;
+        sp.setOmegaZeta(omega, zeta);
+        sp.snap(-0.4f);
+        sp.target = 0.85f;
+
+        float lx = -0.4f;
+        float lv = 0.0f;
+
+        for (int step = 0; step < 60; step++) {
+          sp.step(dt);
+          legacyStepSpringFloat(lx, lv, 0.85f, omega, zeta, dt);
+          CHECK(std::fabs(sp.value - lx) < 1e-4f);
+          CHECK(std::fabs(sp.velocity - lv) < 1e-4f);
+        }
+      }
+    }
+  }
+  std::printf("[PASS] testSpringValueVsLegacyStep\n");
+}
+
 int main() {
   testSpringSettleAndClamp();
   testMoodDecayToNeutral();
@@ -172,6 +241,8 @@ int main() {
   testLlmParsers();
   testEmotionMappingGrid();
   testNoise1D();
+  testSubEmotionHysteresis();
+  testSpringValueVsLegacyStep();
   std::printf("ALL EMOTION_MOOD_SIM TESTS PASSED!\n");
   return 0;
 }

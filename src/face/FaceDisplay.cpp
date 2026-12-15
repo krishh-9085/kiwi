@@ -359,6 +359,7 @@ bool presentDisplay(bool force) {
     }
   }
 
+#if FACE_SKIP_IDENTICAL_FRAMES
   uint32_t hsh = 2166136261u; // FNV-1a
   for (size_t i = 0; i < n; i++) {
     hsh ^= buf[i];
@@ -366,8 +367,11 @@ bool presentDisplay(bool force) {
   }
 
   bool unchanged = frameHashValid && (hsh == lastFrameHash);
-  if (!force && unchanged && (uint32_t)(now - lastPresentAt) < 1000)
+  if (!force && !s_transActive && unchanged && (uint32_t)(now - lastPresentAt) < 1000)
     return false;
+#else
+  uint32_t hsh = 0;
+#endif
 
 #if OLED_DRIVER_SH1106
   // Only push full 8-page frame when forced or shadow invalid; unchanged
@@ -423,8 +427,13 @@ bool presentDisplay(bool force) {
 #endif
 
   s_i2cFailCount = 0;
+#if FACE_SKIP_IDENTICAL_FRAMES
   lastFrameHash = hsh;
   frameHashValid = true;
+#else
+  (void)hsh;
+  frameHashValid = false;
+#endif
   lastPresentAt = now;
   if (s_oledMirrorBuf && n == kOledMirrorBytes) {
     portENTER_CRITICAL(&s_oledMirrorMux);
@@ -737,6 +746,7 @@ bool initDisplay() {
     display.ssd1306_command(FACE_OLED_VCOMH);
 #endif
 
+    markDisplayDirty();
     updateDisplayBrightnessMode();
   }
 
@@ -746,6 +756,7 @@ bool initDisplay() {
 void beginScreenTransition(int8_t dir) {
   if (!oledOK || !s_transOldBuf)
     return;
+  markDisplayDirty();
   uint8_t *buf = display.getBuffer();
   if (!buf)
     return;

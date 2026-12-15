@@ -324,6 +324,8 @@ static bool s_dcPrimed = false;
 static float s_voicePeakEnv = 0.0f;
 static float s_voiceMeanEnv = 0.0f;
 static float s_noiseMeanEnv = 20.0f;
+static float s_voiceHfPeakEnv = 0.0f;
+static float s_prevDcSample = 0.0f;
 
 static inline float applyDcFilterSample(float x) {
   if (!s_dcPrimed) {
@@ -757,6 +759,8 @@ static void wakeWordResetLocked() {
   s_voicePeakEnv = 0.0f;
   s_voiceMeanEnv = 0.0f;
   s_noiseMeanEnv = 20.0f;
+  s_voiceHfPeakEnv = 0.0f;
+  s_prevDcSample = 0.0f;
   if (s_frontend_initialized) {
     FrontendReset(&s_frontend_state);
   }
@@ -1286,6 +1290,7 @@ static void wakeWordTask(void *params) {
     int32_t peakR = 0;
     float frameMaxAbs = 0.0f;
     float frameSumAbs = 0.0f;
+    float frameDiffSum = 0.0f;
     int currentSlot = getMicSlot();
     const float gainVal = s_gain.load();
 
@@ -1312,6 +1317,8 @@ static void wakeWordTask(void *params) {
       if (absY > frameMaxAbs)
         frameMaxAbs = absY;
       frameSumAbs += absY;
+      frameDiffSum += fabsf(y - s_prevDcSample);
+      s_prevDcSample = y;
 
       // Runtime Gain tuning with soft knee compression; bypass soft-knee when 1.0x
       if (gainVal != 1.0f) {
@@ -1361,6 +1368,12 @@ static void wakeWordTask(void *params) {
     // letting brief clicks linger for seconds.
     s_voicePeakEnv = fmaxf(s_voicePeakEnv * 0.965f, frameMaxAbs);
     s_voiceMeanEnv = fmaxf(s_voiceMeanEnv * 0.960f, frameMeanAbs);
+    if (frameMeanAbs > s_noiseMeanEnv * 1.1f + 4.0f && frameSumAbs > 1.0f) {
+      float hfRatio = frameDiffSum / frameSumAbs;
+      s_voiceHfPeakEnv = fmaxf(s_voiceHfPeakEnv * 0.975f, hfRatio);
+    } else {
+      s_voiceHfPeakEnv *= 0.975f;
+    }
     if (frameMeanAbs < s_noiseMeanEnv * 1.6f + 12.0f) {
       s_noiseMeanEnv = s_noiseMeanEnv * 0.990f + frameMeanAbs * 0.010f;
     }
@@ -1500,15 +1513,16 @@ static void wakeWordTask(void *params) {
                   // against adaptive noise floor) while allowing speech at 1.5-2.5m.
                   const float minMeanForSpeech =
                       fmaxf(32.0f, s_noiseMeanEnv * 2.1f + 10.0f);
-                  if (s_voicePeakEnv < 165.0f || s_voiceMeanEnv < minMeanForSpeech) {
+                  if (s_voicePeakEnv < 165.0f || s_voiceMeanEnv < minMeanForSpeech ||
+                      s_voiceHfPeakEnv < 0.08f) {
                     static uint32_t lastLowEWarnAt = 0;
                     uint32_t nowMs = millis();
                     if (nowMs - lastLowEWarnAt >= 2000UL) {
                       lastLowEWarnAt = nowMs;
-                      Serial.printf("[WAKEWORD] Ignored low-energy trigger "
-                                    "(avg=%.3f, peak=%.0f, mean=%.0f, noise=%.0f)\n",
+                      Serial.printf("[WAKEWORD] Ignored low-energy/hum trigger "
+                                    "(avg=%.3f, peak=%.0f, mean=%.0f, noise=%.0f, hf=%.2f)\n",
                                     avg_prob, s_voicePeakEnv, s_voiceMeanEnv,
-                                    s_noiseMeanEnv);
+                                    s_noiseMeanEnv, s_voiceHfPeakEnv);
                     }
                     wakeWordResetLocked();
                     break;

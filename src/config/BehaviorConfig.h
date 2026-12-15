@@ -58,6 +58,14 @@ extern int bannerLoops;
 #define LLM_MOOD_JSON_TAG_ENABLED 0
 #endif
 
+#ifndef FACE_SKIP_IDENTICAL_FRAMES
+#define FACE_SKIP_IDENTICAL_FRAMES 1
+#endif
+
+#ifndef FACE_MOVEMENT_POLISH
+#define FACE_MOVEMENT_POLISH 1
+#endif
+
 // Neutral resting mood & inactivity decay
 static constexpr float MOOD_NEUTRAL_VALENCE = 0.0f;
 static constexpr float MOOD_NEUTRAL_AROUSAL = 0.30f;
@@ -98,3 +106,36 @@ static constexpr float SPRING_TILT_OMEGA = 7.5f;
 static constexpr float SPRING_TILT_ZETA = 0.86f;
 static constexpr float SPRING_PUPIL_OMEGA = 8.0f;
 static constexpr float SPRING_PUPIL_ZETA = 0.90f;
+
+// ============================================================
+// TOUCH GESTURE TIMING CONSTANTS
+// ============================================================
+static constexpr uint32_t DEFAULT_DOUBLE_TAP_WINDOW_MS = 430UL; // Default multi-tap window
+static constexpr uint32_t TOUCH_DOUBLE_TAP_MIN_MS = 250UL;      // Minimum tunable double-tap window
+static constexpr uint32_t TOUCH_DOUBLE_TAP_MAX_MS = 500UL;      // Maximum tunable double-tap window
+static constexpr uint32_t TOUCH_HOLD_CUE_START_MS = 350UL;      // Hold progress bar deadzone
+static constexpr uint32_t TOUCH_TAP_COUNT_RESET_MS = 400UL;     // Reset multi-tap count once held >= 400 ms
+static constexpr uint32_t TOUCH_LISTEN_BOUNCE_MS = 600UL;       // Debounce cancel after starting listen
+static constexpr uint32_t TOUCH_HUNGER_HOLD_MS = 950UL;         // Hold duration to feed/reconcile
+static constexpr uint32_t TOUCH_HUNGER_BAR_START_MS = 200UL;    // Hunger hold bar deadzone
+static constexpr uint32_t TOUCH_SLEEP_WAKE_HOLD_MS = 2000UL;    // Hold duration to wake from sleep
+static constexpr uint32_t TOUCH_BOOT_FALLBACK_MS = 3500UL;      // Fallback boot guard timeout
+
+// ============================================================
+// NIGHT-TIME YAWN CONSTANTS
+// ============================================================
+#ifndef FACE_NIGHT_YAWN
+#define FACE_NIGHT_YAWN 1
+#endif
+
+static constexpr int NIGHT_YAWN_START_HOUR = 21;                // Active from 21:00 local time
+static constexpr int NIGHT_YAWN_END_HOUR = 6;                   // Through 05:59 local time
+static constexpr uint32_t NIGHT_YAWN_MIN_GAP_MS = 2UL * 60UL * 1000UL;   // 2 min minimum
+static constexpr uint32_t NIGHT_YAWN_MEAN_GAP_MS = 4UL * 60UL * 1000UL;  // 4 min mean
+static constexpr uint32_t NIGHT_YAWN_MAX_GAP_MS = 8UL * 60UL * 1000UL;   // 8 min maximum
+static constexpr uint32_t NIGHT_YAWN_RETRY_MS = 60UL * 1000UL;           // 60 s retry if blocked
+static constexpr uint32_t NIGHT_YAWN_DURATION_MS = 2600UL;               // 2.6 s 4-phase yawn
+static constexpr uint32_t NIGHT_YAWN_SOUND_DELAY_MS = 350UL;             // Start of peak-open phase
+static constexpr float NIGHT_YAWN_LID_BASE = 9.5f;                       // Base lid droop (px) at peak
+static constexpr float NIGHT_YAWN_ASYM_OUT_RATIO = 0.25f;                // Extra outer-corner drop ratio
+static constexpr float NIGHT_YAWN_HEIGHT_SHRINK_RATIO = 0.45f;           // Eye height shrink (px per lid px)

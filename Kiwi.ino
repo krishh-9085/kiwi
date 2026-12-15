@@ -695,16 +695,12 @@ void loop() {
               wakeWordSuppressUntil(millis() + 800UL);
               setEmotion(EMOTION_IDLE);
               robotStateDesc = "Ready";
-            } else if (sttFail == "quiet") {
-              // Siri / Alexa style: user didn't speak within timeout window,
-              // smoothly return to idle and cool off briefly against repeated false triggers
+            } else if (sttFail == "quiet" || sttFail == "empty") {
+              // Siri / Alexa style: background noise or no meaningful words ->
+              // silently cancel, return to idle, and cool off briefly
               wakeWordSuppressUntil(millis() + 1200UL);
               setEmotion(EMOTION_IDLE);
               robotStateDesc = "Ready";
-            } else if (sttFail == "empty") {
-              setEmotion(EMOTION_CONFUSED);
-              speakText("Maine kuch suna, par samajh nahi aaya. Firse bolo?");
-              returnIdleAt = millis() + 2500;
             } else if (sttFail == "no API key") {
               setEmotion(EMOTION_CONFUSED);
               speakText("Voice API key set nahi hai, settings check karo!");

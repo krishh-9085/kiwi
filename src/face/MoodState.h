@@ -22,7 +22,8 @@ const char *moodBucketName(MoodBucket b);
 
 // Pure mapping & parsing helpers (host-testable, zero heap)
 Mood moodForEmotion(Emotion e, float intensity = 1.0f);
-Emotion emotionForMood(const Mood &m, MoodBucket bucket);
+Emotion emotionForMood(const Mood &m, MoodBucket bucket,
+                       Emotion prevEmotion = EMOTION_IDLE);
 float computeMoodBucketScore(MoodBucket bucket, const Mood &m);
 MoodBucket updateMoodBucketHysteresis(MoodBucket current, const Mood &m,
                                       float enterThresh, float exitThresh);

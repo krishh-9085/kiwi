@@ -498,7 +498,8 @@ void handleConfigApi() {
        "\",\"topTpl\":\"" + touchActionToString(touchActTopTpl) +
        "\",\"topHld\":\"" + touchActionToString(touchActTopHold) +
        "\",\"sound\":" + String(touchFeedbackSound ? "true" : "false") +
-       ",\"deb\":" + String(touchDebounceMs) + "},";
+       ",\"deb\":" + String(touchDebounceMs) +
+       ",\"tapWin\":" + String(touchDoubleTapWindowMs) + "},";
   const char *skinNames[SKIN_COUNT] = {"kiwi", "emo"};
   int skinIndex = (int)currentEyeSkin;
   if (skinIndex < 0 || skinIndex >= SKIN_COUNT)

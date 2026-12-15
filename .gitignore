@@ -13,8 +13,11 @@ build-cli-upload/
 platformio.local.ini
 
 # Local backups
+backups/
 *.bak
 *.bak_*
+*.bak*
+test/*/build_cmake/
 
 # Node & Frontend dependencies
 node_modules/

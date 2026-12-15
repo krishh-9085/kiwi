@@ -18,6 +18,7 @@
 FaceState faceNow, faceTgt;
 std::atomic<uint32_t> emotionStartedAt{0};
 std::atomic<ThinkMood> thinkMood{THINK_QUIZZICAL_RIGHT};
+static std::atomic<uint32_t> s_holdFaceDeadline{0};
 
 static ThinkMood pickNextThinkMoodUnlocked() {
   uint8_t cur = (uint8_t)thinkMood.load();
@@ -202,8 +203,11 @@ void setEmotionWithIntensity(Emotion e, float intensity) {
       blendFaceTargetsWithNeutral(intensity);
     }
     if (e == EMOTION_IDLE) {
+      s_holdFaceDeadline.store(0);
       emotionAutoReturnAt = 0;
       nextIdleLookAt = now + 300 + lookJitter;
+    } else if (e == EMOTION_SLEEPING || e == EMOTION_LISTENING) {
+      s_holdFaceDeadline.store(0);
     } else if (e == EMOTION_SURPRISED && returnIdleAt == 0 &&
                emotionAutoReturnAt == 0) {
       emotionAutoReturnAt = now + 3000;
@@ -725,15 +729,19 @@ void maybeChangeEmotion() {
   if (isSpeechPlaying())
     return;
   if (emotionAutoReturnAt != 0 && (int32_t)(now - emotionAutoReturnAt) >= 0) {
+    s_holdFaceDeadline.store(0);
     emotionAutoReturnAt = 0;
-    setEmotion(EMOTION_IDLE);
-    return;
-  }
-  if (returnIdleAt != 0 && (int32_t)(now - returnIdleAt) >= 0) {
     returnIdleAt = 0;
     setEmotion(EMOTION_IDLE);
     return;
   }
+  if (returnIdleAt != 0 && (int32_t)(now - returnIdleAt) >= 0) {
+    s_holdFaceDeadline.store(0);
+    returnIdleAt = 0;
+    setEmotion(EMOTION_IDLE);
+    return;
+  }
+  checkHoldFaceExpiry(now);
   // Face stays steady in currentEmotion until manually changed via UI or touch!
 }
 
@@ -764,7 +772,22 @@ static Flourish flourishForMood(int m) {
   }
 }
 
-void holdFace(uint32_t ms) {
+void checkHoldFaceExpiry(uint32_t now) {
+  uint32_t dl = s_holdFaceDeadline.load();
+  if (dl == 0)
+    return;
+  if (cancelRequest.load() || (int32_t)(now - dl) >= 0) {
+    s_holdFaceDeadline.store(0);
+    emotionAutoReturnAt = 0;
+    returnIdleAt = 0;
+    if (!startRecording.load() && currentEmotion.load() != EMOTION_IDLE &&
+        currentEmotion.load() != EMOTION_SLEEPING) {
+      setEmotion(EMOTION_IDLE);
+    }
+  }
+}
+
+void holdFaceBlocking(uint32_t ms) {
   uint32_t t0 = millis();
   while (millis() - t0 < ms) {
     if (cancelRequest)
@@ -774,15 +797,27 @@ void holdFace(uint32_t ms) {
   }
 }
 
+void holdFace(uint32_t ms) {
+  if (ms == 0 || cancelRequest.load()) {
+    s_holdFaceDeadline.store(0);
+    return;
+  }
+  uint32_t deadline = millis() + ms;
+  if (deadline == 0)
+    deadline = 1;
+  s_holdFaceDeadline.store(deadline);
+  emotionAutoReturnAt = deadline;
+  returnIdleAt = deadline;
+}
+
 void showEmotionFor(Emotion e, uint32_t ms) {
   if (e == EMOTION_THINKING && currentEmotion.load() == EMOTION_THINKING) {
     FaceStateGuard guard;
     thinkMood = pickNextThinkMoodUnlocked();
   }
   setEmotion(e);
-  holdFace(ms);
   if (e != EMOTION_SLEEPING) {
-    setEmotion(EMOTION_IDLE);
+    holdFace(ms);
   }
 }
 
@@ -830,7 +865,6 @@ void showPetMood(PetMood m, uint32_t ms) {
     break;
   }
   holdFace(ms);
-  setEmotion(EMOTION_IDLE);
 }
 
 bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,

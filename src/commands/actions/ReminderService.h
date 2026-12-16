@@ -7,6 +7,7 @@ static constexpr int MAX_REMINDERS = 6;
 extern std::atomic<bool> showReminderScreen;
 
 void initReminders();
+bool areReminderSlotsFull();
 bool addReminderInSeconds(uint32_t delaySec, const String &label,
                           uint32_t repeatSec = 0, uint8_t *outHour = nullptr,
                           uint8_t *outMin = nullptr);

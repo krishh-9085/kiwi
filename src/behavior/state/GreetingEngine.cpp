@@ -1,4 +1,5 @@
 #include "behavior/state/GreetingEngine.h"
+#include "face/emotions/MoodState.h"
 #include "behavior/state/HungerEngine.h"
 #include "commands/actions/ActionExecutor.h"
 #include "config/BehaviorConfig.h"
@@ -250,6 +251,20 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
   prompt += seed;
   prompt += F(")\nVerified Current Local Time: ");
   prompt += timeLabel;
+  {
+    Mood curM = moodGetCurrent();
+    uint16_t streak = moodGetInteractionStreak();
+    if (streak >= 2) {
+      prompt += F("\nInteraction Streak: ");
+      prompt += String(streak);
+      prompt += F(" days in a row.");
+    }
+    if (curM.valence > 0.25f) {
+      prompt += F("\nMood Carryover: Happy/warm from recent bonding.");
+    } else if (curM.valence < -0.25f) {
+      prompt += F("\nMood Carryover: Slightly low/missed your company.");
+    }
+  }
   if (s_recentGreetCount > 0) {
     prompt += F("\nDO NOT REPEAT THESE RECENT GREETINGS:\n");
     for (int i = 0; i < s_recentGreetCount; i++) {
@@ -268,7 +283,8 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
               "- Output ONLY the spoken words. No quotes, no asterisks, no emojis, no explanations.");
 
   Serial.println("[GREETING] Requesting dynamic LLM greeting...");
-  String res = askLLM(prompt, nullptr, false); // false = do not include or pollute chat history
+  String res = askLLM(prompt, nullptr, false, false); // false = no history, no side-effect actions
+  parseAndExecuteActions(res, true);
   res = stripRobotTags(res);
   res.replace("\"", "");
   res.replace("*", "");

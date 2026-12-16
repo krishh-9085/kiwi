@@ -382,6 +382,8 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   float noiseSum = 0;
   uint32_t noiseSamples = 0;
   float calibSumL = 0, calibSumR = 0;
+  uint32_t micSlotCalibSamples = 0;
+  bool micSlotCalibDone = micSlotLocked;
   bool calibDone = false; // Calibrate from pre-wake quiet blocks OR live 250ms window
 
   // ---- Inline block processor -----------------------------------------------
@@ -699,24 +701,33 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
       chunkAbsSum += (float)a;
       chunkFrames++;
 
+      // ---- Mic slot L/R auto-calibration (first 250 ms of live mic) ----
+      if (!micSlotCalibDone) {
+        calibSumL += fabsf((float)(raw[i * 2] >> 16));
+        calibSumR += fabsf((float)(raw[i * 2 + 1] >> 16));
+        micSlotCalibSamples++;
+        if (micSlotCalibSamples >= SAMPLE_RATE / 4) {
+          if (!micSlotLocked) {
+            if (calibSumL > 3.0f * calibSumR && calibSumL > 20.0f) {
+              setMicSlot(0, false);
+            } else if (calibSumR > 3.0f * calibSumL && calibSumR > 20.0f) {
+              setMicSlot(1, false);
+            }
+            Serial.printf(
+                "[STT] Auto-calibrated Mic Slot: %d (L=%.1f, R=%.1f)\n",
+                micSlot, calibSumL / micSlotCalibSamples,
+                calibSumR / micSlotCalibSamples);
+          }
+          micSlotCalibDone = true;
+        }
+      }
+
       // ---- Calibration window (first 250 ms of live mic) ----
       if (!calibDone) {
         if (noiseSamples < SAMPLE_RATE / 4) {
-          calibSumL += fabsf((float)(raw[i * 2] >> 16));
-          calibSumR += fabsf((float)(raw[i * 2 + 1] >> 16));
           noiseSum += a;
           noiseSamples++;
           if (noiseSamples == SAMPLE_RATE / 4) {
-            if (!micSlotLocked) {
-              if (calibSumL > 3.0f * calibSumR && calibSumL > 20.0f) {
-                setMicSlot(0, false);
-              } else if (calibSumR > 3.0f * calibSumL && calibSumR > 20.0f) {
-                setMicSlot(1, false);
-              }
-              Serial.printf(
-                  "[STT] Auto-calibrated Mic Slot: %d (L=%.1f, R=%.1f)\n",
-                  micSlot, calibSumL / noiseSamples, calibSumR / noiseSamples);
-            }
             float measuredNoise = noiseSum / (float)noiseSamples;
             noiseFloor = constrain(measuredNoise, 50.0f, 400.0f);
             speechActivityGate = computeSpeechGate();

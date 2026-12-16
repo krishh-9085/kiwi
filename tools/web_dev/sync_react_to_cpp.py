@@ -8,7 +8,7 @@ import tempfile
 WORKSPACE = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 REACT_DIR = os.path.join(WORKSPACE, "react_ui")
 DIST_HTML = os.path.join(REACT_DIR, "dist", "index.html")
-SRC_WEB = os.path.join(WORKSPACE, "src", "web")
+SRC_WEB = os.path.join(WORKSPACE, "src", "web", "assets")
 
 
 def format_progmem_header(var_name, data):
@@ -60,7 +60,7 @@ def sync_react_to_cpp():
         print(f"Error: Built bundle {DIST_HTML} is empty!", file=sys.stderr)
         return False
 
-    gz_data = gzip.compress(raw_data, compresslevel=9)
+    gz_data = gzip.compress(raw_data, compresslevel=9, mtime=0)
     header_content = format_progmem_header("DASHBOARD_HTML_GZ", gz_data)
     header_path = os.path.join(SRC_WEB, "dashboard_html_gz.h")
 

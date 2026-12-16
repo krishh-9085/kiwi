@@ -66,8 +66,18 @@ static bool parseStrictActionInt(const String &raw, long &outVal,
 }
 
 // ============================================================
-// COUNTDOWN TIMER STATE
+// COUNTDOWN TIMER STATE (MULTI-TIMER WITH NAMES & SNOOZE)
 // ============================================================
+static constexpr int kMaxTimers = 4;
+struct RobotTimerSlot {
+  bool active = false;
+  uint32_t endMs = 0;
+  uint32_t totalSec = 0;
+  String label = "Timer";
+  bool isHindi = false;
+};
+static RobotTimerSlot s_timers[kMaxTimers];
+
 bool pendingSleepAction = false;
 static bool robotTimerActive = false;
 static bool robotTimerRinging = false;
@@ -79,9 +89,44 @@ static uint32_t robotTimerRingingStartMs = 0;
 static uint32_t robotTimerLastAlertMs = 0;
 static uint16_t robotTimerAlertCount = 0;
 
+static void syncSoonestTimerState() {
+  uint32_t now = millis();
+  int bestIdx = -1;
+  int32_t bestRem = 0;
+  for (int i = 0; i < kMaxTimers; i++) {
+    if (!s_timers[i].active)
+      continue;
+    int32_t rem = (int32_t)(s_timers[i].endMs - now);
+    if (bestIdx < 0 || rem < bestRem) {
+      bestIdx = i;
+      bestRem = rem;
+    }
+  }
+  if (bestIdx >= 0) {
+    robotTimerActive = true;
+    robotTimerEndMs = s_timers[bestIdx].endMs;
+    robotTimerTotalSec = s_timers[bestIdx].totalSec;
+    if (!robotTimerRinging) {
+      robotTimerLabel = s_timers[bestIdx].label;
+      robotTimerIsHindi = s_timers[bestIdx].isHindi;
+    }
+  } else {
+    robotTimerActive = false;
+  }
+}
+
 bool isRobotTimerActive() { return robotTimerActive; }
 
 bool isRobotTimerRinging() { return robotTimerRinging; }
+
+int getActiveTimerCount() {
+  int c = 0;
+  for (int i = 0; i < kMaxTimers; i++) {
+    if (s_timers[i].active)
+      c++;
+  }
+  return c;
+}
 
 uint32_t getRobotTimerRingingDurationMs() {
   if (!robotTimerRinging)
@@ -90,6 +135,7 @@ uint32_t getRobotTimerRingingDurationMs() {
 }
 
 uint32_t getRobotTimerRemainingSec() {
+  syncSoonestTimerState();
   if (!robotTimerActive)
     return 0;
   uint32_t now = millis();
@@ -106,21 +152,44 @@ void stopRobotTimerAlarm() {
     robotTimerRinging = false;
     cancelRequest = true;
     spkEndSpeech();
-    Serial.println("[TIMER] Alarm stopped by touch / command");
+    Serial.println("[TIMER] Alarm stopped by hold / command");
     addTerminalLog("[TIMER] Alarm stopped");
     soundPetSparkle();
     setEmotion(EMOTION_IDLE);
     returnIdleAt = 0;
+    syncSoonestTimerState();
   }
 }
 
+bool snoozeRobotTimer(uint32_t snoozeSec) {
+  if (!robotTimerRinging)
+    return false;
+  if (snoozeSec == 0)
+    snoozeSec = 300;
+  String lbl = robotTimerLabel;
+  bool isHi = robotTimerIsHindi;
+  robotTimerRinging = false;
+  cancelRequest = true;
+  spkEndSpeech();
+  startRobotTimer(snoozeSec, lbl, isHi);
+  Serial.printf("[TIMER] Snoozed '%s' for %us\n", lbl.c_str(), (unsigned)snoozeSec);
+  addTerminalLog("[TIMER] Snoozed '" + lbl + "' +5 min");
+  setEmotion(EMOTION_HAPPY);
+  returnIdleAt = millis() + 2000UL;
+  return true;
+}
+
 void cancelRobotTimer() {
-  if (robotTimerActive || robotTimerRinging) {
-    robotTimerActive = false;
-    robotTimerRinging = false;
+  bool hadAny = robotTimerActive || robotTimerRinging;
+  for (int i = 0; i < kMaxTimers; i++) {
+    s_timers[i].active = false;
+  }
+  robotTimerActive = false;
+  robotTimerRinging = false;
+  if (hadAny) {
     cancelRequest = true;
     spkEndSpeech();
-    Serial.println("[TIMER] Cancelled");
+    Serial.println("[TIMER] All timers cancelled");
     addTerminalLog("[TIMER] Timer cancelled");
     soundPetSparkle();
     setEmotion(EMOTION_IDLE);
@@ -137,15 +206,49 @@ void startRobotTimer(uint32_t seconds, const String &label, bool isHindi) {
     stopRobotTimerAlarm();
   }
   String cleanLabel = sanitizeActionText(label, kMaxTimerLabelChars);
-  robotTimerActive = true;
-  robotTimerRinging = false;
-  robotTimerEndMs = millis() + (seconds * 1000UL);
-  robotTimerTotalSec = seconds;
-  robotTimerLabel = (cleanLabel.length() > 0) ? cleanLabel : "Timer";
-  robotTimerIsHindi = isHindi || (replyLang == "hi") || (sttLang == "hi");
+  String finalLabel = (cleanLabel.length() > 0) ? cleanLabel : "Timer";
+  bool hiFlag = isHindi || (replyLang == "hi") || (sttLang == "hi");
 
-  Serial.printf("[TIMER] Started: %u seconds (%s)\n", (unsigned)seconds,
-                robotTimerLabel.c_str());
+  int slot = -1;
+  String lowFinal = finalLabel;
+  lowFinal.toLowerCase();
+  for (int i = 0; i < kMaxTimers; i++) {
+    if (s_timers[i].active) {
+      String curLow = s_timers[i].label;
+      curLow.toLowerCase();
+      if (curLow == lowFinal) {
+        slot = i;
+        break;
+      }
+    }
+  }
+  if (slot < 0) {
+    for (int i = 0; i < kMaxTimers; i++) {
+      if (!s_timers[i].active) {
+        slot = i;
+        break;
+      }
+    }
+  }
+  if (slot < 0) {
+    // Replace the soonest-to-expire slot if all 4 are active
+    slot = 0;
+    for (int i = 1; i < kMaxTimers; i++) {
+      if ((int32_t)(s_timers[i].endMs - s_timers[slot].endMs) < 0) {
+        slot = i;
+      }
+    }
+  }
+
+  s_timers[slot].active = true;
+  s_timers[slot].endMs = millis() + (seconds * 1000UL);
+  s_timers[slot].totalSec = seconds;
+  s_timers[slot].label = finalLabel;
+  s_timers[slot].isHindi = hiFlag;
+  syncSoonestTimerState();
+
+  Serial.printf("[TIMER] Started slot %d: %u seconds (%s)\n", slot,
+                (unsigned)seconds, finalLabel.c_str());
   soundPetSparkle();
 
   // Natural response without interrupting OLED face or error-beeping
@@ -159,16 +262,24 @@ void checkRobotTimer() {
 
   uint32_t now = millis();
 
-  // 1. Transition from countdown to ringing alarm
-  if (robotTimerActive && (int32_t)(now - robotTimerEndMs) >= 0) {
-    robotTimerActive = false;
-    robotTimerRinging = true;
-    robotTimerRingingStartMs = now;
-    robotTimerLastAlertMs = 0; // Trigger first ring immediately
-    robotTimerAlertCount = 0;
-    Serial.printf("[TIMER] Expired! Ringing alarm on loop for '%s'...\n",
-                  robotTimerLabel.c_str());
-    addTerminalLog("[TIMER] Alarm ringing: " + robotTimerLabel);
+  // 1. Transition earliest expired countdown to ringing alarm
+  if (robotTimerActive && !robotTimerRinging) {
+    for (int i = 0; i < kMaxTimers; i++) {
+      if (s_timers[i].active && (int32_t)(now - s_timers[i].endMs) >= 0) {
+        s_timers[i].active = false;
+        robotTimerRinging = true;
+        robotTimerLabel = s_timers[i].label;
+        robotTimerIsHindi = s_timers[i].isHindi;
+        robotTimerRingingStartMs = now;
+        robotTimerLastAlertMs = 0; // Trigger first ring immediately
+        robotTimerAlertCount = 0;
+        Serial.printf("[TIMER] Expired! Ringing alarm on loop for '%s'...\n",
+                      robotTimerLabel.c_str());
+        addTerminalLog("[TIMER] Alarm ringing: " + robotTimerLabel);
+        break;
+      }
+    }
+    syncSoonestTimerState();
   }
 
   // 2. Active alarm ringing loop (repeats until user touches ANY sensor)
@@ -616,9 +727,11 @@ bool executeRobotAction(const String &actionCmd) {
       bool recurring = timeTok.startsWith("*");
       long sec = 0;
       if (parseStrictActionInt(timeTok.substring(1), sec, false) && sec > 0) {
-        addReminderInSeconds((uint32_t)sec, lbl, recurring ? (uint32_t)sec : 0);
-        addTerminalLog("[ACTION] Reminder " + timeTok + "s: " + lbl);
-        return true;
+        bool ok = addReminderInSeconds((uint32_t)sec, lbl, recurring ? (uint32_t)sec : 0);
+        if (ok) {
+          addTerminalLog("[ACTION] Reminder " + timeTok + "s: " + lbl);
+        }
+        return ok;
       }
       return false;
     }
@@ -688,6 +801,29 @@ bool executeRobotAction(const String &actionCmd) {
   // 7b. HOST PC / LAPTOP USB HID CONTROL ([ACTION: pc sleep/wake/lock/play/next/prev/mute/vol_up/vol_dn])
   if (actionType == "pc" || actionType == "laptop" ||
       actionType == "computer") {
+    String qLow = lastTranscribedQuestion;
+    qLow.toLowerCase();
+    bool hasPcTarget =
+        hasWord(qLow, {"pc", "laptop", "computer", "desktop", "system",
+                       "windows", "mac", "screen"}) ||
+        hasAny(qLow, {"लैपटॉप", "कंप्यूटर", "पीसी"});
+    String pLow = param;
+    pLow.toLowerCase();
+    pLow.trim();
+    bool isLockOrSleep = (pLow == "lock" || pLow == "sleep");
+    bool hasExplicitCmd =
+        hasWord(qLow, {"lock", "sleep", "wake", "play", "pause", "next",
+                       "prev", "previous", "mute", "unmute", "volume", "vol"}) ||
+        hasAny(qLow, {"लॉक", "स्लीप", "बंद"});
+    if (!hasPcTarget && !(isLockOrSleep ? false : hasExplicitCmd)) {
+      addTerminalLog("[ACTION] Blocked unrequested PC HID '" + param + "'");
+      return false;
+    }
+    if (isLockOrSleep && !hasPcTarget && !hasWord(qLow, {"lock", "sleep"}) &&
+        !hasAny(qLow, {"लॉक", "स्लीप"})) {
+      addTerminalLog("[ACTION] Blocked unrequested PC lock/sleep '" + param + "'");
+      return false;
+    }
     bool ok = executeUsbPcAction(param);
     addTerminalLog("[ACTION] PC HID '" + param + "': " + String(ok ? "OK" : "FAIL"));
     return ok;
@@ -792,7 +928,19 @@ int lastActionsExecuted = 0;
 // ============================================================
 // SCAN, EXECUTE AND STRIP [ACTION: ...] TAGS FROM LLM
 // ============================================================
-int parseAndExecuteActions(String &text) {
+static bool isExpressiveOnlyAction(const String &cmd) {
+  int sp = cmd.indexOf(' ');
+  String act = (sp > 0) ? cmd.substring(0, sp) : cmd;
+  act.trim();
+  act.toLowerCase();
+  return act == "emotion" || act == "face" || act == "mood" ||
+         act == "sound" || act == "sfx" || act == "chai" ||
+         act == "cookie" || act == "sneeze" || act == "bubble" ||
+         act == "book" || act == "lofi" || act == "stretch" ||
+         act == "whistle";
+}
+
+int parseAndExecuteActions(String &text, bool expressiveOnly) {
   String queuedCmds[kMaxActionsPerTurn];
   int tagsProcessed = 0;
   while (true) {
@@ -851,6 +999,10 @@ int parseAndExecuteActions(String &text) {
   s_deferSoundActions = (remainingSpeech.length() > 0);
   int actionCount = 0;
   for (int i = 0; i < tagsProcessed; i++) {
+    if (expressiveOnly && !isExpressiveOnlyAction(queuedCmds[i])) {
+      addTerminalLog("[ACTION] Blocked non-expressive action: " + queuedCmds[i]);
+      continue;
+    }
     if (executeRobotAction(queuedCmds[i])) {
       actionCount++;
     }

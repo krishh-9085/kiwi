@@ -158,13 +158,11 @@ static int allocReminderSlot(const String &label, uint32_t repeatSec) {
     if (!s_reminders[i].active)
       return i;
   }
-  int best = 0;
-  for (int i = 1; i < MAX_REMINDERS; i++) {
-    if (s_reminders[i].dueEpoch < s_reminders[best].dueEpoch) {
-      best = i;
-    }
-  }
-  return best;
+  return -1;
+}
+
+bool areReminderSlotsFull() {
+  return getActiveReminderCount() >= MAX_REMINDERS;
 }
 
 bool addReminderInSeconds(uint32_t delaySec, const String &label,
@@ -180,6 +178,10 @@ bool addReminderInSeconds(uint32_t delaySec, const String &label,
     repeatSec = 30;
 
   int idx = allocReminderSlot(label, repeatSec);
+  if (idx < 0) {
+    Serial.println("[REMINDER] All 6 slots full; refusing to overwrite");
+    return false;
+  }
   memset(&s_reminders[idx], 0, sizeof(KiwiReminderSlot));
   s_reminders[idx].active = 1;
   s_reminders[idx].hasWallClock = 0;
@@ -244,6 +246,10 @@ bool addReminderAtClockTime(uint8_t hh, uint8_t mm, const String &label,
   }
 
   int idx = allocReminderSlot(label, repeatSec);
+  if (idx < 0) {
+    Serial.println("[REMINDER] All 6 slots full; refusing to overwrite");
+    return false;
+  }
   memset(&s_reminders[idx], 0, sizeof(KiwiReminderSlot));
   s_reminders[idx].active = 1;
   s_reminders[idx].hasWallClock = 1;

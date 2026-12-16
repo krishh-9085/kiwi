@@ -71,7 +71,7 @@ void drawFace(float soundLevel) {
   float dt =
       (lastRenderAt == 0) ? 0.033f : (float)(now - lastRenderAt) / 1000.0f;
   lastRenderAt = now;
-  dt = clampf(dt, 0.001f, 0.05f);
+  dt = clampf(dt, 0.001f, 0.08f);
 
   if (rs.tweenMs <= 0 || skinChanged) {
     faceNow = rs.tgt;
@@ -86,7 +86,7 @@ void drawFace(float soundLevel) {
   } else {
     onEmotionMotionChange(rs.emotion, now);
     float speedScale = clampf(220.0f / (float)rs.tweenMs, 0.35f, 2.5f);
-    stepFaceMotion(rs, clampf(dt * speedScale, 0.001f, 0.05f));
+    stepFaceMotion(rs, clampf(dt * speedScale, 0.001f, 0.09f));
   }
 
   if (rs.emotion == EMOTION_SLEEPING) {
@@ -272,15 +272,15 @@ void drawFace(float soundLevel) {
       break;
     }
   } else if (rs.emotion == EMOTION_LISTENING) {
-    // Steady centered attention (single mic: no directional assumption)
+    // Attentive centered gaze with subtle micro-saccades so eyes feel alive
     if (soundLevelIsSpeechLocked()) {
       float liveMic = fmaxf(soundLevel, soundLevelGetListening());
-      tx = 0.0f;
-      ty = -3.6f - clampf(liveMic * 2.0f, 0.0f, 0.8f);
+      tx = gazeMicroX * 0.45f;
+      ty = -3.6f - clampf(liveMic * 2.0f, 0.0f, 0.8f) + gazeMicroY * 0.45f;
       eyeOffset += 2.0f;
     } else {
-      tx = 0.0f;
-      ty = -3.6f;
+      tx = gazeMicroX * 0.45f;
+      ty = -3.6f + gazeMicroY * 0.45f;
     }
   } else if (isSingingMood) {
     // Gentle musical stage eye groove
@@ -552,12 +552,20 @@ void drawFace(float soundLevel) {
 
   cy = (cyL + cyR) / 2;
 
+  float moodIdleLid = 0.0f;
+  if (rs.emotion == EMOTION_IDLE && !redMot) {
+    Mood curM = moodGetCurrent();
+    if (curM.valence < -0.25f) {
+      moodIdleLid = clampf((-curM.valence - 0.25f) * 2.0f, 0.0f, 1.5f);
+    }
+  }
   float lidBreathNoise =
       (redMot || rs.emotion != EMOTION_IDLE)
           ? 0.0f
           : (0.35f + 0.35f * noise1D(tNoiseSec * 0.35f + 29.1f));
   float extraLid =
-      couplingLid + idleSighLid + idleYawnLid + idleSleepyDroop + lidBreathNoise;
+      couplingLid + idleSighLid + idleYawnLid + idleSleepyDroop + lidBreathNoise +
+      moodIdleLid;
   float cLidInL = cameo.active ? cameo.extraLidIn : 0.0f;
   float cLidInR = cameo.active
                       ? (cameo.extraLidInR >= 0.0f ? cameo.extraLidInR

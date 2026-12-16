@@ -161,20 +161,22 @@ void maybeChangeEmotion() {
     return;
   if (isSpeechPlaying())
     return;
-  if (emotionAutoReturnAt != 0 && (int32_t)(now - emotionAutoReturnAt) >= 0) {
-    s_holdFaceDeadline.store(0);
-    emotionAutoReturnAt = 0;
-    returnIdleAt = 0;
-    setEmotion(EMOTION_IDLE);
-    return;
+  if (s_holdFaceDeadline.load() == 0) {
+    if (emotionAutoReturnAt != 0 && (int32_t)(now - emotionAutoReturnAt) >= 0) {
+      emotionAutoReturnAt = 0;
+      returnIdleAt = 0;
+      setEmotion(EMOTION_IDLE);
+      return;
+    }
+    if (returnIdleAt != 0 && (int32_t)(now - returnIdleAt) >= 0) {
+      returnIdleAt = 0;
+      setEmotion(EMOTION_IDLE);
+      return;
+    }
   }
-  if (returnIdleAt != 0 && (int32_t)(now - returnIdleAt) >= 0) {
-    s_holdFaceDeadline.store(0);
-    returnIdleAt = 0;
-    setEmotion(EMOTION_IDLE);
-    return;
+  if (!uiTaskRunning.load()) {
+    checkHoldFaceExpiry(now);
   }
-  checkHoldFaceExpiry(now);
   // Face stays steady in currentEmotion until manually changed via UI or touch!
 }
 

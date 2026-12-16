@@ -6,6 +6,7 @@
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
 #include "core/CoreTypes.h"
+#include "core/Timing.h"
 #include "face/screens/BootWakeAnim.h"
 #include "face/FaceEngine.h"
 #include "face/emotions/FaceExpressions.h"
@@ -20,17 +21,55 @@
 // UI PUMP (Display + Touch + Tone Update)
 // ============================================================
 #include "behavior/interaction/InteractionSpeechFlow.h"
+#include <atomic>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
 static String s_turnStreamAccumulated = "";
 static bool s_turnHadTtsOutput = false;
 static bool s_turnStreamAborted = false;
 static bool s_turnSpokeSomething = false;
 
+static portMUX_TYPE s_ttsWorkMux = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_ttsWorkSem = nullptr;
+static std::atomic<bool> s_ttsWorkerActive{false};
+static std::atomic<bool> s_ttsWorkerStop{false};
+static String s_ttsWorkQueue = "";
+
+static void appendBoundedText(String &dst, const String &s, size_t maxBytes) {
+  if (s.length() == 0)
+    return;
+  size_t curLen = dst.length();
+  size_t sep = (curLen > 0) ? 1 : 0;
+  if (curLen + sep >= maxBytes)
+    return;
+  size_t avail = maxBytes - curLen - sep;
+  if (s.length() > avail) {
+    while (avail > 0 && (((uint8_t)s[avail] & 0xC0) == 0x80)) {
+      avail--;
+    }
+    if (avail == 0)
+      return;
+  }
+  if (sep)
+    dst += " ";
+  dst += (s.length() <= avail) ? s : s.substring(0, avail);
+}
+
 void resetInteractionTurnState() {
   s_turnStreamAccumulated = "";
   s_turnHadTtsOutput = false;
   s_turnStreamAborted = false;
   s_turnSpokeSomething = false;
+  taskENTER_CRITICAL(&s_ttsWorkMux);
+  s_ttsWorkQueue = "";
+  taskEXIT_CRITICAL(&s_ttsWorkMux);
+  s_ttsWorkerStop.store(false, std::memory_order_release);
+}
+
+String getTurnStreamAccumulated() {
+  return s_turnStreamAccumulated;
 }
 
 static bool isFishVocalTag(const String &tagLower) {
@@ -419,34 +458,121 @@ void StreamSpeakerState::reset(uint32_t startedAt) {
   heapDecided = false;
   heapOk = false;
   ttsInProgress = false;
+  s_turnStreamAccumulated = "";
+  taskENTER_CRITICAL(&s_ttsWorkMux);
+  s_ttsWorkQueue = "";
+  taskEXIT_CRITICAL(&s_ttsWorkMux);
+  s_ttsWorkerStop.store(false, std::memory_order_release);
 }
 
 void StreamSpeakerState::appendPending(const String &s) {
-  if (s.length() == 0)
-    return;
-  size_t curLen = pending.length();
-  size_t sep = (curLen > 0) ? 1 : 0;
-  if (curLen + sep >= kMaxPendingBytes)
-    return;
-  size_t avail = kMaxPendingBytes - curLen - sep;
-  if (s.length() > avail) {
-    while (avail > 0 && (((uint8_t)s[avail] & 0xC0) == 0x80)) {
-      avail--;
-    }
-    if (avail == 0)
-      return;
-  }
-  if (sep)
-    pending += " ";
-  pending += (s.length() <= avail) ? s : s.substring(0, avail);
+  appendBoundedText(pending, s, kMaxPendingBytes);
 }
 
 StreamSpeakerState streamSpk;
+
+static void ttsFetchWorkerTask(void *) {
+  while (!cancelRequest) {
+    if (s_ttsWorkSem) {
+      xSemaphoreTake(s_ttsWorkSem, pdMS_TO_TICKS(25));
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (cancelRequest)
+      break;
+
+    String batch;
+    bool shouldExit = false;
+    bool isFirstBatch = false;
+
+    taskENTER_CRITICAL(&s_ttsWorkMux);
+    const bool stopReq = s_ttsWorkerStop.load(std::memory_order_acquire);
+    const size_t qLen = s_ttsWorkQueue.length();
+    if (!streamSpk.ttsFailed && qLen > 0) {
+      if (!streamSpk.firstSpoken) {
+        batch = s_ttsWorkQueue;
+        s_ttsWorkQueue = "";
+        streamSpk.firstSpoken = true;
+        isFirstBatch = true;
+      } else {
+        const bool ringLow = ttsIsTurnStreamOpen() &&
+                             (ttsTurnBufferedMs() < 2500UL) && (qLen >= 60);
+        if (stopReq || ringLow || qLen >= 450) {
+          batch = s_ttsWorkQueue;
+          s_ttsWorkQueue = "";
+        }
+      }
+    }
+    if (stopReq && s_ttsWorkQueue.length() == 0 && batch.length() == 0) {
+      shouldExit = true;
+    }
+    if (streamSpk.ttsFailed) {
+      shouldExit = true;
+    }
+    taskEXIT_CRITICAL(&s_ttsWorkMux);
+
+    if (batch.length() > 0 && !cancelRequest) {
+      uint32_t ttsStartAt = millis();
+      streamSpk.ttsInProgress = true;
+      String remaining;
+      bool anySegSpoken = false;
+      bool ok = speakExpressiveSegments(batch, false, &remaining, &anySegSpoken,
+                                        true);
+      streamSpk.ttsInProgress = false;
+      if (isFirstBatch && (ok || anySegSpoken) && lastLatTtsMs == 0) {
+        lastLatTtsMs = millis() - ttsStartAt;
+        lastLatTotalMs = lastLatSttMs + (millis() - streamSpk.questionStartedAt);
+      }
+      if (anySegSpoken) {
+        streamSpk.anySpoken = true;
+      }
+      if (!ok) {
+        streamSpk.ttsFailed = true;
+        if (!anySegSpoken && isFirstBatch && ttsIsTurnStreamOpen()) {
+          ttsTurnStreamEnd();
+        }
+        if (remaining.length() > 0) {
+          streamSpk.appendPending(remaining);
+        }
+      }
+    }
+
+    if (shouldExit || streamSpk.ttsFailed) {
+      break;
+    }
+  }
+
+  taskENTER_CRITICAL(&s_ttsWorkMux);
+  if (s_ttsWorkQueue.length() > 0) {
+    streamSpk.appendPending(s_ttsWorkQueue);
+    s_ttsWorkQueue = "";
+  }
+  taskEXIT_CRITICAL(&s_ttsWorkMux);
+
+  s_ttsWorkerActive.store(false, std::memory_order_release);
+  vTaskDelete(nullptr);
+}
+
+void finishStreamSpeakerTurn() {
+  if (!s_ttsWorkerActive.load(std::memory_order_acquire))
+    return;
+  s_ttsWorkerStop.store(true, std::memory_order_release);
+  if (s_ttsWorkSem) {
+    xSemaphoreGive(s_ttsWorkSem);
+  }
+  while (s_ttsWorkerActive.load(std::memory_order_acquire)) {
+    serviceUi();
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
 
 void streamSentenceCallback(const String &sentence, bool isFinal) {
   // a. If cancelRequest is true -> clear pending, return.
   if (cancelRequest) {
     streamSpk.pending = "";
+    taskENTER_CRITICAL(&s_ttsWorkMux);
+    s_ttsWorkQueue = "";
+    taskEXIT_CRITICAL(&s_ttsWorkMux);
     return;
   }
 
@@ -454,6 +580,9 @@ void streamSentenceCallback(const String &sentence, bool isFinal) {
   if (sentence.length() == 0) {
     return;
   }
+
+  appendBoundedText(s_turnStreamAccumulated, stripAudioCues(stripRobotTags(sentence)),
+                    StreamSpeakerState::kMaxPendingBytes);
 
   // Decide heap mode ONCE per question at the first sentence:
   if (!streamSpk.heapDecided) {
@@ -471,17 +600,61 @@ void streamSentenceCallback(const String &sentence, bool isFinal) {
     return;
   }
 
-  // Never start overlapping TTS while another fetch is actively encoding
-  if (streamSpk.ttsInProgress) {
+  // On Gemini TTS (generative LLM-TTS), accumulate the complete LLM reply
+  // before opening Gemini TTS SSE so the entire reply speaks in one steady voice.
+  const bool isGeminiTts = (ttsProvider == "gemini" || ttsProvider == "google");
+  if (isGeminiTts) {
     streamSpk.appendPending(sentence);
     return;
   }
 
-  // On Gemini TTS (generative LLM-TTS), accumulate the complete LLM reply
-  // before opening Gemini TTS SSE so the LLM TCP stream never stalls mid-answer
-  // and the entire reply speaks in one steady, uninterrupted voice.
-  const bool isGeminiTts = (ttsProvider == "gemini" || ttsProvider == "google");
-  if (isGeminiTts) {
+  // PSRAM parallel pipeline: enqueue sentence to Core 0 tts_fetch worker so
+  // processSseStream() never blocks waiting for TTS TLS/HTTP!
+  if (psramFound() && !isFinal) {
+    if (!s_ttsWorkSem) {
+      s_ttsWorkSem = xSemaphoreCreateBinary();
+    }
+    if (s_ttsWorkSem && !s_ttsWorkerActive.load(std::memory_order_acquire) &&
+        !streamSpk.firstSpoken && !streamSpk.ttsFailed) {
+      if (!ttsIsTurnStreamOpen()) {
+        ttsTurnStreamBegin();
+      }
+      if (ttsIsTurnStreamOpen()) {
+        robotStateDesc = "Speaking...";
+        Serial.printf(
+            "[LATENCY] question->first_audio=%lu ms (PSRAM async worker)\n",
+            (unsigned long)(millis() - streamSpk.questionStartedAt));
+        if (lastLatLlmMs == 0) {
+          lastLatLlmMs = millis() - streamSpk.questionStartedAt;
+        }
+        s_ttsWorkerStop.store(false, std::memory_order_release);
+        s_ttsWorkerActive.store(true, std::memory_order_release);
+        BaseType_t ok = xTaskCreatePinnedToCore(ttsFetchWorkerTask, "tts_fetch",
+                                                8192, nullptr, 1, nullptr, 0);
+        if (ok != pdPASS) {
+          s_ttsWorkerActive.store(false, std::memory_order_release);
+        }
+      }
+    }
+    if (s_ttsWorkerActive.load(std::memory_order_acquire)) {
+      taskENTER_CRITICAL(&s_ttsWorkMux);
+      appendBoundedText(s_ttsWorkQueue, sentence,
+                        StreamSpeakerState::kMaxPendingBytes);
+      taskEXIT_CRITICAL(&s_ttsWorkMux);
+      xSemaphoreGive(s_ttsWorkSem);
+      return;
+    }
+  } else if (s_ttsWorkerActive.load(std::memory_order_acquire)) {
+    taskENTER_CRITICAL(&s_ttsWorkMux);
+    appendBoundedText(s_ttsWorkQueue, sentence,
+                      StreamSpeakerState::kMaxPendingBytes);
+    taskEXIT_CRITICAL(&s_ttsWorkMux);
+    xSemaphoreGive(s_ttsWorkSem);
+    return;
+  }
+
+  // Never start overlapping TTS while another fetch is actively encoding
+  if (streamSpk.ttsInProgress) {
     streamSpk.appendPending(sentence);
     return;
   }

@@ -26,12 +26,16 @@ void bootWakeStart() {
   bootState = BootWakeState::Running;
 }
 
+static constexpr uint32_t kBootLineDrawMs = 900UL;
+static constexpr uint32_t kBootWakeShiftMs = 550UL; // 900 - 350
+static constexpr uint32_t kBootWakeTotalMs = 3600UL + kBootWakeShiftMs;
+
 bool bootWakeTick() {
   if (bootState != BootWakeState::Running) {
     return false;
   }
   uint32_t elapsed = millis() - bootStartMs;
-  if (elapsed >= 3600UL) {
+  if (elapsed >= kBootWakeTotalMs) {
     bootState = BootWakeState::Done;
     return false;
   }
@@ -50,34 +54,34 @@ void bootWakeDraw(Adafruit_SSD1306 &d) {
   uint32_t t = now - bootStartMs;
   float o = 0.0f;
 
-  if (t >= 3600UL) {
+  if (t >= kBootWakeTotalMs) {
     bootState = BootWakeState::Done;
     o = 1.0f;
-  } else if (t < 350UL) {
-    // 0 to 350 ms: asleep (o = 0.0)
+  } else if (t < kBootLineDrawMs) {
+    // 0 to 900 ms: draw horizontal eye lines outward (left: R->L, right: L->R)
     o = 0.0f;
-  } else if (t < 1500UL) {
-    // 350 to 1500 ms: opening (0.0 -> 0.45, easeInOutCubic)
-    float prog = (float)(t - 350UL) / 1150.0f;
+  } else if (t < 1500UL + kBootWakeShiftMs) {
+    // 900 to 2050 ms: opening (0.0 -> 0.45, easeInOutCubic)
+    float prog = (float)(t - kBootLineDrawMs) / 1150.0f;
     o = 0.45f * easeInOutCubic(prog);
-  } else if (t < 1900UL) {
-    // 1500 to 1900 ms: squint (0.45 -> 0.22, easeInOutCubic)
-    float prog = (float)(t - 1500UL) / 400.0f;
+  } else if (t < 1900UL + kBootWakeShiftMs) {
+    // 2050 to 2450 ms: squint (0.45 -> 0.22, easeInOutCubic)
+    float prog = (float)(t - (1500UL + kBootWakeShiftMs)) / 400.0f;
     o = 0.45f - 0.23f * easeInOutCubic(prog);
-  } else if (t < 2200UL) {
-    // 1900 to 2200 ms: ease into yawn peak at 2200 ms (0.22 -> 0.06)
-    float prog = (float)(t - 1900UL) / 300.0f;
+  } else if (t < 2200UL + kBootWakeShiftMs) {
+    // 2450 to 2750 ms: ease into yawn peak (0.22 -> 0.06)
+    float prog = (float)(t - (1900UL + kBootWakeShiftMs)) / 300.0f;
     o = 0.22f - 0.16f * easeInOutCubic(prog);
-  } else if (t < 2700UL) {
-    // 2200 to 2700 ms: yawn out (0.06 -> 0.38, easeOutCubic)
-    float prog = (float)(t - 2200UL) / 500.0f;
+  } else if (t < 2700UL + kBootWakeShiftMs) {
+    // 2750 to 3250 ms: yawn out (0.06 -> 0.38, easeOutCubic)
+    float prog = (float)(t - (2200UL + kBootWakeShiftMs)) / 500.0f;
     o = 0.06f + 0.32f * easeOutCubic(prog);
-  } else if (t < 3300UL) {
-    // 2700 to 3300 ms: awake (0.38 -> 1.0, easeOutCubic)
-    float prog = (float)(t - 2700UL) / 600.0f;
+  } else if (t < 3300UL + kBootWakeShiftMs) {
+    // 3250 to 3850 ms: awake (0.38 -> 1.0, easeOutCubic)
+    float prog = (float)(t - (2700UL + kBootWakeShiftMs)) / 600.0f;
     o = 0.38f + 0.62f * easeOutCubic(prog);
   } else {
-    // 3300 to 3600 ms: awake hold / settle into live face
+    // 3850 to 4150 ms: awake hold / settle into live face
     o = 1.0f;
   }
 
@@ -111,6 +115,19 @@ void bootWakeDraw(Adafruit_SSD1306 &d) {
 
   d.clearDisplay();
 
+  if (t < kBootLineDrawMs) {
+    // 0 to 900 ms: slow outward draw — left eye draws R->L, right eye draws L->R
+    const int fullLineW = (int)lroundf(baseW * 1.05f);
+    float prog = easeOutCubic((float)t / 850.0f);
+    int drawW = (int)lroundf((float)fullLineW * prog);
+    if (drawW > 0) {
+      d.fillRect((cxL - fullLineW / 2) + (fullLineW - drawW), cy - 1, drawW, 2,
+                 SSD1306_WHITE);
+      d.fillRect(cxR - fullLineW / 2, cy - 1, drawW, 2, SSD1306_WHITE);
+    }
+    return;
+  }
+
   // Draw strictly with wakeSkin captured at animation start without mutating global currentEyeSkin.
   // EMOTION_IDLE has glint = 0 so passing false matches the first live frame pixel-for-pixel.
   drawEyeWithSkin(wakeSkin, EMOTION_IDLE, PET_LOVE, cxL, cy, w, h, r, 0, 0, 0,
@@ -121,15 +138,15 @@ void bootWakeDraw(Adafruit_SSD1306 &d) {
   // Smooth mouth progression: cute wake-up yawn (1900..2700ms) -> smile grows in
   // cleanly (2700..3450ms) to match EMOTION_IDLE (20x2, curve 0.40 at (64, 50)).
   if (showMouth) {
-    if (t >= 1900UL && t < 2700UL) {
-      float yp = (t < 2200UL)
-                     ? easeInOutCubic((float)(t - 1900UL) / 300.0f)
-                     : (1.0f - easeOutCubic((float)(t - 2200UL) / 500.0f));
+    if (t >= (1900UL + kBootWakeShiftMs) && t < (2700UL + kBootWakeShiftMs)) {
+      float yp = (t < (2200UL + kBootWakeShiftMs))
+                     ? easeInOutCubic((float)(t - (1900UL + kBootWakeShiftMs)) / 300.0f)
+                     : (1.0f - easeOutCubic((float)(t - (2200UL + kBootWakeShiftMs)) / 500.0f));
       int mw = 4 + (int)lroundf(6.0f * yp);
       int mh = 2 + (int)lroundf(6.0f * yp);
       drawBootMouth(64, 50, mw, mh, 0.0f);
-    } else if (t >= 2700UL) {
-      float mp = easeOutCubic((float)(t - 2700UL) / 750.0f);
+    } else if (t >= (2700UL + kBootWakeShiftMs)) {
+      float mp = easeOutCubic((float)(t - (2700UL + kBootWakeShiftMs)) / 750.0f);
       int mw = 4 + (int)lroundf(16.0f * mp);
       float mCurve = 0.40f * mp;
       drawBootMouth(64, 50, mw, 2, mCurve);

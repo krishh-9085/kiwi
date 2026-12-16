@@ -74,22 +74,16 @@ void drawClockScreen() {
     return;
   }
 
-  // Check if current time falls in Night Schedule (skip screen-off during temp
-  // wake so clock stays readable)
+  // Check if current time falls in Night Schedule or late-night hours (22:00..05:59)
   bool isNightTime =
-      isCircadianScheduleActiveNow() && !isCircadianTempWakeActive();
+      (isCircadianScheduleActiveNow() && !isCircadianTempWakeActive()) ||
+      (timeinfo.tm_hour >= 22 || timeinfo.tm_hour < 6);
 
-  // Apply night mode to clock screen (keep display ON when clock was requested)
+  // Apply night dim to clock screen (keep display ON when clock was requested)
   if (isNightTime) {
     setDisplayPower(true);
-    if (nightMode == NIGHT_DIM) {
-      setDisplayBrightness((uint8_t)nightBrightness);
-    } else if (nightMode == NIGHT_SCREEN_OFF) {
-      int clkNight = (nightBrightness > 0) ? nightBrightness : 10;
-      setDisplayBrightness((uint8_t)clkNight);
-    } else {
-      setDisplayBrightness((uint8_t)displayBrightness);
-    }
+    int clkNight = (nightBrightness > 0) ? min((int)nightBrightness, 20) : 10;
+    setDisplayBrightness((uint8_t)clkNight);
   } else {
     setDisplayPower(true);
     setDisplayBrightness((uint8_t)displayBrightness);
@@ -102,6 +96,25 @@ void drawClockScreen() {
   display.clearDisplay();
   display.setTextWrap(false);
   display.setTextColor(SSD1306_WHITE);
+
+  // Ambient peeking eyes behind the big clock digits (blinks & drifts subtly)
+  {
+    uint32_t clkNow = millis();
+    bool peekBlink = ((clkNow % 5200UL) < 130UL);
+    int peekDrift = (int)lroundf(sinf((float)(clkNow % 12000UL) * 0.00105f) * 5.0f);
+    int eyeH = peekBlink ? 2 : 11;
+    int eyeY = (peekBlink ? 12 : 7) + shiftY;
+    int exL = 44 + peekDrift + shiftX;
+    int exR = 70 + peekDrift + shiftX;
+    display.fillRoundRect(exL, eyeY, 14, eyeH, peekBlink ? 1 : 4, SSD1306_WHITE);
+    display.fillRoundRect(exR, eyeY, 14, eyeH, peekBlink ? 1 : 4, SSD1306_WHITE);
+    if (!peekBlink) {
+      int px = (peekDrift > 1) ? 2 : ((peekDrift < -1) ? -2 : 0);
+      display.fillCircle(exL + 7 + px, eyeY + 6, 2, SSD1306_BLACK);
+      display.fillCircle(exR + 7 + px, eyeY + 6, 2, SSD1306_BLACK);
+    }
+  }
+
   int hour12 = timeinfo.tm_hour % 12;
   if (hour12 == 0)
     hour12 = 12;
@@ -116,9 +129,11 @@ void drawClockScreen() {
   int topY = 3 + shiftY;
 
   if (twoDigitHr) {
+    display.fillRect(curX - 1, topY - 1, dw + 2, dh + 2, SSD1306_BLACK);
     drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(hour12 / 10));
     curX += dw + gap;
   }
+  display.fillRect(curX - 1, topY - 1, dw + 2, dh + 2, SSD1306_BLACK);
   drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(hour12 % 10));
   curX += dw;
 
@@ -130,8 +145,10 @@ void drawClockScreen() {
   }
   curX += colonW;
 
+  display.fillRect(curX - 1, topY - 1, dw + 2, dh + 2, SSD1306_BLACK);
   drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(timeinfo.tm_min / 10));
   curX += dw + gap;
+  display.fillRect(curX - 1, topY - 1, dw + 2, dh + 2, SSD1306_BLACK);
   drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(timeinfo.tm_min % 10));
 
   // Symmetric divider & centered footer strip (Date | Live Temp)

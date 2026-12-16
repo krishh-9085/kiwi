@@ -15,6 +15,7 @@
 #include "face/screens/SleepyWakeAnim.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/wakeword/SoundLevel.h"
+#include "integrations/WeatherService.h"
 #include <math.h>
 #include <time.h>
 
@@ -406,7 +407,7 @@ void updateIdleVariety() {
       rawYawnMouth = rawYawnLid = rawYawnCheek = rawYawnLiftY = 0.0f;
       rawSleepyDroop = 0.0f;
       s_rawCameoWeight = 0.0f;
-      {
+      if (currentEmotion == EMOTION_IDLE) {
         FaceStateGuard g;
         faceTgt.headTilt = 0.0f;
       }
@@ -463,7 +464,7 @@ void updateIdleVariety() {
 
   // 1. Natural eye squeeze / squint (soft organic eyelid contraction)
   if (idleSqueezeEnd > 0 && (int32_t)(now - idleSqueezeEnd) >= 0) {
-    {
+    if (currentEmotion == EMOTION_IDLE) {
       FaceStateGuard g;
       faceTgt.lidIn = 0;
       faceTgt.lidOut = 0;
@@ -688,7 +689,7 @@ void updateIdleVariety() {
         rawYawnLid = 0.0f;
         rawYawnCheek = 0.0f;
         rawYawnLiftY = 0.0f;
-        {
+        if (currentEmotion == EMOTION_IDLE) {
           FaceStateGuard g;
           if (idleSqueezeEnd == 0)
             faceTgt.headTilt = 0.0f;
@@ -742,7 +743,7 @@ void updateIdleVariety() {
       rawYawnLid = 0.0f;
       rawYawnCheek = 0.0f;
       rawYawnLiftY = 0.0f;
-      if (!redMot && idleSqueezeEnd == 0) {
+      if (!redMot && idleSqueezeEnd == 0 && currentEmotion == EMOTION_IDLE) {
         FaceStateGuard g;
         faceTgt.headTilt = 0.0f;
       }
@@ -814,6 +815,13 @@ void updateIdleVariety() {
 #endif
     ) {
       uint8_t nextT = (uint8_t)random((int)CAMEO_CHAI, (int)CAMEO_COUNT);
+      if (hasValidWeatherData()) {
+        if (weatherCode >= 51 && random(0, 100) < 65) {
+          nextT = (random(0, 2) == 0) ? (uint8_t)CAMEO_CHAI : (uint8_t)CAMEO_BOOK;
+        } else if (weatherCode <= 1 && random(0, 100) < 50) {
+          nextT = (uint8_t)CAMEO_STRETCH;
+        }
+      }
       if ((CAMEO_COUNT - 1) > 1 && nextT == s_lastAutonomousCameo) {
         nextT = (uint8_t)(CAMEO_CHAI +
                           ((nextT - CAMEO_CHAI + 1 +
@@ -838,9 +846,11 @@ void updateIdleVariety() {
         idleCameoStartAt.store(0);
         idleCameoType.store(CAMEO_NONE);
         s_rawCameoWeight = 0.0f;
-        FaceStateGuard g;
-        gazeTgtX = 0.0f;
-        gazeTgtY = 0.0f;
+        if (currentEmotion == EMOTION_IDLE) {
+          FaceStateGuard g;
+          gazeTgtX = 0.0f;
+          gazeTgtY = 0.0f;
+        }
       }
     } else {
       idleCameoStartAt.store(0);

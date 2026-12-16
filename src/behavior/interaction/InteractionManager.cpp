@@ -268,6 +268,7 @@ void handleQuestion(const String &qIn) {
   String q = cleanTranscribedQuestion(qIn);
   uint32_t questionStartedAt = millis();
   lastUserInteractionAt = questionStartedAt;
+  moodRecordInteractionDay();
   Serial.print("[ROBOT] Q: ");
   Serial.println(q);
   if (cancelRequest)
@@ -343,6 +344,7 @@ void handleQuestion(const String &qIn) {
   }
 #if LLM_STREAM_TTS
   streamSpk.streamActive = false;
+  finishStreamSpeakerTurn();
 #endif
   if (cancelRequest) {
     ttsTurnStreamEnd();
@@ -365,6 +367,10 @@ void handleQuestion(const String &qIn) {
     }
     ttsTurnStreamEnd();
     if (streamSpk.anySpoken) {
+      String partial = getTurnStreamAccumulated();
+      if (partial.length() > 0) {
+        lastLlmAnswer = partial;
+      }
       ttsReplayEndTurn();
       robotStateDesc = "Ready";
       addTerminalLog("[ROBOT] Turn completed. Ready.");

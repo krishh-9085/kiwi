@@ -268,6 +268,10 @@ bool handleHungerCommand(const String &qIn) {
 bool handlePersonalityCommand(const String &qIn) {
   KIWI_NORMALIZE_CMD_QUERY(qIn, q)
 
+  if (hasNegationIntent(q) || isQuestionFormQuery(qIn, q)) {
+    return false;
+  }
+
   // Never hijack jokes, stories, face expression commands, or general questions
   if (hasWord(q, {"joke", "jokes", "story", "kahani", "chutkula", "meaning",
                   "matlab", "why", "explain", "face", "expression"}) ||
@@ -276,15 +280,18 @@ bool handlePersonalityCommand(const String &qIn) {
     return false;
   }
 
-  bool hasSwitchIntent =
+  bool hasModeNoun =
       hasWord(q, {"mode", "personality", "persona", "vibe", "avatar", "avtar",
-                  "style", "switch", "activate", "reset", "normal", "change",
-                  "set", "be", "talk", "speak"}) ||
+                  "style"}) ||
+      hasAny(q, {"मूड", "मोड", "पर्सनैलिटी"});
+  bool hasSwitchIntent =
+      hasModeNoun ||
+      hasWord(q, {"switch", "activate", "reset", "change"}) ||
       hasAny(q, {"ban jao", "ban ja", "bano", "ho jao", "ho ja", "ho jaa",
                  "on karo", "on kar", "on kr", "chalu karo", "chalu kr",
                  "lagao", "kar do", "kardo", "kar de", "karde", "me aao",
                  "mein aao", "aa ja", "aaja", "mode me", "badal do", "badlo",
-                 "turn on", "pehle jaisa", "मूड", "मोड", "पर्सनैलिटी"});
+                 "turn on", "pehle jaisa"});
   if (!hasSwitchIntent)
     return false;
 
@@ -550,6 +557,10 @@ bool handleMusicStreamCommand(const String &qIn) {
 
 bool handlePcControlCommand(const String &qIn) {
   KIWI_NORMALIZE_CMD_QUERY(qIn, q)
+
+  if (hasNegationIntent(q) || isQuestionFormQuery(qIn, q)) {
+    return false;
+  }
 
   bool hasPcTarget =
       hasWord(q, {"laptop", "laptops", "labtop", "lappy", "computer", "pc",

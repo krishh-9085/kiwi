@@ -52,6 +52,12 @@ Mood moodGetTarget();
 MoodBucket moodGetBucket();
 Emotion moodGetMappedEmotion();
 
+// Persistent mood & daily interaction streak (NVS on ESP32; no-op on host)
+void moodLoadPersistent();
+void moodSavePersistent(bool force = false);
+void moodRecordInteractionDay();
+uint16_t moodGetInteractionStreak();
+
 // Cached weather & circadian bias helpers (updated safely on Core 1)
 void moodUpdateEnvironmentBiases(int weatherCode, bool weatherValid,
                                  int localHour, bool timeValid,

@@ -592,16 +592,19 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
     Serial.printf("[TOUCH] Pin %d PRESSED (feedback=%d, busy=%d)\n", ts.pin,
                   touchFeedbackSound, (int)(bool)busyProcessing);
 
-    if (isRobotTimerRinging() || isReminderRinging()) {
-      Serial.printf("[TOUCH] Pin %d touched -> Timer/Reminder Alarm Dismissed!\n",
+    if (isReminderRinging()) {
+      Serial.printf("[TOUCH] Pin %d touched -> Reminder Alarm Dismissed!\n",
                     ts.pin);
-      stopRobotTimerAlarm();
       stopReminderAlarm();
       setTouchHandledFlags(ts, true, true);
       portENTER_CRITICAL(&s_touchMux);
       s_gestureState.tapCount = 0;
       ts.tapCount = 0;
       portEXIT_CRITICAL(&s_touchMux);
+      return;
+    }
+    if (isRobotTimerRinging()) {
+      // Wait for tap (+5m snooze) or hold (dismiss)
       return;
     }
 
@@ -655,6 +658,10 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       return;
     }
     if (out.event == GESTURE_BARGE_IN_OR_BUSY_TAP) {
+      if (isRobotTimerRinging()) {
+        snoozeRobotTimer(300);
+        return;
+      }
       TouchAction single = getSingleTapAction(ts.pin);
       executeTouchAction((single == TOUCH_ACT_LISTEN) ? TOUCH_ACT_LISTEN : TOUCH_ACT_DISMISS,
                          ts.pin);
@@ -665,6 +672,10 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       return;
     }
     if (out.event == GESTURE_HOLD_LISTEN) {
+      if (isRobotTimerRinging()) {
+        stopRobotTimerAlarm();
+        return;
+      }
       Serial.println("[TOUCH] Top Held 1.0s -> Listen / Hold Action!");
       executeTouchAction(touchActTopHold, ts.pin);
       return;
@@ -674,11 +685,19 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
 
   if (out.event == GESTURE_SINGLE_TAP || out.event == GESTURE_DOUBLE_TAP ||
       out.event == GESTURE_TRIPLE_TAP) {
+    if (isRobotTimerRinging()) {
+      snoozeRobotTimer(300);
+      return;
+    }
     dispatchTopMultiTap(out.tapCount);
     return;
   }
 
   if (out.event == GESTURE_HOLD_FEED) {
+    if (isRobotTimerRinging()) {
+      stopRobotTimerAlarm();
+      return;
+    }
     if (isKiwiHungry()) {
       Serial.println("[TOUCH] Top Hold 1.2s while hungry -> Feed Kiwi!");
       feedKiwi();
@@ -690,12 +709,20 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
   }
 
   if (out.event == GESTURE_HOLD_CUE) {
+    if (isRobotTimerRinging()) {
+      stopRobotTimerAlarm();
+      return;
+    }
     soundTouchBlip();
     updateTonePlayer();
     return;
   }
 
   if (out.event == GESTURE_HOLD_SLEEP_TOGGLE) {
+    if (isRobotTimerRinging()) {
+      stopRobotTimerAlarm();
+      return;
+    }
     sleepyWakeCancel();
     sleepyFallAsleepCancel();
     showClockScreen = false;

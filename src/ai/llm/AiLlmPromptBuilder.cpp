@@ -49,9 +49,9 @@ static String getLlmTimeContextPrompt() {
     snprintf(buf, sizeof(buf), "%02d:%02d %s (%s, %s)", h12, ti.tm_min,
              (ti.tm_hour >= 12) ? "PM" : "AM", period, dayStr);
     return String(" [CLOCK: ") + buf +
-           " — background reference ONLY. NEVER mention time, date, day, or morning/evening unless the user explicitly asks about time/date.]";
+           " — background only; mention time/date only if asked.]";
   }
-  return " [CLOCK: Current local time is unknown; never guess time of day or say Good morning/afternoon/evening/night unless asked.]";
+  return " [CLOCK: unknown; never guess time/greeting.]";
 }
 
 static String getLlmWeatherContextPrompt() {
@@ -74,7 +74,7 @@ static String getLlmWeatherContextPrompt() {
     out += ", ";
   }
   out += String(tempC) + "C, " + desc +
-         " — background reference ONLY. NEVER mention weather, temperature, or city unless the user explicitly asks about weather.]";
+         " — background only; mention weather only if asked.]";
   return out;
 }
 
@@ -89,21 +89,15 @@ static String getReplyLangInstruction() {
   bool isSerious = (normalizePersonalityMode(personalityMode) == "serious");
   const char *lengthTone =
       isSerious
-          ? "Keep simple greetings 2 sentences; whenever asked any question, "
-            "explanation, alphabet, counting, table, list, prayer, chalisa, "
-            "mantra, story, poem, or recipe, ALWAYS finish the COMPLETE "
-            "answer from start to end without cutting off or skipping items. "
-            "Start DIRECTLY with the answer, story, or content — NEVER add "
-            "filler intros like 'Ye lo ek kahani', 'Sure, here is', or 'Suno'. "
-            "No markdown."
-          : "Keep simple hi/bye chat 2-3 natural sentences; whenever asked any "
-            "question, story, explanation, alphabet/A-Z, counting, table, "
-            "list, prayer, chalisa, mantra, aarti, poem, song, or recipe, "
-            "ALWAYS give the COMPLETE finished answer from start to end "
-            "without stopping halfway or skipping items. Start DIRECTLY with "
-            "the answer, story, or joke — NEVER add filler intros like 'Ye lo "
-            "ek chhoti si kahani', 'Sure, here is', or 'Chalo sunata hoon'. "
-            "No markdown.";
+          ? "Simple greetings: 2 sentences. For questions, lists, counting, "
+            "tables, prayers, stories, poems, or recipes: give the COMPLETE "
+            "answer without skipping. Start DIRECTLY with the answer — NO "
+            "filler intros ('Ye lo', 'Sure', 'Suno'). No markdown."
+          : "Simple hi/bye: 2-3 natural sentences. For questions, stories, "
+            "lists, counting, tables, prayers/chalisa/aarti, poems, or "
+            "recipes: give the COMPLETE answer without stopping halfway. Start "
+            "DIRECTLY — NO filler intros ('Ye lo ek kahani', 'Sure, here is', "
+            "'Chalo sunata hoon'). No markdown.";
   const char *genderRule =
       (replyLang == "en")
           ? " GENDER: Boy (he/him)."

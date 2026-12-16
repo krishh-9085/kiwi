@@ -23,6 +23,8 @@ extern StreamSpeakerState streamSpk;
 extern bool s_lastTurnEndedWithQuestion;
 
 void resetInteractionTurnState();
+void finishStreamSpeakerTurn();
+String getTurnStreamAccumulated();
 bool speakExpressiveSegments(const String &rawText,
                              bool holdFaceEmotion = false,
                              String *unspokenOut = nullptr,

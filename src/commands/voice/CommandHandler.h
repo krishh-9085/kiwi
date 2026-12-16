@@ -30,6 +30,18 @@ inline bool isCommandQueryLowerTrimmed(const String &s) {
 bool matchWord(const String &s, const char *word);
 bool hasWord(const String &s, std::initializer_list<const char *> words);
 bool hasAny(const String &s, std::initializer_list<const char *> words);
+
+inline bool hasNegationIntent(const String &qLower) {
+  return hasWord(qLower, {"dont", "never", "not", "mat", "nahi", "nahin", "mt", "na"}) ||
+         hasAny(qLower, {"don't", "do not", "नहीं", "मत"});
+}
+
+inline bool isQuestionFormQuery(const String &qIn, const String &qLower) {
+  if (qIn.indexOf('?') >= 0)
+    return true;
+  return hasWord(qLower, {"why", "what", "how", "when", "where", "who",
+                          "kyun", "kyo", "kya", "kaise", "kab", "kahan", "kaun"});
+}
 bool hasExplicitMusicKeyword(const String &qLower);
 bool isSpokenRecitationOrStoryQuery(const String &qLower);
 bool handleTimeCommand(const String &qIn);

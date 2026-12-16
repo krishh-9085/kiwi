@@ -219,12 +219,19 @@ void eyesUpdateAnim(uint32_t now) {
       bool rightAfterGaze =
           (!eyeDoubleBlinkPending && lastGazeShiftAt != 0 &&
            (uint32_t)(now - lastGazeShiftAt) < BLINK_REFRACTORY_MS);
+      static uint32_t s_blinkDeferredSince = 0;
       bool midWordSpeech = (isSpeechPlaying() && getSpeechAmplitude() >= 0.025f);
-      if (isIdleYawnActive() || inRefractory ||
-          rightAfterGaze || midWordSpeech) {
+      bool deferExpired = (s_blinkDeferredSince != 0) &&
+                          ((uint32_t)(now - s_blinkDeferredSince) >= 2500UL);
+      if (isIdleYawnActive() || inRefractory || rightAfterGaze ||
+          (midWordSpeech && !deferExpired)) {
+        if (midWordSpeech && s_blinkDeferredSince == 0) {
+          s_blinkDeferredSince = now ? now : 1;
+        }
         // Yield to active yawn/refractory/word-speaking window instead of colliding
         eyeNextBlink = now + (midWordSpeech ? 120UL : 180UL);
       } else {
+        s_blinkDeferredSince = 0;
         startBlinkCycle(now);
       }
     }

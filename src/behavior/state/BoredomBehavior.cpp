@@ -455,6 +455,14 @@ void checkAutonomousBoredom() {
       return;
     }
 
+    // Presence check: avoid wasting cloud LLM+TTS calls when the room is empty.
+    // Use LED/face quirks silently unless user interacted within last 20 mins.
+    uint32_t sinceUserMs = (uint32_t)(millis() - lastUserInteractionAt.load());
+    if (sinceUserMs > 20UL * 60UL * 1000UL || s_unansweredIdleCount > 2) {
+      executePhysicalQuirk(false);
+      return;
+    }
+
     // Quirk mix: ~33% when active, ~50% when user stays away so Kiwi doesn't talk every time
     int quirkChance = (s_unansweredIdleCount >= 1) ? 2 : 3;
     if (random(0, quirkChance) == 0) {
@@ -510,8 +518,7 @@ void checkAutonomousBoredom() {
         return;
       }
 
-      parseAndExecuteActions(thought);
-      parseAndSaveMemoriesFromLlm(thought);
+      parseAndExecuteActions(thought, true);
       recordRecentIdleThought(cleanThought);
       lastLlmAnswer = cleanThought;
 

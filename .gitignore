@@ -39,3 +39,4 @@ __pycache__/
 *.log
 *.pid
 *_code_dump.txt
+tools/web_dev/mock_config.json

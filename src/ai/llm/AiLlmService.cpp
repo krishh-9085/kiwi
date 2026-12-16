@@ -205,7 +205,7 @@ static bool hasLengthStopReason(const String &json, bool preferTextKey) {
 }
 
 static bool isSentenceComplete(const String &s) {
-  if (s.length() < 24)
+  if (s.length() < 16)
     return false;
 
   int lastOpen = s.lastIndexOf('[');
@@ -836,8 +836,8 @@ static String askGeminiInternal(const String &question, SentenceCallback onSente
   body = "{\"contents\":[";
 
   if (includeHistory) {
-    int histIdx[6];
-    int nHist = collectRecentPromptHistory(histIdx, 6, 2200U);
+    int histIdx[4];
+    int nHist = collectRecentPromptHistory(histIdx, 4, 1400U);
     for (int k = 0; k < nHist; k++) {
       int i = histIdx[k];
       body += "{\"role\":\"user\",\"parts\":[{\"text\":\"" +
@@ -953,8 +953,8 @@ static String askGroqInternal(const String &question, SentenceCallback onSentenc
          jsonEscape(sys) + "\"}";
 
   if (includeHistory) {
-    int histIdx[6];
-    int nHist = collectRecentPromptHistory(histIdx, 6, 2200U);
+    int histIdx[4];
+    int nHist = collectRecentPromptHistory(histIdx, 4, 1400U);
     for (int k = 0; k < nHist; k++) {
       int i = histIdx[k];
       body += ",{\"role\":\"user\",\"content\":\"" +
@@ -983,24 +983,46 @@ static String askGroqInternal(const String &question, SentenceCallback onSentenc
 static bool hasCompleteSentenceEnd(const String &raw) {
   String s = stripAudioCues(stripRobotTags(raw));
   s.trim();
-  while (s.length() > 0) {
-    char c = s[s.length() - 1];
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' ||
-        c == '\'' || c == ')') {
-      s.remove(s.length() - 1);
-    } else {
-      break;
+  int i = (int)s.length() - 1;
+  while (i >= 0) {
+    uint8_t b = (uint8_t)s[i];
+    if (b < 0x80) {
+      if (b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '"' ||
+          b == '\'' || b == ')' || b == ']' || b == '*' || b == '_') {
+        i--;
+        continue;
+      }
+      return (b == '.' || b == '!' || b == '?');
     }
-  }
-  int len = s.length();
-  if (len == 0)
+    int lead = i;
+    while (lead > 0 && (((uint8_t)s[lead] & 0xC0) == 0x80)) {
+      lead--;
+    }
+    uint8_t lb = (uint8_t)s[lead];
+    // Devanagari Purna Viram '।' (E0 A5 A4) or Double Danda '॥' (E0 A5 A5)
+    if (lead + 2 == i && lb == 0xE0 && (uint8_t)s[lead + 1] == 0xA5 &&
+        ((uint8_t)s[lead + 2] == 0xA4 || (uint8_t)s[lead + 2] == 0xA5)) {
+      return true;
+    }
+    // Full-width punctuation (e.g. '！' EF BC 81, '？' EF BC 9F, '。' E3 80 82)
+    if (lead + 2 == i &&
+        ((lb == 0xEF && (uint8_t)s[lead + 1] == 0xBC &&
+          ((uint8_t)s[lead + 2] == 0x81 || (uint8_t)s[lead + 2] == 0x9F)) ||
+         (lb == 0xE3 && (uint8_t)s[lead + 1] == 0x80 &&
+          (uint8_t)s[lead + 2] == 0x82))) {
+      return true;
+    }
+    // Skip trailing 4-byte emojis, variation selectors, and symbol/dingbat clusters
+    bool isSkipCluster =
+        ((lb & 0xF8) == 0xF0) ||
+        (lb == 0xE2 && lead + 2 == i) ||
+        (lb == 0xEF && lead + 2 == i && (uint8_t)s[lead + 1] == 0xB8);
+    if (isSkipCluster) {
+      i = lead - 1;
+      continue;
+    }
     return false;
-  char last = s[len - 1];
-  if (last == '.' || last == '!' || last == '?')
-    return true;
-  if (len >= 3 && (uint8_t)s[len - 3] == 0xE0 && (uint8_t)s[len - 2] == 0xA5 &&
-      ((uint8_t)s[len - 1] == 0xA4 || (uint8_t)s[len - 1] == 0xA5))
-    return true;
+  }
   return false;
 }
 
@@ -1061,10 +1083,30 @@ String askLLM(const String &question, SentenceCallback onSentence,
                 : askGeminiInternal(question, onSentence, saveChatHistory,
                                     &ansTruncated);
 
-  // If the stream ended mid-sentence (e.g. "...! Par" with no terminal punctuation),
-  // do one quick continuation call so the answer finishes naturally instead of cutting off.
-  if (ans.length() >= 16 && !hasCompleteSentenceEnd(ans) && saveChatHistory &&
-      !cancelRequest) {
+  // Runtime failover: if primary provider failed (429 / timeout / 5xx / empty)
+  // and alternate provider has an API key, fail over automatically!
+  bool hasAltKey = useGroq ? (llmKey.length() > 0) : (groqKey.length() > 0);
+  if (ans.length() == 0 && !cancelRequest && hasAltKey) {
+    bool altGroq = !useGroq;
+    Serial.printf("[LLM] %s failed -> failing over to %s\n",
+                  useGroq ? "Groq" : "Gemini", altGroq ? "Groq" : "Gemini");
+    addTerminalLog(String("[LLM] Primary failed -> failover to ") +
+                   (altGroq ? "Groq" : "Gemini"));
+    s_llmTls.reset();
+    ansTruncated = false;
+    ans = altGroq ? askGroqInternal(question, onSentence, saveChatHistory,
+                                    &ansTruncated)
+                  : askGeminiInternal(question, onSentence, saveChatHistory,
+                                      &ansTruncated);
+    if (ans.length() > 0) {
+      useGroq = altGroq;
+    }
+  }
+
+  // Only do a quick continuation call for short mid-sentence network hiccups;
+  // long or token-capped answers use trimTruncatedReply() to avoid double latency/cost.
+  if (ans.length() >= 16 && ans.length() < 300 && !ansTruncated &&
+      !hasCompleteSentenceEnd(ans) && saveChatHistory && !cancelRequest) {
     String cleanPartial = stripAudioCues(stripRobotTags(ans));
     cleanPartial.trim();
     int tailStart = (cleanPartial.length() > 140)

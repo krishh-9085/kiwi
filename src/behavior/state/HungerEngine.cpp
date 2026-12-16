@@ -371,7 +371,8 @@ static String generateHungerSpeechLlm(HungerEvent event, MealType meal,
               "- Output ONLY the spoken words. No quotes, no asterisks, no emojis, no stage directions, no action tags.");
 
   Serial.println("[HUNGER] Requesting dynamic LLM hunger speech...");
-  String res = askLLM(prompt, nullptr, false);
+  String res = askLLM(prompt, nullptr, false, false);
+  parseAndExecuteActions(res, true);
   res = stripRobotTags(res);
   res.replace("\"", "");
   res.replace("*", "");

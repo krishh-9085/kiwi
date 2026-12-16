@@ -101,7 +101,8 @@ bool handleReminderCommand(const String &qIn) {
     return false;
   }
 
-  if (hasAny(q, {"what is a reminder", "how does reminder", "explain"})) {
+  if (hasNegationIntent(q) ||
+      hasAny(q, {"what is a reminder", "how does reminder", "explain"})) {
     return false;
   }
 
@@ -111,9 +112,13 @@ bool handleReminderCommand(const String &qIn) {
       hasWord(q, {"every", "each", "har", "daily", "roj", "roz", "always"}) ||
       hasAny(q, {"har ", "baar baar", "bar bar", "हर ", "रोज"});
 
-  // 1. Cancel / Stop Reminders
-  if (hasWord(q, {"stop", "cancel", "clear", "delete", "remove", "dismiss", "off"}) ||
-      hasAny(q, {"band", "hata", "hatao", "mitao", "बंद", "हटाओ", "कैंसिल"})) {
+  // 1. Cancel / Stop Reminders (never trigger on "turn off the lights" inside a reminder!)
+  bool hasCancelReminderVerb =
+      hasWord(q, {"stop", "cancel", "clear", "delete", "remove", "dismiss"}) ||
+      hasAny(q, {"reminder off", "reminders off", "alarm off", "turn off reminder",
+                 "turn off all reminder", "band karo", "band kar", "hata", "hatao",
+                 "mitao", "बंद", "हटाओ", "कैंसिल"});
+  if (hasCancelReminderVerb) {
     if (isReminderRinging()) {
       stopReminderAlarm();
       speakText(isHi ? "Reminder band kar diya!" : "Reminder dismissed!");
@@ -202,7 +207,11 @@ bool handleReminderCommand(const String &qIn) {
       String lbl = extractReminderLabel(q);
       uint8_t rh = 0, rm = 0;
       uint32_t repSec = isRecurring ? delaySec : 0;
-      addReminderInSeconds(delaySec, lbl, repSec, &rh, &rm);
+      if (!addReminderInSeconds(delaySec, lbl, repSec, &rh, &rm)) {
+        speakText(isHi ? "Sabhi 6 reminder slots full hain! Naya add karne ke liye pehle koi purana reminder cancel karo."
+                       : "All 6 reminder slots are full! Please cancel an old reminder first.");
+        return true;
+      }
       uint32_t mins = delaySec / 60;
       String dur = (delaySec >= 3600 && delaySec % 3600 == 0)
                        ? (String(delaySec / 3600) + (isHi ? " ghante" : " hour"))
@@ -298,6 +307,9 @@ bool handleReminderCommand(const String &qIn) {
         speakText(isHi ? (String(tBuf) + " baje '" + lbl + "' ka reminder set kar diya!")
                        : ("Reminder set for " + String(tBuf) + ": " + lbl + "."));
       }
+    } else if (areReminderSlotsFull()) {
+      speakText(isHi ? "Sabhi 6 reminder slots full hain! Naya add karne ke liye pehle koi purana reminder cancel karo."
+                     : "All 6 reminder slots are full! Please cancel an old reminder first.");
     } else {
       speakText(isHi ? "Abhi clock time sync nahi hai, isliye baje wala reminder set nahi ho paaya."
                      : "Clock time is not synced yet, please check Wi-Fi.");
@@ -308,7 +320,11 @@ bool handleReminderCommand(const String &qIn) {
   // 5. Quick Water Reminder preset when no specific duration/time was given
   if (hasWord(q, {"water", "paani", "pani", "hydrate"}) || hasAny(q, {"पानी"})) {
     String lbl = isHi ? "Paani peena" : "Drink water";
-    addReminderInSeconds(1800UL, lbl, 1800UL);
+    if (!addReminderInSeconds(1800UL, lbl, 1800UL)) {
+      speakText(isHi ? "Sabhi 6 reminder slots full hain! Naya add karne ke liye pehle koi purana reminder cancel karo."
+                     : "All 6 reminder slots are full! Please cancel an old reminder first.");
+      return true;
+    }
     speakText(isHi ? "Har 30 min me 'Paani peena' ka reminder chalu kar diya hai!"
                    : "Water reminder set for every 30 minutes!");
     return true;

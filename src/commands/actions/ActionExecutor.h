@@ -13,7 +13,7 @@ void triggerPendingSleepAction();
 // Scans text for [ACTION: ...] tags, executes all requested robot actions,
 // and removes the tags so speech/TTS and chat logs remain clean and natural.
 // Returns count of executed actions.
-int parseAndExecuteActions(String &text);
+int parseAndExecuteActions(String &text, bool expressiveOnly = false);
 
 // Executes a single action command string, e.g. "volume 80", "skin cat", "timer 60 Study"
 bool executeRobotAction(const String &actionCmd);
@@ -38,14 +38,16 @@ bool playDeferredActionSound();
 // Performs Kiwi's Shinchan "Balle Balle Te Shava Shava" dance choreography
 bool executeShinchanDanceAction();
 
-// Countdown timer subsystem
+// Countdown timer subsystem (multi-timer with names + snooze)
 void checkRobotTimer();
 void startRobotTimer(uint32_t seconds, const String &label = "Timer",
                      bool isHindi = false);
 void cancelRobotTimer();
 void stopRobotTimerAlarm();
+bool snoozeRobotTimer(uint32_t snoozeSec = 300);
 bool isRobotTimerActive();
 bool isRobotTimerRinging();
+int getActiveTimerCount();
 uint32_t getRobotTimerRingingDurationMs();
 uint32_t getRobotTimerRemainingSec();
 String getRobotTimerLabel();

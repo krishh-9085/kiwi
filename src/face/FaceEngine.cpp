@@ -42,6 +42,11 @@ void updateFaceFrameRate() {
   else if (!bootCompleted || !bootWakeDone()) {
     active = true;
   }
+  // Thinking, listening, or active AI request processing
+  else if (busyProcessing || currentEmotion == EMOTION_THINKING ||
+           currentEmotion == EMOTION_LISTENING) {
+    active = true;
+  }
   // Emotion changed in the last 2 s
   else if ((uint32_t)(now - lastEmotionChangeAt) < 2000) {
     active = true;
@@ -299,7 +304,7 @@ void startUiDisplayTask() {
       "ui_disp_task",
       5120, // 5KB stack
       NULL,
-      1,    // Priority 1
+      2,    // Priority 2 (above background tts_fetch=1 so OLED never starves)
       &s_uiTaskHandle,
       0     // Core 0 (offloads display I2C completely from Core 1!)
   );

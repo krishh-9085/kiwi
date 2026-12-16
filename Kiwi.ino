@@ -43,6 +43,7 @@
 #include "core/Timing.h"
 #include "face/screens/BootWakeAnim.h"
 #include "face/FaceEngine.h"
+#include "face/emotions/MoodState.h"
 #include "face/screens/SleepyWakeAnim.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/peripherals/KiwiUsbHid.h"
@@ -240,6 +241,8 @@ void setup() {
 
   rgbLedInit();
   eyesInit(millis());
+  moodInit(millis());
+  moodLoadPersistent();
   setEmotion(EMOTION_IDLE);
 
   if (wifiSSID.length()) {
@@ -617,7 +620,8 @@ void loop() {
       handleOfflineBuddyTap();
     } else {
       SttCfg cfg = resolveStt();
-      if (!cfg.key.length()) {
+      bool hasAltStt = (cfg.sarvam ? groqSttKey.length() : sttKey.length()) > 0;
+      if (!cfg.key.length() && !hasAltStt) {
         robotStateDesc = "No STT API Key";
         addTerminalLog("[REC] Error: No STT API Key configured");
         Serial.println("[ROBOT] Top tap: No STT API Key configured!");
@@ -806,6 +810,7 @@ void loop() {
   static bool lowMemWarned = false;
   if (millis() - lastHeapCheck > 10000UL) {
     lastHeapCheck = millis();
+    moodSavePersistent(false);
     uint32_t freeH = ESP.getFreeHeap();
     uint32_t maxAlloc = ESP.getMaxAllocHeap();
     if (currentLogLevel >= LOG_LEVEL_DEBUG) {

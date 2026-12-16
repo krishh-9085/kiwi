@@ -7,6 +7,8 @@
 
 #ifdef ARDUINO
 #include <Arduino.h>
+#include <Preferences.h>
+#include <time.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/portmacro.h>
 static portMUX_TYPE s_moodMux = portMUX_INITIALIZER_UNLOCKED;
@@ -600,4 +602,115 @@ void moodGetEnvironmentBiases(float &outCircadianArousal,
   outWeatherValence = s_weatherValenceBias;
   outWeatherArousal = s_weatherArousalBias;
   MOOD_UNLOCK();
+}
+
+static uint16_t s_interactionStreak = 0;
+static int32_t s_lastInteractionDayKey = 0;
+static float s_lastSavedValence = 0.0f;
+static float s_lastSavedArousal = 0.3f;
+static uint32_t s_lastMoodSaveMs = 0;
+
+void moodLoadPersistent() {
+#ifdef ARDUINO
+  Preferences prefs;
+  if (!prefs.begin("kiwi_mood", true))
+    return;
+  float savedV = prefs.getFloat("val", MOOD_NEUTRAL_VALENCE);
+  float savedA = prefs.getFloat("aro", MOOD_NEUTRAL_AROUSAL);
+  uint16_t streak = prefs.getUShort("streak", 0);
+  int32_t lastDay = prefs.getInt("day", 0);
+  prefs.end();
+
+  if (!isfinite(savedV)) savedV = MOOD_NEUTRAL_VALENCE;
+  if (!isfinite(savedA)) savedA = MOOD_NEUTRAL_AROUSAL;
+  // Carry over 50% of previous session's mood so Kiwi remembers yesterday's vibe gently
+  Mood carry;
+  carry.valence = MOOD_NEUTRAL_VALENCE + (savedV - MOOD_NEUTRAL_VALENCE) * 0.50f;
+  carry.arousal = MOOD_NEUTRAL_AROUSAL + (savedA - MOOD_NEUTRAL_AROUSAL) * 0.40f;
+  carry.clamp();
+
+  MOOD_LOCK();
+  s_curMood = carry;
+  s_tgtMood = carry;
+  s_interactionStreak = streak;
+  s_lastInteractionDayKey = lastDay;
+  s_lastSavedValence = carry.valence;
+  s_lastSavedArousal = carry.arousal;
+  MOOD_UNLOCK();
+  Serial.printf("[MOOD] Loaded persistent mood (v=%.2f, a=%.2f, streak=%u)\n",
+                carry.valence, carry.arousal, (unsigned)streak);
+#endif
+}
+
+void moodSavePersistent(bool force) {
+#ifdef ARDUINO
+  uint32_t now = millis();
+  if (!force && (uint32_t)(now - s_lastMoodSaveMs) < 60000UL)
+    return;
+  Mood cur = moodGetCurrent();
+  MOOD_LOCK();
+  float dv = fabsf(cur.valence - s_lastSavedValence);
+  float da = fabsf(cur.arousal - s_lastSavedArousal);
+  uint16_t streak = s_interactionStreak;
+  int32_t dayKey = s_lastInteractionDayKey;
+  MOOD_UNLOCK();
+
+  if (!force && dv < 0.08f && da < 0.08f)
+    return;
+
+  Preferences prefs;
+  if (!prefs.begin("kiwi_mood", false))
+    return;
+  prefs.putFloat("val", cur.valence);
+  prefs.putFloat("aro", cur.arousal);
+  prefs.putUShort("streak", streak);
+  prefs.putInt("day", dayKey);
+  prefs.end();
+
+  MOOD_LOCK();
+  s_lastSavedValence = cur.valence;
+  s_lastSavedArousal = cur.arousal;
+  s_lastMoodSaveMs = now;
+  MOOD_UNLOCK();
+#else
+  (void)force;
+#endif
+}
+
+void moodRecordInteractionDay() {
+#ifdef ARDUINO
+  time_t nowT = time(nullptr);
+  if (nowT <= 1500000000LL)
+    return;
+  struct tm ti;
+  localtime_r(&nowT, &ti);
+  int32_t todayKey = (int32_t)(ti.tm_year + 1900) * 1000 + (int32_t)ti.tm_yday;
+
+  bool changed = false;
+  MOOD_LOCK();
+  if (s_lastInteractionDayKey == 0) {
+    s_interactionStreak = 1;
+    s_lastInteractionDayKey = todayKey;
+    changed = true;
+  } else if (todayKey != s_lastInteractionDayKey) {
+    int32_t diff = todayKey - s_lastInteractionDayKey;
+    bool nextDay = (diff == 1) || (ti.tm_yday == 0 && (ti.tm_year + 1900) - (s_lastInteractionDayKey / 1000) == 1 &&
+                                   (s_lastInteractionDayKey % 1000) >= 364);
+    s_interactionStreak = nextDay ? (uint16_t)(s_interactionStreak + 1) : 1;
+    s_lastInteractionDayKey = todayKey;
+    changed = true;
+  }
+  MOOD_UNLOCK();
+
+  if (changed) {
+    moodSavePersistent(true);
+  }
+#endif
+}
+
+uint16_t moodGetInteractionStreak() {
+  MOOD_LOCK();
+  uint16_t s = s_interactionStreak;
+  MOOD_UNLOCK();
+  return s;
 }

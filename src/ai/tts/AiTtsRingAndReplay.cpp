@@ -279,7 +279,6 @@ bool ttsAsyncBeginSession() {
 void ttsAsyncWaitPrefetchWindow() {
   while (ttsIsAsyncActive() && ttsRingUsed() > 128000 && !cancelRequest) {
     lastProgressAt = millis();
-    pumpUI();
     serviceUi();
     vTaskDelay(pdMS_TO_TICKS(10));
   }
@@ -290,7 +289,6 @@ void ttsAsyncEndSession() {
     return;
   s_ringEof.store(true, std::memory_order_release);
   while (s_asyncActive.load(std::memory_order_acquire)) {
-    pumpUI();
     serviceUi();
     vTaskDelay(pdMS_TO_TICKS(8));
   }

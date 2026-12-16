@@ -421,10 +421,10 @@ int bannerScrollX = 128;
 int bannerLoops = 0;
 
 // ---------- STT Adaptive Endpointer Parameters ----------
-int sttTrailingMs = 1400;   // 1400 ms trailing silence so mid-sentence thinking pauses don't cut off
+int sttTrailingMs = 900;    // 900 ms trailing silence for fast endpointing while allowing brief pauses
 float sttNoiseK = 2.2f;     // speech onset = noiseFloor * sttNoiseK
 float sttRelK = 0.30f;      // silence = noise + (peakSpeech - noise) * sttRelK
-int sttMaxSilenceMs = 2600; // hard cap: stop if silent > 2.6 s after speech
+int sttMaxSilenceMs = 2000; // hard cap: stop if silent > 2.0 s after speech
 
 // ---------- Custom OLED Eye Skins ----------
 std::atomic<EyeSkin> currentEyeSkin{SKIN_KIWI};

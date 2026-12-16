@@ -134,12 +134,15 @@ bool speakText(const String &text, bool alreadyCleaned) {
   taskEXIT_CRITICAL(&s_emoMux);
 
   const bool turnKeepOpen = ttsIsTurnStreamOpen();
-  const bool turnAlreadyHasAudio =
-      turnKeepOpen && (s_ringTotalPushed.load(std::memory_order_acquire) > 0);
   bool useAsync = turnKeepOpen ? true : ttsAsyncBeginSession();
   const size_t uttStartSample =
       useAsync ? s_ringTotalPushed.load(std::memory_order_acquire) : 0;
-  const int kSafeTtsChunkChars = (activeProv == "gemini") ? 1400 : 420;
+  const int kSafeTtsChunkChars =
+      (activeProv == "gemini")
+          ? 1400
+          : ((activeProv == "fish" || activeProv == "fishaudio")
+                 ? 450
+                 : (psramFound() ? 650 : 420));
   bool anyOk = false;
   size_t offset = 0;
   int chunkIdx = 0;
@@ -153,7 +156,7 @@ bool speakText(const String &text, bool alreadyCleaned) {
       if (cancelRequest)
         break;
     }
-    bool allowFallback = (chunkIdx == 0) && !turnAlreadyHasAudio;
+    bool allowFallback = (chunkIdx == 0);
     int res = speakTtsChunk(chunk, activeProv, allowFallback);
     if (res != 1 && chunkIdx > 0 && !cancelRequest) {
       waitMs((activeProv == "gemini") ? 800 : 300,
@@ -345,11 +348,11 @@ static bool prepareTtsConnection(const char *tag, const String &url,
     return false;
   }
 
-  // Reuse TTS TLS only within the same turn (<= 8s between chunks) so a fresh
-  // turn never hits a stale half-closed CDN socket and waits 6s before failing over.
+  // Reuse TTS TLS within a turn or quick follow-up (<= 25s) so a fresh
+  // turn avoids an extra ~300-800ms TLS handshake when the socket is still warm.
   bool canReuse = psramFound() && s_ttsTls.host == host &&
                   s_ttsTls.lastUsedAt != 0 &&
-                  (uint32_t)(millis() - s_ttsTls.lastUsedAt) <= 8000UL &&
+                  (uint32_t)(millis() - s_ttsTls.lastUsedAt) <= 25000UL &&
                   s_ttsTls.client.connected() &&
                   s_ttsTls.client.available() == 0;
   if (!canReuse) {
@@ -891,9 +894,10 @@ int ttsSarvam(const String &text) {
       }
     }
     if (st != S_DONE && millis() - lastUiPump >= 25) {
-      pumpUI();
+      serviceUi();
       lastUiPump = millis();
     }
+    taskYIELD();
   }
   // Drain trailing JSON closing bytes and chunk terminator for clean TLS keep-alive
   if (psramFound() && !dec.aborted && !cancelRequest && !serverClosed &&
@@ -1103,9 +1107,10 @@ int ttsGemini(const String &text) {
       }
     }
     if (gst != G_DONE && millis() - lastUiPump >= 25) {
-      pumpUI();
+      serviceUi();
       lastUiPump = millis();
     }
+    taskYIELD();
   }
   dec.flushTailChunk();
   if (psramFound() && !dec.aborted && !cancelRequest && !serverClosed &&
@@ -1235,9 +1240,10 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
       }
     }
     if (millis() - lastUiPump >= 25) {
-      pumpUI();
+      serviceUi();
       lastUiPump = millis();
     }
+    taskYIELD();
   }
   finishTtsTlsUse(host, hs, hitMaxPlay, serverClosed || (maxPlayMs > 0));
   bool audioPlayed = false;

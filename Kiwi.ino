@@ -27,40 +27,39 @@
  ==============================================================================
 */
 
-#include "ai/AiService.h"
-#include "behavior/BoredomBehavior.h"
-#include "behavior/CircadianEngine.h"
-#include "behavior/GreetingEngine.h"
-#include "behavior/HungerEngine.h"
-#include "behavior/InteractionManager.h"
-#include "behavior/OfflineBrain.h"
-#include "commands/ActionExecutor.h"
-#include "commands/CommandHandler.h"
-#include "commands/ReminderService.h"
+#include "ai/shared/AiService.h"
+#include "behavior/state/BoredomBehavior.h"
+#include "behavior/state/CircadianEngine.h"
+#include "behavior/state/GreetingEngine.h"
+#include "behavior/state/HungerEngine.h"
+#include "behavior/interaction/InteractionManager.h"
+#include "behavior/interaction/OfflineBrain.h"
+#include "commands/actions/ActionExecutor.h"
+#include "commands/voice/CommandHandler.h"
+#include "commands/actions/ReminderService.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
 #include "core/CoreTypes.h"
 #include "core/Timing.h"
-#include "face/BootWakeAnim.h"
+#include "face/screens/BootWakeAnim.h"
 #include "face/FaceEngine.h"
-#include "face/SleepyWakeAnim.h"
-#include "hardware/AudioEngine.h"
-#include "hardware/KiwiUsbHid.h"
-#include "hardware/RgbLed.h"
-#include "hardware/TouchController.h"
-#include "hardware/WakeWordEngine.h"
+#include "face/screens/SleepyWakeAnim.h"
+#include "hardware/audio/AudioEngine.h"
+#include "hardware/peripherals/KiwiUsbHid.h"
+#include "hardware/peripherals/RgbLed.h"
+#include "hardware/touch/TouchController.h"
+#include "hardware/wakeword/WakeWordEngine.h"
 #include "integrations/EmailService.h"
 #include "integrations/WeatherService.h"
 #include "memory/MemoryService.h"
 #include "net/WifiManager.h"
 #include "power/PowerManager.h"
-#include "web/WebPortal.h"
+#include "web/server/WebPortal.h"
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
-
 
 extern "C" bool verifyRollbackLater() { return true; }
 
@@ -99,8 +98,8 @@ static void initBootDiagnostics() {
 }
 
 static bool isCrashResetReason(esp_reset_reason_t r) {
-  return r == ESP_RST_PANIC || r == ESP_RST_INT_WDT ||
-         r == ESP_RST_TASK_WDT || r == ESP_RST_WDT;
+  return r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT ||
+         r == ESP_RST_WDT;
 }
 
 static void confirmOtaRollbackIfReady() {
@@ -117,8 +116,9 @@ static void confirmOtaRollbackIfReady() {
   }
 
   if (isCrashResetReason(esp_reset_reason())) {
-    Serial.printf("[OTA] Crash reset (%s) during pending verify on %s; rolling back\n",
-                  resetReasonName(esp_reset_reason()), running->label);
+    Serial.printf(
+        "[OTA] Crash reset (%s) during pending verify on %s; rolling back\n",
+        resetReasonName(esp_reset_reason()), running->label);
     clearOtaPendingVerify();
     s_otaRollbackConfirmed = true;
     if (esp_ota_check_rollback_is_possible()) {
@@ -131,17 +131,18 @@ static void confirmOtaRollbackIfReady() {
     return;
 
   // Also ensure Wi-Fi STA or SoftAP portal is healthy before committing OTA
-  bool netHealthy = (WiFi.status() == WL_CONNECTED) || apMode ||
-                    (wifiSSID.length() == 0);
+  bool netHealthy =
+      (WiFi.status() == WL_CONNECTED) || apMode || (wifiSSID.length() == 0);
   if (!netHealthy && millis() < 60000UL)
     return;
 
   s_otaRollbackConfirmed = true;
   clearOtaPendingVerify();
   if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
-    Serial.printf(
-        "[OTA] App confirmed valid on slot %s after %lus healthy soak (net=%d web=1)\n",
-        running->label, (unsigned long)(millis() / 1000UL), netHealthy ? 1 : 0);
+    Serial.printf("[OTA] App confirmed valid on slot %s after %lus healthy "
+                  "soak (net=%d web=1)\n",
+                  running->label, (unsigned long)(millis() / 1000UL),
+                  netHealthy ? 1 : 0);
   }
 }
 
@@ -440,9 +441,9 @@ static void checkBootGreeting() {
     return;
   }
   if (busyProcessing || startRecording || inCircadianSleep || manualSleep ||
-      sleepyWakeIsActive() || sleepyFallAsleepIsActive() ||
-      showClockScreen || showWeatherScreen ||
-      bannerActive || isRobotTimerActive() || isRobotTimerRinging())
+      sleepyWakeIsActive() || sleepyFallAsleepIsActive() || showClockScreen ||
+      showWeatherScreen || bannerActive || isRobotTimerActive() ||
+      isRobotTimerRinging())
     return;
 
   // Let the boot chime or any active audio finish playing first
@@ -664,8 +665,8 @@ void loop() {
             if (question.length() == 0) {
               Serial.printf("[STT] Ignored wake-word/empty transcript: '%s'\n",
                             rawTranscript.c_str());
-              addTerminalLog("[STT] Ignored wake-word only: \"" + rawTranscript +
-                             "\"");
+              addTerminalLog("[STT] Ignored wake-word only: \"" +
+                             rawTranscript + "\"");
               setEmotion(EMOTION_IDLE);
               robotStateDesc = "Ready";
             } else {
@@ -680,17 +681,16 @@ void loop() {
                   !isRobotTimerRinging() && !isReminderRinging() &&
                   WiFi.status() == WL_CONNECTED) {
                 openFollowUp = true;
-                Serial.println(
-                    "[ROBOT] Reply ended with '?' -> opening 4s soft follow-up");
+                Serial.println("[ROBOT] Reply ended with '?' -> opening 4s "
+                               "soft follow-up");
               }
             }
           } else if (!cancelRequest) {
             robotStateDesc = "STT: " + sttFail;
             addTerminalLog("[STT] Speech not recognized: " + sttFail);
             Serial.printf("[ROBOT] STT failed: %s\n", sttFail.c_str());
-            if (isFollowUpTurn &&
-                (sttFail == "quiet" || sttFail == "empty" ||
-                 sttFail.length() == 0)) {
+            if (isFollowUpTurn && (sttFail == "quiet" || sttFail == "empty" ||
+                                   sttFail.length() == 0)) {
               // Silent exit when user skips answering the follow-up question
               wakeWordSuppressUntil(millis() + 800UL);
               setEmotion(EMOTION_IDLE);
@@ -712,12 +712,14 @@ void loop() {
             } else if (sttFail == "no Wi-Fi" || sttFail == "Wi-Fi dropped" ||
                        sttFail == "connect failed") {
               setEmotion(EMOTION_CONFUSED);
-              speakText("Internet connect nahi ho pa raha, network check karo!");
+              speakText(
+                  "Internet connect nahi ho pa raha, network check karo!");
               returnIdleAt = millis() + 2500;
             } else if (sttFail.startsWith("HTTP 401") ||
                        sttFail.startsWith("HTTP 403")) {
               setEmotion(EMOTION_CONFUSED);
-              speakText("Voice API key invalid lag rahi hai, settings check karo!");
+              speakText(
+                  "Voice API key invalid lag rahi hai, settings check karo!");
               returnIdleAt = millis() + 2500;
             } else {
               setEmotion(EMOTION_CONFUSED);
@@ -823,7 +825,8 @@ void loop() {
   }
 #endif
 
-  // Serial console commands for live wake word tuning & diagnostics (zero-heap fixed buffer)
+  // Serial console commands for live wake word tuning & diagnostics (zero-heap
+  // fixed buffer)
   while (Serial.available()) {
     static char s_serialCmdBuf[129];
     static size_t s_serialCmdLen = 0;

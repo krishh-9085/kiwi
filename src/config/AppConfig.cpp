@@ -335,7 +335,7 @@ std::atomic<bool> reducedMotionEnabled{false}; // NVS: red_mot
 std::atomic<bool> wakeWordEnabled{true}; // NVS: ww_en (default true)
 bool followUpOnQuestion = true;   // NVS: fup_q (default true)
 float wakeWordCutoff = 0.86f; // NVS: ww_cutoff (default 0.86 for Kiwi)
-uint8_t wakeWordModel = WAKE_WORD_HEY_KIWI; // NVS: ww_model (0=Alexa, 1=Kiwi)
+uint8_t wakeWordModel = WAKE_WORD_KIWI; // NVS: ww_model (0=Alexa, 1=Hey Kiwi, 2=Kiwi)
 float wakeWordGain = 8.0f;         // NVS: ww_gain (default 8.0f)
 bool wakeWordSpikeTrigger = false; // NVS: ww_spike (default false)
 std::atomic<bool> rgbLedEnabled{true};        // NVS: rgb_en (default true)

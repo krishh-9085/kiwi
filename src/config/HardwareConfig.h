@@ -82,7 +82,8 @@ extern std::atomic<uint8_t> rgbLedBrightness;
 // ---------- Wake Word Settings ----------
 enum WakeWordModelType : uint8_t {
   WAKE_WORD_ALEXA = 0,
-  WAKE_WORD_HEY_KIWI = 1
+  WAKE_WORD_HEY_KIWI = 1,
+  WAKE_WORD_KIWI = 2
 };
 extern std::atomic<bool> wakeWordEnabled;
 extern float wakeWordCutoff;

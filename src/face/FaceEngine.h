@@ -1,11 +1,11 @@
 #pragma once
 #include "core/CoreTypes.h"
-#include "face/FaceDisplay.h"
-#include "face/FaceExpressions.h"
-#include "face/FaceIdle.h"
-#include "face/FaceRenderer.h"
-#include "face/FaceScreens.h"
-#include "face/FaceSkins.h"
+#include "face/core/FaceDisplay.h"
+#include "face/emotions/FaceExpressions.h"
+#include "face/idle/FaceIdle.h"
+#include "face/render/FaceRenderer.h"
+#include "face/screens/FaceScreens.h"
+#include "face/render/FaceSkins.h"
 #include <Arduino.h>
 #include <atomic>
 

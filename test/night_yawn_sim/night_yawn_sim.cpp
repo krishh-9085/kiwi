@@ -1,4 +1,4 @@
-#include "face/NightYawnLogic.h"
+#include "face/idle/NightYawnLogic.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>

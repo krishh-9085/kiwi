@@ -1,10 +1,10 @@
 #include "config/ConfigManager.h"
-#include "ai/AiChatHistory.h"
+#include "ai/llm/AiChatHistory.h"
 #include "config/AppConfig.h"
 #include "core/NvsHelpers.h"
-#include "hardware/AudioEngine.h"
-#include "hardware/RgbLed.h"
-#include "web/WebPortal.h"
+#include "hardware/audio/AudioEngine.h"
+#include "hardware/peripherals/RgbLed.h"
+#include "web/server/WebPortal.h"
 #include <Preferences.h>
 #include <WiFi.h>
 #include <esp_rom_crc.h>
@@ -445,14 +445,14 @@ void loadConfig() {
   reducedMotionEnabled = prefs.getBool("red_mot", false);
   wakeWordEnabled = prefs.getBool("ww_en", true);
   followUpOnQuestion = prefs.getBool("fup_q", true);
-  wakeWordModel = prefs.getUChar("ww_model", WAKE_WORD_HEY_KIWI);
-  if (wakeWordModel > WAKE_WORD_HEY_KIWI)
-    wakeWordModel = WAKE_WORD_HEY_KIWI;
+  wakeWordModel = prefs.getUChar("ww_model", WAKE_WORD_KIWI);
+  if (wakeWordModel > WAKE_WORD_KIWI)
+    wakeWordModel = WAKE_WORD_KIWI;
 
   wakeWordCutoff = prefs.getFloat("ww_cutoff", 0.86f);
   if (!prefs.getBool("ww_kiwi_v9", false)) {
     // One-time upgrade to custom Kiwi v9 wake-word tuning (cutoff=0.86, window=7)
-    wakeWordModel = WAKE_WORD_HEY_KIWI;
+    wakeWordModel = WAKE_WORD_KIWI;
     wakeWordCutoff = 0.86f;
     prefs.end();
     if (prefs.begin("myrobot", false)) {

@@ -1,9 +1,9 @@
 #include "integrations/WeatherService.h"
-#include "ai/AiTransport.h"
+#include "ai/shared/AiTransport.h"
 #include "config/NetworkConfig.h"
 #include "config/RootCaBundle.h"
 #include "core/Timing.h"
-#include "face/FaceDisplay.h"
+#include "face/core/FaceDisplay.h"
 #include <HTTPClient.h>
 #include <Stream.h>
 #include <WiFi.h>

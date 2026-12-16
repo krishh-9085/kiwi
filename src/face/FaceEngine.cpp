@@ -1,19 +1,19 @@
 #include "face/FaceEngine.h"
-#include "commands/ActionExecutor.h"
-#include "commands/ReminderService.h"
+#include "commands/actions/ActionExecutor.h"
+#include "commands/actions/ReminderService.h"
 #include "config/BehaviorConfig.h"
 #include "config/HardwareConfig.h"
 #include "config/NetworkConfig.h"
-#include "face/BootWakeAnim.h"
-#include "face/FaceDisplay.h"
-#include "face/FaceIdle.h"
-#include "face/MoodState.h"
-#include "face/SleepyWakeAnim.h"
-#include "hardware/AudioEngine.h"
-#include "hardware/SoundLevel.h"
-#include "hardware/TouchController.h"
+#include "face/screens/BootWakeAnim.h"
+#include "face/core/FaceDisplay.h"
+#include "face/idle/FaceIdle.h"
+#include "face/emotions/MoodState.h"
+#include "face/screens/SleepyWakeAnim.h"
+#include "hardware/audio/AudioEngine.h"
+#include "hardware/wakeword/SoundLevel.h"
+#include "hardware/touch/TouchController.h"
 #include "integrations/EmailService.h"
-#include "web/WebPortal.h"
+#include "web/server/WebPortal.h"
 
 std::atomic<uint32_t> clockScreenUntil{0};
 std::atomic<uint32_t> weatherScreenUntil{0};
@@ -79,7 +79,7 @@ void updateFaceFrameRate() {
 #endif
 }
 
-#include "hardware/RgbLed.h"
+#include "hardware/peripherals/RgbLed.h"
 #include "power/PowerManager.h"
 
 void tickFace() {

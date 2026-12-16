@@ -2,7 +2,7 @@
  * touch_gesture_sim.cpp — Host-side unit tests for TouchGestureLogic.
  */
 
-#include "hardware/TouchGestureLogic.h"
+#include "hardware/touch/TouchGestureLogic.h"
 #include <cstdio>
 #include <cstdlib>
 

@@ -36,3 +36,6 @@ scratch/
 __pycache__/
 *.py[cod]
 *.exe
+*.log
+*.pid
+*_code_dump.txt

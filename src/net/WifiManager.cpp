@@ -1,11 +1,11 @@
 #include "net/WifiManager.h"
-#include "behavior/OfflineBrain.h"
+#include "behavior/interaction/OfflineBrain.h"
 #include "config/BehaviorConfig.h"
 #include "config/NetworkConfig.h"
 #include "config/ConfigManager.h"
 #include "core/Timing.h"
 #include "integrations/WeatherService.h"
-#include "web/WebPortal.h"
+#include "web/server/WebPortal.h"
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <WiFi.h>

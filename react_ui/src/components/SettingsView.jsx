@@ -43,7 +43,8 @@ const MIC_MODE_OPTIONS = [
 ]
 
 const WAKE_WORD_MODEL_OPTIONS = [
-  { val: '1', lbl: 'Kiwi (Custom · 0.86)' },
+  { val: '2', lbl: 'Kiwi (Custom · 0.86)' },
+  { val: '1', lbl: 'Hey Kiwi (0.94)' },
   { val: '0', lbl: 'Alexa (0.90)' }
 ]
 
@@ -285,7 +286,7 @@ export default function SettingsView({
     stt_rel_k: 0.20,
     stt_max_sil: 2600,
     ww_en: '1',
-    ww_model: '1',
+    ww_model: '2',
     ww_cutoff: 0.85,
     ww_gain: 8.0,
     ww_spike: '0',
@@ -1236,7 +1237,7 @@ export default function SettingsView({
             </div>
             <div className="u43">
               <span style={{ ...fieldLabelStyle, display: 'block', marginBottom: '6px', fontWeight: 600 }}>Wake Word Phrase (ww_model)</span>
-              <div className="u63 u7" style={{ gridTemplateColumns: '1fr 1fr' }}>
+              <div className="u63 u7" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
                 {WAKE_WORD_MODEL_OPTIONS.map((opt) => {
                   const active = String(formData.ww_model) === opt.val
                   return (
@@ -1258,7 +1259,7 @@ export default function SettingsView({
                         transition: 'all 0.14s ease'
                       }}
 >
-                      {opt.val === '1' ? 'Kiwi' : 'Alexa'}
+                      {opt.val === '2' ? 'Kiwi' : opt.val === '1' ? 'Hey Kiwi' : 'Alexa'}
                     </button>
                   )
                 })}

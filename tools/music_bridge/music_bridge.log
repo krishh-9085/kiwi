@@ -198,3 +198,21 @@ Error opening input files: Server returned 403 Forbidden (access denied)
 [MUSIC] Streaming: Maroon 5 - Girls Like You ft. Cardi B (Official Music Video)
 [HTTP] 192.168.1.3 - "GET /stream?q=girls%20like%20you HTTP/1.0" 200 -
 [MUSIC] Client disconnected (stopped).
+========================================================
+  Kiwi Laptop Music Relay Bridge
+  PID: 8472
+  Paste this URL in Kiwi Settings -> Music Bridge URL:
+    http://192.168.1.50:8765
+  ffmpeg: C:\Users\ASUS\AppData\Roaming\Python\Python315\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
+========================================================
+[MUSIC] Searching: 'kailashon ke swami' ...
+[MUSIC] Streaming: Shiv kailasho ke Vasi || Official Music Video || Hansraj Raghuwanshi || Baba Ji
+[HTTP] 192.168.1.3 - "GET /stream?q=kailashon%20ke%20swami HTTP/1.0" 200 -
+[FFMPEG] [tls @ 0000027846dfb9c0] Error in the pull function.
+[tls @ 0000027846dfb9c0] IO error: Error number -10054 occurred
+[tls @ 0000027848f62e80] Error in the pull function.
+[tls @ 0000027848f62e80] IO error: Error number -10054 occurred
+[tls @ 0000027846e165c0] Error in the pull function.
+[tls @ 0000027846e165c0] IO error: Error number -10054 occurred
+[tls @ 0000027848f62e80] Error in the pull function.
+[tls @ 0000027848f62e80] IO error: Error number -10054 occurred

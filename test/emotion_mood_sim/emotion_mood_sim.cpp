@@ -3,9 +3,9 @@
  * hysteresis, LLM intensity/JSON parsing, and 1D noise.
  */
 
-#include "face/MoodState.h"
-#include "face/Noise1D.h"
-#include "face/SpringValue.h"
+#include "face/emotions/MoodState.h"
+#include "face/core/Noise1D.h"
+#include "face/core/SpringValue.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

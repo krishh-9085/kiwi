@@ -764,7 +764,7 @@ export default function HomeView({
     }
     setLocalWwModel(res.ww_model != null ? Number(res.ww_model) : numModel)
     setTimeout(() => setLocalWwModel(null), 500)
-    const label = res.name || (numModel === 1 ? 'Kiwi' : 'Alexa')
+    const label = res.name || (numModel === 2 ? 'Kiwi' : numModel === 1 ? 'Hey Kiwi' : 'Alexa')
     const co = res.cutoff != null ? ` (cutoff ${Number(res.cutoff).toFixed(2)})` : ''
     onToast(`Wake Word switched to "${label}"${co}`)
   }
@@ -2484,7 +2484,8 @@ export default function HomeView({
                     </span>
                     <div className="u14 u8">
                       {[
-                        { id: 1, label: 'Kiwi' },
+                        { id: 2, label: 'Kiwi' },
+                        { id: 1, label: 'Hey Kiwi' },
                         { id: 0, label: 'Alexa' }
                       ].map((m) => {
                         const active = wwModel === m.id

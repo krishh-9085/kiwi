@@ -1,0 +1,9 @@
+#pragma once
+#include <Arduino.h>
+#include "core/CoreTypes.h"
+#include "ai/shared/AiTextTools.h"
+#include "ai/shared/AiTransport.h"
+#include "ai/llm/AiChatHistory.h"
+#include "ai/llm/AiLlmService.h"
+#include "ai/stt/AiSttService.h"
+#include "ai/tts/AiTtsService.h"

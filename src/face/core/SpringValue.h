@@ -31,26 +31,31 @@ struct SpringValue {
   void step(float dt) {
     if (!isfinite(target))
       return;
-    if (!isfinite(value) || !isfinite(velocity) || !isfinite(dt) ||
-        !isfinite(k) || !isfinite(c)) {
+    if (!isfinite(dt) || dt <= 0.0f)
+      return;
+    if (!isfinite(value) || !isfinite(velocity) || !isfinite(k) || !isfinite(c)) {
       value = target;
       velocity = 0.0f;
       return;
     }
-    if (dt < 0.001f)
-      dt = 0.001f;
-    else if (dt > 0.05f)
+    if (dt > 0.05f)
       dt = 0.05f;
+
+    const float safeK = (k < 0.0f) ? 0.0f : k;
+    const float safeC = (c < 0.0f) ? 0.0f : c;
 
     float left = dt;
     while (left > 0.0001f) {
       float h = (left > 0.008f) ? 0.008f : left;
-      float accel = k * (target - value) - c * velocity;
+      float accel = safeK * (target - value) - safeC * velocity;
       velocity += accel * h;
       value += velocity * h;
       left -= h;
     }
     if (!isfinite(value) || !isfinite(velocity)) {
+      value = target;
+      velocity = 0.0f;
+    } else if (fabsf(target - value) < 0.001f && fabsf(velocity) < 0.001f) {
       value = target;
       velocity = 0.0f;
     }

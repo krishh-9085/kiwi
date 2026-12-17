@@ -5,6 +5,7 @@
 #include "behavior/state/HungerEngine.h"
 #include "config/AppConfig.h"
 #include "face/FaceEngine.h"
+#include "face/emotions/MoodState.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/peripherals/RgbLed.h"
 #include "hardware/wakeword/WakeWordEngine.h"
@@ -208,6 +209,27 @@ void handleStatus() {
   j += ",\"skin\":\"" + String(skinNames[skIdx]) + "\"";
   j += ",\"mouth\":" + String(showMouth ? "true" : "false");
   j += ",\"reducedMotion\":" + String(reducedMotionEnabled ? "true" : "false");
+  {
+    Mood curM = moodGetCurrent();
+    MoodBucket curB = moodGetBucket();
+    char mReason[48] = {0};
+    moodGetLastReason(mReason, sizeof(mReason));
+    j += ",\"mood\":{\"valence\":" + String(curM.valence, 2) +
+         ",\"arousal\":" + String(curM.arousal, 2) + ",\"bucket\":\"" +
+         String(moodBucketName(curB)) + "\",\"reason\":\"" +
+         escJson(String(mReason)) + "\",\"streak\":" +
+         String(moodGetInteractionStreak()) + ",\"diary\":[";
+    MoodDiarySample diary[24];
+    size_t nDiary = moodGetDiary(diary, 24);
+    for (size_t di = 0; di < nDiary; di++) {
+      if (di > 0)
+        j += ",";
+      j += "{\"t\":" + String(diary[di].uptimeMs) +
+           ",\"v\":" + String(diary[di].valence, 2) +
+           ",\"a\":" + String(diary[di].arousal, 2) + "}";
+    }
+    j += "]}";
+  }
   j += ",\"greetings\":{\"enabled\":" +
        String(greetingsEnabled ? "true" : "false") + "}";
   j += ",\"wakeWord\":{\"enabled\":" +

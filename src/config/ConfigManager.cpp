@@ -54,6 +54,13 @@ static uint32_t calcConfigCrc() {
   crc = crcFeedStr(crc, weatherLon);
   crc = crcFeedStr(crc, mdnsHostname);
   crc = crcFeedStr(crc, String(apPasswordBuf));
+  crc = crcFeedStr(crc, emailBridgeUrl);
+  crc = crcFeedStr(crc, emailBridgeToken);
+  crc = crcFeedStr(crc, musicBridgeUrl);
+  for (int i = 1; i < MAX_SAVED_WIFIS; i++) {
+    crc = crcFeedStr(crc, wifiSsidList[i]);
+    crc = crcFeedStr(crc, wifiPassList[i]);
+  }
   int32_t ints[] = {
       speakerVolume,
       displayBrightness,
@@ -65,6 +72,8 @@ static uint32_t calcConfigCrc() {
       circadianSleepEnd,
       circadianSleepEndMin,
       boredomMinutes,
+      emailPollMinutes,
+      micSlot,
       (int32_t)currentEyeSkin.load(),
       touchDebounceMs,
       touchDoubleTapWindowMs,
@@ -92,7 +101,10 @@ static uint32_t calcConfigCrc() {
                      (uint8_t)showMouth.load(),
                      (uint8_t)touchFeedbackSound,
                      (uint8_t)yawnSound,
-                     (uint8_t)reducedMotionEnabled.load()};
+                     (uint8_t)reducedMotionEnabled.load(),
+                     (uint8_t)emailAlertsEnabled,
+                     (uint8_t)emailReadAloud,
+                     (uint8_t)micSlotLocked};
   crc = esp_rom_crc32_le(crc, flags, sizeof(flags));
   float flts[] = {ttsPace, wakeWordCutoff, wakeWordGain, sttNoiseK, sttRelK};
   crc = esp_rom_crc32_le(crc, (const uint8_t *)flts, sizeof(flts));
@@ -177,14 +189,28 @@ String normalizeTtsProvider(const String &v) {
   return "sarvam";
 }
 
-String sanitizeUrl(const String &val, const char *defaultUrl) {
+String normalizeLlmProvider(const String &v) {
+  String s = v;
+  s.trim();
+  s.toLowerCase();
+  if (s == "gemini" || s == "google")
+    return "gemini";
+  if (s == "groq")
+    return "groq";
+  return "groq";
+}
+
+String sanitizeUrl(const String &val, const char *defaultUrl,
+                   bool requireHttps) {
 
   String s = val;
 
   s.trim();
 
-  if (s.length() == 0 || s.startsWith("%") ||
-      (!s.startsWith("http://") && !s.startsWith("https://"))) {
+  bool validScheme =
+      requireHttps ? s.startsWith("https://")
+                   : (s.startsWith("http://") || s.startsWith("https://"));
+  if (s.length() == 0 || s.startsWith("%") || !validScheme) {
 
     return String(defaultUrl);
   }
@@ -225,13 +251,20 @@ String sanitizeField(const String &val, const char *defaultVal) {
   return s;
 }
 
+static String sanitizeKeepSpaces(const String &val, const char *defaultVal = "") {
+  if (val.startsWith("%")) {
+    return String(defaultVal);
+  }
+  return val;
+}
+
 void loadConfig() {
 
   prefs.begin("myrobot", true);
 
-  wifiSSID = sanitizeField(prefs.getString("ssid", ""));
+  wifiSSID = sanitizeKeepSpaces(prefs.getString("ssid", ""));
 
-  wifiPassword = sanitizeField(prefs.getString("pass", ""));
+  wifiPassword = sanitizeKeepSpaces(prefs.getString("pass", ""));
 
   // Load up to MAX_SAVED_WIFIS (3) saved Wi-Fi networks for auto-switch
   wifiSavedCount = 0;
@@ -272,17 +305,16 @@ void loadConfig() {
   sttLang =
       normalizeSttLang(sanitizeField(prefs.getString("sttlang", "hi"), "auto"));
 
-  sttEndpoint =
-      sanitizeUrl(prefs.getString("stturl", DEFAULT_STT_URL), DEFAULT_STT_URL);
+  sttEndpoint = sanitizeUrl(prefs.getString("stturl", DEFAULT_STT_URL),
+                            DEFAULT_STT_URL, true);
 
   sttKey = sanitizeField(prefs.getString("sttkey", ""));
 
   sttModel = sanitizeField(prefs.getString("sttmodel", DEFAULT_STT_MODEL),
                            DEFAULT_STT_MODEL);
 
-  groqSttEndpoint =
-      sanitizeUrl(prefs.getString("groqstturl", DEFAULT_GROQ_STT_URL),
-                  DEFAULT_GROQ_STT_URL);
+  groqSttEndpoint = sanitizeUrl(
+      prefs.getString("groqstturl", DEFAULT_GROQ_STT_URL), DEFAULT_GROQ_STT_URL, true);
 
   groqSttKey = sanitizeField(prefs.getString("groqsttkey", ""));
 
@@ -310,10 +342,11 @@ void loadConfig() {
     personalityMode = (systemPrompt != DEFAULT_PROMPT) ? "custom" : "friendly";
   }
 
-  llmProvider = sanitizeField(prefs.getString("llmprov", "groq"), "groq");
+  llmProvider = normalizeLlmProvider(
+      sanitizeField(prefs.getString("llmprov", "groq"), "groq"));
 
-  llmEndpoint =
-      sanitizeUrl(prefs.getString("llmurl", DEFAULT_LLM_URL), DEFAULT_LLM_URL);
+  llmEndpoint = sanitizeUrl(prefs.getString("llmurl", DEFAULT_LLM_URL),
+                            DEFAULT_LLM_URL, true);
 
   {
     String rawModel = prefs.getString("llmmodel", DEFAULT_LLM_MODEL);
@@ -341,7 +374,7 @@ void loadConfig() {
   llmKey = sanitizeField(prefs.getString("llmkey", ""));
 
   groqEndpoint = sanitizeUrl(prefs.getString("groqurl", DEFAULT_GROQ_URL),
-                             DEFAULT_GROQ_URL);
+                             DEFAULT_GROQ_URL, true);
 
   groqModel = sanitizeField(prefs.getString("groqmodel", DEFAULT_GROQ_MODEL),
                             DEFAULT_GROQ_MODEL);
@@ -356,8 +389,8 @@ void loadConfig() {
   ttsProvider = normalizeTtsProvider(
       sanitizeField(prefs.getString("ttsprov", "sarvam"), "sarvam"));
 
-  ttsEndpoint =
-      sanitizeUrl(prefs.getString("ttsurl", DEFAULT_TTS_URL), DEFAULT_TTS_URL);
+  ttsEndpoint = sanitizeUrl(prefs.getString("ttsurl", DEFAULT_TTS_URL),
+                            DEFAULT_TTS_URL, true);
 
   ttsModel = sanitizeField(prefs.getString("ttsmodel", DEFAULT_TTS_MODEL),
                            DEFAULT_TTS_MODEL);
@@ -365,12 +398,15 @@ void loadConfig() {
   ttsVoice = sanitizeField(prefs.getString("ttsvoice", DEFAULT_TTS_VOICE),
                            DEFAULT_TTS_VOICE);
 
-  ttsPace = constrain(prefs.getFloat("tts_pace", 1.0f), 0.75f, 1.35f);
+  {
+    float rawPace = prefs.getFloat("tts_pace", 1.0f);
+    ttsPace = isfinite(rawPace) ? constrain(rawPace, 0.75f, 1.35f) : 1.0f;
+  }
 
   ttsKey = sanitizeField(prefs.getString("ttskey", ""));
 
   fishEndpoint = sanitizeUrl(prefs.getString("fishurl", DEFAULT_FISH_TTS_URL),
-                             DEFAULT_FISH_TTS_URL);
+                             DEFAULT_FISH_TTS_URL, true);
 
   fishModel =
       sanitizeField(prefs.getString("fishmodel", DEFAULT_FISH_TTS_MODEL),
@@ -382,7 +418,7 @@ void loadConfig() {
 
   geminiTtsEndpoint = sanitizeUrl(
       prefs.getString("gemttsurl", DEFAULT_GEMINI_TTS_URL),
-      DEFAULT_GEMINI_TTS_URL);
+      DEFAULT_GEMINI_TTS_URL, true);
 
   geminiTtsModel = sanitizeField(
       prefs.getString("gemttsmodel", DEFAULT_GEMINI_TTS_MODEL),
@@ -450,10 +486,14 @@ void loadConfig() {
     wakeWordModel = WAKE_WORD_KIWI;
 
   wakeWordCutoff = prefs.getFloat("ww_cutoff", 0.86f);
-  if (!prefs.getBool("ww_kiwi_v9", false)) {
-    // One-time upgrade to custom Kiwi v9 wake-word tuning (cutoff=0.86, window=7)
-    wakeWordModel = WAKE_WORD_KIWI;
+  if (!isfinite(wakeWordCutoff) || wakeWordCutoff < 0.10f || wakeWordCutoff > 0.99f) {
     wakeWordCutoff = 0.86f;
+  }
+  if (!prefs.getBool("ww_kiwi_v9", false)) {
+    // Only apply legacy Kiwi v9 tuning if user hasn't explicitly selected Alexa / Hey Kiwi
+    if (wakeWordModel == WAKE_WORD_KIWI) {
+      wakeWordCutoff = 0.86f;
+    }
     prefs.end();
     if (prefs.begin("myrobot", false)) {
       prefs.putUChar("ww_model", wakeWordModel);
@@ -463,8 +503,6 @@ void loadConfig() {
       prefs.end();
     }
     prefs.begin("myrobot", true);
-    Serial.printf("[CONFIG] Wake word upgraded to Kiwi v9 (cutoff=%.2f)\n",
-                  wakeWordCutoff);
   }
 
   rgbLedEnabled = prefs.getBool("rgb_en", true);
@@ -472,6 +510,9 @@ void loadConfig() {
   rgbLedSetBrightness(rgbLedBrightness);
 
   wakeWordGain = prefs.getFloat("ww_gain", 8.0f);
+  if (!isfinite(wakeWordGain) || wakeWordGain < 0.5f || wakeWordGain > 20.0f) {
+    wakeWordGain = 8.0f;
+  }
   wakeWordSpikeTrigger = prefs.getBool("ww_spike", false);
 
   circadianSleepStart = constrain(prefs.getInt("circ_start", 23), 0, 23);
@@ -492,8 +533,11 @@ void loadConfig() {
 
   int savedSkin = prefs.getInt("eyeskin", (int)SKIN_KIWI);
   if (savedSkin == 4) {
+    Serial.println("[CONFIG] Migrated legacy eyeskin 4 -> SKIN_EMO (1)");
     savedSkin = (int)SKIN_EMO; // Migrate legacy SKIN_EMO index 4 -> 1
   } else if (savedSkin < 0 || savedSkin >= SKIN_COUNT) {
+    Serial.printf("[CONFIG] Legacy/invalid eyeskin %d -> SKIN_KIWI (0)\n",
+                  savedSkin);
     savedSkin = (int)SKIN_KIWI;
   }
   currentEyeSkin = (EyeSkin)savedSkin;
@@ -594,10 +638,10 @@ void loadConfig() {
   if (sttTrailingMs < 100 || sttTrailingMs > 4000)
     sttTrailingMs = 1400;
   sttNoiseK = prefs.getFloat("stt_noise_k", 2.2f);
-  if (sttNoiseK < 1.1f || sttNoiseK > 10.0f)
+  if (!isfinite(sttNoiseK) || sttNoiseK < 1.1f || sttNoiseK > 10.0f)
     sttNoiseK = 2.2f;
   sttRelK = prefs.getFloat("stt_rel_k", 0.30f);
-  if (sttRelK < 0.0f || sttRelK > 1.0f)
+  if (!isfinite(sttRelK) || sttRelK < 0.0f || sttRelK > 1.0f)
     sttRelK = 0.30f;
   sttMaxSilenceMs = prefs.getInt("stt_max_sil", 2600);
   if (sttMaxSilenceMs < 300 || sttMaxSilenceMs > 6000)
@@ -925,13 +969,30 @@ void clearConfig() {
   prefs.end();
   configDirty = false;
   configDirtyAt = 0;
+
+  // Reset RAM globals & secrets so subsequent saveConfig() never writes stale data back
+  wifiSSID = "";
+  wifiPassword = "";
+  wifiSavedCount = 0;
+  for (int i = 0; i < MAX_SAVED_WIFIS; i++) {
+    wifiSsidList[i] = "";
+    wifiPassList[i] = "";
+  }
+  llmKey = "";
+  groqKey = "";
+  ttsKey = "";
+  sttKey = "";
+  groqSttKey = "";
+  fishKey = "";
+  geminiTtsKey = "";
+  emailBridgeUrl = "";
+  emailBridgeToken = "";
+  musicBridgeUrl = "";
 }
 
 void addOrUpdateSavedWifi(const String &ssidIn, const String &passIn) {
   String s = ssidIn;
-  String p = passIn;
-  s.trim();
-  p.trim();
+  const String &p = passIn;
   if (!s.length())
     return;
 

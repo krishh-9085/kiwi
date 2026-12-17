@@ -1,4 +1,5 @@
 #include "net/WifiManager.h"
+#include <Preferences.h>
 #include "behavior/interaction/OfflineBrain.h"
 #include "config/BehaviorConfig.h"
 #include "config/NetworkConfig.h"
@@ -27,6 +28,34 @@ static uint32_t s_disconnectSinceAt = 0;
 static uint8_t s_reconnectFailures = 0;
 static uint32_t s_lastReconnectTryAt = 0;
 static uint8_t s_tryWifiSlot = 0;
+static uint8_t s_slotsTried = 1;
+static int8_t s_lastSavedWifiSlot = -1;
+
+static uint8_t loadLastGoodWifiSlot() {
+  if (wifiSavedCount <= 1)
+    return 0;
+  Preferences prefs;
+  if (!prefs.begin("kiwi_wifi", true))
+    return 0;
+  uint8_t slot = prefs.getUChar("lastSlot", 0);
+  prefs.end();
+  return (slot < wifiSavedCount) ? slot : 0;
+}
+
+static void saveLastGoodWifiSlot(uint8_t slot) {
+  if (wifiSavedCount <= 1 || slot >= wifiSavedCount)
+    return;
+  if ((int8_t)slot == s_lastSavedWifiSlot)
+    return;
+  Preferences prefs;
+  if (!prefs.begin("kiwi_wifi", false))
+    return;
+  prefs.putUChar("lastSlot", slot);
+  prefs.end();
+  s_lastSavedWifiSlot = (int8_t)slot;
+  Serial.printf("[WIFI] Saved last-good Wi-Fi slot #%u (%s)\n",
+                (unsigned)(slot + 1), wifiSsidList[slot].c_str());
+}
 static bool s_apPendingRetry = false;
 static uint8_t s_apRetryCount = 0;
 static uint32_t s_apNextRetryAt = 0;
@@ -114,13 +143,18 @@ void startConnectHomeAsync() {
     wifiConnecting = false;
     return;
   }
-  s_tryWifiSlot = 0;
+  s_tryWifiSlot = loadLastGoodWifiSlot();
+  s_slotsTried = 1;
   const char *targetSsid =
-      (wifiSavedCount > 0) ? wifiSsidList[0].c_str() : wifiSSID.c_str();
+      (wifiSavedCount > 0) ? wifiSsidList[s_tryWifiSlot].c_str() : wifiSSID.c_str();
   const char *targetPass =
-      (wifiSavedCount > 0) ? wifiPassList[0].c_str() : wifiPassword.c_str();
-  Serial.printf("[WIFI] Connecting to %s (non-blocking, saved=%d)\n",
-                targetSsid, wifiSavedCount);
+      (wifiSavedCount > 0) ? wifiPassList[s_tryWifiSlot].c_str() : wifiPassword.c_str();
+  if (wifiSavedCount > 0 && s_tryWifiSlot < wifiSavedCount) {
+    wifiSSID = wifiSsidList[s_tryWifiSlot];
+    wifiPassword = wifiPassList[s_tryWifiSlot];
+  }
+  Serial.printf("[WIFI] Connecting to %s (slot #%u/%d, non-blocking)\n",
+                targetSsid, (unsigned)(s_tryWifiSlot + 1), wifiSavedCount);
   WiFi.persistent(false);
   WiFi.disconnect(true, false);
   WiFi.mode(WIFI_STA);
@@ -145,10 +179,11 @@ bool isWifiConnecting() {
   }
   uint32_t perSlotMs = (wifiSavedCount > 1) ? 6000UL : 15000UL;
   if (millis() - wifiConnectStartAt >= perSlotMs) {
-    if ((int)s_tryWifiSlot + 1 < wifiSavedCount) {
-      s_tryWifiSlot++;
-      Serial.printf("[WIFI] Slot %u timed out -> auto-switching to saved Wi-Fi #%u: %s\n",
-                    (unsigned)s_tryWifiSlot, (unsigned)(s_tryWifiSlot + 1),
+    if ((int)s_slotsTried < wifiSavedCount) {
+      s_tryWifiSlot = (uint8_t)((s_tryWifiSlot + 1) % wifiSavedCount);
+      s_slotsTried++;
+      Serial.printf("[WIFI] Slot timed out -> auto-switching to saved Wi-Fi #%u: %s\n",
+                    (unsigned)(s_tryWifiSlot + 1),
                     wifiSsidList[s_tryWifiSlot].c_str());
       WiFi.disconnect(true, false);
       WiFi.begin(wifiSsidList[s_tryWifiSlot].c_str(),
@@ -162,6 +197,7 @@ bool isWifiConnecting() {
 }
 
 void finalizeWifiConnected() {
+  saveLastGoodWifiSlot(s_tryWifiSlot);
   wifiConnecting = false;
   stopSoftApIfActive();
   WiFi.mode(WIFI_STA);
@@ -205,11 +241,12 @@ void maintainWiFi() {
     return;
 
   if (WiFi.status() == WL_CONNECTED) {
-    if (s_tryWifiSlot > 0 && s_tryWifiSlot < wifiSavedCount &&
+    if (s_tryWifiSlot < wifiSavedCount &&
         wifiSSID != wifiSsidList[s_tryWifiSlot]) {
       wifiSSID = wifiSsidList[s_tryWifiSlot];
       wifiPassword = wifiPassList[s_tryWifiSlot];
     }
+    saveLastGoodWifiSlot(s_tryWifiSlot);
     s_disconnectSinceAt = 0;
     s_reconnectFailures = 0;
     s_lastReconnectTryAt = 0;

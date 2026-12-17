@@ -1,5 +1,6 @@
 #include "hardware/audio/AudioInternal.h"
 #include "hardware/audio/AudioEngine.h"
+#include "config/BehaviorConfig.h"
 #include "config/HardwareConfig.h"
 #include "core/Timing.h"
 #include "hardware/wakeword/WakeWordEngine.h"
@@ -39,8 +40,52 @@
 #define TX_FRAMES 512
 #endif
 
-// ---- Shared handles (defined in AudioI2sDriver.cpp) -------------------------
+// ---- Shared helpers --------------------------------------------------------
+#define ARRAY_COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
+static void playPresetTones(const Tone *tones, int count, bool lipSync = false,
+                            float gainScale = 1.0f, bool allowVariation = true,
+                            bool longOrLoud = false) {
+  if (!tones || count <= 0)
+    return;
+  if (count > 32)
+    count = 32;
+
+  // Night-mode global volume cap so long/loud presets don't wake the house
+  bool nightCap = inCircadianSleep || manualSleep;
+  if (nightCap) {
+    float cap = longOrLoud ? 0.35f : 0.48f;
+    if (gainScale > cap)
+      gainScale = cap;
+  }
+
+  if (!allowVariation) {
+    playToneQueue(tones, count, lipSync, gainScale);
+    return;
+  }
+
+  Tone varied[32];
+  // Subtle organic +/-3% pitch (+/-1.5% for bell) and +/-5% tempo per call
+  float pitchMul = 0.97f + 0.06f * ((float)random(0, 101) / 100.0f);
+  float bellMul = 0.985f + 0.03f * ((float)random(0, 101) / 100.0f);
+  float tempoMul = 0.95f + 0.10f * ((float)random(0, 101) / 100.0f);
+
+  for (int i = 0; i < count; i++) {
+    varied[i] = tones[i];
+    if (varied[i].freq > 0.0f) {
+      float pm = (varied[i].shape == SHAPE_BELL) ? bellMul : pitchMul;
+      varied[i].freq *= pm;
+      if (varied[i].endFreq > 0.0f) {
+        varied[i].endFreq *= pm;
+      }
+    }
+    if (varied[i].ms > 0) {
+      uint32_t m = (uint32_t)lroundf((float)varied[i].ms * tempoMul);
+      varied[i].ms = (uint16_t)(m < 10 ? 10 : (m > 60000 ? 60000 : m));
+    }
+  }
+  playToneQueue(varied, count, lipSync, gainScale);
+}
 
 // ============================================================
 // WALL-E / EMO ROBOT VOCAL PRESETS (Warm, Soft & Cute)
@@ -51,7 +96,7 @@ void soundPetLove() {
   static const Tone t[] = {{380, 140, 580, SHAPE_WARM_VOCAL, 0, 0},
               {0, 25, 0, SHAPE_SINE, 0, 0},
               {720, 220, 480, SHAPE_WARM_VOCAL, 25, 14}};
-  playToneQueue(t, 3, false, 0.72f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.72f);
 }
 
 // Cute Robot Tickle & Giggle (warm, playful chuckles)
@@ -62,14 +107,14 @@ void soundPetGiggle() {
       {660, 38, 820, SHAPE_WARM_VOCAL, 0, 0},   {0, 15, 0, SHAPE_SINE, 0, 0},
       {720, 42, 880, SHAPE_WARM_VOCAL, 0, 0},   {0, 18, 0, SHAPE_SINE, 0, 0},
       {780, 75, 960, SHAPE_WARM_VOCAL, 20, 14}};
-  playToneQueue(t, 9, false, 0.72f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.72f);
 }
 
 // Tiny Bashful Squeak / Murmur
 void soundPetShy() {
   static const Tone t[] = {{440, 95, 620, SHAPE_WARM_VOCAL, 0, 0},
               {620, 160, 400, SHAPE_WARM_VOCAL, 20, 14}};
-  playToneQueue(t, 2, false, 0.68f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.68f);
 }
 
 // Gentle, soft marimba/glockenspiel sparkle chime without piercing screech
@@ -80,7 +125,7 @@ void soundPetSparkle() {
       {987.8f, 55, 0, SHAPE_BELL, 0, 0},   // B5
       {1174.7f, 130, 0, SHAPE_BELL, 8, 6}  // D6 soft warm ring
   };
-  playToneQueue(t, 4, false, 0.68f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.68f);
 }
 
 // Combined non-blocking coin + sparkle chime when fed
@@ -93,22 +138,22 @@ void soundFeedHappy() {
       {987.8f, 55, 0, SHAPE_BELL, 0, 0},   // B5
       {1174.7f, 130, 0, SHAPE_BELL, 8, 6}  // D6
   };
-  playToneQueue(t, 6, false, 0.80f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.80f);
 }
 
 // Cute "Mwah / Squeak-Pop"
 void soundPetKiss() {
   static const Tone t[] = {{480, 45, 860, SHAPE_WARM_VOCAL, 0, 0},
               {860, 50, 560, SHAPE_WARM_VOCAL, 0, 0}};
-  playToneQueue(t, 2, false, 0.68f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.68f);
 }
 
-// Warm Purring Robot Kitten (low motor rumble + coo)
+// Warm Purring Robot Kitten (harmonic-safe >=140Hz so tiny speaker reproduces cleanly)
 void soundPetCuddle() {
-  static const Tone t[] = {{105, 140, 115, SHAPE_PURR, 0, 0},
-              {115, 160, 125, SHAPE_PURR, 0, 0},
+  static const Tone t[] = {{145, 140, 165, SHAPE_PURR, 0, 0},
+              {165, 160, 185, SHAPE_PURR, 0, 0},
               {480, 90, 780, SHAPE_WARM_VOCAL, 0, 0}};
-  playToneQueue(t, 3, false, 0.72f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.72f);
 }
 
 // Wall-E / BB-8 Excited Warble ("Ta-da!")
@@ -116,14 +161,14 @@ void soundPetPlayful() {
   static const Tone t[] = {{490, 60, 640, SHAPE_WARM_VOCAL, 0, 0},
               {640, 85, 820, SHAPE_WARM_VOCAL, 22, 14},
               {820, 110, 960, SHAPE_WARM_VOCAL, 16, 12}};
-  playToneQueue(t, 3, false, 0.72f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.72f);
 }
 
 // Cute Robot Yawn & Sigh
 void soundPetSleepy() {
   static const Tone t[] = {{340, 220, 560, SHAPE_WARM_VOCAL, 0, 0},
               {560, 360, 220, SHAPE_WARM_VOCAL, 16, 10}};
-  playToneQueue(t, 2, false, 0.65f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.65f);
 }
 
 // Chest-Puffed Robot Fanfare
@@ -132,14 +177,14 @@ void soundPetProud() {
               {554, 70, 659, SHAPE_WARM_VOCAL, 0, 0},
               {659, 90, 880, SHAPE_WARM_VOCAL, 0, 0},
               {880, 190, 1046, SHAPE_WARM_VOCAL, 20, 12}};
-  playToneQueue(t, 4, false, 0.74f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.74f);
 }
 
 // Wall-E Iconic "Whoooa?!"
 void soundPetSurprised() {
   static const Tone t[] = {{360, 100, 860, SHAPE_WARM_VOCAL, 0, 0},
               {860, 90, 760, SHAPE_WARM_VOCAL, 25, 14}};
-  playToneQueue(t, 2, false, 0.72f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.72f);
 }
 
 // Luxurious Ambient Robot Wakeup Chime (Warm F-Major-9 acoustic marimba/celesta
@@ -152,7 +197,7 @@ void playBootChime() {
       {659.3f, 280, 0, SHAPE_BELL, 8, 6}
       // E5 (major seventh resolution with gentle acoustic ring-out)
   };
-  playToneQueue(t, 4);
+  playPresetTones(t, ARRAY_COUNT(t), false, 1.0f, false);
 }
 
 // Wall-E Disappointed "Uh-Oh / Sad Wah"
@@ -160,7 +205,7 @@ void soundError() {
   static const Tone t[] = {{580, 110, 380, SHAPE_WARM_VOCAL, 0, 0},
               {0, 25, 0, SHAPE_SINE, 0, 0},
               {420, 180, 240, SHAPE_WARM_VOCAL, 25, 12}};
-  playToneQueue(t, 3);
+  playPresetTones(t, ARRAY_COUNT(t));
 }
 
 // Elegant Westminster Clock Chime (Classic 3-note antique clock bell motif)
@@ -171,7 +216,7 @@ void soundClock() {
       {523.3f, 260, 0, SHAPE_BELL, 6, 5}
       // C5 (warm home clock bell resolution with lingering ring-out)
   };
-  playToneQueue(t, 3);
+  playPresetTones(t, ARRAY_COUNT(t));
 }
 
 // Refreshing Morning Breeze & Wind-Chime (Atmospheric pentatonic weather chime)
@@ -182,19 +227,19 @@ void soundWeather() {
       {880.0f, 240, 0, SHAPE_BELL, 14, 8}
       // A5 (fluttering wind chime in a gentle breeze)
   };
-  playToneQueue(t, 3);
+  playPresetTones(t, ARRAY_COUNT(t));
 }
 
 // Inquisitive Wall-E "Hm?"
 void soundListening() {
   static const Tone t[] = {{440, 80, 640, SHAPE_WARM_VOCAL, 0, 0}};
-  playToneQueue(t, 1, false, 0.65f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.65f);
 }
 
 // Soft, silky crystal water-drop tap on touch (gentle gain & warm bell decay)
 void soundTouchBlip() {
   static const Tone t[] = {{620, 38, 880, SHAPE_BELL, 0, 0}};
-  playToneQueue(t, 1, false, 0.40f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.40f, false);
 }
 
 // Smooth Marimba Volume Cues
@@ -203,7 +248,7 @@ void soundVolUp() {
       {440, 42, 0, SHAPE_BELL, 0, 0}, // A4
       {554, 58, 0, SHAPE_BELL, 0, 0}  // C#5
   };
-  playToneQueue(t, 2, false, 0.50f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.50f, false);
 }
 
 void soundVolDown() {
@@ -211,23 +256,24 @@ void soundVolDown() {
       {554, 42, 0, SHAPE_BELL, 0, 0}, // C#5
       {440, 58, 0, SHAPE_BELL, 0, 0}  // A4
   };
-  playToneQueue(t, 2, false, 0.50f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.50f, false);
 }
 
 // ============================================================
 // INTERACTIVE SOUNDBOARD PRESETS
 // ============================================================
 void soundFart() {
+  // Harmonic-shifted >=125Hz so tiny speaker reproduces rumble without distortion
   static const Tone t[] = {
-      {135, 60, 95, SHAPE_PURR, 30, 15}, {95, 70, 75, SHAPE_PURR, 25, 12},
-      {150, 40, 85, SHAPE_PURR, 20, 10}, {85, 90, 65, SHAPE_PURR, 35, 14},
-      {110, 80, 55, SHAPE_PURR, 25, 10}, {65, 140, 45, SHAPE_PURR, 15, 8}};
-  playToneQueue(t, 6);
+      {210, 60, 155, SHAPE_PURR, 30, 15}, {165, 70, 135, SHAPE_PURR, 25, 12},
+      {235, 40, 145, SHAPE_PURR, 20, 10}, {150, 90, 130, SHAPE_PURR, 35, 14},
+      {180, 80, 125, SHAPE_PURR, 25, 10}, {145, 140, 120, SHAPE_PURR, 15, 8}};
+  playPresetTones(t, ARRAY_COUNT(t), false, 1.0f, true, true);
 }
 
 void soundLaser() {
   static const Tone t[] = {{1800, 65, 260, SHAPE_CHIRP, 0, 0}};
-  playToneQueue(t, 1);
+  playPresetTones(t, ARRAY_COUNT(t), false, 1.0f, true, true);
 }
 
 void soundFanfare() {
@@ -235,7 +281,7 @@ void soundFanfare() {
               {554, 90, 554, SHAPE_WARM_VOCAL, 0, 0},
               {659, 100, 659, SHAPE_WARM_VOCAL, 0, 0},
               {880, 260, 880, SHAPE_WARM_VOCAL, 25, 14}};
-  playToneQueue(t, 4);
+  playPresetTones(t, ARRAY_COUNT(t), false, 1.0f, true, true);
 }
 
 // Soft, musical acoustic marimba chime for skin and face change
@@ -244,57 +290,32 @@ void soundCoin() {
       {523.3f, 65, 0, SHAPE_BELL, 0, 0},  // C5
       {784.0f, 160, 0, SHAPE_BELL, 10, 7} // G5 resonant chime
   };
-  playToneQueue(t, 2);
+  playPresetTones(t, ARRAY_COUNT(t));
 }
 
-// Cozy warm ascending chime + gentle satisfied "mmm" purr for Chai / Coffee Sip
+// Short, non-blocking Chai sip cue (clink + airy sip + cozy "mmm", no 2s silence)
 void soundChaiSip() {
-  // Synced to CAMEO_CHAI: cup clink -> Sip 1 (~1450ms) -> Sip 2 (~4350ms)
   static const Tone t[] = {
       {1046.5f, 45, 1318.5f, SHAPE_BELL, 0, 0},       // Gentle cup clink
-      {0, 1380, 0, SHAPE_SINE, 0, 0},                 // Sniffing steam pause
-      {1150.0f, 320, 2150.0f, SHAPE_BREATH, 0, 0},    // Sip 1 airy slurp!
-      {320.0f, 100, 210.0f, SHAPE_WARM_VOCAL, 0, 0},  // Swallow
+      {1150.0f, 280, 2150.0f, SHAPE_BREATH, 0, 0},    // Airy slurp
+      {320.0f, 95, 210.0f, SHAPE_WARM_VOCAL, 0, 0},   // Swallow
       {360.0f, 220, 440.0f, SHAPE_WARM_VOCAL, 14, 7}, // Cozy "mmm"
-      {0, 2220, 0, SHAPE_SINE, 0, 0},                 // Pause before Sip 2
-      {1200.0f, 340, 2250.0f, SHAPE_BREATH, 0, 0},    // Sip 2 airy slurp!
-      {330.0f, 100, 220.0f, SHAPE_WARM_VOCAL, 0, 0},  // Swallow
-      {440.0f, 260, 540.0f, SHAPE_WARM_VOCAL, 14, 7}, // Blissful "aaah~"
   };
-  playToneQueue(t, 9, false, 0.72f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.72f);
 }
 
+// Short, non-blocking Cookie crunch cue (no 1-2s silence tones blocking queue)
 void soundCookieMunch() {
-  // Synced to CAMEO_COOKIE: Bite 1 (~1330ms), Bite 2 (~3030ms), Bite 3 (~4730ms)
   static const Tone t[] = {
-      {659.3f, 45, 880.0f, SHAPE_BELL, 0, 0},         // Cookie appears!
-      {0, 1280, 0, SHAPE_SINE, 0, 0},
-      // Bite 1 CRUNCH + chew-chew
-      {2400.0f, 65, 850.0f, SHAPE_BREATH, 0, 0},
+      {2400.0f, 60, 850.0f, SHAPE_BREATH, 0, 0},
       {0, 18, 0, SHAPE_SINE, 0, 0},
-      {1950.0f, 75, 700.0f, SHAPE_BREATH, 0, 0},
-      {0, 180, 0, SHAPE_SINE, 0, 0},
-      {290.0f, 65, 360.0f, SHAPE_WARM_VOCAL, 0, 0},
-      {0, 95, 0, SHAPE_SINE, 0, 0},
-      {310.0f, 65, 390.0f, SHAPE_WARM_VOCAL, 0, 0},
-      {0, 1140, 0, SHAPE_SINE, 0, 0},
-      // Bite 2 CRUNCH + chew-chew
-      {2500.0f, 65, 900.0f, SHAPE_BREATH, 0, 0},
-      {0, 18, 0, SHAPE_SINE, 0, 0},
-      {1850.0f, 75, 680.0f, SHAPE_BREATH, 0, 0},
-      {0, 180, 0, SHAPE_SINE, 0, 0},
-      {310.0f, 65, 390.0f, SHAPE_WARM_VOCAL, 0, 0},
-      {0, 95, 0, SHAPE_SINE, 0, 0},
-      {330.0f, 65, 420.0f, SHAPE_WARM_VOCAL, 0, 0},
-      {0, 1140, 0, SHAPE_SINE, 0, 0},
-      // Bite 3 CRUNCH + happy yum chime
-      {2600.0f, 70, 880.0f, SHAPE_BREATH, 0, 0},
-      {0, 20, 0, SHAPE_SINE, 0, 0},
-      {2000.0f, 80, 720.0f, SHAPE_BREATH, 0, 0},
-      {0, 160, 0, SHAPE_SINE, 0, 0},
-      {784.0f, 150, 1046.5f, SHAPE_BELL, 10, 6},
+      {1950.0f, 70, 700.0f, SHAPE_BREATH, 0, 0},
+      {0, 90, 0, SHAPE_SINE, 0, 0},
+      {290.0f, 60, 360.0f, SHAPE_WARM_VOCAL, 0, 0},
+      {0, 60, 0, SHAPE_SINE, 0, 0},
+      {784.0f, 130, 1046.5f, SHAPE_BELL, 10, 6},
   };
-  playToneQueue(t, 23, false, 0.72f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.72f);
 }
 
 void soundSneeze() {
@@ -310,7 +331,7 @@ void soundSneeze() {
       {0, 140, 0, SHAPE_SINE, 0, 0},
       {780.0f, 65, 520.0f, SHAPE_BREATH, 0, 0}
   };
-  playToneQueue(t, 8, false, 0.72f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.72f);
 }
 
 void soundBubblePop() {
@@ -321,7 +342,7 @@ void soundBubblePop() {
       {0, 55, 0, SHAPE_SINE, 0, 0},
       {659.3f, 55, 880.0f, SHAPE_BELL, 8, 7}
   };
-  playToneQueue(t, 5, false, 0.58f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.58f);
 }
 
 void soundBookPage() {
@@ -330,7 +351,7 @@ void soundBookPage() {
       {0, 35, 0, SHAPE_SINE, 0, 0},
       {784.0f, 60, 0, SHAPE_BELL, 0, 0}
   };
-  playToneQueue(t, 3, false, 0.42f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.42f);
 }
 
 void soundLofiVibe() {
@@ -340,7 +361,7 @@ void soundLofiVibe() {
       {392.0f, 110, 0, SHAPE_BELL, 0, 0},
       {493.9f, 220, 0, SHAPE_BELL, 12, 6}
   };
-  playToneQueue(t, 4, false, 0.45f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.45f);
 }
 
 void soundStretch() {
@@ -349,7 +370,7 @@ void soundStretch() {
       {0, 40, 0, SHAPE_SINE, 0, 0},
       {640.0f, 240, 300.0f, SHAPE_BREATH, 0, 0}
   };
-  playToneQueue(t, 3, false, 0.54f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.54f);
 }
 
 void soundWhistle() {
@@ -361,7 +382,7 @@ void soundWhistle() {
       {0, 65, 0, SHAPE_SINE, 0, 0},
       {1960.0f, 360, 2480.0f, SHAPE_SINE, 24, 7}
   };
-  playToneQueue(t, 6, false, 0.56f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.56f);
 }
 
 void soundYawn() {
@@ -371,7 +392,7 @@ void soundYawn() {
       {300.0f, 1180, 180.0f, SHAPE_WARM_VOCAL, 8, 4},
       {180.0f, 450, 130.0f, SHAPE_BREATH, 0, 0}
   };
-  playToneQueue(t, 3, false, 0.42f);
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.42f);
 }
 
 void soundSadViolin() {
@@ -379,7 +400,7 @@ void soundSadViolin() {
               {620, 250, 554, SHAPE_WARM_VOCAL, 18, 8},
               {554, 320, 494, SHAPE_WARM_VOCAL, 20, 8},
               {494, 450, 440, SHAPE_WARM_VOCAL, 25, 6}};
-  playToneQueue(t, 4);
+  playPresetTones(t, ARRAY_COUNT(t), false, 1.0f, true, true);
 }
 
 // Infant / Baby Crying Vocalization (~4.3s sobbing wails, breathy gasps & sniffles)
@@ -416,7 +437,7 @@ void soundCrying() {
               {410, 220, 300, SHAPE_WARM_VOCAL, 14, 7},
               {0, 100, 0, SHAPE_SINE, 0, 0},
               {370, 240, 260, SHAPE_WARM_VOCAL, 12, 6}};
-  playToneQueue(t, 23, true, 0.88f);
+  playPresetTones(t, ARRAY_COUNT(t), true, 0.88f, true, true);
 }
 
 // Joyful Baby / Robot Giggle & Belly Laughter ("Hehe-haha-hahahaha-heee!")
@@ -449,7 +470,7 @@ void soundLaughing() {
               {740, 60, 880, SHAPE_WARM_VOCAL, 0, 0},
               {0, 20, 0, SHAPE_SINE, 0, 0},
               {840, 85, 960, SHAPE_WARM_VOCAL, 20, 12}};
-  playToneQueue(t, 21);
+  playPresetTones(t, ARRAY_COUNT(t), false, 1.0f, true, true);
 }
 
 
@@ -499,7 +520,8 @@ static inline int16_t decodeImaNibble(uint8_t nib, int32_t &pred,
 bool playAdpcmClip(const uint8_t *data, size_t byteLen, uint32_t sampleRate,
                    uint32_t totalSamples,
                    bool (*onTick)(uint32_t elapsedMs, void *ctx), void *ctx) {
-  if (!data || byteLen == 0 || sampleRate == 0 || !txHandle)
+  if (!data || byteLen == 0 || sampleRate < 4000U ||
+      sampleRate > (uint32_t)SAMPLE_RATE * 2U || !txHandle)
     return false;
 
   uint32_t maxSamples = (uint32_t)byteLen * 2U;
@@ -514,7 +536,7 @@ bool playAdpcmClip(const uint8_t *data, size_t byteLen, uint32_t sampleRate,
 
   uint32_t phaseStep = (uint32_t)(((uint64_t)sampleRate << 16) / SAMPLE_RATE);
   if (phaseStep == 0)
-    phaseStep = 1U << 16;
+    phaseStep = 1U;
 
   uint32_t phase = 0;
   int32_t pred = 0;
@@ -563,6 +585,15 @@ bool playAdpcmClip(const uint8_t *data, size_t byteLen, uint32_t sampleRate,
     }
     phase -= 65536UL;
     prevSample = curSample;
+  }
+
+  // Smooth 64-sample fade-out tail to avoid DC step click at clip end
+  if (!aborted && !cancelRequest && !startRecording && prevSample != 0) {
+    constexpr int kFadeSamples = 64;
+    for (int f = kFadeSamples - 1; f >= 0; --f) {
+      int32_t s = (prevSample * f) / kFadeSamples;
+      spkPushSample((int16_t)s);
+    }
   }
 
   if (aborted || cancelRequest || startRecording) {

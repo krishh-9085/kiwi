@@ -9,3 +9,8 @@ bool fetchWeather();
 bool fetchWeatherAsync();
 bool isWeatherFetchRunning();
 bool hasWeatherFetchError();
+float getWeatherFeelsLike();
+float getWeatherDailyMin();
+float getWeatherDailyMax();
+int getWeatherRainChance();
+String getWeatherAdvice();

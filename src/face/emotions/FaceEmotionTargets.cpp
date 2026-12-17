@@ -73,13 +73,11 @@ void blendFaceTargetsWithNeutral(float intensity) {
     intensity = 0.0f;
   // Neutral reference (IDLE baseline, scaled for SH1106 if active)
   FaceState neutral = {};
-  float nw = 34.0f, nh = 32.0f, ngap = 30.0f, ny = 29.0f, nr = 6.0f;
+  float nw, nh, ngap, ny, nr;
 #if OLED_DRIVER_SH1106
-  nw = fminf(40.0f, nw * 1.11f);
-  nh = fminf(40.0f, nh * 1.10f);
-  ngap = fminf(34.0f, ngap + 2.0f);
-  ny = fmaxf(23.0f, ny - 2.0f);
-  nr = fminf(9.0f, nr * 1.12f);
+  getIdleEyeScaledGeometry(true, nw, nh, ngap, ny, nr);
+#else
+  getIdleEyeScaledGeometry(false, nw, nh, ngap, ny, nr);
 #endif
   neutral.w = nw;
   neutral.h = nh;
@@ -124,7 +122,8 @@ void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
   };
   switch (e) {
   case EMOTION_IDLE:
-    setFace(34, 32, 30, 29, 6);
+    setFace(IDLE_EYE_RAW_W, IDLE_EYE_RAW_H, IDLE_EYE_RAW_GAP,
+            IDLE_EYE_RAW_Y, IDLE_EYE_RAW_R);
     faceTgt.mouthW = 20;
     faceTgt.mouthH = 2;
     faceTgt.mouthCurve = 0.4f;

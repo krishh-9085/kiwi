@@ -143,6 +143,96 @@ static void testHoldToSleepArmAfterSingleTap() {
   std::printf("[PASS] testHoldToSleepArmAfterSingleTap\n");
 }
 
+struct SeqStep {
+  uint32_t nowMs;
+  bool raw;
+  bool isAsleep;
+  bool isHungryOrAngry;
+  bool isBusy;
+  TouchGestureEvent expected;
+};
+
+static void runSequence(const char *name, const SeqStep *steps, size_t n) {
+  TouchGestureState st;
+  TouchGestureOutput out;
+  for (size_t i = 0; i < n; i++) {
+    TouchGestureInput in = makeInput(steps[i].raw, steps[i].nowMs);
+    in.isAsleep = steps[i].isAsleep;
+    in.isHungryOrAngry = steps[i].isHungryOrAngry;
+    in.isBusyOrOutputting = steps[i].isBusy;
+    touchGestureStep(st, in, out);
+    if (out.event != steps[i].expected) {
+      std::fprintf(stderr, "SEQ '%s' step %zu failed: got %d expected %d\n",
+                   name, i, (int)out.event, (int)steps[i].expected);
+      std::exit(1);
+    }
+  }
+  std::printf("[PASS] seq:%s\n", name);
+}
+
+static void testTableDrivenEdgeCases() {
+  // 1. Feed + sleep mutual exclusion in a single hold
+  const SeqStep feedNotSleep[] = {
+      {1000, true, false, true, false, GESTURE_NONE},
+      {1070, true, false, true, false, GESTURE_PRESS},
+      {1120, false, false, true, false, GESTURE_NONE},
+      {1190, false, false, true, false, GESTURE_RELEASE},
+      {1300, true, false, true, false, GESTURE_NONE},
+      {1370, true, false, true, false, GESTURE_PRESS}, // sleepHoldArmed=true
+      {2300, true, false, true, false, GESTURE_HOLD_FEED},
+      {6400, true, false, true, false, GESTURE_NONE}, // sleep must NOT fire
+  };
+  runSequence("feed_blocks_sleep_same_hold", feedNotSleep,
+              sizeof(feedNotSleep) / sizeof(feedNotSleep[0]));
+
+  // 2. Asleep wake hold works even when isBusyOrOutputting is true
+  const SeqStep asleepBusyWake[] = {
+      {1000, true, true, false, true, GESTURE_NONE},
+      {1070, true, true, false, true, GESTURE_PRESS},
+      {3050, true, true, false, true, GESTURE_HOLD_SLEEP_TOGGLE},
+  };
+  runSequence("asleep_busy_wake_hold", asleepBusyWake,
+              sizeof(asleepBusyWake) / sizeof(asleepBusyWake[0]));
+
+  // 3. Millis uint32_t wrap-around: 0xFFFFFFF0 -> 0x00000100
+  const SeqStep wrapTap[] = {
+      {0xFFFFFFF0U, true, false, false, false, GESTURE_NONE},
+      {0x00000036U, true, false, false, false, GESTURE_PRESS},
+      {0x00000090U, false, false, false, false, GESTURE_NONE},
+      {0x000000D6U, false, false, false, false, GESTURE_RELEASE},
+      {0x000002B0U, false, false, false, false, GESTURE_SINGLE_TAP},
+  };
+  runSequence("millis_wrap_tap", wrapTap, sizeof(wrapTap) / sizeof(wrapTap[0]));
+
+  // 4. Early sleep-hold release sets sleepHoldCancelled
+  TouchGestureState st;
+  TouchGestureOutput out;
+  CHECK(stepTap(st, 1000, 1120) == GESTURE_RELEASE);
+  touchGestureStep(st, makeInput(true, 1300), out);
+  touchGestureStep(st, makeInput(true, 1370), out);
+  CHECK(out.event == GESTURE_PRESS && out.sleepHoldArmed);
+  touchGestureStep(st, makeInput(false, 3000), out);
+  touchGestureStep(st, makeInput(false, 3070), out);
+  CHECK(out.event == GESTURE_RELEASE && out.sleepHoldCancelled);
+  std::printf("[PASS] early_sleep_hold_cancelled_flag\n");
+
+  // 5. Hold repeat
+  TouchGestureState stRep;
+  TouchGestureInput repIn = makeInput(true, 1000);
+  repIn.holdRepeatMs = 250;
+  touchGestureStep(stRep, repIn, out);
+  repIn.nowMs = 1070;
+  touchGestureStep(stRep, repIn, out);
+  CHECK(out.event == GESTURE_PRESS);
+  repIn.nowMs = 2000;
+  touchGestureStep(stRep, repIn, out);
+  CHECK(out.event == GESTURE_HOLD_CUE);
+  repIn.nowMs = 2260;
+  touchGestureStep(stRep, repIn, out);
+  CHECK(out.event == GESTURE_HOLD_REPEAT);
+  std::printf("[PASS] hold_repeat\n");
+}
+
 int main() {
   testDebounceGlitchRejection();
   testSingleTapAndReleaseAfterWindow();
@@ -151,6 +241,7 @@ int main() {
   testQuadTapRapid();
   testHoldToListen();
   testHoldToSleepArmAfterSingleTap();
+  testTableDrivenEdgeCases();
   std::printf("ALL TOUCH_GESTURE_SIM TESTS PASSED!\n");
   return 0;
 }

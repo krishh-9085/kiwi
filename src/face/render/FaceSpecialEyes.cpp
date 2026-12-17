@@ -42,6 +42,9 @@ void drawCrispZ(int x, int y, int size) {
 }
 
 void drawSleepingFace(uint32_t now) {
+  DisplayLockGuard displayGuard;
+  if (!displayGuard.locked())
+    return;
   display.clearDisplay();
 
   // 1. Organic, peaceful respiratory rhythm (3.8s period = ~16 breaths/min)
@@ -218,18 +221,18 @@ static void drawThickRoundLine(int x0, int y0, int x1, int y1, int rad) {
 }
 
 void drawDeadKoEye(int cx, int cy, int w, int h) {
-  int rx = maxI(10, (w * 42) / 100);
-  int ry = maxI(9, (h * 42) / 100);
+  int rx = maxI(4, minI(w / 2 - 1, (w * 42) / 100));
+  int ry = maxI(4, minI(h / 2 - 1, (h * 42) / 100));
   drawThickRoundLine(cx - rx, cy - ry, cx + rx, cy + ry, 2);
   drawThickRoundLine(cx - rx, cy + ry, cx + rx, cy - ry, 2);
 }
 
 void drawCoolSunglasses(int cxL, int cyL, int cxR, int cyR, int wL,
                                int wR, int hL, int hR, uint32_t now) {
-  int lw = maxI(34, wL);
-  int rw = maxI(34, wR);
-  int lh = iround(clampf((float)maxI(20, hL), 20.0f, 26.0f));
-  int rh = iround(clampf((float)maxI(20, hR), 20.0f, 26.0f));
+  int lw = maxI(16, wL);
+  int rw = maxI(16, wR);
+  int lh = iround(clampf((float)hL, 10.0f, 26.0f));
+  int rh = iround(clampf((float)hR, 10.0f, 26.0f));
   int lx0 = cxL - lw / 2;
   int ly0 = cyL - lh / 2;
   int rx0 = cxR - rw / 2;

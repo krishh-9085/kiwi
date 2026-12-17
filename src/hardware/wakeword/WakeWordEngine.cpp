@@ -214,6 +214,11 @@ static bool registerOps(tflite::MicroMutableOpResolver<12> &resolver) {
 // MODEL LOADER & RUNTIME SWITCHING (WITH ROLLBACK & MUTEX)
 // ============================================================
 static void wakeWordCleanupResources() {
+  if (s_wakeWordTaskHandle) {
+    s_wakeWordRunning.store(false);
+    vTaskDelete(s_wakeWordTaskHandle);
+    s_wakeWordTaskHandle = nullptr;
+  }
   if (s_interpreter) {
     delete s_interpreter;
     s_interpreter = nullptr;
@@ -345,6 +350,7 @@ static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff,
       Serial.printf("[WAKEWORD] ERROR: Model inflate failed (%zu != %zu)\n",
                     decBytes, entry.rawLength);
       heap_caps_free(nextModelBuf);
+      nextModelBuf = nullptr;
       return cleanupAndRollback();
     }
     modelPtr = nextModelBuf;
@@ -355,8 +361,10 @@ static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff,
     Serial.printf(
         "[WAKEWORD] ERROR: Model schema mismatch for '%s' (%lu vs %d)\n",
         entry.name, model ? model->version() : 0, TFLITE_SCHEMA_VERSION);
-    if (nextModelBuf)
+    if (nextModelBuf) {
       heap_caps_free(nextModelBuf);
+      nextModelBuf = nullptr;
+    }
     return cleanupAndRollback();
   }
 
@@ -456,6 +464,13 @@ static bool loadModelInternal(uint8_t modelIndex, float preservedCutoff,
 // ============================================================
 bool wakeWordInit() {
   Serial.println("[WAKEWORD] Initializing microWakeWord engine...");
+  if (s_wakeWordTaskHandle) {
+    wakeWordCleanupResources();
+  }
+  if (s_frontend_initialized) {
+    FrontendFreeStateContents(&s_frontend_state);
+    s_frontend_initialized = false;
+  }
 
   // Mutex initialization
   if (!s_wwMutex) {
@@ -654,6 +669,10 @@ void wakeWordReleaseMic() {
 }
 
 void wakeWordSetSensitivity(float cutoff) {
+  if (!isfinite(cutoff)) {
+    Serial.println("[WAKEWORD] WARN: Ignoring non-finite cutoff");
+    return;
+  }
   float minC = 0.10f;
   float maxC = 0.99f;
   if (s_wwMutex)
@@ -756,6 +775,10 @@ const char *wakeWordGetModelName() {
 bool wakeWordIsListening() { return s_isListening.load(); }
 
 void wakeWordSetGain(float gain) {
+  if (!isfinite(gain)) {
+    Serial.println("[WAKEWORD] WARN: Ignoring non-finite gain");
+    return;
+  }
   if (gain < 0.5f)
     gain = 0.5f;
   if (gain > 20.0f)
@@ -836,8 +859,31 @@ void wakeWordProcessSerialCommand(const String &cmd) {
     return;
   }
 
+  auto parseStrictFloat = [](const String &raw, float &out) -> bool {
+    String s = raw;
+    s.trim();
+    if (s.length() == 0) return false;
+    bool hasDigit = false, hasDot = false;
+    for (int i = 0; i < (int)s.length(); i++) {
+      char ch = s[i];
+      if (ch >= '0' && ch <= '9') { hasDigit = true; continue; }
+      if (ch == '.' && !hasDot) { hasDot = true; continue; }
+      if ((ch == '+' || ch == '-') && i == 0) continue;
+      return false;
+    }
+    if (!hasDigit) return false;
+    float v = s.toFloat();
+    if (!isfinite(v)) return false;
+    out = v;
+    return true;
+  };
+
   if (c.startsWith("ww gain ") || c.startsWith("ww_gain ")) {
-    float g = c.substring(c.indexOf(' ', 3) + 1).toFloat();
+    float g = 0.0f;
+    if (!parseStrictFloat(c.substring(c.indexOf(' ', 3) + 1), g)) {
+      Serial.println("[WAKEWORD] Invalid gain value (expected number, e.g. ww gain 8.0)");
+      return;
+    }
     wakeWordSetGain(g);
     Preferences p;
     p.begin("myrobot", false);
@@ -847,7 +893,11 @@ void wakeWordProcessSerialCommand(const String &cmd) {
   }
 
   if (c.startsWith("ww cutoff ") || c.startsWith("ww_cutoff ")) {
-    float co = c.substring(c.indexOf(' ', 3) + 1).toFloat();
+    float co = 0.0f;
+    if (!parseStrictFloat(c.substring(c.indexOf(' ', 3) + 1), co)) {
+      Serial.println("[WAKEWORD] Invalid cutoff value (expected number, e.g. ww cutoff 0.86)");
+      return;
+    }
     wakeWordSetSensitivity(co);
     Preferences p;
     p.begin("myrobot", false);
@@ -860,7 +910,7 @@ void wakeWordProcessSerialCommand(const String &cmd) {
     uint8_t mIdx = WAKE_WORD_ALEXA;
     if (!wakeWordParseModelIndex(c.substring(c.indexOf(' ', 3) + 1), mIdx)) {
       Serial.println(
-          "[WAKEWORD] Invalid model! Available: 0 (Alexa), 1 (Kiwi).");
+          "[WAKEWORD] Invalid model! Available: 0 (Alexa), 1 (Hey Kiwi), 2 (Kiwi).");
       return;
     }
     if (wakeWordSetModel(mIdx)) {
@@ -916,7 +966,7 @@ void wakeWordProcessSerialCommand(const String &cmd) {
     Serial.println("  ww status");
     Serial.println("  ww gain <float>       (e.g. ww gain 1.0 or ww gain 8.0)");
     Serial.println("  ww cutoff <float>     (e.g. ww cutoff 0.95)");
-    Serial.println("  ww model <0|1>        (0=Alexa, 1=Kiwi)");
+    Serial.println("  ww model <0|1|2>      (0=Alexa, 1=Hey Kiwi, 2=Kiwi)");
     Serial.println(
         "  ww spike <0|1>        (0=disable spike trigger, 1=enable)");
     Serial.println("  ww mic <0|1>          (0=Left, 1=Right)");
@@ -1292,13 +1342,23 @@ static void wakeWordTask(void *params) {
             s_current_stride_step = 0;
             if (s_interpreter->Invoke() == kTfLiteOk) {
               TfLiteTensor *output = s_interpreter->output(0);
-              uint8_t prob_u8 = 0;
+              float prob_raw = 0.0f;
               if (output && output->data.raw) {
-                prob_u8 = (output->type == kTfLiteInt8)
-                              ? (uint8_t)((int)output->data.int8[0] + 128)
-                              : output->data.uint8[0];
+                float scale = output->params.scale;
+                int zp = output->params.zero_point;
+                if (output->type == kTfLiteInt8) {
+                  prob_raw = (scale > 0.0f)
+                                 ? ((float)((int)output->data.int8[0] - zp) * scale)
+                                 : ((float)((int)output->data.int8[0] + 128) / 255.0f);
+                } else {
+                  prob_raw = (scale > 0.0f)
+                                 ? ((float)((int)output->data.uint8[0] - zp) * scale)
+                                 : ((float)output->data.uint8[0] / 255.0f);
+                }
               }
-              float prob_raw = (float)prob_u8 / 255.0f;
+              if (!isfinite(prob_raw) || prob_raw < 0.0f) prob_raw = 0.0f;
+              if (prob_raw > 1.0f) prob_raw = 1.0f;
+              uint8_t prob_u8 = (uint8_t)lroundf(prob_raw * 255.0f);
 
               s_sliding_window[s_sliding_index] = prob_u8;
               s_sliding_index = (s_sliding_index + 1) % winSize;
@@ -1357,6 +1417,19 @@ static void wakeWordTask(void *params) {
                                     avg_prob, s_voicePeakEnv, s_voiceMeanEnv,
                                     s_noiseMeanEnv, s_voiceHfPeakEnv);
                     }
+                    // Clear only probability window on low-energy reject; keep frontend primed
+                    for (size_t k = 0; k < MAX_SLIDING_WINDOW_SIZE; k++) {
+                      s_sliding_window[k] = 0;
+                    }
+                    s_sliding_index = 0;
+                    break;
+                  }
+                  // Re-check suppression/busy state after inference in case TTS/sleep started
+                  uint32_t supNow = s_suppressWakeWordUntil.load();
+                  bool supActive = (supNow != 0 && (int32_t)(millis() - supNow) < 0);
+                  if (supActive || busyProcessing || startRecording ||
+                      isTonePlaying() || isSpeechPlaying() ||
+                      kiwiIsOutputting() || currentEmotion == EMOTION_SPEAKING) {
                     wakeWordResetLocked();
                     break;
                   }

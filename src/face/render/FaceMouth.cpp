@@ -75,11 +75,11 @@ void drawMouthShape(int cx, int cy, int w, int h, float curve,
   int belowCy = calcMouthBottomExtent(w, h, curve, style);
   const int maxBottomY =
       SCREEN_HEIGHT - 2; // Preserve clean chin margin (y <= 62)
-  if (cy + belowCy > maxBottomY) {
-    cy = maxBottomY - belowCy;
-  }
   if (cy < 36) {
     cy = 36;
+  }
+  if (cy + belowCy > maxBottomY) {
+    cy = maxI(32, maxBottomY - belowCy);
   }
 
   if (style == MOUTH_WHISTLE) {
@@ -261,26 +261,15 @@ void renderMouthBlock(const FaceRenderState &rs, const CameoPose &cameo,
     if (activeAmp < 0.015f) {
       // Natural pause between words: smoothly settle into expression's resting
       // curve
-      float restW =
-          fmaxf(isSingingMood ? 11.0f : 14.0f, faceNow.mouthW * 0.85f);
+      float restW = fmaxf(14.0f, faceNow.mouthW * 0.85f);
       speakW = approach(speakW, restW, 34.0f, dt);
       speakH = approach(speakH, 2.0f, 38.0f, dt);
       int mw = iround(speakW);
       drawMouthShape(mxMouth, myBase + iround(faceNow.mouthY), mw, 2,
                      faceNow.mouthCurve, faceNow.mouthStyle);
     } else {
-      // Real DMA-aligned audio-driven viseme lip sync (vocals-only gate during singing)
-      float linSpk = 0.0f;
-      if (isSingingMood) {
-        static float s_songEnv = 0.05f;
-        s_songEnv += (activeAmp - s_songEnv) * clampf(dt * 2.5f, 0.01f, 0.2f);
-        float vocalGate = clampf((bright - 0.22f) * 3.8f, 0.0f, 1.0f);
-        float relBeat = clampf((activeAmp - s_songEnv * 0.55f) * 7.5f, 0.0f, 1.0f);
-        float stressBoost = clampf(getSpeechStress() * 0.85f, 0.0f, 0.45f);
-        linSpk = clampf((relBeat + stressBoost) * vocalGate, 0.0f, 1.0f);
-      } else {
-        linSpk = clampf((activeAmp - 0.015f) * 4.2f, 0.0f, 1.0f);
-      }
+      // Real DMA-aligned audio-driven viseme lip sync
+      float linSpk = clampf((activeAmp - 0.015f) * 4.2f, 0.0f, 1.0f);
       float normSpk =
           powf(linSpk, 0.72f); // Gentle boost so normal speech opens clearly
       // Blend LipSyncFrame amplitude with current mood (sad = lower cap, excited = wider)
@@ -300,16 +289,12 @@ void renderMouthBlock(const FaceRenderState &rs, const CameoPose &cameo,
 
       // Spectral vowel shaping: low <500Hz formants -> rounder 'O'/'U' oval,
       // sibilants -> wider tighter slit; crisp closure speed on consonants
-      float vowelRound =
-          (!isSingingMood)
-              ? clampf((0.40f - bright) * 2.6f * normSpk, 0.0f, 1.0f)
-              : 0.0f;
+      float vowelRound = clampf((0.40f - bright) * 2.6f * normSpk, 0.0f, 1.0f);
       float wShape = 0.88f + 0.34f * bright - 0.26f * vowelRound;
       float hShape = 1.12f - 0.34f * bright + 0.22f * vowelRound;
       float tw = (13.0f + 8.0f * normSpk * nuance) * wShape;
       float th = (4.0f + 8.5f * normSpk) * hShape;
-      speakW = approach(speakW, clampf(tw, 8.0f, isSingingMood ? 15.0f : 26.0f),
-                        40.0f, dt);
+      speakW = approach(speakW, clampf(tw, 8.0f, 26.0f), 40.0f, dt);
       speakH = approach(speakH, clampf(th, 3.0f, 12.0f), 56.0f, dt);
       int mw = iround(speakW);
       int mh = iround(speakH);

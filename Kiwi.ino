@@ -725,6 +725,14 @@ void loop() {
               speakText(
                   "Voice API key invalid lag rahi hai, settings check karo!");
               returnIdleAt = millis() + 2500;
+            } else if (sttFail == "low memory") {
+              setEmotion(EMOTION_CONFUSED);
+              speakText("Memory thodi kam hai, ek second baad firse bolo!");
+              returnIdleAt = millis() + 2000;
+            } else if (sttFail == "no reply" || sttFail == "upload failed") {
+              setEmotion(EMOTION_CONFUSED);
+              speakText("Voice server se jawab nahi aaya, network check karke firse try karo!");
+              returnIdleAt = millis() + 2500;
             } else {
               setEmotion(EMOTION_CONFUSED);
               speakText("Awaaz theek se nahi aayi, ek baar firse try karo!");

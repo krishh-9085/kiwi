@@ -250,19 +250,12 @@ static bool isSentenceComplete(const String &s) {
 
 static String cleanSentenceForSpeech(const String &s) {
 
-  String out = s;
+  String out = stripRobotTags(s);
 
   out.trim();
 
   if (!out.length())
     return "";
-
-  String upper = out;
-  upper.toUpperCase();
-  if (upper.startsWith("[ACTION:") || upper.startsWith("[MEM:") ||
-      upper.startsWith("[FOLLOWUP:") || upper.startsWith("[MOOD:")) {
-    return "";
-  }
 
   // Preserve inline mood tags ([curious], [happy], [laughing], etc.) so
   // InteractionManager can dynamically animate each segment on the OLED.
@@ -339,6 +332,7 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
                                bool preferTextKey,
                                bool *outCleanKeepAlive = nullptr,
                                bool *outTruncated = nullptr) {
+  bool anySpokenToStream = false;
   if (outCleanKeepAlive)
     *outCleanKeepAlive = false;
   if (outTruncated)
@@ -391,6 +385,7 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
             return false;
           String toSpeak = cleanSentenceForSpeech(currentSentence);
           if (toSpeak.length() > 0) {
+            anySpokenToStream = true;
             onSentence(toSpeak, false);
             tStart = millis(); // Exclude synchronous TTS speech time from idle timeout
             if (cancelRequest)
@@ -625,9 +620,15 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
     return ans;
   }
 
-  // SSE path: require proper stream completion ([DONE], 0-byte chunk, or finishReason at clean close)
+  // SSE path: require proper stream completion, unless sentences were already spoken to user
   if (!sawDone && !cleanEof &&
       !(sawFinishReason && fullAnswer.length() > 0 && !http.connected())) {
+    if (anySpokenToStream && fullAnswer.length() > 0) {
+      Serial.println("[LLM] SSE stream ended after partial speech; keeping spoken reply.");
+      if (stream)
+        stream->stop();
+      return fullAnswer;
+    }
     Serial.println("[LLM] SSE stream disconnected before completion; dropping partial fragment.");
     if (stream)
       stream->stop();

@@ -169,6 +169,8 @@ struct FaceSpringBank {
     mouthH.snap(s.mouthH);
     mouthCurve.snap(s.mouthCurve);
     mouthY.snap(s.mouthY);
+    gazeX.snap(0.0f);
+    gazeY.snap(0.0f);
   }
 };
 static FaceSpringBank s_faceSprings;

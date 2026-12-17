@@ -28,7 +28,7 @@ export default function WakeSlider({
   min = 0,
   max = 100,
   step = 5,
-  bars = 34,
+  bars: barsProp = 34,
   height = 46,
   restHeight = 10,
   gap = 4,
@@ -60,6 +60,28 @@ export default function WakeSlider({
   const rootRef = useRef(null);
   const trackRef = useRef(null);
   const handleRef = useRef(null);
+  const [autoBars, setAutoBars] = useState(barsProp);
+  useLayoutEffect(() => {
+    const el = trackRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth;
+      if (w > 0) {
+        const pitch = 3.5 + gap;
+        const next = Math.max(12, Math.floor((w + gap) / pitch));
+        setAutoBars((prev) => (prev === next ? prev : next));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [gap]);
+  const bars = autoBars;
   const barEls = useRef([]);
   const crestEls = useRef([]);
   const pointerId = useRef(null);
@@ -109,12 +131,13 @@ export default function WakeSlider({
       const d = i - h;
       const R = d * dir < 0 ? behind : ahead;
       const lift = Math.abs(d) < R ? amp * Math.cos((Math.PI * d) / (2 * R)) ** 2 : 0;
-      el.style.transform = `scaleY(${rest + lift * (1 - rest)})`;
+      const hPx = restHeight + lift * (height - restHeight);
+      el.style.height = `${hPx.toFixed(2)}px`;
       const crest = crestEls.current[i];
       if (crest) crest.style.opacity = String(lift);
     }
     lastAmp.current = amp;
-  }, [bars, reach, reduce, rest, sensitivity, skew]);
+  }, [bars, height, reach, reduce, restHeight, sensitivity, skew]);
   const paintRef = useRef(paint);
   useLayoutEffect(() => {
     paintRef.current = paint;
@@ -321,6 +344,7 @@ export default function WakeSlider({
         '--ws-track': trackColor,
         '--ws-crest': crestColor || fillColor,
         '--ws-height': `${height}px`,
+        '--ws-rest-px': `${Math.min(restHeight, height - 1)}px`,
         '--ws-gap': `${gap}px`,
         '--ws-rest': rest
       }}

@@ -1,4 +1,5 @@
 #include "power/PowerManager.h"
+#include "hardware/touch/TouchController.h"
 #include "behavior/state/CircadianEngine.h"
 #include "commands/actions/ActionExecutor.h"
 #include "commands/actions/ReminderService.h"
@@ -50,6 +51,7 @@ bool wakeFromDeepSleepWakeAnim = false;
 static uint32_t currentCpuFreq = 240;
 static uint32_t lastActivityAt = 0;
 static uint32_t manualSleepElapsedSec = 0;
+static uint64_t s_manualSleepStartRtcUs = 0;
 static bool isOledDimmed = false;
 static volatile bool s_inHardwareSleep = false;
 
@@ -74,6 +76,14 @@ bool isOtaPendingVerify() {
 }
 
 void clearOtaPendingVerify() {
+  if (s_otaPendingVerifyCached) {
+    esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+    if (err != ESP_OK) {
+      Serial.printf("[POWER] WARN: esp_ota_mark_app_valid_cancel_rollback failed: 0x%x\n", err);
+    } else {
+      Serial.println("[POWER] OTA firmware marked valid (rollback cancelled).");
+    }
+  }
   isOtaPendingCacheInitialized = true;
   s_otaPendingVerifyCached = false;
 }
@@ -187,18 +197,75 @@ static void enterLightSleep(uint64_t wakeUs, const char *reason) {
     resyncTouch();
     powerNotifyActivity();
   } else if (cause == ESP_SLEEP_WAKEUP_TIMER) {
-    if (manualSleep) {
-      manualSleepElapsedSec += (uint32_t)(wakeUs / 1000000ULL);
+    if (manualSleep && s_manualSleepStartRtcUs > 0) {
+      uint64_t nowRtc = esp_rtc_get_time_us();
+      manualSleepElapsedSec = (nowRtc > s_manualSleepStartRtcUs)
+          ? (uint32_t)((nowRtc - s_manualSleepStartRtcUs) / 1000000ULL)
+          : 0;
       Serial.printf("[POWER] Manual light sleep elapsed: %lu s (max=%lu s)\n",
                     (unsigned long)manualSleepElapsedSec,
                     (unsigned long)(MANUAL_LIGHT_SLEEP_MAX_MIN * 60));
     }
     s_inHardwareSleep = false;
     WiFi.setSleep(false);
+    isOledDimmed = false;
+    setDisplayPower(true);
+    setOledDim(false);
+    updateDisplayBrightnessMode();
   } else {
     s_inHardwareSleep = false;
     WiFi.setSleep(false);
+    isOledDimmed = false;
+    setDisplayPower(true);
+    setOledDim(false);
+    updateDisplayBrightnessMode();
   }
+}
+
+static uint64_t computeDeepSleepWakeUs(int scheduleSec, bool allowFallbackMax) {
+  static constexpr uint32_t kManualDeepMaxSec = 8UL * 3600UL;
+  uint32_t wakeSec = (scheduleSec > 0) ? (uint32_t)scheduleSec
+                                       : (allowFallbackMax ? kManualDeepMaxSec : 0);
+  uint32_t remSec = getNextReminderSeconds();
+  if (remSec > 0 && (wakeSec == 0 || remSec < wakeSec)) {
+    wakeSec = remSec;
+  }
+  if (wakeSec == 0 && allowFallbackMax) {
+    wakeSec = kManualDeepMaxSec;
+  }
+  return (wakeSec > 0) ? ((uint64_t)wakeSec * 1000000ULL) : 0ULL;
+}
+
+static void saveDeepSleepRtcState(uint8_t mode) {
+  rtcMagic = POWER_RTC_MAGIC;
+  rtcSleepMode = mode;
+  if (timeSynced) {
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    rtcEpochAtSleepUs = (uint64_t)tv.tv_sec * 1000000ULL + tv.tv_usec;
+    if (!timeApproxFromRtc) {
+      rtcWakeCyclesWithoutNtp = 0;
+    }
+  } else {
+    rtcEpochAtSleepUs = 0;
+    rtcWakeCyclesWithoutNtp = 0;
+  }
+  rtcRtcTimeAtSleepUs = esp_rtc_get_time_us();
+}
+
+static void reenterDeepSleepFromBoot(uint8_t mode, uint64_t wakeUs, const char *reason) {
+  saveDeepSleepRtcState(mode);
+  if (wakeUs > 0) {
+    Serial.printf("[POWER] Re-entering DEEP sleep (boot fast path), reason=%s, wake_in=%llu s\n",
+                  reason, (unsigned long long)(wakeUs / 1000000ULL));
+    esp_sleep_enable_timer_wakeup(wakeUs);
+  } else {
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    Serial.printf("[POWER] Re-entering DEEP sleep (boot fast path), reason=%s, wake_in=none\n", reason);
+  }
+  Serial.flush();
+  armTouchDeepSleepWakeup();
+  esp_deep_sleep_start();
 }
 
 static void enterDeepSleep(uint8_t mode, uint64_t wakeUs, const char *reason) {
@@ -216,20 +283,7 @@ static void enterDeepSleep(uint8_t mode, uint64_t wakeUs, const char *reason) {
   dnsServer.stop();
   server.stop();
 
-  rtcMagic = POWER_RTC_MAGIC;
-  rtcSleepMode = mode;
-  if (timeSynced) {
-    struct timeval tv;
-    gettimeofday(&tv, nullptr);
-    rtcEpochAtSleepUs = (uint64_t)tv.tv_sec * 1000000ULL + tv.tv_usec;
-    if (!timeApproxFromRtc) {
-      rtcWakeCyclesWithoutNtp = 0;
-    }
-  } else {
-    rtcEpochAtSleepUs = 0;
-    rtcWakeCyclesWithoutNtp = 0;
-  }
-  rtcRtcTimeAtSleepUs = esp_rtc_get_time_us();
+  saveDeepSleepRtcState(mode);
 
   if (wakeUs > 0) {
     Serial.printf("[POWER] Entering DEEP sleep, reason=%s, wake_in=%llu s\n",
@@ -241,15 +295,7 @@ static void enterDeepSleep(uint8_t mode, uint64_t wakeUs, const char *reason) {
   }
   Serial.flush();
 
-  if (digitalRead(PIN_TOUCH_TOP) == LOW) {
-#if defined(ESP_GPIO_WAKEUP_GPIO_HIGH)
-    esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_TOUCH_TOP, ESP_GPIO_WAKEUP_GPIO_HIGH);
-#else
-    esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_TOUCH_TOP, 1);
-#endif
-  } else {
-    Serial.println("[POWER] WARN: Top touch pin stuck HIGH; skipping GPIO deep-sleep wakeup");
-  }
+  armTouchDeepSleepWakeup();
   esp_deep_sleep_start();
 }
 
@@ -294,12 +340,15 @@ void powerInit() {
 
     if (cause == ESP_SLEEP_WAKEUP_TIMER) {
       bool inWindow = isCircadianScheduleActiveNow();
-      if (timeSynced && inWindow && (rtcSleepMode == 1 || rtcSleepMode == 2)) {
+      uint32_t nextRemSec = getNextReminderSeconds();
+      bool reminderDueSoon = (nextRemSec > 0 && nextRemSec <= 15);
+      if (timeSynced && inWindow && !reminderDueSoon && (rtcSleepMode == 1 || rtcSleepMode == 2)) {
         if (wifiSSID.length() == 0 || rtcWakeCyclesWithoutNtp < 6) {
           Serial.println("[POWER] Timer woke within circadian sleep window. Returning to deep sleep.");
           int secUntilEnd = computeSecondsUntilScheduleWake();
-          if (secUntilEnd > 0) {
-            enterDeepSleep(rtcSleepMode, (uint64_t)secUntilEnd * 1000000ULL, "circadian_reenter");
+          uint64_t wakeUs = computeDeepSleepWakeUs(secUntilEnd, rtcSleepMode == 2);
+          if (wakeUs > 0) {
+            reenterDeepSleepFromBoot(rtcSleepMode, wakeUs, "circadian_reenter");
           }
         } else {
           Serial.println("[POWER] 6 RTC sleep cycles elapsed without NTP; staying awake 30s to resync clock.");
@@ -356,37 +405,53 @@ void powerUpdate() {
     setDisplayPower(true);
     setOledDim(false);
     updateDisplayBrightnessMode();
-    sleepyWakeStart();
+    sleepyWakeStart(true);
     Serial.println("[POWER] Starting sleepy wake animation after wake from deep sleep!");
   }
 
   if (!manualSleep) {
     manualSleepElapsedSec = 0;
+    s_manualSleepStartRtcUs = 0;
+  } else {
+    if (s_manualSleepStartRtcUs == 0) {
+      s_manualSleepStartRtcUs = esp_rtc_get_time_us();
+    } else {
+      uint64_t nowRtc = esp_rtc_get_time_us();
+      manualSleepElapsedSec = (nowRtc > s_manualSleepStartRtcUs)
+          ? (uint32_t)((nowRtc - s_manualSleepStartRtcUs) / 1000000ULL)
+          : 0;
+    }
   }
 
   // --- PART A: Eco Hardware Sleep Check & Entry ---
   if (powerIsSleepRequested()) {
     if (manualSleep) {
       if (manualSleepElapsedSec >= (MANUAL_LIGHT_SLEEP_MAX_MIN * 60)) {
-        uint64_t wakeUs = 0;
-        if (circadianSleepEnabled && timeSynced) {
-          int secUntilEnd = computeSecondsUntilScheduleWake();
-          if (secUntilEnd > 0) {
-            wakeUs = (uint64_t)secUntilEnd * 1000000ULL;
-          }
-        }
+        int secUntilEnd = (circadianSleepEnabled && timeSynced)
+                              ? computeSecondsUntilScheduleWake()
+                              : 0;
+        uint64_t wakeUs = computeDeepSleepWakeUs(secUntilEnd, true);
         enterDeepSleep(2, wakeUs, "manual_deep_after_timeout");
       } else {
-        enterLightSleep(60000000ULL, "manual_light");
+        uint32_t remSec = getNextReminderSeconds();
+        uint64_t lightUs = (remSec > 0 && remSec < 60)
+                               ? ((uint64_t)remSec * 1000000ULL)
+                               : 60000000ULL;
+        enterLightSleep(lightUs, "manual_light");
         return;
       }
     } else if (isCircadianScheduleActiveNow()) {
       int secUntilEnd = computeSecondsUntilScheduleWake();
-      if (secUntilEnd > 0) {
-        enterDeepSleep(1, (uint64_t)secUntilEnd * 1000000ULL, "circadian_schedule");
+      uint64_t wakeUs = computeDeepSleepWakeUs(secUntilEnd, false);
+      if (wakeUs > 0) {
+        enterDeepSleep(1, wakeUs, "circadian_schedule");
       }
     } else if (inCircadianSleep && !timeSynced) {
-      enterLightSleep(60000000ULL, "circadian_nosync");
+      uint32_t remSec = getNextReminderSeconds();
+      uint64_t lightUs = (remSec > 0 && remSec < 60)
+                             ? ((uint64_t)remSec * 1000000ULL)
+                             : 60000000ULL;
+      enterLightSleep(lightUs, "circadian_nosync");
       return;
     }
   }
@@ -436,6 +501,7 @@ void powerUpdate() {
                     !showClockScreen && !showWeatherScreen &&
                     !showEmailScreen && !showReminderScreen;
   bool canDropTo80 = (!displayPowerState || isOledDimmed || sleepQuiet) &&
+                     !(wakeWordEnabled && wakeWordIsListening()) &&
                      !kiwiIsOutputting() && !isTonePlaying() &&
                      !busyProcessing && !startRecording &&
                      (now - lastWebRequestAt >= 2000) &&

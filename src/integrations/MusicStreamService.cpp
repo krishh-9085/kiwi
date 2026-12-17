@@ -30,8 +30,13 @@ static std::atomic<size_t> s_ringTail{0};
 static std::atomic<bool> s_httpEof{false};
 static std::atomic<bool> s_musicActive{false};
 static std::atomic<bool> s_stopRequested{false};
+static std::atomic<bool> s_paused{false};
 static std::atomic<int> s_lastHttpStatus{0};
+static std::atomic<uint32_t> s_samplesPlayed{0};
 static TaskHandle_t s_playerTask = nullptr;
+static portMUX_TYPE s_clientMux = portMUX_INITIALIZER_UNLOCKED;
+static WiFiClient *s_activeClient = nullptr;
+static String s_currentSong;
 
 static inline size_t ringAvailable() {
   size_t h = s_ringHead.load(std::memory_order_acquire);
@@ -51,7 +56,6 @@ static bool ensureMusicRingAllocated() {
         kMusicRingSamples * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
   if (!s_musicRing) {
-    // Fallback if no PSRAM: 16,000 samples (32 KB = 1s cushion)
     return false;
   }
   return true;
@@ -83,18 +87,34 @@ static void musicPcmPlayerTask(void *arg) {
 
   toneStop();
   spkBeginMusic();
+  // Sync singing face to actual I2S audio start (after pre-buffer)
+  setEmotion(EMOTION_SINGING);
+  robotStateDesc = "Playing: " + s_currentSong;
 
   uint32_t popped = 0;
   bool aborted = false;
   while (!s_stopRequested.load(std::memory_order_acquire) && !cancelRequest &&
          !startRecording) {
+    if (s_paused.load(std::memory_order_acquire)) {
+      vTaskDelay(pdMS_TO_TICKS(30));
+      continue;
+    }
     size_t avail = ringAvailable();
     if (avail == 0) {
       if (s_httpEof.load(std::memory_order_acquire)) {
         break;
       }
-      // Briefly wait to re-cushion if Wi-Fi stalled
-      vTaskDelay(pdMS_TO_TICKS(60));
+      // Re-cushion to half pre-buffer on underrun instead of 60ms stutter
+      robotStateDesc = "Buffering: " + s_currentSong;
+      while (!s_stopRequested.load(std::memory_order_acquire) && !cancelRequest &&
+             !startRecording && !s_httpEof.load(std::memory_order_acquire) &&
+             ringAvailable() < (kMusicPrebufferSamples / 2)) {
+        vTaskDelay(pdMS_TO_TICKS(25));
+      }
+      if (!s_stopRequested.load(std::memory_order_acquire) && !cancelRequest &&
+          !startRecording && ringAvailable() > 0) {
+        robotStateDesc = "Playing: " + s_currentSong;
+      }
       continue;
     }
 
@@ -108,13 +128,16 @@ static void musicPcmPlayerTask(void *arg) {
       spkPushSample(sample);
       popped++;
       if ((popped & 255U) == 0) {
+        s_samplesPlayed.store(popped, std::memory_order_relaxed);
         if (s_stopRequested.load(std::memory_order_acquire) || cancelRequest ||
-            startRecording) {
-          aborted = true;
+            startRecording || s_paused.load(std::memory_order_acquire)) {
+          if (!s_paused.load(std::memory_order_acquire))
+            aborted = true;
           break;
         }
       }
     }
+    s_samplesPlayed.store(popped, std::memory_order_relaxed);
     s_ringTail.store(tail, std::memory_order_release);
     if (aborted)
       break;
@@ -140,18 +163,71 @@ bool isMusicBridgeConfigured() {
 
 bool isMusicStreaming() { return s_musicActive.load(std::memory_order_acquire); }
 
-void stopMusicStream() { s_stopRequested.store(true, std::memory_order_release); }
+void stopMusicStream() {
+  s_stopRequested.store(true, std::memory_order_release);
+  s_paused.store(false, std::memory_order_release);
+  portENTER_CRITICAL(&s_clientMux);
+  WiFiClient *c = s_activeClient;
+  if (c) {
+    c->stop();
+  }
+  portEXIT_CRITICAL(&s_clientMux);
+}
+
+void pauseMusicStream() { s_paused.store(true, std::memory_order_release); }
+void resumeMusicStream() { s_paused.store(false, std::memory_order_release); }
+bool isMusicPaused() { return s_paused.load(std::memory_order_acquire); }
+
+uint8_t getMusicBufferPercent() {
+  if (!s_musicActive.load(std::memory_order_acquire))
+    return 0;
+  return (uint8_t)((ringAvailable() * 100ULL) / (kMusicRingSamples - 1));
+}
+
+uint32_t getMusicPlayedSeconds() {
+  return s_samplesPlayed.load(std::memory_order_relaxed) / (uint32_t)SAMPLE_RATE;
+}
 
 int getLastMusicStreamStatus() {
   return s_lastHttpStatus.load(std::memory_order_acquire);
+}
+
+static bool looksLikeTextOrHtml(const uint8_t *buf, int len) {
+  if (!buf || len < 5)
+    return false;
+  if (memcmp(buf, "<!DOC", 5) == 0 || memcmp(buf, "<html", 5) == 0 ||
+      memcmp(buf, "<HTML", 5) == 0 || memcmp(buf, "{\"err", 5) == 0) {
+    return true;
+  }
+  return false;
 }
 
 bool streamMusicFromBridge(const String &songQuery) {
   s_lastHttpStatus.store(0, std::memory_order_release);
   if (!isMusicBridgeConfigured() || WiFi.status() != WL_CONNECTED)
     return false;
+
+  // If another stream is active, stop it cleanly and wait before starting new one
+  if (s_musicActive.load(std::memory_order_acquire)) {
+    stopMusicStream();
+    uint32_t waitStart = millis();
+    while (s_musicActive.load(std::memory_order_acquire) &&
+           (uint32_t)(millis() - waitStart) < 1500UL) {
+      serviceUi();
+      vTaskDelay(pdMS_TO_TICKS(20));
+    }
+  }
+
+  bool expected = false;
+  if (!s_musicActive.compare_exchange_strong(expected, true,
+                                             std::memory_order_acq_rel)) {
+    Serial.println("[MUSIC] Previous stream still busy, rejecting new stream");
+    return false;
+  }
+
   if (!ensureMusicRingAllocated()) {
     Serial.println("[MUSIC] PSRAM ring buffer unavailable!");
+    s_musicActive.store(false, std::memory_order_release);
     return false;
   }
 
@@ -161,13 +237,16 @@ bool streamMusicFromBridge(const String &songQuery) {
     base.remove(base.length() - 1);
 
   String url = base + "/stream?q=" + urlEncode(songQuery);
-  Serial.printf("[MUSIC] Connecting to bridge: %s\n", url.c_str());
+  Serial.printf("[MUSIC] Connecting to bridge (%s)...\n",
+                url.startsWith("https://") ? "HTTPS" : "HTTP");
 
+  s_currentSong = songQuery;
   s_ringHead.store(0, std::memory_order_relaxed);
   s_ringTail.store(0, std::memory_order_relaxed);
   s_httpEof.store(false, std::memory_order_relaxed);
   s_stopRequested.store(false, std::memory_order_relaxed);
-  s_musicActive.store(true, std::memory_order_release);
+  s_paused.store(false, std::memory_order_relaxed);
+  s_samplesPlayed.store(0, std::memory_order_relaxed);
 
   setEmotion(EMOTION_THINKING);
   robotStateDesc = "Loading: " + songQuery;
@@ -196,6 +275,8 @@ bool streamMusicFromBridge(const String &songQuery) {
   // Allow up to 28s for initial YouTube search + ffmpeg startup before 200 OK headers
   http.setTimeout(28000);
   http.setConnectTimeout(4500);
+  const char *hdrKeys[] = {"Content-Type"};
+  http.collectHeaders(hdrKeys, 1);
   if (!http.begin(*clientPtr, url)) {
     Serial.println("[MUSIC] HTTP begin failed");
     s_lastHttpStatus.store(-1, std::memory_order_release);
@@ -205,10 +286,33 @@ bool streamMusicFromBridge(const String &songQuery) {
     return false;
   }
 
+  portENTER_CRITICAL(&s_clientMux);
+  s_activeClient = clientPtr;
+  portEXIT_CRITICAL(&s_clientMux);
+
   int code = http.GET();
+
+  portENTER_CRITICAL(&s_clientMux);
+  s_activeClient = nullptr;
+  portEXIT_CRITICAL(&s_clientMux);
+
   s_lastHttpStatus.store(code, std::memory_order_release);
-  if (code != 200) {
-    Serial.printf("[MUSIC] HTTP status %d\n", code);
+  if (code != 200 || s_stopRequested.load(std::memory_order_acquire) ||
+      cancelRequest || startRecording) {
+    Serial.printf("[MUSIC] HTTP status %d (or aborted)\n", code);
+    http.end();
+    heap_caps_free(s_musicRing);
+    s_musicRing = nullptr;
+    s_musicActive.store(false, std::memory_order_release);
+    return false;
+  }
+
+  String ct = http.header("Content-Type");
+  ct.toLowerCase();
+  if (ct.indexOf("text/html") >= 0 || ct.indexOf("application/json") >= 0 ||
+      ct.indexOf("text/plain") >= 0) {
+    Serial.printf("[MUSIC] Rejecting non-audio Content-Type: %s\n", ct.c_str());
+    s_lastHttpStatus.store(-2, std::memory_order_release);
     http.end();
     heap_caps_free(s_musicRing);
     s_musicRing = nullptr;
@@ -233,7 +337,8 @@ bool streamMusicFromBridge(const String &songQuery) {
   uint32_t lastDataAt = millis();
   uint8_t carryByte = 0;
   bool hasCarry = false;
-  bool singingShown = false;
+  bool checkedFirstBytes = false;
+  bool streamTimedOut = false;
 
   while (http.connected() && !s_stopRequested.load(std::memory_order_acquire) &&
          !cancelRequest && !startRecording) {
@@ -253,10 +358,14 @@ bool streamMusicFromBridge(const String &songQuery) {
 
       int got = stream->readBytes(netBuf, maxBytes);
       if (got > 0) {
-        if (!singingShown) {
-          singingShown = true;
-          setEmotion(EMOTION_SINGING);
-          robotStateDesc = "Playing: " + songQuery;
+        if (!checkedFirstBytes) {
+          checkedFirstBytes = true;
+          if (looksLikeTextOrHtml(netBuf, got)) {
+            Serial.println("[MUSIC] Rejecting HTML/JSON payload from bridge");
+            s_lastHttpStatus.store(-2, std::memory_order_release);
+            s_stopRequested.store(true, std::memory_order_release);
+            break;
+          }
         }
         lastDataAt = millis();
         lastProgressAt = lastDataAt;
@@ -284,6 +393,7 @@ bool streamMusicFromBridge(const String &songQuery) {
     } else {
       if (millis() - lastDataAt > 12000UL) {
         Serial.println("[MUSIC] Stream timeout");
+        streamTimedOut = true;
         break;
       }
       serviceUi();
@@ -309,6 +419,8 @@ bool streamMusicFromBridge(const String &songQuery) {
 
   audioDrainRxDmaOnly();
   wakeWordSuppressUntil(millis() + 1200UL);
+  bool playedAudio = (s_samplesPlayed.load(std::memory_order_relaxed) > 0) &&
+                     !streamTimedOut;
   s_musicActive.store(false, std::memory_order_release);
-  return true;
+  return playedAudio;
 }

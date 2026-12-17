@@ -1,0 +1,6 @@
+# ESP32-S3 4MB Flash Partition Scheme (Single App / USB Flash — ~3.87MB App)
+# To re-enable Web OTA later, switch board_build.partitions in platformio.ini to partitions_ota_4mb.csv
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x5000,
+otadata,  data, ota,     0xe000,   0x2000,
+app0,     app,  ota_0,   0x10000,  0x3E0000,

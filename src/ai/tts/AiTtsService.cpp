@@ -916,7 +916,13 @@ int ttsSarvam(const String &text) {
 }
 
 int ttsGemini(const String &text) {
-  String key = geminiTtsKey.length() ? geminiTtsKey : llmKey;
+  String fallbackKey =
+      (llmProvider == "gemini" || llmKey.startsWith("AIza")) ? llmKey : String("");
+  String key = geminiTtsKey.length() ? geminiTtsKey : fallbackKey;
+  if (!key.length()) {
+    Serial.println("[TTS/Gemini] No valid Gemini API key configured.");
+    return 0;
+  }
   String model = geminiTtsModel.length() ? geminiTtsModel
                                          : String(DEFAULT_GEMINI_TTS_MODEL);
   String voice = geminiTtsVoice.length() ? geminiTtsVoice
@@ -1246,8 +1252,9 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
     taskYIELD();
   }
   finishTtsTlsUse(host, hs, hitMaxPlay, serverClosed || (maxPlayMs > 0));
+  bool streamComplete = hs.finished || serverClosed || hitMaxPlay;
   bool audioPlayed = false;
-  if (!cancelRequest && playing) {
+  if (!cancelRequest && playing && streamComplete) {
     if (!prebuf.asyncDirect) {
       if (!hitMaxPlay) {
         prebuf.flushRemaining();

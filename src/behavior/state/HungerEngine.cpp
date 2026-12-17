@@ -145,9 +145,9 @@ static void recordMealCompletedToday(MealType meal, int curYearDay, int curHour)
   }
 }
 
-void clearHungerState(bool resetFace) {
+void clearHungerState(bool resetFace, bool markFed) {
   MealType prevMeal = s_currentMeal;
-  if (prevMeal != MEAL_GENERIC && timeSynced) {
+  if (markFed && prevMeal != MEAL_GENERIC && timeSynced) {
     struct tm ti;
     if (getLocalTime(&ti, 5)) {
       recordMealCompletedToday(prevMeal, encodeYearDay(ti), ti.tm_hour);
@@ -806,7 +806,7 @@ void checkHungerBehavior() {
   // Only clear active hunger states; never wipe user-triggered Angry/Cute!
   if (isNightQuietTime()) {
     if (s_hungerState != HUNGER_SATISFIED || s_pendingEvent != H_EVENT_NONE) {
-      clearHungerState(false);
+      clearHungerState(false, false);
     }
     return;
   }

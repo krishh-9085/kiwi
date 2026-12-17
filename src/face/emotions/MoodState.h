@@ -15,7 +15,8 @@ enum MoodBucket : uint8_t {
   MOOD_HAPPY = 1,
   MOOD_EXCITED = 2,
   MOOD_SAD = 3,
-  MOOD_ANGRY = 4
+  MOOD_ANGRY = 4,
+  MOOD_BUCKET_COUNT = 5
 };
 
 const char *moodBucketName(MoodBucket b);
@@ -52,11 +53,25 @@ Mood moodGetTarget();
 MoodBucket moodGetBucket();
 Emotion moodGetMappedEmotion();
 
+// Personality baseline, last-reason memory, & daily mood diary
+void moodSetBaselineValence(float v);
+float moodGetBaselineValence();
+void moodGetLastReason(char *outBuf, size_t cap);
+
+struct MoodDiarySample {
+  uint32_t uptimeMs;
+  float valence;
+  float arousal;
+  MoodBucket bucket;
+};
+size_t moodGetDiary(MoodDiarySample *out, size_t maxSamples);
+
 // Persistent mood & daily interaction streak (NVS on ESP32; no-op on host)
 void moodLoadPersistent();
 void moodSavePersistent(bool force = false);
 void moodRecordInteractionDay();
 uint16_t moodGetInteractionStreak();
+uint16_t moodConsumeStreakMilestone(); // returns 7 or 30 once when reached, else 0
 
 // Cached weather & circadian bias helpers (updated safely on Core 1)
 void moodUpdateEnvironmentBiases(int weatherCode, bool weatherValid,

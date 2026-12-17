@@ -11,6 +11,7 @@
 #include "face/FaceEngine.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/wakeword/WakeWordEngine.h"
+#include "integrations/MusicStreamService.h"
 #include "net/WifiManager.h"
 #include "power/PowerManager.h"
 #include "web/server/WebPortal.h"
@@ -31,11 +32,15 @@ struct __attribute__((packed)) KiwiReminderSlot {
   char label[44];
 };
 
-static constexpr uint8_t kRemBlobVer = 2;
-static constexpr size_t kRemNvsBytes = 1 + sizeof(KiwiReminderSlot) * MAX_REMINDERS;
+static constexpr uint8_t kRemBlobVer = 3;
+static constexpr size_t kRemHeaderBytes = 6; // [ver:1][count:1][crc32:4]
+static constexpr size_t kRemNvsBytes =
+    kRemHeaderBytes + sizeof(KiwiReminderSlot) * MAX_REMINDERS;
 
 static KiwiReminderSlot s_reminders[MAX_REMINDERS];
 static bool s_remindersLoaded = false;
+static int s_missedBootCount = 0;
+static String s_missedBootLabels = "";
 
 static bool s_remRinging = false;
 static uint32_t s_remRingStartAt = 0;
@@ -45,17 +50,28 @@ static String s_remRingLabel = "Reminder";
 static uint8_t s_remRingHour = 0;
 static uint8_t s_remRingMin = 0;
 
+static uint32_t calcRemCrc32(const uint8_t *data, size_t len) {
+  uint32_t crc = 0xFFFFFFFFUL;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (int b = 0; b < 8; b++) {
+      crc = (crc & 1U) ? ((crc >> 1) ^ 0xEDB88320UL) : (crc >> 1);
+    }
+  }
+  return ~crc;
+}
+
 static String sanitizeReminderLabel(const String &raw) {
   String out;
   out.reserve(43);
-  for (size_t i = 0; i < raw.length() && out.length() < 42; i++) {
+  for (size_t i = 0; i < raw.length(); i++) {
     uint8_t c = (uint8_t)raw[i];
-    if (c >= 32 && c < 127) {
-      out += (char)c;
-    } else if (c >= 128) {
+    if (c >= 32) {
       out += (char)c;
     }
   }
+  out.trim();
+  out = utf8Truncate(out, 42);
   out.trim();
   if (out.length() == 0) {
     out = "Reminder";
@@ -63,15 +79,23 @@ static String sanitizeReminderLabel(const String &raw) {
   return out;
 }
 
-static void saveRemindersToNvs() {
+static bool saveRemindersToNvs() {
   Preferences p;
   if (!p.begin("kiwi_rem", false))
-    return;
+    return false;
   uint8_t blob[kRemNvsBytes];
   blob[0] = kRemBlobVer;
-  memcpy(blob + 1, s_reminders, sizeof(s_reminders));
-  p.putBytes("slots", blob, sizeof(blob));
+  blob[1] = (uint8_t)MAX_REMINDERS;
+  uint32_t crc = calcRemCrc32((const uint8_t *)s_reminders, sizeof(s_reminders));
+  memcpy(blob + 2, &crc, sizeof(crc));
+  memcpy(blob + kRemHeaderBytes, s_reminders, sizeof(s_reminders));
+  size_t written = p.putBytes("slots", blob, sizeof(blob));
   p.end();
+  if (written != sizeof(blob)) {
+    Serial.println("[REMINDER] WARN: NVS write failed!");
+    return false;
+  }
+  return true;
 }
 
 static void refreshWallTimeFields(KiwiReminderSlot &slot, time_t targetT) {
@@ -81,15 +105,42 @@ static void refreshWallTimeFields(KiwiReminderSlot &slot, time_t targetT) {
   slot.minute = (uint8_t)tmTarget.tm_min;
 }
 
+static void recordMissedReminder(const char *lbl) {
+  s_missedBootCount++;
+  if (s_missedBootLabels.length() < 90 && lbl && lbl[0]) {
+    if (s_missedBootLabels.length() > 0)
+      s_missedBootLabels += ", ";
+    s_missedBootLabels += lbl;
+  }
+}
+
 void initReminders() {
   memset(s_reminders, 0, sizeof(s_reminders));
+  s_missedBootCount = 0;
+  s_missedBootLabels = "";
   Preferences p;
   if (p.begin("kiwi_rem", true)) {
-    uint8_t blob[kRemNvsBytes];
-    if (p.getBytesLength("slots") == sizeof(blob)) {
-      p.getBytes("slots", blob, sizeof(blob));
-      if (blob[0] == kRemBlobVer) {
-        memcpy(s_reminders, blob + 1, sizeof(s_reminders));
+    size_t len = p.getBytesLength("slots");
+    if (len >= kRemHeaderBytes && len <= kRemHeaderBytes + sizeof(KiwiReminderSlot) * 16) {
+      uint8_t hdr[kRemHeaderBytes];
+      uint8_t *buf = (uint8_t *)malloc(len);
+      if (buf) {
+        p.getBytes("slots", buf, len);
+        memcpy(hdr, buf, kRemHeaderBytes);
+        if (hdr[0] == kRemBlobVer && hdr[1] > 0 &&
+            len == kRemHeaderBytes + (size_t)hdr[1] * sizeof(KiwiReminderSlot)) {
+          uint32_t storedCrc = 0;
+          memcpy(&storedCrc, hdr + 2, sizeof(storedCrc));
+          size_t payloadLen = len - kRemHeaderBytes;
+          if (calcRemCrc32(buf + kRemHeaderBytes, payloadLen) == storedCrc) {
+            size_t copySlots = (hdr[1] < MAX_REMINDERS) ? hdr[1] : MAX_REMINDERS;
+            memcpy(s_reminders, buf + kRemHeaderBytes,
+                   copySlots * sizeof(KiwiReminderSlot));
+          } else {
+            Serial.println("[REMINDER] WARN: NVS CRC mismatch; ignoring corrupt blob");
+          }
+        }
+        free(buf);
       }
     }
     p.end();
@@ -104,13 +155,20 @@ void initReminders() {
     if (!s_reminders[i].active)
       continue;
     s_reminders[i].label[sizeof(s_reminders[i].label) - 1] = '\0';
+    // Field validation for NVS integrity
+    if (s_reminders[i].hour > 23 || s_reminders[i].minute > 59 ||
+        s_reminders[i].repeatSec > 86400UL * 30UL) {
+      s_reminders[i].active = 0;
+      changed = true;
+      continue;
+    }
 
     if (s_reminders[i].repeatSec > 0) {
-      // Recurring reminder (e.g. "har 10 min me paani peena"): ALWAYS survive reboots!
+      // Recurring reminder: ALWAYS survive reboots!
       if (s_reminders[i].dueEpoch <= 0) {
         s_reminders[i].fallbackMs = nowMs + s_reminders[i].repeatSec * 1000UL;
       } else if (synced && s_reminders[i].dueEpoch <= (int64_t)nowT) {
-        // Missed while powered off -> advance cleanly to next future interval
+        recordMissedReminder(s_reminders[i].label);
         int64_t step = (int64_t)s_reminders[i].repeatSec;
         int64_t behind = (int64_t)nowT - s_reminders[i].dueEpoch;
         int64_t skips = (behind / step) + 1;
@@ -118,15 +176,15 @@ void initReminders() {
         refreshWallTimeFields(s_reminders[i], (time_t)s_reminders[i].dueEpoch);
         changed = true;
       } else if (!synced) {
-        // Wi-Fi/NTP not synced yet at boot: keep fallback countdown armed
         s_reminders[i].fallbackMs = nowMs + s_reminders[i].repeatSec * 1000UL;
       }
     } else {
       // One-shot reminder
       if (s_reminders[i].dueEpoch <= 0) {
-        s_reminders[i].active = 0;
-        changed = true;
+        // Keep unsynced one-shot alive across reboot with 60s fallback
+        s_reminders[i].fallbackMs = nowMs + 60000UL;
       } else if (synced && s_reminders[i].dueEpoch < (int64_t)nowT - 3600LL) {
+        recordMissedReminder(s_reminders[i].label);
         s_reminders[i].active = 0;
         changed = true;
       }
@@ -136,7 +194,8 @@ void initReminders() {
     saveRemindersToNvs();
   }
   s_remindersLoaded = true;
-  Serial.printf("[REMINDER] Initialized (%d active)\n", getActiveReminderCount());
+  Serial.printf("[REMINDER] Initialized (%d active, %d missed)\n",
+                getActiveReminderCount(), s_missedBootCount);
 }
 
 static int allocReminderSlot(const String &label, uint32_t repeatSec) {
@@ -205,7 +264,10 @@ bool addReminderInSeconds(uint32_t delaySec, const String &label,
   if (outMin)
     *outMin = s_reminders[idx].minute;
 
-  saveRemindersToNvs();
+  if (!saveRemindersToNvs()) {
+    s_reminders[idx].active = 0;
+    return false;
+  }
   soundPetSparkle();
   Serial.printf("[REMINDER] Scheduled +%us (repeat=%us, %02u:%02u): '%s'\n",
                 (unsigned)delaySec, (unsigned)repeatSec, s_reminders[idx].hour,
@@ -219,6 +281,10 @@ bool addReminderAtClockTime(uint8_t hh, uint8_t mm, const String &label,
     initReminders();
   if (hh > 23 || mm > 59)
     return false;
+  if (repeatSec > 0 && repeatSec < 60)
+    repeatSec = 60;
+  if (repeatSec > 86400UL * 30UL)
+    repeatSec = 86400UL * 30UL;
 
   time_t nowT = time(nullptr);
   if (nowT <= 1500000000LL && WiFi.status() == WL_CONNECTED) {
@@ -261,7 +327,10 @@ bool addReminderAtClockTime(uint8_t hh, uint8_t mm, const String &label,
   String clean = sanitizeReminderLabel(label);
   strlcpy(s_reminders[idx].label, clean.c_str(), sizeof(s_reminders[idx].label));
 
-  saveRemindersToNvs();
+  if (!saveRemindersToNvs()) {
+    s_reminders[idx].active = 0;
+    return false;
+  }
   soundPetSparkle();
   Serial.printf("[REMINDER] Scheduled for %02u:%02u (repeat=%us, epoch=%lld): '%s'\n",
                 hh, mm, (unsigned)repeatSec, (long long)targetT,
@@ -288,6 +357,22 @@ int cancelAllReminders() {
   return count;
 }
 
+static bool hasWholeWordMatch(const String &hayLower, const String &kwLower) {
+  if (hayLower == kwLower)
+    return true;
+  int pos = 0;
+  while ((pos = hayLower.indexOf(kwLower, pos)) >= 0) {
+    bool leftOk = (pos == 0) || !isalnum((unsigned char)hayLower[pos - 1]);
+    int endPos = pos + (int)kwLower.length();
+    bool rightOk = (endPos >= (int)hayLower.length()) ||
+                   !isalnum((unsigned char)hayLower[endPos]);
+    if (leftOk && rightOk)
+      return true;
+    pos = endPos;
+  }
+  return false;
+}
+
 int cancelRemindersMatching(const String &keyword) {
   if (!s_remindersLoaded)
     initReminders();
@@ -295,14 +380,14 @@ int cancelRemindersMatching(const String &keyword) {
   kw.toLowerCase();
   kw.trim();
   if (!kw.length())
-    return cancelAllReminders();
+    return 0;
   int count = 0;
   for (int i = 0; i < MAX_REMINDERS; i++) {
     if (!s_reminders[i].active)
       continue;
     String lbl(s_reminders[i].label);
     lbl.toLowerCase();
-    if (lbl.indexOf(kw) >= 0) {
+    if (hasWholeWordMatch(lbl, kw)) {
       s_reminders[i].active = 0;
       count++;
     }
@@ -313,7 +398,7 @@ int cancelRemindersMatching(const String &keyword) {
   if (s_remRinging) {
     String cur = s_remRingLabel;
     cur.toLowerCase();
-    if (cur.indexOf(kw) >= 0) {
+    if (hasWholeWordMatch(cur, kw)) {
       stopReminderAlarm();
     }
   }
@@ -374,10 +459,27 @@ String getRemindersSummary(bool hindi) {
         h12 = 12;
       const char *ampm = (s_reminders[i].hour >= 12) ? "PM" : "AM";
       snprintf(buf, sizeof(buf), "%u:%02u %s", h12, s_reminders[i].minute, ampm);
+      String dayTag = "";
+      time_t nowT = time(nullptr);
+      if (s_reminders[i].dueEpoch > 0 && nowT > 1500000000LL &&
+          s_reminders[i].repeatSec != 86400UL) {
+        struct tm tmNow, tmDue;
+        localtime_r(&nowT, &tmNow);
+        time_t dueT = (time_t)s_reminders[i].dueEpoch;
+        localtime_r(&dueT, &tmDue);
+        int dayDiff = tmDue.tm_yday - tmNow.tm_yday;
+        if (tmDue.tm_year > tmNow.tm_year)
+          dayDiff += 365;
+        if (dayDiff == 0)
+          dayTag = hindi ? "aaj " : "today ";
+        else if (dayDiff == 1)
+          dayTag = hindi ? "kal " : "tomorrow ";
+        else if (dayDiff == 2)
+          dayTag = hindi ? "parso " : "in 2d ";
+      }
       String tag = (s_reminders[i].repeatSec == 86400UL)
-                       ? (hindi ? (String("daily ") + buf)
-                                : (String("daily ") + buf))
-                       : String(buf);
+                       ? (String("daily ") + buf)
+                       : (dayTag + buf);
       out += String(s_reminders[i].label) + " (" + tag + ")";
     } else {
       uint32_t remSec =
@@ -467,14 +569,52 @@ void stopReminderAlarm() {
   Serial.println("[REMINDER] Alarm dismissed.");
 }
 
+bool snoozeReminder(uint32_t snoozeSec) {
+  if (!s_remRinging)
+    return false;
+  if (snoozeSec == 0)
+    snoozeSec = 300;
+  String lbl = s_remRingLabel;
+  stopReminderAlarm();
+  bool ok = addReminderInSeconds(snoozeSec, lbl, 0);
+  if (ok) {
+    addTerminalLog("[REMINDER] Snoozed '" + lbl + "'");
+  }
+  return ok;
+}
+
 void checkReminders() {
   if (!s_remindersLoaded || otaInProgress)
     return;
   uint32_t nowMs = millis();
 
+  // Announce boot missed-reminder digest once when idle & quiet
+  if (s_missedBootCount > 0 && bootCompleted && nowMs > 12000UL &&
+      !s_remRinging && !busyProcessing && !startRecording &&
+      !kiwiIsOutputting() && !isRobotTimerRinging()) {
+    int missed = s_missedBootCount;
+    String labels = s_missedBootLabels;
+    s_missedBootCount = 0;
+    s_missedBootLabels = "";
+    String msg = (sttLang == "hi")
+                     ? (String(missed) + " reminder miss hue: " + labels)
+                     : (String(missed) + " reminder(s) missed: " + labels);
+    addTerminalLog("[REMINDER] " + msg);
+    if (WiFi.status() == WL_CONNECTED && isTtsKeyConfigured(true) &&
+        speakerVolume > 0) {
+      busyProcessing = true;
+      cancelRequest = false;
+      speakText(msg);
+      cancelRequest = false;
+      busyProcessing = false;
+    }
+  }
+
   if (!s_remRinging) {
-    if (busyProcessing || startRecording || kiwiIsOutputting() ||
-        isRobotTimerRinging()) {
+    if (busyProcessing || startRecording || isRobotTimerRinging()) {
+      return;
+    }
+    if (kiwiIsOutputting() && !isMusicStreaming()) {
       return;
     }
 
@@ -512,38 +652,71 @@ void checkReminders() {
       }
     }
 
+    // Pick the earliest-due reminder (not first slot index)
     int dueIdx = -1;
+    int64_t bestDueEpoch = 0;
+    uint32_t bestFallbackMs = 0;
     for (int i = 0; i < MAX_REMINDERS; i++) {
       if (!s_reminders[i].active)
         continue;
       if (s_reminders[i].dueEpoch > 0 && synced) {
         if ((int64_t)nowT >= s_reminders[i].dueEpoch) {
-          dueIdx = i;
-          break;
+          if (dueIdx < 0 || s_reminders[i].dueEpoch < bestDueEpoch) {
+            dueIdx = i;
+            bestDueEpoch = s_reminders[i].dueEpoch;
+          }
         }
       } else if (s_reminders[i].fallbackMs > 0 &&
                  (int32_t)(nowMs - s_reminders[i].fallbackMs) >= 0) {
-        dueIdx = i;
-        break;
+        if (dueIdx < 0 ||
+            (int32_t)(s_reminders[i].fallbackMs - bestFallbackMs) < 0) {
+          dueIdx = i;
+          bestFallbackMs = s_reminders[i].fallbackMs;
+        }
       }
     }
 
     if (dueIdx >= 0) {
+      if (isMusicStreaming()) {
+        stopMusicStream();
+      }
       s_remRingLabel = String(s_reminders[dueIdx].label);
       s_remRingHour = s_reminders[dueIdx].hour;
       s_remRingMin = s_reminders[dueIdx].minute;
 
       if (s_reminders[dueIdx].repeatSec > 0) {
-        // Schedule next repeating cycle immediately and save to NVS
+        // Drift-free next cycle: advance from previous dueEpoch (not nowT)
         uint32_t rep = s_reminders[dueIdx].repeatSec;
         if (synced) {
-          time_t nextT = nowT + (time_t)rep;
-          s_reminders[dueIdx].dueEpoch = (int64_t)nextT;
-          refreshWallTimeFields(s_reminders[dueIdx], nextT);
+          int64_t nextDue = (s_reminders[dueIdx].dueEpoch > 0)
+                                ? s_reminders[dueIdx].dueEpoch
+                                : (int64_t)nowT;
+          if (s_reminders[dueIdx].hasWallClock && rep == 86400UL) {
+            while (nextDue <= (int64_t)nowT) {
+              struct tm tmNext;
+              time_t tCur = (time_t)nextDue;
+              localtime_r(&tCur, &tmNext);
+              tmNext.tm_mday += 1;
+              tmNext.tm_isdst = -1;
+              time_t mk = mktime(&tmNext);
+              nextDue = (mk > (time_t)nextDue) ? (int64_t)mk
+                                               : (nextDue + 86400LL);
+            }
+          } else {
+            int64_t step = (int64_t)rep;
+            while (nextDue <= (int64_t)nowT) {
+              nextDue += step;
+            }
+          }
+          s_reminders[dueIdx].dueEpoch = nextDue;
+          refreshWallTimeFields(s_reminders[dueIdx], (time_t)nextDue);
+          int64_t deltaSec = nextDue - (int64_t)nowT;
+          s_reminders[dueIdx].fallbackMs =
+              nowMs + (uint32_t)((deltaSec > 0 ? deltaSec : (int64_t)rep) * 1000LL);
         } else {
           s_reminders[dueIdx].dueEpoch = 0;
+          s_reminders[dueIdx].fallbackMs = nowMs + rep * 1000UL;
         }
-        s_reminders[dueIdx].fallbackMs = nowMs + rep * 1000UL;
       } else {
         s_reminders[dueIdx].active = 0;
       }
@@ -598,4 +771,30 @@ void checkReminders() {
       s_remLastAlertAt = millis();
     }
   }
+}
+
+uint32_t getNextReminderSeconds() {
+  if (!s_remindersLoaded)
+    initReminders();
+  time_t nowT = time(nullptr);
+  bool synced = (nowT > 1500000000LL);
+  uint32_t nowMs = millis();
+  uint32_t minSec = 0;
+
+  for (int i = 0; i < MAX_REMINDERS; i++) {
+    if (!s_reminders[i].active)
+      continue;
+    uint32_t remSec = 0;
+    if (s_reminders[i].dueEpoch > 0 && synced) {
+      int64_t diff = s_reminders[i].dueEpoch - (int64_t)nowT;
+      remSec = (diff > 1) ? (uint32_t)diff : 1UL;
+    } else if (s_reminders[i].dueEpoch == 0) {
+      int32_t diffMs = (int32_t)(s_reminders[i].fallbackMs - nowMs);
+      remSec = (diffMs > 1000) ? (uint32_t)(diffMs / 1000L) : 1UL;
+    }
+    if (remSec > 0 && (minSec == 0 || remSec < minSec)) {
+      minSec = remSec;
+    }
+  }
+  return minSec;
 }

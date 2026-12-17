@@ -88,12 +88,14 @@ void updateFaceFrameRate() {
 #include "power/PowerManager.h"
 
 void tickFace() {
+  uint32_t now = millis();
+  sleepyWakeTick(now);
+  sleepyFallAsleepTick(now);
   if (!oledOK || otaInProgress)
     return;
   if (!displayLock(0))
     return;
 
-  uint32_t now = millis();
   uint32_t cUntil = clockScreenUntil.load();
   if (cUntil != 0 && !showClockScreen) {
     clockScreenUntil.store(0);
@@ -254,12 +256,12 @@ void tickFace() {
   }
   lastFaceDrawAt = now;
 
-  if (sleepyWakeIsActive()) {
+  if (sleepyWakeTick(now)) {
     sleepyWakeDraw(display, now);
     displayUnlock();
     return;
   }
-  if (sleepyFallAsleepIsActive()) {
+  if (sleepyFallAsleepTick(now)) {
     sleepyFallAsleepDraw(display, now);
     displayUnlock();
     return;

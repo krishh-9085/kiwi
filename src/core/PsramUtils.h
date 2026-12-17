@@ -1,34 +1,89 @@
 #pragma once
 #include <Arduino.h>
+#include <atomic>
 #include <esp_heap_caps.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+inline std::atomic<uint32_t> &kiwiPsramFallbackCountRef() {
+  static std::atomic<uint32_t> count{0};
+  return count;
+}
+
+inline std::atomic<size_t> &kiwiPsramFallbackBytesRef() {
+  static std::atomic<size_t> bytes{0};
+  return bytes;
+}
+
+inline uint32_t kiwiPsramFallbackCount() {
+  return kiwiPsramFallbackCountRef().load(std::memory_order_relaxed);
+}
+
+inline size_t kiwiPsramFallbackBytes() {
+  return kiwiPsramFallbackBytesRef().load(std::memory_order_relaxed);
+}
+
+inline void kiwiRecordSramFallback(size_t bytes, bool psramWasExpected) {
+  uint32_t cnt =
+      kiwiPsramFallbackCountRef().fetch_add(1, std::memory_order_relaxed) + 1;
+  kiwiPsramFallbackBytesRef().fetch_add(bytes, std::memory_order_relaxed);
+  if (psramWasExpected && (cnt <= 5 || (cnt % 25) == 0)) {
+    Serial.printf(
+        "[PSRAM] WARN: SPIRAM alloc failed (%u bytes), fell back to internal SRAM (count=%lu)\n",
+        (unsigned)bytes, (unsigned long)cnt);
+  }
+}
 
 /**
  * Allocates raw bytes in external 2MB PSRAM when available, falling back
  * cleanly to internal heap so non-PSRAM targets remain safe.
  */
-inline void *kiwiPsramAlloc(size_t bytes) {
+inline void *kiwiPsramAlloc(size_t bytes, bool *outInPsram = nullptr) {
+  if (outInPsram)
+    *outInPsram = false;
   if (bytes == 0)
     return nullptr;
-  if (psramFound()) {
+  bool hasPsram = psramFound();
+  if (hasPsram) {
     void *p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (p)
+    if (p) {
+      if (outInPsram)
+        *outInPsram = true;
       return p;
+    }
   }
-  return malloc(bytes);
+  void *p = malloc(bytes);
+  if (p) {
+    kiwiRecordSramFallback(bytes, hasPsram);
+  }
+  return p;
 }
 
-inline void *kiwiPsramCalloc(size_t count, size_t size) {
+inline void *kiwiPsramCalloc(size_t count, size_t size,
+                             bool *outInPsram = nullptr) {
+  if (outInPsram)
+    *outInPsram = false;
   if (count == 0 || size == 0)
     return nullptr;
-  if (psramFound()) {
+  if (count > SIZE_MAX / size)
+    return nullptr;
+  bool hasPsram = psramFound();
+  if (hasPsram) {
     void *p =
         heap_caps_calloc(count, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (p)
+    if (p) {
+      if (outInPsram)
+        *outInPsram = true;
       return p;
+    }
   }
-  return calloc(count, size);
+  void *p = calloc(count, size);
+  if (p) {
+    kiwiRecordSramFallback(count * size, hasPsram);
+  }
+  return p;
 }
 
 inline void kiwiPsramFree(void *ptr) {
@@ -78,14 +133,38 @@ public:
     cap_ = 0;
   }
 
-  void set(const char *s, size_t n) {
+  void shrinkToFit() {
+    if (!data_)
+      return;
+    if (len_ == 0) {
+      clear();
+      return;
+    }
+    if (cap_ <= len_ + 1)
+      return;
+    char *buf = (char *)kiwiPsramAlloc(len_ + 1);
+    if (!buf)
+      return;
+    memcpy(buf, data_, len_ + 1);
+    kiwiPsramFree(data_);
+    data_ = buf;
+    cap_ = len_ + 1;
+  }
+
+  bool set(const char *s, size_t n) {
     if (!s || n == 0) {
       if (data_) {
+        if (cap_ > 512) {
+          clear();
+          return true;
+        }
         data_[0] = '\0';
       }
       len_ = 0;
-      return;
+      return true;
     }
+    if (n == SIZE_MAX)
+      return false;
     // Reuse existing buffer when capacity fits, handling self-overlap safely
     if (data_ && n + 1 <= cap_) {
       if (s != data_) {
@@ -93,12 +172,12 @@ public:
       }
       data_[n] = '\0';
       len_ = n;
-      return;
+      return true;
     }
     char *buf = (char *)kiwiPsramAlloc(n + 1);
     if (!buf) {
-      clear();
-      return;
+      // Preserve existing content on allocation failure instead of dropping data
+      return false;
     }
     memcpy(buf, s, n);
     buf[n] = '\0';
@@ -106,9 +185,10 @@ public:
     data_ = buf;
     len_ = n;
     cap_ = n + 1;
+    return true;
   }
 
-  void set(const String &s) { set(s.c_str(), s.length()); }
+  bool set(const String &s) { return set(s.c_str(), s.length()); }
 
   PsramString &operator=(const String &s) {
     set(s);
@@ -122,6 +202,7 @@ public:
 
   const char *c_str() const { return data_ ? data_ : ""; }
   size_t length() const { return len_; }
+  size_t capacity() const { return cap_; }
   bool isEmpty() const { return len_ == 0; }
 
   bool equals(const String &s) const {

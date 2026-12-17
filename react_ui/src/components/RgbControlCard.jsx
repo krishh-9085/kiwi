@@ -110,6 +110,7 @@ const RgbControlCard = React.memo(function RgbControlCard({
   title = null,
   showTitle = false,
   showHex = false,
+  showPresets = true,
   className = '',
   style = {}
 }) {
@@ -346,8 +347,8 @@ const RgbControlCard = React.memo(function RgbControlCard({
               color: 'var(--text-dark)',
               display: 'flex',
               flexDirection: 'column',
-              justifyContent: 'space-between',
-              gap: '8px',
+              justifyContent: 'flex-start',
+              gap: '10px',
               boxShadow: 'var(--shadow-card)',
               border: cardBorder,
               position: 'relative',
@@ -620,7 +621,7 @@ const RgbControlCard = React.memo(function RgbControlCard({
       </div>
 
       {/* Inline Quick Color Swatches + Status Footer */}
-      {!isEmbedded && rgbEnabled && (
+      {showPresets && !isEmbedded && rgbEnabled && (
         <div className="u0 u1 u5 u32">
           {PRESET_COLORS.slice(0, 6).map((p) => {
             const isSel = isOverride && hexString.toUpperCase() === p.hex.toUpperCase()

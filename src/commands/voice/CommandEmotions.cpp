@@ -29,9 +29,9 @@ bool handleEmotionCommand(const String &qIn) {
                   "story", "kahani", "kahaani", "khani", "drama", "poem",
                   "kavita", "shayari", "chalisa", "chalisaa", "chalisha",
                   "mantra", "aarti", "bhajan", "katha", "stotra", "shlok",
-                  "shloka", "padho", "padh", "sunao", "sawal", "question"}) ||
+                  "shloka", "padho", "padh", "sawal", "question"}) ||
       hasAny(q, {"पर्सनैलिटी", "कहानी", "कविता", "शायरी", "चालीसा",
-                 "मंत्र", "आरती", "भजन", "कथा", "श्लोक", "पढ़ो", "सुनाओ",
+                 "मंत्र", "आरती", "भजन", "कथा", "श्लोक", "पढ़ो",
                  "सवाल", "ड्रामा", "why do", "why does", "what is",
                  "who is", "explain", "meaning of", "history of", "recipe",
                  "difference between"})) {
@@ -299,7 +299,7 @@ bool handleEmotionCommand(const String &qIn) {
                   "kab", "kahan", "kaun", "konsa", "konsi", "kaunsa", "kaunsi",
                   "kitna", "kitni", "kitne", "btao", "batao", "bata",
                   "bataiye", "samjhao", "matlab", "kahani", "banate", "banta",
-                  "banti"}) ||
+                  "banti", "sunao"}) ||
       hasAny(q, {"tell me", "benefits of", "coffee shop", "chai kaise",
                  "browser cookie", "book a ", "book an ", "book ticket",
                  "book cab", "ticket book", "cab book", "flight book",

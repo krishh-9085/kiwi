@@ -10,6 +10,9 @@ static void testNightHourGate() {
   assert(!isNightYawnHour(false, 0, 21, 6));
   assert(!isNightYawnHour(false, 23, 21, 6));
 
+  // allowNow=false must suppress yawn (e.g. speech / focus mode)
+  assert(!isNightYawnHour(true, 23, 21, 6, false));
+
   // Synced clock: active 21..23 and 0..5, inactive 6..20
   assert(!isNightYawnHour(true, 20, 21, 6));
   assert(isNightYawnHour(true, 21, 21, 6));
@@ -19,36 +22,48 @@ static void testNightHourGate() {
   assert(!isNightYawnHour(true, 6, 21, 6));
   assert(!isNightYawnHour(true, 7, 21, 6));
 
-  // Invalid hours
+  // startHour == endHour always returns false
+  assert(!isNightYawnHour(true, 22, 22, 22));
+
+  // Invalid hours / bounds
   assert(!isNightYawnHour(true, -1, 21, 6));
   assert(!isNightYawnHour(true, 24, 21, 6));
+  assert(!isNightYawnHour(true, 22, -1, 6));
+  assert(!isNightYawnHour(true, 22, 25, 6));
+  assert(!isNightYawnHour(true, 22, 21, 24));
+
+  // Probability ramp: 0 outside window, peaks around midnight-2am
+  assert(nightYawnProbability01(14, 0, 21, 6) == 0.0f);
+  float pStart = nightYawnProbability01(21, 0, 21, 6);
+  float pPeak = nightYawnProbability01(1, 30, 21, 6);
+  float pEnd = nightYawnProbability01(5, 45, 21, 6);
+  assert(pStart > 0.1f && pStart < pPeak);
+  assert(pPeak <= 1.0f && pPeak > pEnd);
+  assert(pEnd > 0.1f);
   std::printf("[PASS] testNightHourGate\n");
 }
 
-static void testSchedulerMinMeanMaxClamp() {
+static void testSchedulerMinScaleMaxClamp() {
   const uint32_t minMs = 2UL * 60UL * 1000UL;
-  const uint32_t meanMs = 4UL * 60UL * 1000UL;
+  const uint32_t scaleMs = 4UL * 60UL * 1000UL;
   const uint32_t maxMs = 8UL * 60UL * 1000UL;
 
-  uint64_t sum = 0;
+  uint32_t prevGap = maxMs + 1;
   for (uint8_t idx = 0; idx < 64; idx++) {
-    uint32_t gap = nightYawnSampleGapMs(minMs, meanMs, maxMs, idx);
+    uint32_t gap = nightYawnSampleGapMs(minMs, scaleMs, maxMs, idx);
     assert(gap >= minMs);
     assert(gap <= maxMs);
-    sum += gap;
+    assert(gap <= prevGap); // Monotonic non-increasing
+    prevGap = gap;
   }
 
-  double avg = (double)sum / 64.0;
-  // Mean of Q8 LUT is ~255/256 (~0.996), so avg should be very close to 25 min
-  assert(std::fabs(avg - (double)meanMs) < 90000.0);
-
   // Max clamp check on highest LUT entry (idx=0 -> 1242/256 = 4.85x extra)
-  uint32_t high = nightYawnSampleGapMs(minMs, meanMs, maxMs, 0);
+  uint32_t high = nightYawnSampleGapMs(minMs, scaleMs, maxMs, 0);
   assert(high == maxMs);
 
   // Degenerate min >= max returns max
-  assert(nightYawnSampleGapMs(maxMs, meanMs, minMs, 10) == minMs);
-  std::printf("[PASS] testSchedulerMinMeanMaxClamp\n");
+  assert(nightYawnSampleGapMs(maxMs, scaleMs, minMs, 10) == minMs);
+  std::printf("[PASS] testSchedulerMinScaleMaxClamp\n");
 }
 
 static void testPhaseTimingCurve() {
@@ -61,41 +76,51 @@ static void testPhaseTimingCurve() {
   assert(std::fabs(f0.lidSquint) < 1e-4f);
   assert(std::fabs(f0.tiltDeg) < 1e-4f);
 
-  // Inhale (0..350 ms): small tilt (< 3 deg) and partial lid narrow
-  NightYawnFrame fInhale = evaluateNightYawnPhase(200, dur, 1.0f);
-  assert(fInhale.active);
-  assert(fInhale.tiltDeg > 0.0f && fInhale.tiltDeg < 3.0f);
-  assert(fInhale.lidSquint > 0.0f && fInhale.lidSquint < 0.5f);
-
-  // Peak open (350..1250 ms): mouth reaches 1.0, lidSquint reaches 1.0, tilt ~4 deg
-  NightYawnFrame fPeak = evaluateNightYawnPhase(900, dur, -1.0f);
-  assert(fPeak.active);
-  assert(std::fabs(fPeak.mouthOpen - 1.0f) < 1e-4f);
-  assert(std::fabs(fPeak.lidSquint - 1.0f) < 1e-4f);
-  assert(std::fabs(fPeak.tiltDeg + 4.0f) < 1e-4f);
-
-  // Close (1250..2200 ms): intermediate values in bounds
-  NightYawnFrame fClose = evaluateNightYawnPhase(1725, dur, 1.0f);
-  assert(fClose.active);
-  assert(fClose.mouthOpen > 0.1f && fClose.mouthOpen < 0.9f);
-  assert(fClose.lidSquint > 0.25f && fClose.lidSquint < 0.95f);
-  assert(fClose.tiltDeg > 0.5f && fClose.tiltDeg < 3.8f);
-
-  // Settle (2200..2600 ms): mouth closed, squint and tilt returning to 0
-  NightYawnFrame fSettle = evaluateNightYawnPhase(2400, dur, 1.0f);
-  assert(fSettle.active);
-  assert(std::fabs(fSettle.mouthOpen) < 1e-4f);
-  assert(fSettle.lidSquint >= 0.0f && fSettle.lidSquint <= 0.28f);
-  assert(fSettle.tiltDeg >= 0.0f && fSettle.tiltDeg <= 0.8f);
-
-  // Sweep every 25 ms for strict bounds
-  for (uint32_t ms = 0; ms < dur; ms += 25) {
+  // Property checks across every 1ms: strict bounds + C0 continuity
+  float minPeakMouth = 1.0f;
+  float maxPeakMouth = 0.0f;
+  NightYawnFrame prev = f0;
+  for (uint32_t ms = 1; ms < dur; ms++) {
     NightYawnFrame f = evaluateNightYawnPhase(ms, dur, 1.0f);
     assert(f.active);
     assert(f.mouthOpen >= 0.0f && f.mouthOpen <= 1.0f);
     assert(f.lidSquint >= 0.0f && f.lidSquint <= 1.0f);
+    assert(f.cheekSquint >= 0.0f && f.cheekSquint <= 1.0f);
+    assert(f.tearAmt >= 0.0f && f.tearAmt <= 1.0f);
     assert(f.tiltDeg >= -4.0f && f.tiltDeg <= 4.0f);
+
+    // Continuity at every 1ms step (including phase boundaries 400, 1350, 2200)
+    assert(std::fabs(f.mouthOpen - prev.mouthOpen) < 0.02f);
+    assert(std::fabs(f.lidSquint - prev.lidSquint) < 0.02f);
+    assert(std::fabs(f.cheekSquint - prev.cheekSquint) < 0.02f);
+    assert(std::fabs(f.tearAmt - prev.tearAmt) < 0.02f);
+    assert(std::fabs(f.tiltDeg - prev.tiltDeg) < 0.05f);
+    assert(std::fabs(f.headLiftY - prev.headLiftY) < 0.05f);
+
+    if (ms >= 750 && ms <= 1300) {
+      if (f.mouthOpen < minPeakMouth)
+        minPeakMouth = f.mouthOpen;
+      if (f.mouthOpen > maxPeakMouth)
+        maxPeakMouth = f.mouthOpen;
+    }
+    prev = f;
   }
+
+  // Peak jaw quiver must oscillate unclipped (both < 0.96 and > 0.96)
+  assert(minPeakMouth < 0.95f && maxPeakMouth > 0.97f && maxPeakMouth <= 1.0f);
+
+  // tiltDir == 0 and tiltAmt == 0 must produce zero tilt
+  for (uint32_t ms = 0; ms < dur; ms += 50) {
+    NightYawnFrame fZeroDir = evaluateNightYawnPhase(ms, dur, 0.0f, 1.0f, 1.0f);
+    NightYawnFrame fZeroAmt = evaluateNightYawnPhase(ms, dur, -1.0f, 0.0f, 1.0f);
+    assert(fZeroDir.tiltDeg == 0.0f);
+    assert(fZeroAmt.tiltDeg == 0.0f);
+  }
+
+  // Intensity scaling (0.5): gentler mouth, zero tear
+  NightYawnFrame fHalf = evaluateNightYawnPhase(900, dur, 1.0f, 1.0f, 0.5f);
+  assert(fHalf.mouthOpen > 0.3f && fHalf.mouthOpen < 0.55f);
+  assert(fHalf.tearAmt == 0.0f);
 
   // At and after end: inactive and all zeros
   NightYawnFrame fEnd = evaluateNightYawnPhase(dur, dur, 1.0f);
@@ -115,7 +140,7 @@ static void testPhaseTimingCurve() {
 
 int main() {
   testNightHourGate();
-  testSchedulerMinMeanMaxClamp();
+  testSchedulerMinScaleMaxClamp();
   testPhaseTimingCurve();
   std::printf("ALL NIGHT_YAWN_SIM TESTS PASSED!\n");
   return 0;

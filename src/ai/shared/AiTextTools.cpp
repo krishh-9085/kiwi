@@ -703,6 +703,11 @@ static void trimOuterPunct(String &q) {
     for (int i = 0; punct[i] != nullptr; i++) {
       size_t pLen = strlen(punct[i]);
       if (q.startsWith(punct[i])) {
+        if ((punct[i][0] == '-' || punct[i][0] == '.') &&
+            punct[i][1] == '\0' && q.length() > 1 &&
+            isdigit((unsigned char)q[1])) {
+          continue;
+        }
         q.remove(0, pLen);
         q.trim();
         changed = true;
@@ -833,8 +838,21 @@ String cleanTranscribedQuestion(const String &rawQ) {
           stripped = true;
           break;
         }
-        // Prefix wake word at a word/punctuation boundary
+        // Prefix wake word at a word/punctuation boundary (unless followed by
+        // object postposition like "Alexa ko band karo")
         if (eqRangeIgnoreCase(q, 0, tLen, tok) && isWakeBoundaryChar(q, tLen)) {
+          String rest = q.substring(tLen);
+          rest.trim();
+          String restLow = rest;
+          restLow.toLowerCase();
+          if (restLow.startsWith("ko ") || restLow.startsWith("ka ") ||
+              restLow.startsWith("ki ") || restLow.startsWith("ke ") ||
+              restLow.startsWith("se ") || restLow.startsWith("me ") ||
+              restLow.startsWith("par ") || restLow.startsWith("is ") ||
+              restLow.startsWith("are ") || restLow.startsWith("was ") ||
+              restLow == "ko") {
+            continue;
+          }
           q.remove(0, tLen);
           trimOuterPunct(q);
           stripped = true;

@@ -14,6 +14,7 @@
 #include "face/core/Noise1D.h"
 #include "face/screens/SleepyWakeAnim.h"
 #include "hardware/audio/AudioEngine.h"
+#include "hardware/touch/TouchController.h"
 #include "hardware/wakeword/SoundLevel.h"
 #include "integrations/WeatherService.h"
 #include <math.h>
@@ -707,10 +708,14 @@ void updateIdleVariety() {
 
 #if FACE_NIGHT_YAWN
   // 5b. Night-time Human-like Yawn (21:00..05:59 local time when synced)
+  static float s_nightYawnIntensity = 1.0f;
+  const uint32_t nyDurationMs = (uint32_t)(
+      (float)NIGHT_YAWN_DURATION_MS * (0.65f + 0.35f * s_nightYawnIntensity));
   if (nightYawnStartAt > 0) {
     uint32_t yt = now - nightYawnStartAt;
-    NightYawnFrame ny = evaluateNightYawnPhase(yt, NIGHT_YAWN_DURATION_MS,
-                                               s_nightYawnTiltDir);
+    NightYawnFrame ny = evaluateNightYawnPhase(
+        yt, nyDurationMs, s_nightYawnTiltDir, redMot ? 0.0f : 1.0f,
+        s_nightYawnIntensity);
     if (ny.active) {
       if (!s_nightYawnSoundPlayed && yt >= NIGHT_YAWN_SOUND_DELAY_MS) {
         s_nightYawnSoundPlayed = true;
@@ -728,7 +733,7 @@ void updateIdleVariety() {
           FaceStateGuard g;
           faceTgt.headTilt = ny.tiltDeg * 0.5f;
         }
-        if (!s_nightYawnBlinkTriggered && yt >= 2200UL) {
+        if (!s_nightYawnBlinkTriggered && yt >= (nyDurationMs * 2200UL) / 2600UL) {
           s_nightYawnBlinkTriggered = true;
           if (!eyeBlinking && !emotionSuppressesBlink(currentEmotion)) {
             startBlinkCycle(now);
@@ -750,9 +755,11 @@ void updateIdleVariety() {
     }
   } else {
     struct tm ti;
+    bool allowYawnNow = !isSpeechPlaying() && !busyProcessing &&
+                        !startRecording && !isRobotTimerActive();
     bool isNight = timeSynced && getCachedLocalTm(ti) &&
                    isNightYawnHour(true, ti.tm_hour, NIGHT_YAWN_START_HOUR,
-                                   NIGHT_YAWN_END_HOUR);
+                                   NIGHT_YAWN_END_HOUR, allowYawnNow);
     if (!isNight) {
       nextNightYawnAt = 0;
     } else {
@@ -771,18 +778,23 @@ void updateIdleVariety() {
                        (idleCameoStartAt.load() != 0) ||
                        (idleSqueezeEnd != 0) || sleepyWakeIsActive() ||
                        sleepyFallAsleepIsActive() || inCircadianSleep ||
-                       manualSleep || busyProcessing || isSpeechPlaying() ||
-                       startRecording || isRobotTimerRinging() ||
+                       manualSleep || isRobotTimerRinging() ||
                        isReminderRinging();
         if (blocked) {
           nextNightYawnAt = now + NIGHT_YAWN_RETRY_MS;
           if (nextNightYawnAt == 0)
             nextNightYawnAt = 1;
         } else {
-          nightYawnStartAt = now ? now : 1;
-          s_nightYawnSoundPlayed = false;
-          s_nightYawnBlinkTriggered = false;
-          s_nightYawnTiltDir = (random(0, 2) == 0) ? -1.0f : 1.0f;
+          float prob = nightYawnProbability01(ti.tm_hour, ti.tm_min,
+                                              NIGHT_YAWN_START_HOUR,
+                                              NIGHT_YAWN_END_HOUR);
+          if (random(0, 100) < (long)(prob * 100.0f + 0.5f)) {
+            nightYawnStartAt = now ? now : 1;
+            s_nightYawnSoundPlayed = false;
+            s_nightYawnBlinkTriggered = false;
+            s_nightYawnTiltDir = (random(0, 2) == 0) ? -1.0f : 1.0f;
+            s_nightYawnIntensity = 0.55f + 0.045f * (float)random(0, 11);
+          }
           nextNightYawnAt =
               now + nightYawnSampleGapMs(NIGHT_YAWN_MIN_GAP_MS,
                                          NIGHT_YAWN_MEAN_GAP_MS,
@@ -797,7 +809,7 @@ void updateIdleVariety() {
 #endif
 
   // 6. Living-Pet Idle Cameo Rotation (Chai, Cookie, Sneeze, Bubble, Book, Lo-Fi, Stretch)
-  if (redMot || isKiwiAngry() || isKiwiHungry()) {
+  if (redMot || isKiwiAngry() || isKiwiHungry() || isRobotTimerActive()) {
     idleCameoStartAt.store(0);
     idleCameoType.store(CAMEO_NONE);
     s_rawCameoWeight = 0.0f;
@@ -808,6 +820,15 @@ void updateIdleVariety() {
         nextIdleCameoAt = 1;
     }
     uint32_t cameoT0 = idleCameoStartAt.load();
+    if (cameoT0 != 0 && touchT.state) {
+      // Caught mid-cameo by touch -> surprised "pakda gaya" reaction!
+      idleCameoStartAt.store(0);
+      idleCameoType.store(CAMEO_NONE);
+      s_rawCameoWeight = 0.0f;
+      triggerTouchBlink(now);
+      showEmotionFor(EMOTION_SURPRISED, 1100UL);
+      return;
+    }
     if (cameoT0 == 0 && (int32_t)(now - nextIdleCameoAt) >= 0 && !eyeBlinking &&
         idleSqueezeEnd == 0 && deskSighStartAt == 0 && idleYawnStartAt == 0
 #if FACE_NIGHT_YAWN
@@ -815,12 +836,20 @@ void updateIdleVariety() {
 #endif
     ) {
       uint8_t nextT = (uint8_t)random((int)CAMEO_CHAI, (int)CAMEO_COUNT);
-      if (hasValidWeatherData()) {
-        if (weatherCode >= 51 && random(0, 100) < 65) {
-          nextT = (random(0, 2) == 0) ? (uint8_t)CAMEO_CHAI : (uint8_t)CAMEO_BOOK;
-        } else if (weatherCode <= 1 && random(0, 100) < 50) {
-          nextT = (uint8_t)CAMEO_STRETCH;
-        }
+      struct tm cTm;
+      int curHour = (timeSynced && getCachedLocalTm(cTm)) ? cTm.tm_hour : -1;
+      if (hasValidWeatherData() && weatherCode >= 51 && random(0, 100) < 65) {
+        nextT = (random(0, 2) == 0) ? (uint8_t)CAMEO_CHAI : (uint8_t)CAMEO_BOOK;
+      } else if (curHour >= 6 && curHour < 11 && random(0, 100) < 55) {
+        nextT = (random(0, 2) == 0) ? (uint8_t)CAMEO_CHAI : (uint8_t)CAMEO_STRETCH;
+      } else if ((curHour >= 21 || (curHour >= 0 && curHour < 5)) &&
+                 random(0, 100) < 60) {
+        nextT = (random(0, 2) == 0) ? (uint8_t)CAMEO_BOOK : (uint8_t)CAMEO_LOFI;
+      } else if (getHungerRemainingSec() > 0 && getHungerRemainingSec() <= 1800 &&
+                 random(0, 100) < 50) {
+        nextT = (uint8_t)CAMEO_COOKIE;
+      } else if (hasValidWeatherData() && weatherCode <= 1 && random(0, 100) < 50) {
+        nextT = (random(0, 2) == 0) ? (uint8_t)CAMEO_STRETCH : (uint8_t)CAMEO_BUBBLE;
       }
       if ((CAMEO_COUNT - 1) > 1 && nextT == s_lastAutonomousCameo) {
         nextT = (uint8_t)(CAMEO_CHAI +
@@ -856,6 +885,23 @@ void updateIdleVariety() {
       idleCameoStartAt.store(0);
       idleCameoType.store(CAMEO_NONE);
       s_rawCameoWeight = 0.0f;
+    }
+  }
+
+  if (currentEmotion == EMOTION_IDLE && !inCircadianSleep && !manualSleep &&
+      !busyProcessing && !isSpeechPlaying() && !startRecording &&
+      !showClockScreen && !showWeatherScreen) {
+    uint16_t milestone = moodConsumeStreakMilestone();
+    if (milestone == 7 || milestone == 30) {
+      showEmotionFor(EMOTION_PARTY, 5000);
+      soundPetPlayful();
+    } else {
+      MoodBucket mb = moodGetBucket();
+      if (mb == MOOD_SAD) {
+        rawSleepyDroop = fmaxf(rawSleepyDroop, 1.5f);
+      } else if (mb == MOOD_HAPPY || mb == MOOD_EXCITED) {
+        rawYawnCheek = fmaxf(rawYawnCheek, 1.2f);
+      }
     }
   }
 

@@ -23,5 +23,7 @@ String buildRemindersJson();
 void checkReminders();
 bool isReminderRinging();
 void stopReminderAlarm();
+bool snoozeReminder(uint32_t snoozeSec = 300);
 String getRingingReminderLabel();
 void getRingingReminderTime(uint8_t &outHour, uint8_t &outMin);
+uint32_t getNextReminderSeconds();

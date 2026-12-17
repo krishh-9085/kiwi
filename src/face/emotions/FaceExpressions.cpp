@@ -21,6 +21,15 @@ FaceState faceNow, faceTgt;
 std::atomic<uint32_t> emotionStartedAt{0};
 std::atomic<ThinkMood> thinkMood{THINK_QUIZZICAL_RIGHT};
 static std::atomic<uint32_t> s_holdFaceDeadline{0};
+static std::atomic<uint32_t> s_emotionGen{1};
+static std::atomic<uint8_t> s_activePrio{EMO_PRIO_IDLE_MOOD};
+static std::atomic<float> s_lastAppliedIntensity{1.0f};
+static std::atomic<bool> s_wasAngry{false};
+
+static constexpr size_t kEmotionHistoryCap = 8;
+static EmotionHistoryEntry s_emotionHistory[kEmotionHistoryCap] = {};
+static size_t s_emotionHistHead = 0;
+static size_t s_emotionHistCount = 0;
 
 static ThinkMood pickNextThinkMoodUnlocked() {
   uint8_t cur = (uint8_t)thinkMood.load();
@@ -30,10 +39,66 @@ static ThinkMood pickNextThinkMoodUnlocked() {
 }
 extern volatile int8_t pendingSound;
 
-static portMUX_TYPE s_faceStateMux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_faceInitMux = portMUX_INITIALIZER_UNLOCKED;
+static StaticSemaphore_t s_faceMutexBuf;
+static SemaphoreHandle_t s_faceMutex = nullptr;
 
-void faceStateLock() { portENTER_CRITICAL(&s_faceStateMux); }
-void faceStateUnlock() { portEXIT_CRITICAL(&s_faceStateMux); }
+static inline SemaphoreHandle_t getFaceMutex() {
+  if (s_faceMutex == nullptr) {
+    portENTER_CRITICAL(&s_faceInitMux);
+    if (s_faceMutex == nullptr) {
+      s_faceMutex = xSemaphoreCreateRecursiveMutexStatic(&s_faceMutexBuf);
+    }
+    portEXIT_CRITICAL(&s_faceInitMux);
+  }
+  return s_faceMutex;
+}
+
+void faceStateLock() {
+  if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
+    xSemaphoreTakeRecursive(getFaceMutex(), portMAX_DELAY);
+  }
+}
+
+void faceStateUnlock() {
+  if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING && s_faceMutex != nullptr) {
+    xSemaphoreGiveRecursive(s_faceMutex);
+  }
+}
+
+static inline uint32_t makeDeadline(uint32_t now, uint32_t durMs) {
+  uint32_t dl = now + durMs;
+  return (dl == 0) ? 1 : dl;
+}
+
+static inline void clearAllEmotionDeadlines() {
+  s_holdFaceDeadline.store(0);
+  emotionAutoReturnAt.store(0);
+  returnIdleAt.store(0);
+}
+
+static void recordEmotionHistoryUnlocked(Emotion e, EmotionSource src,
+                                         uint32_t now) {
+  s_emotionHistory[s_emotionHistHead] = {e, src, now};
+  s_emotionHistHead = (s_emotionHistHead + 1) % kEmotionHistoryCap;
+  if (s_emotionHistCount < kEmotionHistoryCap) {
+    s_emotionHistCount++;
+  }
+}
+
+size_t getEmotionHistory(EmotionHistoryEntry *out, size_t maxEntries) {
+  if (!out || maxEntries == 0)
+    return 0;
+  FaceStateGuard guard;
+  size_t count = (s_emotionHistCount < maxEntries) ? s_emotionHistCount
+                                                   : maxEntries;
+  for (size_t i = 0; i < count; i++) {
+    size_t idx = (s_emotionHistHead + kEmotionHistoryCap - 1 - i) %
+                 kEmotionHistoryCap;
+    out[i] = s_emotionHistory[idx];
+  }
+  return count;
+}
 
 void faceStateSnapshot(FaceRenderState &out) {
   faceStateLock();
@@ -60,7 +125,6 @@ void setFlourish(Flourish fl, uint32_t t0) {
   flourish = fl;
 }
 
-
 void setFace(float w, float h, float gap, float y, float r, float lidIn,
              float lidOut, float cheek, float blush) {
   FaceStateGuard guard;
@@ -73,22 +137,67 @@ static bool emotionSkipsTransitionBlink(Emotion e) {
          e == EMOTION_SURPRISED || e == EMOTION_SCARED || e == EMOTION_DEAD;
 }
 
-void setEmotion(Emotion e) { setEmotionWithIntensity(e, 1.0f); }
-
-
-void setEmotionWithIntensity(Emotion e, float intensity) {
-  if (intensity < 0.0f)
+bool requestEmotion(const EmotionRequest &reqIn) {
+  Emotion e = reqIn.emotion;
+  float intensity = reqIn.intensity;
+  // Guard against NaN and out-of-range intensity
+  if (!(intensity >= 0.0f))
     intensity = 0.0f;
   else if (intensity > 1.0f)
     intensity = 1.0f;
+
+  uint32_t now = millis();
+  Emotion prev = currentEmotion.load();
+  uint8_t curPrio = s_activePrio.load();
+
+  // Respect higher-priority active emotion unless returning to IDLE or
+  // preempted by equal/higher priority (or deadline already expired).
+  if (e != EMOTION_IDLE && prev != EMOTION_IDLE &&
+      (uint8_t)reqIn.priority < curPrio) {
+    uint32_t dl = s_holdFaceDeadline.load();
+    uint32_t ar = emotionAutoReturnAt.load();
+    uint32_t ri = returnIdleAt.load();
+    bool stillActive = (dl != 0 && (int32_t)(now - dl) < 0) ||
+                       (ar != 0 && (int32_t)(now - ar) < 0) ||
+                       (ri != 0 && (int32_t)(now - ri) < 0) ||
+                       (prev == EMOTION_ERROR && errorFaceUntil.load() != 0 &&
+                        (int32_t)(now - errorFaceUntil.load()) < 0);
+    if (stillActive) {
+      return false;
+    }
+  }
+
+  // Same emotion + same intensity early-return (avoids resetting timers/moods)
+  float prevIntensity = s_lastAppliedIntensity.load();
+  if (e == prev && fabsf(intensity - prevIntensity) < 0.01f &&
+      e != EMOTION_THINKING && e != EMOTION_PETTED) {
+    if (reqIn.durationMs > 0 && e != EMOTION_IDLE && e != EMOTION_SLEEPING) {
+      uint32_t dl = makeDeadline(now, reqIn.durationMs);
+      s_holdFaceDeadline.store(dl);
+      emotionAutoReturnAt.store(dl);
+      returnIdleAt.store(dl);
+      s_activePrio.store((uint8_t)reqIn.priority);
+    }
+    return true;
+  }
+
   if (e == EMOTION_SLEEPING) {
     sleepyWakeCancel();
-  } else if (!sleepyFallAsleepIsActive()) {
+  } else if (sleepyFallAsleepIsActive()) {
     sleepyFallAsleepCancel();
   }
-  uint32_t now = millis();
+
+  // Clear stale deadlines from previous emotion so old timers never cut off new ones
+  clearAllEmotionDeadlines();
+  if (e != EMOTION_ERROR) {
+    errorFaceUntil.store(0);
+  }
+  s_emotionGen.fetch_add(1);
+  s_lastAppliedIntensity.store(intensity);
+  s_activePrio.store((e == EMOTION_IDLE) ? (uint8_t)EMO_PRIO_IDLE_MOOD
+                                         : (uint8_t)reqIn.priority);
+
   uint32_t lookJitter = (e == EMOTION_IDLE) ? (uint32_t)random(0, 500) : 0;
-  Emotion prev = currentEmotion.load();
   {
     FaceStateGuard guard;
     prev = currentEmotion.load();
@@ -97,6 +206,7 @@ void setEmotionWithIntensity(Emotion e, float intensity) {
       if (e == EMOTION_THINKING) {
         thinkMood = pickNextThinkMoodUnlocked();
       }
+      recordEmotionHistoryUnlocked(e, reqIn.source, now);
     }
     currentEmotion = e;
     emotionStartedAt = now;
@@ -107,14 +217,16 @@ void setEmotionWithIntensity(Emotion e, float intensity) {
       blendFaceTargetsWithNeutral(intensity);
     }
     if (e == EMOTION_IDLE) {
-      s_holdFaceDeadline.store(0);
-      emotionAutoReturnAt = 0;
       nextIdleLookAt = now + 300 + lookJitter;
-    } else if (e == EMOTION_SLEEPING || e == EMOTION_LISTENING) {
-      s_holdFaceDeadline.store(0);
-    } else if (e == EMOTION_SURPRISED && returnIdleAt == 0 &&
-               emotionAutoReturnAt == 0) {
-      emotionAutoReturnAt = now + 3000;
+    } else if (reqIn.durationMs > 0 && e != EMOTION_SLEEPING) {
+      uint32_t dl = makeDeadline(now, reqIn.durationMs);
+      s_holdFaceDeadline.store(dl);
+      emotionAutoReturnAt.store(dl);
+      returnIdleAt.store(dl);
+    } else if (e == EMOTION_SURPRISED) {
+      uint32_t dl = makeDeadline(now, 3000);
+      emotionAutoReturnAt.store(dl);
+      returnIdleAt.store(dl);
     }
   }
   moodSetTargetForEmotion(e, intensity);
@@ -128,6 +240,19 @@ void setEmotionWithIntensity(Emotion e, float intensity) {
   if (e != EMOTION_IDLE && !isTriggeringIdleMood()) {
     resetIdleMoodTimer();
   }
+  return true;
+}
+
+void setEmotion(Emotion e) { setEmotionWithIntensity(e, 1.0f); }
+
+void setEmotionWithIntensity(Emotion e, float intensity) {
+  EmotionRequest req;
+  req.emotion = e;
+  req.intensity = intensity;
+  req.durationMs = 0;
+  req.priority = (e == EMOTION_IDLE) ? EMO_PRIO_IDLE_MOOD : EMO_PRIO_SYSTEM;
+  req.source = isTriggeringIdleMood() ? EMO_SRC_IDLE_MOOD : EMO_SRC_SYSTEM;
+  requestEmotion(req);
 }
 
 void faceTargetsForEmotion(Emotion e, PetMood pm) {
@@ -135,25 +260,39 @@ void faceTargetsForEmotion(Emotion e, PetMood pm) {
   faceTargetsForEmotionUnlocked(e, pm);
 }
 
-
 void maybeChangeEmotion() {
-  if (showClockScreen || showWeatherScreen || showReminderScreen ||
-      bannerActive || isReminderRinging() || isRobotTimerRinging())
-    return;
+  bool overlayActive = showClockScreen || showWeatherScreen ||
+                       showReminderScreen || bannerActive ||
+                       isReminderRinging() || isRobotTimerRinging();
   if (isKiwiAngry()) {
+    s_wasAngry.store(true);
+    if (overlayActive)
+      return;
     if (!busyProcessing && !startRecording && !isSpeechPlaying() &&
         !isTonePlaying() && currentEmotion != EMOTION_ANGRY) {
       setEmotion(EMOTION_ANGRY);
     }
     return;
+  } else if (s_wasAngry.exchange(false)) {
+    if (currentEmotion.load() == EMOTION_ANGRY) {
+      s_activePrio.store(EMO_PRIO_IDLE_MOOD);
+      setEmotion(EMOTION_IDLE);
+    }
   }
+  if (overlayActive)
+    return;
+
   uint32_t now = millis();
-  if (errorFaceUntil != 0 && (int32_t)(now - errorFaceUntil) < 0)
-    return;
-  if (errorFaceUntil != 0 && (int32_t)(now - errorFaceUntil) >= 0) {
-    errorFaceUntil = 0;
-    setEmotion(EMOTION_IDLE);
-    return;
+  uint32_t errUntil = errorFaceUntil.load();
+  if (errUntil != 0) {
+    if ((int32_t)(now - errUntil) < 0)
+      return;
+    errorFaceUntil.store(0);
+    if (currentEmotion.load() == EMOTION_ERROR) {
+      s_activePrio.store(EMO_PRIO_IDLE_MOOD);
+      setEmotion(EMOTION_IDLE);
+      return;
+    }
   }
   if (bootInfoUntil != 0 && (int32_t)(now - bootInfoUntil) < 0)
     return;
@@ -162,14 +301,17 @@ void maybeChangeEmotion() {
   if (isSpeechPlaying())
     return;
   if (s_holdFaceDeadline.load() == 0) {
-    if (emotionAutoReturnAt != 0 && (int32_t)(now - emotionAutoReturnAt) >= 0) {
-      emotionAutoReturnAt = 0;
-      returnIdleAt = 0;
+    uint32_t ar = emotionAutoReturnAt.load();
+    if (ar != 0 && (int32_t)(now - ar) >= 0) {
+      clearAllEmotionDeadlines();
+      s_activePrio.store(EMO_PRIO_IDLE_MOOD);
       setEmotion(EMOTION_IDLE);
       return;
     }
-    if (returnIdleAt != 0 && (int32_t)(now - returnIdleAt) >= 0) {
-      returnIdleAt = 0;
+    uint32_t ri = returnIdleAt.load();
+    if (ri != 0 && (int32_t)(now - ri) >= 0) {
+      clearAllEmotionDeadlines();
+      s_activePrio.store(EMO_PRIO_IDLE_MOOD);
       setEmotion(EMOTION_IDLE);
       return;
     }
@@ -212,9 +354,8 @@ void checkHoldFaceExpiry(uint32_t now) {
   if (dl == 0)
     return;
   if (cancelRequest.load() || (int32_t)(now - dl) >= 0) {
-    s_holdFaceDeadline.store(0);
-    emotionAutoReturnAt = 0;
-    returnIdleAt = 0;
+    clearAllEmotionDeadlines();
+    s_activePrio.store(EMO_PRIO_IDLE_MOOD);
     if (!startRecording.load() && currentEmotion.load() != EMOTION_IDLE &&
         currentEmotion.load() != EMOTION_SLEEPING) {
       setEmotion(EMOTION_IDLE);
@@ -234,15 +375,13 @@ void holdFaceBlocking(uint32_t ms) {
 
 void holdFace(uint32_t ms) {
   if (ms == 0 || cancelRequest.load()) {
-    s_holdFaceDeadline.store(0);
+    clearAllEmotionDeadlines();
     return;
   }
-  uint32_t deadline = millis() + ms;
-  if (deadline == 0)
-    deadline = 1;
+  uint32_t deadline = makeDeadline(millis(), ms);
   s_holdFaceDeadline.store(deadline);
-  emotionAutoReturnAt = deadline;
-  returnIdleAt = deadline;
+  emotionAutoReturnAt.store(deadline);
+  returnIdleAt.store(deadline);
 }
 
 void showEmotionFor(Emotion e, uint32_t ms) {
@@ -250,10 +389,13 @@ void showEmotionFor(Emotion e, uint32_t ms) {
     FaceStateGuard guard;
     thinkMood = pickNextThinkMoodUnlocked();
   }
-  setEmotion(e);
-  if (e != EMOTION_SLEEPING) {
-    holdFace(ms);
-  }
+  EmotionRequest req;
+  req.emotion = e;
+  req.intensity = 1.0f;
+  req.durationMs = (e != EMOTION_SLEEPING) ? ms : 0;
+  req.priority = EMO_PRIO_SYSTEM;
+  req.source = EMO_SRC_SYSTEM;
+  requestEmotion(req);
 }
 
 void showPetMood(PetMood m, uint32_t ms) {
@@ -266,7 +408,13 @@ void showPetMood(PetMood m, uint32_t ms) {
     flourishT0 = now;
     flourish = fl;
   }
-  setEmotion(EMOTION_PETTED);
+  EmotionRequest req;
+  req.emotion = EMOTION_PETTED;
+  req.intensity = 1.0f;
+  req.durationMs = ms;
+  req.priority = EMO_PRIO_TOUCH;
+  req.source = EMO_SRC_TOUCH;
+  requestEmotion(req);
   switch (m) {
   case PET_LOVE:
     soundPetLove();
@@ -299,7 +447,6 @@ void showPetMood(PetMood m, uint32_t ms) {
     soundPetSurprised();
     break;
   }
-  holdFace(ms);
 }
 
 bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
@@ -311,53 +458,58 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
     return false;
   }
   String e = String(parsedName);
-  static const struct EmoteName {
+  using SoundFn = void (*)();
+  static const struct EmoteEntry {
     const char *n;
     Emotion e;
-  } emotes[] = {{"idle", EMOTION_IDLE},
-                {"listening", EMOTION_LISTENING},
-                {"thinking", EMOTION_THINKING},
-                {"speaking", EMOTION_SPEAKING},
-                {"happy", EMOTION_HAPPY},
-                {"excited", EMOTION_EXCITED},
-                {"sad", EMOTION_SAD},
-                {"confused", EMOTION_CONFUSED},
-                {"angry", EMOTION_ANGRY},
-                {"sleeping", EMOTION_SLEEPING},
-                {"error", EMOTION_ERROR},
-                {"surprised", EMOTION_SURPRISED},
-                {"wink", EMOTION_WINK},
-                {"smug", EMOTION_SMUG},
-                {"curious", EMOTION_CURIOUS},
-                {"bored", EMOTION_BORED},
-                {"laughing", EMOTION_LAUGHING},
-                {"scared", EMOTION_SCARED},
-                {"suspicious", EMOTION_SUSPICIOUS},
-                {"relieved", EMOTION_HAPPY},
-                {"calm", EMOTION_HAPPY},
-                {"proud", EMOTION_PROUD},
-                {"dizzy", EMOTION_DIZZY},
-                {"lovestruck", EMOTION_HEARTS},
-                {"love", EMOTION_HEARTS},
-                {"evil", EMOTION_EVIL},
-                {"devil", EMOTION_EVIL},
-                {"crying", EMOTION_CRYING},
-                {"cry", EMOTION_CRYING},
-                {"hearts", EMOTION_HEARTS},
-                {"heart", EMOTION_HEARTS},
-                {"dead", EMOTION_DEAD},
-                {"ko", EMOTION_DEAD},
-                {"cool", EMOTION_COOL},
-                {"shades", EMOTION_COOL},
-                {"shocked", EMOTION_SURPRISED},
-                {"gasp", EMOTION_SURPRISED},
-                {"singing", EMOTION_SINGING},
-                {"music", EMOTION_SINGING},
-                {"party", EMOTION_PARTY},
-                {"celebrate", EMOTION_PARTY},
-                {"nervous", EMOTION_NERVOUS},
-                {"cute", EMOTION_CUTE},
-                {"puppy", EMOTION_CUTE}};
+    uint32_t defaultMs;
+    SoundFn soundFn;
+  } emotes[] = {
+      {"idle", EMOTION_IDLE, 0, nullptr},
+      {"listening", EMOTION_LISTENING, 4000, nullptr},
+      {"thinking", EMOTION_THINKING, 4000, nullptr},
+      {"speaking", EMOTION_SPEAKING, 4000, nullptr},
+      {"happy", EMOTION_HAPPY, 4000, soundPetPlayful},
+      {"excited", EMOTION_EXCITED, 4000, soundPetSparkle},
+      {"sad", EMOTION_SAD, 4000, soundPetShy},
+      {"confused", EMOTION_CONFUSED, 4000, nullptr},
+      {"angry", EMOTION_ANGRY, 4000, nullptr},
+      {"sleeping", EMOTION_SLEEPING, 0, nullptr},
+      {"error", EMOTION_ERROR, 4000, soundError},
+      {"surprised", EMOTION_SURPRISED, 4000, soundPetSparkle},
+      {"wink", EMOTION_WINK, 4000, nullptr},
+      {"smug", EMOTION_SMUG, 4000, nullptr},
+      {"curious", EMOTION_CURIOUS, 4000, nullptr},
+      {"bored", EMOTION_BORED, 4000, nullptr},
+      {"laughing", EMOTION_LAUGHING, 5000, soundLaughing},
+      {"scared", EMOTION_SCARED, 4000, nullptr},
+      {"suspicious", EMOTION_SUSPICIOUS, 4000, nullptr},
+      {"relieved", EMOTION_HAPPY, 4000, soundPetPlayful},
+      {"calm", EMOTION_HAPPY, 4000, soundPetPlayful},
+      {"proud", EMOTION_PROUD, 4000, soundPetProud},
+      {"dizzy", EMOTION_DIZZY, 4000, nullptr},
+      {"lovestruck", EMOTION_HEARTS, 4000, soundPetLove},
+      {"love", EMOTION_HEARTS, 4000, soundPetLove},
+      {"evil", EMOTION_EVIL, 4000, nullptr},
+      {"devil", EMOTION_EVIL, 4000, nullptr},
+      {"crying", EMOTION_CRYING, 5000, soundCrying},
+      {"cry", EMOTION_CRYING, 5000, soundCrying},
+      {"hearts", EMOTION_HEARTS, 4000, soundPetLove},
+      {"heart", EMOTION_HEARTS, 4000, soundPetLove},
+      {"dead", EMOTION_DEAD, 4000, soundError},
+      {"ko", EMOTION_DEAD, 4000, soundError},
+      {"cool", EMOTION_COOL, 4000, soundPetProud},
+      {"shades", EMOTION_COOL, 4000, soundPetProud},
+      {"shocked", EMOTION_SURPRISED, 4000, soundPetSparkle},
+      {"gasp", EMOTION_SURPRISED, 4000, soundPetSparkle},
+      {"singing", EMOTION_SINGING, 4000, soundPetGiggle},
+      {"music", EMOTION_SINGING, 4000, soundPetGiggle},
+      {"party", EMOTION_PARTY, 4000, soundPetPlayful},
+      {"celebrate", EMOTION_PARTY, 4000, soundPetPlayful},
+      {"nervous", EMOTION_NERVOUS, 4000, nullptr},
+      {"cute", EMOTION_CUTE, 4000, soundPetKiss},
+      {"puppy", EMOTION_CUTE, 4000, soundPetKiss},
+  };
   for (const auto &m : emotes) {
     if (e == m.n) {
       bool wasOverlay = showClockScreen.load() || showWeatherScreen.load();
@@ -368,79 +520,60 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
       if (m.e == EMOTION_SLEEPING) {
         startManualSleep();
         return true;
-      } else {
+      }
+      if (manualSleep || inCircadianSleep || sleepyFallAsleepIsActive() ||
+          currentEmotion.load() == EMOTION_SLEEPING) {
         wakeKiwiFromSleep(false, CIRCADIAN_TEMP_WAKE_MS, false);
       }
       if (m.e == EMOTION_THINKING && currentEmotion.load() == EMOTION_THINKING) {
         FaceStateGuard guard;
         thinkMood = pickNextThinkMoodUnlocked();
       }
-      setEmotionWithIntensity(m.e, intensity);
+      EmotionRequest req;
+      req.emotion = m.e;
+      req.intensity = intensity;
+      req.durationMs = (m.e == EMOTION_IDLE)
+                           ? 0
+                           : (holdMs > 0 ? holdMs : m.defaultMs);
+      req.priority = EMO_PRIO_LLM;
+      req.source = EMO_SRC_LLM;
+      requestEmotion(req);
       if (wasOverlay && m.e == EMOTION_IDLE) {
         updateDisplayBrightnessMode();
       }
-      if (m.e == EMOTION_IDLE) {
-        emotionAutoReturnAt = 0;
-        returnIdleAt = 0;
-      } else {
-        uint32_t dur =
-            (holdMs > 0 ? holdMs
-                        : (m.e == EMOTION_CRYING
-                               ? 5000
-                               : (m.e == EMOTION_LAUGHING ? 5000 : 4000)));
-        emotionAutoReturnAt = millis() + dur;
-        returnIdleAt = millis() + dur;
-      }
-      if (withSound && m.e != EMOTION_SLEEPING) {
-        if (m.e == EMOTION_HAPPY || m.e == EMOTION_PARTY)
-          soundPetPlayful();
-        else if (m.e == EMOTION_EXCITED || m.e == EMOTION_SURPRISED)
-          soundPetSparkle();
-        else if (m.e == EMOTION_CRYING)
-          soundCrying();
-        else if (m.e == EMOTION_SAD)
-          soundPetShy();
-        else if (m.e == EMOTION_DEAD || m.e == EMOTION_ERROR)
-          soundError();
-        else if (m.e == EMOTION_COOL || m.e == EMOTION_PROUD)
-          soundPetProud();
-        else if (m.e == EMOTION_LAUGHING)
-          soundLaughing();
-        else if (m.e == EMOTION_SINGING)
-          soundPetGiggle();
-        else if (m.e == EMOTION_HEARTS)
-          soundPetLove();
-        else if (m.e == EMOTION_CUTE)
-          soundPetKiss();
+      if (withSound && m.soundFn != nullptr) {
+        m.soundFn();
       }
       return true;
     }
   }
+  static const struct PetMoodEntry {
+    const char *n;
+    PetMood mood;
+  } petMoods[] = {
+      {"giggle", PET_GIGGLE},   {"shy", PET_SHY},
+      {"sparkle", PET_SPARKLE}, {"kiss", PET_KISS},
+      {"cuddle", PET_CUDDLE},   {"playful", PET_PLAYFUL},
+      {"sleepy", PET_SLEEPY},   {"proud_pet", PET_PROUD},
+  };
   int mood = -1;
-  if (e == "giggle")
-    mood = PET_GIGGLE;
-  else if (e == "shy")
-    mood = PET_SHY;
-  else if (e == "sparkle")
-    mood = PET_SPARKLE;
-  else if (e == "kiss")
-    mood = PET_KISS;
-  else if (e == "cuddle")
-    mood = PET_CUDDLE;
-  else if (e == "playful")
-    mood = PET_PLAYFUL;
-  else if (e == "sleepy")
-    mood = PET_SLEEPY;
-  else if (e == "proud_pet")
-    mood = PET_PROUD;
-  else if (e == "random")
+  if (e == "random") {
     mood = random(0, PET_MOOD_COUNT);
+  } else {
+    for (const auto &pm : petMoods) {
+      if (e == pm.n) {
+        mood = pm.mood;
+        break;
+      }
+    }
+  }
   if (mood >= 0) {
     if (showClockScreen)
       showClockScreen = false;
     if (showWeatherScreen)
       showWeatherScreen = false;
-    if (manualSleep || inCircadianSleep || sleepyFallAsleepIsActive()) {
+    if (manualSleep || inCircadianSleep || sleepyFallAsleepIsActive() ||
+        currentEmotion.load() == EMOTION_SLEEPING) {
       wakeKiwiFromSleep(false, CIRCADIAN_TEMP_WAKE_MS, false);
     } else {
       setOledDim(false);
@@ -454,8 +587,13 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
       flourishT0 = now;
       flourish = fl;
     }
-    setEmotion(EMOTION_PETTED);
-    emotionAutoReturnAt = millis() + (holdMs > 0 ? holdMs : 4000);
+    EmotionRequest req;
+    req.emotion = EMOTION_PETTED;
+    req.intensity = 1.0f;
+    req.durationMs = (holdMs > 0) ? holdMs : 4000;
+    req.priority = EMO_PRIO_LLM;
+    req.source = EMO_SRC_LLM;
+    requestEmotion(req);
     if (withSound)
       pendingSound = (int8_t)mood;
     return true;

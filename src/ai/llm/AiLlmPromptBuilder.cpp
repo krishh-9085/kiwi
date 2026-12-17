@@ -1,4 +1,5 @@
 #include "ai/llm/AiLlmService.h"
+#include "face/emotions/MoodState.h"
 
 #include "ai/shared/AiTransport.h"
 
@@ -86,30 +87,20 @@ static String getLlmRemindersContextPrompt() {
 }
 
 static String getReplyLangInstruction() {
-  bool isSerious = (normalizePersonalityMode(personalityMode) == "serious");
-  const char *lengthTone =
-      isSerious
-          ? "Simple greetings: 2 sentences. For questions, lists, counting, "
-            "tables, prayers, stories, poems, or recipes: give the COMPLETE "
-            "answer without skipping. Start DIRECTLY with the answer — NO "
-            "filler intros ('Ye lo', 'Sure', 'Suno'). No markdown."
-          : "Simple hi/bye: 2-3 natural sentences. For questions, stories, "
-            "lists, counting, tables, prayers/chalisa/aarti, poems, or "
-            "recipes: give the COMPLETE answer without stopping halfway. Start "
-            "DIRECTLY — NO filler intros ('Ye lo ek kahani', 'Sure, here is', "
-            "'Chalo sunata hoon'). No markdown.";
+  const char *directRule =
+      " Start DIRECTLY with the answer — no filler intros ('Ye lo', 'Sure', 'Chalo sunata hoon').";
   const char *genderRule =
       (replyLang == "en")
           ? " GENDER: Boy (he/him)."
           : " GENDER: Boy (ladka; use 'hoon/raha hoon/mera/gaya/karunga', never feminine).";
   if (replyLang == "en") {
-    return String(" LANG: Natural crisp English. ") + lengthTone + genderRule;
+    return String(" LANG: Natural crisp English.") + directRule + genderRule;
   }
   if (replyLang == "hi") {
-    return String(" LANG: Natural Hinglish/Hindi. ") + lengthTone + genderRule;
+    return String(" LANG: Natural Hinglish/Hindi.") + directRule + genderRule;
   }
-  return String(" LANG: Match user language (Hindi/Hinglish/English). ") +
-         lengthTone + genderRule;
+  return String(" LANG: Mirror user's language/script.") + directRule +
+         genderRule;
 }
 
 static String getSmartActionInstruction() {
@@ -155,6 +146,22 @@ String buildLlmSystemPrompt() {
   sys += getLlmTimeContextPrompt();
   sys += getLlmWeatherContextPrompt();
   sys += getLlmRemindersContextPrompt();
+  {
+    MoodBucket mb = moodGetBucket();
+    char reason[48] = {0};
+    moodGetLastReason(reason, sizeof(reason));
+    if (mb != MOOD_CALM || (reason[0] && strcmp(reason, "init") != 0 &&
+                            strcmp(reason, "neutral") != 0)) {
+      sys += " CURRENT MOOD: ";
+      sys += moodBucketName(mb);
+      if (reason[0]) {
+        sys += " (reason: ";
+        sys += reason;
+        sys += ")";
+      }
+      sys += ".";
+    }
+  }
   sys += getSmartActionInstruction();
   sys += getVoiceExpressionInstruction();
   return sys;

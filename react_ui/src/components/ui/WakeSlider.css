@@ -6,8 +6,9 @@
   --ws-gap: 4px;
   --ws-rest: 0.5;
 
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: center;
   gap: 12px;
   width: 100%;
   color: inherit;
@@ -29,6 +30,7 @@
   position: relative;
   display: flex;
   flex: 1 1 auto;
+  width: 100%;
   align-items: center;
   justify-content: space-between;
   gap: var(--ws-gap);
@@ -52,14 +54,11 @@
 
 .wake-slider__bar {
   position: relative;
-  flex: 1 1 0;
-  min-width: 1.5px;
-  max-width: 3.5px;
-  height: var(--ws-height);
-  border-radius: 2px;
+  flex: 0 0 3.5px;
+  width: 3.5px;
+  height: var(--ws-rest-px, 10px);
+  border-radius: 999px;
   background: var(--ws-track);
-  transform: scaleY(var(--ws-rest));
-  transform-origin: 50% 50%;
   transition: background-color 120ms ease, opacity 120ms ease;
 }
 
@@ -111,6 +110,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .wake-slider__bar {
-    transform: scaleY(var(--ws-rest)) !important;
+    height: var(--ws-rest-px, 10px) !important;
   }
 }

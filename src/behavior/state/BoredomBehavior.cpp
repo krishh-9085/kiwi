@@ -327,18 +327,15 @@ void checkAutonomousBoredom() {
     }
   }
 
-  // Detect fresh real user interaction (touch/voice/web) and restore 1x cadence
-  if (lastUserInteractionAt != s_lastBoredomTriggerAt &&
-      lastUserInteractionAt != s_lastSeenUserInteractionAt) {
-    s_lastSeenUserInteractionAt = lastUserInteractionAt;
-    if (s_unansweredIdleCount > 0) {
-      resetBoredomInterval();
-    }
-  }
-
+  // Detect fresh real user interaction (touch/voice/web) and reset boredom unconditionally
   if (lastUserInteractionAt != s_lastSeenUserInteractionAt) {
     s_lastSeenUserInteractionAt = lastUserInteractionAt;
     s_boredomAccum = 0;
+    s_lastBoredomAccumAt = now;
+    if (lastUserInteractionAt != s_lastBoredomTriggerAt &&
+        s_unansweredIdleCount > 0) {
+      resetBoredomInterval();
+    }
   }
 
   if (!boredomEnabled || isNightQuietTime()) {
@@ -519,8 +516,6 @@ void checkAutonomousBoredom() {
       }
 
       parseAndExecuteActions(thought, true);
-      recordRecentIdleThought(cleanThought);
-      lastLlmAnswer = cleanThought;
 
       if (returnIdleAt == 0 || (int32_t)(millis() - returnIdleAt) >= 0 ||
           currentEmotion == EMOTION_THINKING) {
@@ -528,11 +523,15 @@ void checkAutonomousBoredom() {
       }
 
       robotStateDesc = "Speaking...";
-      speakText(cleanThought);
+      bool spoken = speakText(cleanThought);
       if (cancelRequest) {
         Serial.println("[BOREDOM] Interrupted mid-speech");
         finalizeIdleSpeechExit(true);
         return;
+      }
+      if (spoken) {
+        recordRecentIdleThought(cleanThought);
+        lastLlmAnswer = cleanThought;
       }
       if (returnIdleAt == 0 || (int32_t)(millis() - returnIdleAt) >= 0) {
         setEmotion(EMOTION_HAPPY);

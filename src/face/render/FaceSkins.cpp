@@ -2,6 +2,7 @@
 #include "config/BehaviorConfig.h"
 #include "config/HardwareConfig.h"
 #include "face/core/FaceDisplay.h"
+#include "face/core/FaceMath.h"
 #include "face/emotions/FaceExpressions.h"
 #include "face/render/FaceSkinEmo.h"
 #include "hardware/audio/AudioEngine.h"
@@ -10,16 +11,11 @@
 #include <Adafruit_SSD1306.h>
 #include <math.h>
 
-static inline int minI(int a, int b) { return a < b ? a : b; }
-static inline int maxI(int a, int b) { return a > b ? a : b; }
-static inline float clampf(float v, float lo, float hi) {
-  return v < lo ? lo : (v > hi ? hi : v);
-}
-static inline float getDynamicPupilScale(float lo, float hi) {
+static inline float getDynamicPupilScale(Emotion emotion, float lo, float hi) {
   float s = faceNow.pupilScale;
   if (nightMode > 0)
     s += 0.10f;
-  if (currentEmotion.load() == EMOTION_LISTENING && soundLevelIsSpeechLocked())
+  if (emotion == EMOTION_LISTENING && soundLevelIsSpeechLocked())
     s += 0.10f;
   if (isSpeechPlaying())
     s += getSpeechStress() * 0.14f;
@@ -187,7 +183,7 @@ static void drawSkinHeartEye(int cx, int cy, int w, int h, bool pixelated) {
   }
 }
 
-static void drawKiwiStyleEye(int cx, int cy, int x0, int x1, int top, int bot,
+static void drawKiwiStyleEye(Emotion emotion, int cx, int cy, int x0, int x1, int top, int bot,
                              int w, int h, int r, int lidIn, int lidOut,
                              int cheek, bool isLeft, bool glint) {
   if (h <= 3) {
@@ -204,16 +200,18 @@ static void drawKiwiStyleEye(int cx, int cy, int x0, int x1, int top, int bot,
   display.fillRoundRect(x0, bot - rBottom * 2, w, rBottom * 2, rBottom,
                         SSD1306_WHITE);
 
-  // Dynamic pupil cutout (scales with emotional dilation and moves with 3D
-  // parallax; skip during high cheek closure so maskCheek never slices pupil)
-  if (cheek * 3 <= h) {
-    float pScale = getDynamicPupilScale(0.65f, 1.45f);
+  // Dynamic pupil cutout: smoothly scale down as cheek rises so it never pops off
+  int availH = h - maxI(0, cheek) - 2;
+  if (availH >= 4) {
+    float pScale = getDynamicPupilScale(emotion, 0.65f, 1.45f);
     int pw = (int)lroundf(w * 0.48f * pScale);
     if (pw < 5)
       pw = 5;
     if (pw > w - 4)
       pw = w - 4;
     int ph = (int)lroundf(h * 0.70f * pScale);
+    if (ph > availH)
+      ph = availH;
     if (ph < 4)
       ph = 4;
     if (ph > h - 4)
@@ -230,10 +228,11 @@ static void drawKiwiStyleEye(int cx, int cy, int x0, int x1, int top, int bot,
 
     int pupilShiftY = (int)lroundf(gazeY * 0.75f);
     int py = top + pupilShiftY;
+    int maxBot = bot - maxI(3, cheek + 1);
     if (py < top)
       py = top;
-    if (py + ph > bot - 3)
-      py = maxI(top, bot - 3 - ph);
+    if (py + ph > maxBot)
+      py = maxI(top, maxBot - ph);
 
     display.fillRect(px, py, pw, ph - pr, SSD1306_BLACK);
     display.fillRoundRect(px, py + ph - pr * 2, pw, pr * 2, pr, SSD1306_BLACK);
@@ -272,7 +271,7 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
   int bot = top + h;
 
   bool isHeartMood =
-      (h > 6) && (emotion == EMOTION_HEARTS ||
+      (h > 3) && (emotion == EMOTION_HEARTS ||
                   (emotion == EMOTION_PETTED && pm == PET_LOVE));
 
   // Crisp happy/wink closure once the cheek closes the lower eye:
@@ -295,8 +294,8 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
 
   // 1. KIWI EYES (Desk Buddy)
   if (skin == SKIN_KIWI) {
-    drawKiwiStyleEye(cx, cy, x0, x1, top, bot, w, h, r, lidIn, lidOut, cheek,
-                     isLeft, glint);
+    drawKiwiStyleEye(emotion, cx, cy, x0, x1, top, bot, w, h, r, lidIn, lidOut,
+                     cheek, isLeft, glint);
     return;
   }
 
@@ -309,6 +308,6 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
   }
 
   // DEFAULT FALLBACK: Reuse shared Kiwi eye renderer
-  drawKiwiStyleEye(cx, cy, x0, x1, top, bot, w, h, r, lidIn, lidOut, cheek,
-                   isLeft, glint);
+  drawKiwiStyleEye(emotion, cx, cy, x0, x1, top, bot, w, h, r, lidIn, lidOut,
+                   cheek, isLeft, glint);
 }

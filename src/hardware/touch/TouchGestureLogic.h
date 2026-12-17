@@ -14,15 +14,18 @@ enum TouchGestureEvent : uint8_t {
   GESTURE_HOLD_FEED,
   GESTURE_HOLD_CUE,
   GESTURE_HOLD_LISTEN,
-  GESTURE_HOLD_SLEEP_TOGGLE
+  GESTURE_HOLD_SLEEP_TOGGLE,
+  GESTURE_HOLD_REPEAT
 };
 
 struct TouchGestureState {
   bool state = false;
   bool lastRaw = false;
+  bool hasStarted = false;
   uint32_t changedAt = 0;
   uint32_t startedAt = 0;
   uint32_t lastReleaseAt = 0;
+  uint32_t lastRepeatAt = 0;
   uint8_t tapCount = 0;
   bool holdHandled = false;
   bool sleepHandled = false;
@@ -40,6 +43,7 @@ struct TouchGestureInput {
   uint32_t sleepHoldMs = 5000;
   uint32_t sleepWakeHoldMs = 2000;
   uint32_t tapCountResetMs = 400;
+  uint32_t holdRepeatMs = 0; // >0 enables periodic GESTURE_HOLD_REPEAT after hold
   bool isAsleep = false;
   bool isHungryOrAngry = false;
   bool isBusyOrOutputting = false;
@@ -48,9 +52,11 @@ struct TouchGestureInput {
 
 struct TouchGestureOutput {
   TouchGestureEvent event = GESTURE_NONE;
+  uint32_t eventMask = 0; // Bitmask of all events emitted in this step
   uint8_t tapCount = 0;
   uint32_t heldMs = 0;
   bool sleepHoldArmed = false;
+  bool sleepHoldCancelled = false;
 };
 
 // Pure, heap-free gesture state machine step (no Arduino dependencies).

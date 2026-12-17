@@ -61,9 +61,37 @@ static inline void emailUnlock() {
 }
 static std::atomic<bool> s_emailFetchRunning{false};
 static std::atomic<bool> s_pendingNewMailAlert{false};
+static std::atomic<uint32_t> s_pendingAlertAt{0};
 static std::atomic<bool> s_baselineReady{false};
+static std::atomic<uint8_t> s_consecutivePollFails{0};
 
-static String s_lastSeenMailId = "";
+static constexpr size_t kSeenMailCap = 16;
+static String s_seenMailIds[kSeenMailCap];
+static size_t s_seenMailHead = 0;
+
+static bool hasSeenMailId(const String &sig) {
+  if (!sig.length())
+    return false;
+  for (size_t i = 0; i < kSeenMailCap; i++) {
+    if (s_seenMailIds[i] == sig)
+      return true;
+  }
+  return false;
+}
+
+static void rememberSeenMailId(const String &sig) {
+  if (!sig.length() || hasSeenMailId(sig))
+    return;
+  s_seenMailIds[s_seenMailHead] = sig;
+  s_seenMailHead = (s_seenMailHead + 1) % kSeenMailCap;
+}
+
+static void clearSeenMailIds() {
+  for (size_t i = 0; i < kSeenMailCap; i++)
+    s_seenMailIds[i] = "";
+  s_seenMailHead = 0;
+}
+
 static String s_cardFrom = "";
 static String s_cardSubject = "";
 static int s_lastUnreadCount = 0;
@@ -73,7 +101,41 @@ static uint32_t s_lastPollAttemptAt = 0;
 static std::vector<KiwiEmailItem> s_cachedLatestMails;
 static uint32_t s_cachedLatestAt = 0;
 
-// Neutralizes prompt-injection brackets and masks 4..8 digit codes near OTP keywords
+static String maskDigitSequences(const String &in, bool maskSpaced) {
+  String s = in;
+  size_t i = 0;
+  while (i < s.length()) {
+    if (isdigit((unsigned char)s[i])) {
+      size_t j = i;
+      int digitCount = 0;
+      while (j < s.length()) {
+        if (isdigit((unsigned char)s[j])) {
+          digitCount++;
+          j++;
+        } else if (maskSpaced && (s[j] == ' ' || s[j] == '-') &&
+                   j + 1 < s.length() && isdigit((unsigned char)s[j + 1])) {
+          j++;
+        } else {
+          break;
+        }
+      }
+      bool leftOk = (i == 0) || !isalnum((unsigned char)s[i - 1]);
+      bool rightOk = (j >= s.length()) || !isalnum((unsigned char)s[j]);
+      if (leftOk && rightOk && digitCount >= 4 && digitCount <= 8) {
+        for (size_t k = i; k < j; k++) {
+          if (isdigit((unsigned char)s[k]))
+            s.setCharAt(k, '*');
+        }
+      }
+      i = j;
+    } else {
+      i++;
+    }
+  }
+  return s;
+}
+
+// Neutralizes prompt-injection brackets/directives and masks OTP/PIN codes
 static String sanitizeEmailText(const String &in, int maxChars) {
   String s = in;
   s.replace('[', '(');
@@ -84,38 +146,43 @@ static String sanitizeEmailText(const String &in, int maxChars) {
 
   String low = s;
   low.toLowerCase();
+  // Neutralize common prompt-injection phrases without brackets
+  if (low.indexOf("ignore previous") >= 0 ||
+      low.indexOf("ignore all") >= 0 ||
+      low.indexOf("disregard previous") >= 0 ||
+      low.indexOf("system prompt") >= 0) {
+    s = "[filtered] " + s;
+  }
+
   bool hasSensitiveOtpWord =
       (low.indexOf("otp") >= 0 || low.indexOf("one-time") >= 0 ||
-       low.indexOf("one time") >= 0 || low.indexOf("verification code") >= 0 ||
-       low.indexOf("verify code") >= 0 || low.indexOf("passcode") >= 0 ||
-       low.indexOf("auth code") >= 0 || low.indexOf("login code") >= 0 ||
-       low.indexOf("cvv") >= 0 || low.indexOf("pin ") >= 0 ||
-       low.indexOf(" pin") >= 0);
+       low.indexOf("one time") >= 0 || low.indexOf("verification") >= 0 ||
+       low.indexOf("verify") >= 0 || low.indexOf("passcode") >= 0 ||
+       low.indexOf("code") >= 0 || low.indexOf("cvv") >= 0 ||
+       low.indexOf("pin ") >= 0 || low.indexOf(" pin") >= 0 ||
+       low.indexOf("pin:") >= 0 || low.indexOf("2fa") >= 0 ||
+       low.indexOf("mfa") >= 0 || low.indexOf("aapka") >= 0);
 
   if (hasSensitiveOtpWord) {
-    size_t i = 0;
-    while (i < s.length()) {
-      if (isdigit((unsigned char)s[i])) {
-        size_t j = i;
-        while (j < s.length() && isdigit((unsigned char)s[j])) {
-          j++;
-        }
-        size_t len = j - i;
-        bool leftOk = (i == 0) || !isalnum((unsigned char)s[i - 1]);
-        bool rightOk = (j >= s.length()) || !isalnum((unsigned char)s[j]);
-        if (leftOk && rightOk && len >= 4 && len <= 8) {
-          for (size_t k = i; k < j; k++) {
-            s.setCharAt(k, '*');
-          }
-        }
-        i = j;
-      } else {
-        i++;
-      }
-    }
+    s = maskDigitSequences(s, true);
   }
 
   return utf8Truncate(s, maxChars);
+}
+
+static bool isImportantEmail(const String &from, const String &subject) {
+  String hay = from + " " + subject;
+  hay.toLowerCase();
+  static const char *const kKw[] = {
+      "placement", "tnp",       "t&p",      "interview", "shortlist",
+      "offer",     "assessment","test",     "exam",      "deadline",
+      "urgent",    "college",   "university","recruiter","hiring",
+      "internship"};
+  for (const char *kw : kKw) {
+    if (hay.indexOf(kw) >= 0)
+      return true;
+  }
+  return false;
 }
 
 static void skipWs(const String &s, size_t &i) {
@@ -137,8 +204,13 @@ static void appendUtf8Codepoint(String &out, uint32_t cp) {
   } else if (cp < 0x800) {
     out += (char)(0xC0 | (cp >> 6));
     out += (char)(0x80 | (cp & 0x3F));
-  } else {
+  } else if (cp < 0x10000UL) {
     out += (char)(0xE0 | (cp >> 12));
+    out += (char)(0x80 | ((cp >> 6) & 0x3F));
+    out += (char)(0x80 | (cp & 0x3F));
+  } else if (cp <= 0x10FFFFUL) {
+    out += (char)(0xF0 | (cp >> 18));
+    out += (char)(0x80 | ((cp >> 12) & 0x3F));
     out += (char)(0x80 | ((cp >> 6) & 0x3F));
     out += (char)(0x80 | (cp & 0x3F));
   }
@@ -152,6 +224,20 @@ static int hexVal(char c) {
   if (c >= 'A' && c <= 'F')
     return 10 + (c - 'A');
   return -1;
+}
+
+static bool parseHex4(const String &s, size_t pos, uint32_t &outCp) {
+  if (pos + 4 > s.length())
+    return false;
+  int h0 = hexVal(s[pos]);
+  int h1 = hexVal(s[pos + 1]);
+  int h2 = hexVal(s[pos + 2]);
+  int h3 = hexVal(s[pos + 3]);
+  if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0)
+    return false;
+  outCp = ((uint32_t)h0 << 12) | ((uint32_t)h1 << 8) |
+          ((uint32_t)h2 << 4) | (uint32_t)h3;
+  return true;
 }
 
 static bool parseJsonStringAt(const String &s, size_t &i, String &out) {
@@ -171,17 +257,22 @@ static bool parseJsonStringAt(const String &s, size_t &i, String &out) {
         out += ' ';
       } else if (esc == 'b' || esc == 'f') {
         out += ' ';
-      } else if (esc == 'u' && i + 4 <= s.length()) {
-        int h0 = hexVal(s[i]);
-        int h1 = hexVal(s[i + 1]);
-        int h2 = hexVal(s[i + 2]);
-        int h3 = hexVal(s[i + 3]);
-        if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
-          uint32_t cp =
-              ((uint32_t)h0 << 12) | ((uint32_t)h1 << 8) |
-              ((uint32_t)h2 << 4) | (uint32_t)h3;
-          appendUtf8Codepoint(out, cp);
+      } else if (esc == 'u') {
+        uint32_t cp = 0;
+        if (parseHex4(s, i, cp)) {
           i += 4;
+          // Handle UTF-16 surrogate pair (\uD800..\uDBFF + \uDC00..\uDFFF)
+          if (cp >= 0xD800UL && cp <= 0xDBFFUL && i + 6 <= s.length() &&
+              s[i] == '\\' && s[i + 1] == 'u') {
+            uint32_t cp2 = 0;
+            if (parseHex4(s, i + 2, cp2) && cp2 >= 0xDC00UL &&
+                cp2 <= 0xDFFFUL) {
+              cp = 0x10000UL +
+                   (((cp - 0xD800UL) << 10) | (cp2 - 0xDC00UL));
+              i += 6;
+            }
+          }
+          appendUtf8Codepoint(out, cp);
         }
       }
     } else {
@@ -381,37 +472,42 @@ static void emailPollTask(void *params) {
     if (ok) {
       s_lastUnreadCount = unread;
       s_lastEmailError = "";
+      s_consecutivePollFails.store(0);
 
-      const KiwiEmailItem *topUnread = nullptr;
+      const KiwiEmailItem *firstNewUnread = nullptr;
       for (const auto &m : mails) {
-        if (m.unread) {
-          topUnread = &m;
-          break;
+        if (!m.unread)
+          continue;
+        String sig = m.id.length() ? m.id : (m.from + "|" + m.subject);
+        if (!s_baselineReady.load()) {
+          rememberSeenMailId(sig);
+          if (!firstNewUnread)
+            firstNewUnread = &m;
+        } else if (!hasSeenMailId(sig)) {
+          rememberSeenMailId(sig);
+          if (!firstNewUnread)
+            firstNewUnread = &m;
         }
       }
 
-      if (!topUnread) {
-        s_baselineReady = true;
-        s_lastSeenMailId = "";
-      } else {
-        String sig = topUnread->id.length()
-                         ? topUnread->id
-                         : (topUnread->from + "|" + topUnread->subject);
-        if (!s_baselineReady.load()) {
-          // Silent baseline on first poll so old unread mails don't trigger a false boot alert
-          s_lastSeenMailId = sig;
-          s_cardFrom = topUnread->from;
-          s_cardSubject = topUnread->subject;
-          s_baselineReady = true;
-        } else if (sig != s_lastSeenMailId) {
-          s_lastSeenMailId = sig;
-          s_cardFrom = topUnread->from;
-          s_cardSubject = topUnread->subject;
-          s_pendingNewMailAlert = true;
+      if (!s_baselineReady.load()) {
+        // Silent baseline on first poll so old unread mails don't trigger a false boot alert
+        if (firstNewUnread) {
+          s_cardFrom = firstNewUnread->from;
+          s_cardSubject = firstNewUnread->subject;
         }
+        s_baselineReady = true;
+      } else if (firstNewUnread) {
+        s_cardFrom = firstNewUnread->from;
+        s_cardSubject = firstNewUnread->subject;
+        s_pendingAlertAt.store(millis());
+        s_pendingNewMailAlert = true;
       }
     } else {
       s_lastEmailError = err;
+      uint8_t fails = s_consecutivePollFails.load();
+      if (fails < 4)
+        s_consecutivePollFails.store(fails + 1);
     }
     emailUnlock();
   }
@@ -457,7 +553,9 @@ void resetEmailPollBaseline() {
     return;
   s_baselineReady = false;
   s_pendingNewMailAlert = false;
-  s_lastSeenMailId = "";
+  s_pendingAlertAt = 0;
+  s_consecutivePollFails = 0;
+  clearSeenMailIds();
   s_lastPollAttemptAt = 0;
   s_lastEmailError = "";
   s_cachedLatestMails.clear();
@@ -532,7 +630,9 @@ bool fetchEmails(const char *mode, int limit,
   fullUrl += (mode && mode[0]) ? mode : "latest";
   fullUrl += "&n=";
   fullUrl += String(clampedLimit);
-  if (tok.length() > 0) {
+  bool isGasBridge = (base.indexOf("script.google.com") >= 0);
+  if (tok.length() > 0 && isGasBridge) {
+    // Google Apps Script doGet() cannot read custom headers, only query params
     fullUrl += "&token=";
     fullUrl += urlEncode(tok);
   }
@@ -555,6 +655,9 @@ bool fetchEmails(const char *mode, int limit,
     if (outError)
       *outError = "HTTPS begin failed";
     return false;
+  }
+  if (tok.length() > 0) {
+    http.addHeader("X-Kiwi-Token", tok);
   }
 
   int code = http.GET();
@@ -697,6 +800,13 @@ void checkEmailNotifications() {
 
   // 1. Auto-deliver queued new-mail alert ONLY when Kiwi is idle, awake, & quiet
   if (s_pendingNewMailAlert.load()) {
+    uint32_t alertAt = s_pendingAlertAt.load();
+    // Expire stale pending alerts older than 45 minutes (e.g. overnight)
+    if (alertAt != 0 && (uint32_t)(now - alertAt) > 45UL * 60000UL) {
+      s_pendingNewMailAlert = false;
+    }
+  }
+  if (s_pendingNewMailAlert.load()) {
     bool canInterrupt =
         !busyProcessing && !startRecording && !kiwiIsOutputting() &&
         !isTonePlaying() && !ttsIsAsyncActive() && !manualSleep &&
@@ -719,16 +829,17 @@ void checkEmailNotifications() {
       updateDisplayBrightnessMode();
       soundPetSparkle();
 
-      if (emailReadAloud && WiFi.status() == WL_CONNECTED &&
-          isTtsKeyConfigured()) {
+      // Speak aloud only for important/placement emails; others show card + chime quietly
+      if (emailReadAloud && isImportantEmail(from, subj) &&
+          WiFi.status() == WL_CONNECTED && isTtsKeyConfigured()) {
         busyProcessing = true;
         lastProgressAt = now;
         robotStateDesc = "New Email!";
-        String shortSubj = utf8Truncate(subj, 48);
+        String safeSubj = maskDigitSequences(utf8Truncate(subj, 48), true);
         String msg =
             (replyLang == "en")
-                ? ("New email from " + from + ": " + shortSubj)
-                : (from + " ka naya mail aaya hai: " + shortSubj);
+                ? ("New email from " + from + ": " + safeSubj)
+                : (from + " ka naya mail aaya hai: " + safeSubj);
         setEmotion(EMOTION_EXCITED);
         speakText(msg, true);
         if (!cancelRequest && showEmailScreen) {
@@ -743,7 +854,7 @@ void checkEmailNotifications() {
     }
   }
 
-  // 2. Schedule periodic background polling
+  // 2. Schedule periodic background polling (with exponential backoff on errors)
   if (!emailAlertsEnabled || !isEmailBridgeConfigured() ||
       WiFi.status() != WL_CONNECTED) {
     return;
@@ -756,7 +867,12 @@ void checkEmailNotifications() {
   if (now < 18000UL)
     return;
 
-  uint32_t intervalMs = (uint32_t)constrain(emailPollMinutes, 1, 30) * 60000UL;
+  uint32_t baseIntervalMs = (uint32_t)constrain(emailPollMinutes, 1, 30) * 60000UL;
+  uint8_t fails = s_consecutivePollFails.load();
+  uint32_t shift = (fails > 3) ? 3 : fails;
+  uint32_t intervalMs = baseIntervalMs << shift;
+  if (intervalMs > 60UL * 60000UL)
+    intervalMs = 60UL * 60000UL;
   if (s_lastPollAttemptAt == 0 ||
       (uint32_t)(now - s_lastPollAttemptAt) >= intervalMs) {
     s_lastPollAttemptAt = now;

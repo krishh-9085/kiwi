@@ -149,21 +149,57 @@ void extendTempWakeIfActive(uint32_t extraMs) {
 bool parseScheduleTimeString(const String &raw, int &outHour, int &outMin) {
   String v = raw;
   v.trim();
+  v.toLowerCase();
   if (v.length() == 0)
     return false;
+
+  bool isPm = false, isAm = false;
+  if (v.endsWith("pm")) {
+    isPm = true;
+    v.remove(v.length() - 2);
+    v.trim();
+  } else if (v.endsWith("am")) {
+    isAm = true;
+    v.remove(v.length() - 2);
+    v.trim();
+  }
+  if (v.length() == 0)
+    return false;
+
+  auto isAllDigits = [](const String &s) -> bool {
+    if (s.length() == 0) return false;
+    for (size_t i = 0; i < s.length(); i++) {
+      if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+  };
+
   int colon = v.indexOf(':');
   int h = -1;
-  int m = outMin;
+  int m = 0;
   if (colon > 0) {
-    h = v.substring(0, colon).toInt();
-    m = v.substring(colon + 1).toInt();
+    String hStr = v.substring(0, colon);
+    String mStr = v.substring(colon + 1);
+    hStr.trim();
+    mStr.trim();
+    if (!isAllDigits(hStr) || !isAllDigits(mStr))
+      return false;
+    h = hStr.toInt();
+    m = mStr.toInt();
   } else {
+    if (!isAllDigits(v))
+      return false;
     h = v.toInt();
+    m = outMin;
   }
-  if (h < 0 || h > 23)
+
+  if (isAm || isPm) {
+    if (h < 1 || h > 12) return false;
+    if (isAm && h == 12) h = 0;
+    else if (isPm && h != 12) h += 12;
+  }
+  if (h < 0 || h > 23 || m < 0 || m > 59)
     return false;
-  if (m < 0 || m > 59)
-    m = 0;
   outHour = h;
   outMin = m;
   return true;
@@ -214,7 +250,7 @@ void checkCircadianSleep() {
   }
 
   // Protect active conversation, TTS, or ringing alarms BEFORE any morning-wake edge.
-  if (busyProcessing || isRobotTimerActive() || isRobotTimerRinging())
+  if (busyProcessing || isRobotTimerRinging())
     return;
 
   // Detect backward NTP clock corrections so crossing bedtime backwards doesn't

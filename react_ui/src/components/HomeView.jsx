@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 
 import WakeSlider from './ui/WakeSlider'
+import ContextMeter from './ui/ContextMeter'
 
 import {
   Activity, AudioLines, Lightbulb, MessageCircle,
@@ -2126,61 +2127,70 @@ export default function HomeView({
   }
 
   const renderVitalMeters = (isDark) => {
-    const meters = [
+    const ramUsedKb = vitals.hasLiveHeap ? Math.max(0, (vitals.totalKb ?? 0) - (vitals.freeKb ?? 0)) : 0
+    const psramUsedKb = vitals.hasPsram ? vitals.psramUsedKb : 0
+    const flashUsedKb = vitals.hasLiveFlash ? Math.round((status?.flash?.used ?? 0) / 1024) : 0
+    const flashTotalKb = vitals.hasLiveFlash ? Math.round((status?.flash?.total ?? 0) / 1024) : 0
+    const totalBudgetKb = (vitals.totalKb ?? 0) + (vitals.hasPsram ? vitals.psramTotalKb : 0) + flashTotalKb
+
+    const formatMemKb = (kb) => {
+      if (!Number.isFinite(kb)) return '--'
+      if (kb >= 1024) return `${(kb / 1024).toFixed(1)}M`
+      return `${kb}K`
+    }
+
+    const items = [
       {
         key: 'sram',
         label: isDark ? 'SRAM (Heap)' : 'SRAM',
-        labelColor: isDark ? undefined : 'var(--text-dark)',
-        freeText: vitals.freeKb != null ? `${vitals.freeKb} KB` : '--',
-        freeColor: '#38BDF8',
-        pct: vitals.ramUsedPct,
-        barColor: vitals.ramUsedPct> 85 ? (isDark ? '#F43F5E' : '#EF4444') : (isDark ? '#38BDF8' : '#0EA5E9'),
-        leftSub: vitals.hasLiveHeap ? `${vitals.ramUsedPct}% used` : '--',
-        rightSub: vitals.totalKb != null ? `${vitals.totalKb} KB${isDark ? ' total' : ''}` : '--'
+        tokens: ramUsedKb,
+        barPct: vitals.ramUsedPct,
+        freeLabel: vitals.freeKb != null ? `${vitals.freeKb}K free` : '--',
+        ratioLabel: vitals.hasLiveHeap ? `${vitals.ramUsedPct}% · ${ramUsedKb}/${vitals.totalKb}K used` : '--',
+        sublabel: `${vitals.ramUsedPct}% · ${ramUsedKb}/${vitals.totalKb ?? 0} KB`,
+        color: vitals.ramUsedPct > 85 ? (isDark ? '#F43F5E' : '#EF4444') : (isDark ? '#38BDF8' : '#0EA5E9')
       },
       ...(vitals.hasPsram ? [{
         key: 'psram',
-        label: isDark ? '2MB PSRAM' : `${vitals.psramTotalMb}MB PSRAM`,
-        labelColor: isDark ? '#34D399' : '#10B981',
-        freeText: vitals.psramFreeKb>= 1024 ? `${vitals.psramFreeMb} MB` : `${vitals.psramFreeKb} KB`,
-        freeColor: isDark ? '#34D399' : '#10B981',
-        pct: vitals.psramPct,
-        barColor: isDark ? '#34D399' : '#10B981',
-        leftSub: isDark ? `${vitals.psramPct}% used (${vitals.psramUsedKb} KB)` : `${vitals.psramPct}% (${vitals.psramUsedKb} KB)`,
-        rightSub: isDark ? `${vitals.psramTotalMb} MB Chip` : `${vitals.psramTotalMb} MB`
+        label: 'PSRAM',
+        tokens: psramUsedKb,
+        barPct: vitals.psramPct,
+        freeLabel: `${formatMemKb(vitals.psramFreeKb)} free`,
+        ratioLabel: `${vitals.psramPct}% · ${formatMemKb(psramUsedKb)}/${vitals.psramTotalMb}M used`,
+        sublabel: `${vitals.psramPct}% · ${formatMemKb(psramUsedKb)}/${vitals.psramTotalMb}M`,
+        color: isDark ? '#34D399' : '#10B981'
       }] : []),
       {
         key: 'flash',
-        label: isDark ? 'Flash App' : 'App Flash',
-        labelColor: isDark ? undefined : 'var(--text-dark)',
-        freeText: vitals.flashFreeKb != null ? (vitals.flashFreeKb>= 1024 ? `${vitals.flashFreeMb} MB` : `${vitals.flashFreeKb} KB`) : '--',
-        freeColor: '#A78BFA',
-        pct: vitals.flashPct,
-        barColor: vitals.flashPct> 90 ? (isDark ? '#F43F5E' : '#EF4444') : (isDark ? '#A78BFA' : '#8B5CF6'),
-        leftSub: vitals.hasLiveFlash ? `${vitals.flashPct}% (${vitals.flashUsedMb}M)` : '--',
-        rightSub: vitals.flashTotalMb != null ? `${vitals.flashTotalMb}M App` : '--'
+        label: 'Flash',
+        tokens: flashUsedKb,
+        barPct: vitals.flashPct,
+        freeLabel: vitals.flashFreeKb != null ? `${formatMemKb(vitals.flashFreeKb)} free` : '--',
+        ratioLabel: vitals.hasLiveFlash ? `${vitals.flashPct}% · ${vitals.flashUsedMb}/${vitals.flashTotalMb}M used` : '--',
+        sublabel: `${vitals.flashPct}% · ${vitals.flashUsedMb ?? 0}/${vitals.flashTotalMb ?? 0}M`,
+        color: vitals.flashPct > 90 ? (isDark ? '#F43F5E' : '#EF4444') : (isDark ? '#A78BFA' : '#8B5CF6')
       }
     ]
-    const lblSz = isDark ? '11px' : '10px'
-    const subSz = isDark ? '9px' : '8.5px'
-    const freeWordColor = isDark ? '#FFFFFF' : 'var(--text-muted)'
-    return meters.map((m) => (
-      <div key={m.key} style={isDark ? { minWidth: 0 } : undefined}>
-        <div className="kv-meter-head" style={isDark ? undefined : { marginBottom: '4px' }}>
-          <span style={{ fontSize: lblSz, opacity: isDark ? 0.8 : 1, color: m.labelColor, fontWeight: isDark ? 600 : 700, whiteSpace: isDark ? undefined : 'nowrap' }}>{m.label}</span>
-          <span style={{ fontSize: lblSz, fontWeight: isDark ? 700 : 800, color: m.freeColor, fontVariantNumeric: 'tabular-nums', whiteSpace: isDark ? undefined : 'nowrap' }}>
-            {m.freeText}{m.freeText !== '--' && <span style={{ opacity: isDark ? 0.75 : 0.65, fontWeight: 500, color: freeWordColor }}> free</span>}
-          </span>
-        </div>
-        <div className="kv-meter-track">
-          <div className="kv-meter-fill" style={{ width: `${Math.min(100, Math.max(0, m.pct))}%`, background: m.barColor }} />
-        </div>
-        <div className="kv-meter-sub">
-          <span style={{ fontSize: subSz, opacity: isDark ? 0.7 : 1, color: isDark ? undefined : 'var(--text-muted)' }}>{m.leftSub}</span>
-          <span style={{ fontSize: subSz, opacity: isDark ? 0.7 : 1, color: isDark ? undefined : 'var(--text-muted)' }}>{m.rightSub}</span>
-        </div>
-      </div>
-    ))
+
+    return (
+      <ContextMeter
+        title="Memory"
+        limit={totalBudgetKb || 1}
+        segments={48}
+        defaultOpen={isDark}
+        showRemaining={false}
+        overlay={!isDark}
+        width="100%"
+        radius={16}
+        duration={360}
+        unit=""
+        formatValue={formatMemKb}
+        surfaceColor={isDark ? 'rgba(255, 255, 255, 0.05)' : 'var(--card-muted)'}
+        color={isDark ? '#fafafa' : 'var(--text-dark)'}
+        listBackground={isDark ? 'rgba(10, 12, 18, 0.78)' : 'var(--card-white)'}
+        items={items}
+      />
+    )
   }
 
   return (
@@ -2259,12 +2269,19 @@ export default function HomeView({
                     </span>
                   </div>
 
-                  {/* Stats Grid (2x2 avoids horizontal clipping on narrow laptop widths) */}
-                  <div className="kv-vitals-grid">
-                    {/* CPU Core Temp */}
-                    <div className="u21">
-                      <span className="u18 u13 u37" style={{ opacity: 0.8 }}>CPU Temp</span>
-                      <span style={{ fontSize: '22px', fontWeight: 800, letterSpacing: '-0.02em', color: vitals.tempColor, fontVariantNumeric: 'tabular-nums' }}>
+                  {/* CPU Temp Bar + ContextMeter */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px' }}>
+                    <div style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '8px 12px',
+                      borderRadius: '12px',
+                      background: 'rgba(255, 255, 255, 0.05)',
+                      border: '1px solid rgba(255, 255, 255, 0.06)'
+                    }}>
+                      <span className="u18 u13 u37" style={{ opacity: 0.8 }}>CPU Core Temp</span>
+                      <span style={{ fontSize: '16px', fontWeight: 800, letterSpacing: '-0.02em', color: vitals.tempColor, fontVariantNumeric: 'tabular-nums' }}>
                         {vitals.cpuTemp != null ? <>{vitals.cpuTemp}°<span className="u52 u13 u111">C</span></> : '--'}
                       </span>
                     </div>
@@ -2653,12 +2670,12 @@ export default function HomeView({
 
 
 
-          {/* Bento 2-Column Grid (Top Left: Vitals, Top Right: Online | Bottom Left: Color, Bottom Right: Suggestions) */}
+          {/* Bento 2-Column Grid (Left: Vitals + RGB Light | Right: OLED Mirror + Quick Modes) */}
           <div className="mobile-bento-grid">
             {/* Left Column: Vitals (Top) + Color Picker (Bottom) */}
             <div className="mobile-bento-col">
               {/* Card 1: Live Hardware Telemetry (RAM, Flash & CPU Temp) */}
-              <div className="kv-vitals-mob">
+              <div className="kv-vitals-mob" style={{ zIndex: 20 }}>
                 {/* Header */}
                 <div className="u0 u1 u5 u8 u30">
                   <span className="u14 u1 u28 u24 u50 u4 u46 u56">
@@ -2666,23 +2683,63 @@ export default function HomeView({
                     <span>Vitals</span>
                   </span>
                   <span className="u113 u50 u69 u10 u22" style={{ background: 'rgba(16, 185, 129, 0.14)', color: '#10B981', border: '1px solid rgba(16, 185, 129, 0.28)', letterSpacing: '0.03em' }}>
-                    ESP32-S3
+                    {vitals.cpuMhz != null ? `S3 · ${vitals.cpuMhz}M` : 'ESP32-S3'}
                   </span>
                 </div>
 
-                {/* CPU Core Clock & Thermal Pill */}
-                <div className="u0 u5 u1 u8 u20 u6 u98" style={{ padding: '5px 8px' }}>
-                  <span className="u35 u2 u3 u51">
-                    {vitals.cpuMhz != null ? `CPU · ${vitals.cpuMhz} MHz` : 'CPU · --'}
-                  </span>
+                {/* Online Status + Thermal Pill */}
+                <div className="u0 u5 u1 u8 u20 u6 u98" style={{ padding: '4px 6px', gap: '4px', minWidth: 0 }}>
+                  <button
+                    type="button"
+                    aria-label="Refresh connection telemetry"
+                    title={`${hostName} · Tap to refresh`}
+                    onClick={() => {
+                      setLinkRefreshing(true)
+                      Promise.resolve(onRefresh?.()).finally(() => {
+                        if (linkRefreshingTimerRef.current) clearTimeout(linkRefreshingTimerRef.current)
+                        linkRefreshingTimerRef.current = setTimeout(() => {
+                          setLinkRefreshing(false)
+                          linkRefreshingTimerRef.current = null
+                        }, 450)
+                      })
+                    }}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                      padding: '2px 6px',
+                      borderRadius: '999px',
+                      border: '1px solid ' + (connected ? 'rgba(16, 185, 129, 0.28)' : 'rgba(239, 68, 68, 0.30)'),
+                      background: connected ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)',
+                      color: connected ? '#10B981' : '#EF4444',
+                      fontSize: '9px',
+                      fontWeight: 800,
+                      letterSpacing: '0.02em',
+                      fontFamily: 'inherit',
+                      cursor: 'pointer',
+                      flexShrink: 0
+                    }}
+                  >
+                    <span style={{
+                      width: '5px',
+                      height: '5px',
+                      borderRadius: '50%',
+                      background: connected ? '#10B981' : '#EF4444',
+                      boxShadow: connected ? '0 0 6px rgba(16, 185, 129, 0.7)' : '0 0 6px rgba(239, 68, 68, 0.6)'
+                    }} />
+                    <span>{connected ? 'ONLINE' : 'OFFLINE'}</span>
+                    <RotateCw size={9} className={linkRefreshing ? 'spin-anim' : ''} />
+                  </button>
+
                   <span style={{
-                    fontSize: '10.5px',
+                    fontSize: '10px',
                     fontWeight: 800,
                     fontVariantNumeric: 'tabular-nums',
-                    padding: '1px 6px',
+                    padding: '2px 6px',
                     borderRadius: '999px',
                     background: vitals.cpuTemp != null ? `${vitals.tempColor}22` : 'var(--card-white)',
-                    color: vitals.tempColor
+                    color: vitals.tempColor,
+                    flexShrink: 0
                   }}>
                     {vitals.cpuTemp != null ? `${vitals.cpuTemp}°C` : '--'}
                   </span>
@@ -2705,16 +2762,17 @@ export default function HomeView({
                 rgbEnabled={status?.rgbLed?.enabled ?? true}
                 showTitle={false}
                 showHex={false}
-                className="u31 u54" style={{ minHeight: '92px' }}
+                showPresets={false}
+                className="u54" style={{ minHeight: '92px' }}
               />
             </div>
 
-            {/* Right Column: Live OLED Mirror (Top) + Quick Modes (2 items) + Online Link (Bottom) */}
+            {/* Right Column: Live OLED Mirror (Top) + Quick Modes (Bottom) */}
             <div className="mobile-bento-col">
               {/* Card 3: Top Right - Live OLED Mirror */}
               <OledMirrorPanel connected={connected} getBaseUrl={getBaseUrl} bento />
 
-              {/* Card 4: Middle Right - Quick Auto Controls (Greetings & Idle Chatter) */}
+              {/* Card 4: Bottom Right - Quick Auto Controls (Greetings & Idle Chatter) */}
               <div className="u25 u6 u94 u0 u15 u33 u74 u95 u30 u54" style={{ padding: '11px 11px' }}>
                 {/* Header */}
                 <div className="u0 u5 u1" style={{ marginBottom: '2px' }}>
@@ -2788,99 +2846,6 @@ export default function HomeView({
                   )}
                 />
               </div>
-
-              {/* Card 5: Bottom Right - Online / Offline Link Status */}
-              <button
-                type="button"
-                aria-label="Refresh connection telemetry"
-                onClick={() => {
-                  setLinkRefreshing(true)
-                  Promise.resolve(onRefresh?.()).finally(() => {
-                    if (linkRefreshingTimerRef.current) clearTimeout(linkRefreshingTimerRef.current)
-                    linkRefreshingTimerRef.current = setTimeout(() => {
-                      setLinkRefreshing(false)
-                      linkRefreshingTimerRef.current = null
-                    }, 450)
-                  })
-                }}
-                style={{
-                  width: '100%',
-                  flex: 1,
-                  textAlign: 'left',
-                  fontFamily: 'inherit',
-                  background: 'var(--card-white)',
-                  backgroundImage: connected
-                    ? 'radial-gradient(circle at top right, rgba(16, 185, 129, 0.16), transparent 72%)'
-                    : 'radial-gradient(circle at top right, rgba(239, 68, 68, 0.18), transparent 72%)',
-                  borderRadius: '22px',
-                  padding: '12px 12px',
-                  color: 'var(--text-dark)',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  justifyContent: 'space-between',
-                  gap: '8px',
-                  boxShadow: 'var(--shadow-card)',
-                  border: '1px solid ' + (connected ? 'rgba(16, 185, 129, 0.30)' : 'rgba(239, 68, 68, 0.34)'),
-                  position: 'relative',
-                  overflow: 'hidden',
-                  boxSizing: 'border-box',
-                  transition: 'all 0.2s cubic-bezier(0.16, 1, 0.3, 1)'
-                }}
->
-                <div className="u0 u1 u5 u8">
-                  <div className="u0 u1 u74 u21">
-                    <div style={{
-                      width: '26px',
-                      height: '26px',
-                      borderRadius: '9px',
-                      background: connected ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
-                      border: '1px solid ' + (connected ? 'rgba(16, 185, 129, 0.32)' : 'rgba(239, 68, 68, 0.32)'),
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      flexShrink: 0
-                    }}>
-                      {connected
-                        ? <Wifi size={13} color="#10B981" />
-                        : <WifiOff size={13} color="#EF4444" />}
-                    </div>
-                    <div className="u21">
-                      <div className="u0 u1 u28">
-                        <span style={{
-                          width: '6px',
-                          height: '6px',
-                          borderRadius: '50%',
-                          background: connected ? '#10B981' : '#EF4444',
-                          boxShadow: connected ? '0 0 8px rgba(16, 185, 129, 0.7)' : '0 0 8px rgba(239, 68, 68, 0.6)',
-                          flexShrink: 0
-                        }} />
-                        <span style={{
-                          fontSize: '11.5px',
-                          fontWeight: 800,
-                          letterSpacing: '0.03em',
-                          color: connected ? '#10B981' : '#EF4444'
-                        }}>
-                          {connected ? 'ONLINE' : 'OFFLINE'}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <span className="u14 u1 u33 u42 u20 u6 u2 u16" style={{ width: '22px', height: '22px' }}>
-                    <RotateCw size={11} className={linkRefreshing ? 'spin-anim' : ''} />
-                  </span>
-                </div>
-
-                <div className="u0 u1 u5 u8 u20 u6 u71" style={{ borderRadius: '9px' }}>
-                  <span className="u35 u13 u2 u22 u39 u49 u21">
-                    {hostName}
-                  </span>
-                  <span className="u50 u4 u51 u16" style={{ fontSize: '9px' }}>
-                    {connected && status?.power?.cpuMhz ? `${status.power.cpuMhz} MHz` : (status?.version || 'v2.0')}
-                  </span>
-                </div>
-              </button>
             </div>
           </div>
 

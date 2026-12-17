@@ -3,180 +3,317 @@
 #include "config/HardwareConfig.h"
 #include "core/CoreTypes.h"
 #include "face/core/FaceDisplay.h"
+#include "face/emotions/FaceExpressions.h"
 #include "face/render/FaceRenderer.h"
 #include "face/render/FaceSkins.h"
+#include "hardware/audio/AudioEngine.h"
+#include "hardware/peripherals/RgbLed.h"
+#include "hardware/touch/TouchController.h"
+#include <Preferences.h>
 #include <math.h>
 
 static BootWakeState bootState = BootWakeState::Idle;
 static uint32_t bootStartMs = 0;
+static uint32_t s_lastDrawAt = 0;
+static uint32_t s_lastFrameSig = 0;
 static EyeSkin wakeSkin = SKIN_KIWI;
+static bool wakeShowMouth = true;
+static bool s_bootShortMode = false;
+static bool s_bootReducedMode = false;
+static bool s_yawnTonePlayed = false;
+
+enum WakeEase : uint8_t { EASE_LINEAR = 0, EASE_IN_OUT = 1, EASE_OUT = 2 };
+
+struct WakeKeyframe {
+  uint32_t tMs;
+  float open;
+  WakeEase ease;
+};
+
+// Full first-boot choreography (~4.45s): slow outward line draw -> open -> squint -> yawn -> awake -> blink + gaze
+static const WakeKeyframe kFullWakeKeys[] = {
+    {0, 0.00f, EASE_LINEAR},
+    {900, 0.00f, EASE_IN_OUT},   // 0..900ms: outward line draw
+    {2050, 0.45f, EASE_IN_OUT},  // opening
+    {2450, 0.22f, EASE_IN_OUT},  // squint
+    {2750, 0.06f, EASE_OUT},     // yawn peak
+    {3250, 0.38f, EASE_OUT},     // yawn out
+    {3850, 1.00f, EASE_LINEAR},  // fully awake
+    {4450, 1.00f, EASE_LINEAR},  // blink + left/right gaze + settle
+};
+
+// Subsequent-boot crisp version (~1.65s): outward line draw -> open -> quick blink
+static const WakeKeyframe kShortWakeKeys[] = {
+    {0, 0.00f, EASE_LINEAR},
+    {650, 0.00f, EASE_OUT},      // 0..650ms: outward line draw
+    {1250, 1.00f, EASE_LINEAR},  // smooth open
+    {1650, 1.00f, EASE_LINEAR},  // quick wake blink + settle
+};
+
+// Reduced-motion mode (~0.80s): direct smooth open, no yawn/gaze
+static const WakeKeyframe kReducedWakeKeys[] = {
+    {0, 0.00f, EASE_LINEAR},
+    {800, 1.00f, EASE_OUT},
+};
 
 static inline float easeOutCubic(float t) {
-  if (t <= 0.0f)
-    return 0.0f;
-  if (t >= 1.0f)
-    return 1.0f;
+  if (t <= 0.0f) return 0.0f;
+  if (t >= 1.0f) return 1.0f;
   float f = 1.0f - t;
   return 1.0f - f * f * f;
 }
 
+static float applyEase(float t, WakeEase e) {
+  if (t <= 0.0f) return 0.0f;
+  if (t >= 1.0f) return 1.0f;
+  if (e == EASE_IN_OUT) return easeInOutCubic(t);
+  if (e == EASE_OUT) return easeOutCubic(t);
+  return t;
+}
+
+static void getActiveKeys(const WakeKeyframe *&keys, size_t &count) {
+  if (s_bootReducedMode) {
+    keys = kReducedWakeKeys;
+    count = sizeof(kReducedWakeKeys) / sizeof(kReducedWakeKeys[0]);
+  } else if (s_bootShortMode) {
+    keys = kShortWakeKeys;
+    count = sizeof(kShortWakeKeys) / sizeof(kShortWakeKeys[0]);
+  } else {
+    keys = kFullWakeKeys;
+    count = sizeof(kFullWakeKeys) / sizeof(kFullWakeKeys[0]);
+  }
+}
+
+static uint32_t getBootTotalMs() {
+  const WakeKeyframe *keys = nullptr;
+  size_t count = 0;
+  getActiveKeys(keys, count);
+  return keys[count - 1].tMs;
+}
+
+static float evalBootOpenness(uint32_t t) {
+  const WakeKeyframe *keys = nullptr;
+  size_t count = 0;
+  getActiveKeys(keys, count);
+  if (t >= keys[count - 1].tMs) return keys[count - 1].open;
+  for (size_t i = 0; i + 1 < count; i++) {
+    if (t < keys[i + 1].tMs) {
+      uint32_t span = keys[i + 1].tMs - keys[i].tMs;
+      float p = (span > 0) ? (float)(t - keys[i].tMs) / (float)span : 1.0f;
+      return keys[i].open + (keys[i + 1].open - keys[i].open) * applyEase(p, keys[i].ease);
+    }
+  }
+  return 1.0f;
+}
+
 void bootWakeStart() {
-  wakeSkin = currentEyeSkin;
+  wakeSkin = currentEyeSkin.load();
+  wakeShowMouth = showMouth.load();
+  s_bootReducedMode = reducedMotionEnabled.load();
+  s_lastDrawAt = 0;
+  s_lastFrameSig = 0;
+  s_yawnTonePlayed = false;
+
+  // Play full choreography on very first boot, then concise version on subsequent reboots
+  Preferences prefs;
+  if (prefs.begin("kiwi_boot", false)) {
+    s_bootShortMode = prefs.getBool("seen", false);
+    if (!s_bootShortMode) {
+      prefs.putBool("seen", true);
+    }
+    prefs.end();
+  } else {
+    s_bootShortMode = false;
+  }
+
   bootStartMs = millis();
   bootState = BootWakeState::Running;
 }
 
-static constexpr uint32_t kBootLineDrawMs = 900UL;
-static constexpr uint32_t kBootWakeShiftMs = 550UL; // 900 - 350
-static constexpr uint32_t kBootWakeTotalMs = 3600UL + kBootWakeShiftMs;
-
 bool bootWakeTick() {
-  if (bootState != BootWakeState::Running) {
-    return false;
-  }
-  uint32_t elapsed = millis() - bootStartMs;
-  if (elapsed >= kBootWakeTotalMs) {
-    bootState = BootWakeState::Done;
-    return false;
-  }
-  return true;
+  return (bootState == BootWakeState::Running);
 }
 
 bool bootWakeDone() { return (bootState == BootWakeState::Done); }
 
-void bootWakeForceDone() { bootState = BootWakeState::Done; }
+void bootWakeForceDone() {
+  bootState = BootWakeState::Done;
+  rgbLedClearOverride();
+}
+
+static void drawBootFrame(Adafruit_SSD1306 &d, uint32_t t, bool &outSkipped) {
+  outSkipped = false;
+  const uint32_t totalMs = getBootTotalMs();
+  float o = evalBootOpenness(t);
+
+  // Sync RGB LED gently with wake progression (warm amber during yawn)
+  if (rgbLedIsEnabled()) {
+    bool inYawn = (!s_bootReducedMode && !s_bootShortMode && t >= 2450UL && t < 3250UL);
+    float bri = s_bootReducedMode ? 0.6f : (0.12f + 0.75f * o);
+    if (inYawn) {
+      rgbLedShow((uint8_t)(220 * bri), (uint8_t)(130 * bri), (uint8_t)(40 * bri));
+    } else {
+      rgbLedShow((uint8_t)(60 * bri), (uint8_t)(190 * bri), (uint8_t)(240 * bri));
+    }
+  }
+
+  // Soft low-volume yawn chirp at yawn peak (first boot full mode only)
+  if (!s_bootReducedMode && !s_bootShortMode && !s_yawnTonePlayed && t >= 2650UL) {
+    s_yawnTonePlayed = true;
+    if (yawnSound && speakerVolume > 0 && !isTonePlaying()) {
+      static const Tone kSoftWakeYawn[] = {{420, 90}, {520, 110}, {380, 140}};
+      playToneQueue(kSoftWakeYawn, 3, false, 0.25f);
+    }
+  }
+
+  float baseW, baseH, baseGap, baseY, baseR;
+#if OLED_DRIVER_SH1106
+  getIdleEyeScaledGeometry(true, baseW, baseH, baseGap, baseY, baseR);
+#else
+  getIdleEyeScaledGeometry(false, baseW, baseH, baseGap, baseY, baseR);
+#endif
+  const int cxBaseL = 64 - (int)lroundf(baseGap);
+  const int cxBaseR = 64 + (int)lroundf(baseGap);
+  const int cy = (int)lroundf(baseY);
+
+  // Line-draw phase (outward: left eye R->L, right eye L->R)
+  const uint32_t lineDur = s_bootReducedMode ? 0UL : (s_bootShortMode ? 650UL : 900UL);
+  if (lineDur > 0 && t < lineDur) {
+    const int fullLineW = (int)lroundf(baseW * 1.05f);
+    float prog = easeOutCubic((float)t / (float)(lineDur - 40UL));
+    int drawW = (int)lroundf((float)fullLineW * prog);
+    uint32_t sig = 0x10000000UL | (uint32_t)drawW;
+    if (sig == s_lastFrameSig) {
+      outSkipped = true;
+      return;
+    }
+    s_lastFrameSig = sig;
+    d.clearDisplay();
+    if (drawW > 0) {
+      d.fillRect((cxBaseL - fullLineW / 2) + (fullLineW - drawW), cy - 1, drawW, 2,
+                 SSD1306_WHITE);
+      d.fillRect(cxBaseR - fullLineW / 2, cy - 1, drawW, 2, SSD1306_WHITE);
+    }
+    return;
+  }
+
+  // End-of-wake natural blink + subtle left/right look before settling
+  int gazeDx = 0;
+  float blinkScale = 1.0f;
+  if (!s_bootReducedMode) {
+    uint32_t postStart = s_bootShortMode ? 1250UL : 3850UL;
+    if (t >= postStart && t < totalMs) {
+      uint32_t pt = t - postStart;
+      if (pt < 140UL) {
+        float bp = (float)pt / 70.0f;
+        blinkScale = (bp <= 1.0f) ? (1.0f - 0.9f * bp) : (0.1f + 0.9f * (bp - 1.0f));
+      } else if (!s_bootShortMode) {
+        if (pt < 320UL) gazeDx = -3;
+        else if (pt < 480UL) gazeDx = 3;
+        else gazeDx = 0;
+      }
+    }
+  }
+
+  int w = (int)lroundf(baseW * (1.0f + 0.05f * (1.0f - o)));
+  int h = (int)lroundf(baseH * o * blinkScale);
+  if (h < 2) h = 2;
+
+  int r = (int)lroundf(baseR);
+  if (r * 2 > h) r = h / 2;
+
+  // Mouth geometry with smooth scale-in (no sudden 4x2 pop-in)
+  int mw = 0, mh = 0;
+  float mCurve = 0.0f;
+  if (wakeShowMouth) {
+    if (!s_bootReducedMode && !s_bootShortMode && t >= 2450UL && t < 3250UL) {
+      float yp = (t < 2750UL)
+                     ? easeInOutCubic((float)(t - 2450UL) / 300.0f)
+                     : (1.0f - easeOutCubic((float)(t - 2750UL) / 500.0f));
+      mw = 1 + (int)lroundf(9.0f * yp);
+      mh = 1 + (int)lroundf(7.0f * yp);
+    } else if (t >= (s_bootReducedMode ? 200UL : (s_bootShortMode ? 800UL : 3250UL))) {
+      uint32_t mStart = s_bootReducedMode ? 200UL : (s_bootShortMode ? 800UL : 3250UL);
+      float mp = easeOutCubic((float)(t - mStart) / (s_bootReducedMode ? 500.0f : 600.0f));
+      mw = 2 + (int)lroundf(18.0f * mp);
+      mh = (mp < 0.25f) ? 1 : 2;
+      mCurve = 0.40f * mp;
+    }
+  }
+
+  uint32_t sig = ((uint32_t)w << 24) ^ ((uint32_t)h << 16) ^
+                 ((uint32_t)(gazeDx + 8) << 12) ^ ((uint32_t)mw << 6) ^
+                 ((uint32_t)mh << 2) ^ (uint32_t)(mCurve * 20.0f);
+  if (sig == s_lastFrameSig && t < totalMs) {
+    outSkipped = true;
+    return;
+  }
+  s_lastFrameSig = sig;
+
+  d.clearDisplay();
+  drawEyeWithSkin(wakeSkin, EMOTION_IDLE, PET_LOVE, cxBaseL + gazeDx, cy, w, h, r,
+                  0, 0, 0, true, false);
+  drawEyeWithSkin(wakeSkin, EMOTION_IDLE, PET_LOVE, cxBaseR + gazeDx, cy, w, h, r,
+                  0, 0, 0, false, false);
+  if (wakeShowMouth && mw > 0 && mh > 0) {
+    drawBootMouth(64 + gazeDx / 2, 50, mw, mh, mCurve);
+  }
+}
 
 void bootWakeDraw(Adafruit_SSD1306 &d) {
   if (!oledOK || bootState == BootWakeState::Idle)
     return;
-
-  uint32_t now = millis();
-  uint32_t t = now - bootStartMs;
-  float o = 0.0f;
-
-  if (t >= kBootWakeTotalMs) {
-    bootState = BootWakeState::Done;
-    o = 1.0f;
-  } else if (t < kBootLineDrawMs) {
-    // 0 to 900 ms: draw horizontal eye lines outward (left: R->L, right: L->R)
-    o = 0.0f;
-  } else if (t < 1500UL + kBootWakeShiftMs) {
-    // 900 to 2050 ms: opening (0.0 -> 0.45, easeInOutCubic)
-    float prog = (float)(t - kBootLineDrawMs) / 1150.0f;
-    o = 0.45f * easeInOutCubic(prog);
-  } else if (t < 1900UL + kBootWakeShiftMs) {
-    // 2050 to 2450 ms: squint (0.45 -> 0.22, easeInOutCubic)
-    float prog = (float)(t - (1500UL + kBootWakeShiftMs)) / 400.0f;
-    o = 0.45f - 0.23f * easeInOutCubic(prog);
-  } else if (t < 2200UL + kBootWakeShiftMs) {
-    // 2450 to 2750 ms: ease into yawn peak (0.22 -> 0.06)
-    float prog = (float)(t - (1900UL + kBootWakeShiftMs)) / 300.0f;
-    o = 0.22f - 0.16f * easeInOutCubic(prog);
-  } else if (t < 2700UL + kBootWakeShiftMs) {
-    // 2750 to 3250 ms: yawn out (0.06 -> 0.38, easeOutCubic)
-    float prog = (float)(t - (2200UL + kBootWakeShiftMs)) / 500.0f;
-    o = 0.06f + 0.32f * easeOutCubic(prog);
-  } else if (t < 3300UL + kBootWakeShiftMs) {
-    // 3250 to 3850 ms: awake (0.38 -> 1.0, easeOutCubic)
-    float prog = (float)(t - (2700UL + kBootWakeShiftMs)) / 600.0f;
-    o = 0.38f + 0.62f * easeOutCubic(prog);
-  } else {
-    // 3850 to 4150 ms: awake hold / settle into live face
-    o = 1.0f;
-  }
-
-#if OLED_DRIVER_SH1106
-  // Exact EMOTION_IDLE geometry after SH1106 1.3" scaling (FaceExpressions.cpp):
-  // w=37.74, h=35.20, gap=32 -> cxL=32, cxR=96, cy=27, r=7
-  const int cxL = 32;
-  const int cxR = 96;
-  const int cy = 27;
-  const int baseR = 7;
-  const float baseW = 37.74f;
-  const float baseH = 35.20f;
-#else
-  const int cxL = 34;
-  const int cxR = 94;
-  const int cy = 29;
-  const int baseR = 6;
-  const float baseW = 34.0f;
-  const float baseH = 32.0f;
-#endif
-
-  int w = (int)lroundf(baseW * (1.0f + 0.05f * (1.0f - o)));
-  int h = (int)lroundf(baseH * o);
-  if (h < 2)
-    h = 2;
-
-  // Corner radius clamped to eye bounds
-  int r = baseR;
-  if (r * 2 > h)
-    r = h / 2;
-
-  d.clearDisplay();
-
-  if (t < kBootLineDrawMs) {
-    // 0 to 900 ms: slow outward draw — left eye draws R->L, right eye draws L->R
-    const int fullLineW = (int)lroundf(baseW * 1.05f);
-    float prog = easeOutCubic((float)t / 850.0f);
-    int drawW = (int)lroundf((float)fullLineW * prog);
-    if (drawW > 0) {
-      d.fillRect((cxL - fullLineW / 2) + (fullLineW - drawW), cy - 1, drawW, 2,
-                 SSD1306_WHITE);
-      d.fillRect(cxR - fullLineW / 2, cy - 1, drawW, 2, SSD1306_WHITE);
-    }
-    return;
-  }
-
-  // Draw strictly with wakeSkin captured at animation start without mutating global currentEyeSkin.
-  // EMOTION_IDLE has glint = 0 so passing false matches the first live frame pixel-for-pixel.
-  drawEyeWithSkin(wakeSkin, EMOTION_IDLE, PET_LOVE, cxL, cy, w, h, r, 0, 0, 0,
-                  true, false);
-  drawEyeWithSkin(wakeSkin, EMOTION_IDLE, PET_LOVE, cxR, cy, w, h, r, 0, 0, 0,
-                  false, false);
-
-  // Smooth mouth progression: cute wake-up yawn (1900..2700ms) -> smile grows in
-  // cleanly (2700..3450ms) to match EMOTION_IDLE (20x2, curve 0.40 at (64, 50)).
-  if (showMouth) {
-    if (t >= (1900UL + kBootWakeShiftMs) && t < (2700UL + kBootWakeShiftMs)) {
-      float yp = (t < (2200UL + kBootWakeShiftMs))
-                     ? easeInOutCubic((float)(t - (1900UL + kBootWakeShiftMs)) / 300.0f)
-                     : (1.0f - easeOutCubic((float)(t - (2200UL + kBootWakeShiftMs)) / 500.0f));
-      int mw = 4 + (int)lroundf(6.0f * yp);
-      int mh = 2 + (int)lroundf(6.0f * yp);
-      drawBootMouth(64, 50, mw, mh, 0.0f);
-    } else if (t >= (2700UL + kBootWakeShiftMs)) {
-      float mp = easeOutCubic((float)(t - (2700UL + kBootWakeShiftMs)) / 750.0f);
-      int mw = 4 + (int)lroundf(16.0f * mp);
-      float mCurve = 0.40f * mp;
-      drawBootMouth(64, 50, mw, 2, mCurve);
-    }
-  }
+  bool skipped = false;
+  uint32_t t = millis() - bootStartMs;
+  drawBootFrame(d, t, skipped);
 }
 
 void bootAnimPump() {
-  if (bootCompleted || !oledOK || bootWakeDone())
+  if (bootCompleted || bootWakeDone())
     return;
 
-  if (!bootWakeTick())
+  if (!oledOK) {
+    bootWakeForceDone();
     return;
-
-  static uint32_t lastDrawAt = 0;
-  uint32_t now = millis();
-  if (now - lastDrawAt >= 25) {
-    DisplayLockGuard lock(20);
-    if (!lock.locked())
-      return;
-    lastDrawAt = now;
-    bootWakeDraw(display);
-    presentDisplay(true);
-#if BOOT_TIMING_LOG
-    static bool firstWakeLogged = false;
-    if (!firstWakeLogged) {
-      firstWakeLogged = true;
-      Serial.printf("[BOOT_T] first_wake_frame t=%lu ms\n",
-                    (unsigned long)(millis() - bootSetupEnterAt));
-    }
-#endif
   }
+
+  if (touchT.state) {
+    bootWakeForceDone();
+    return;
+  }
+
+  uint32_t now = millis();
+  uint32_t t = now - bootStartMs;
+  const uint32_t totalMs = getBootTotalMs();
+  const bool isFinal = (t >= totalMs);
+
+  if (!isFinal && s_lastDrawAt != 0 && (now - s_lastDrawAt < 33UL))
+    return;
+
+  DisplayLockGuard lock(20);
+  if (!lock.locked()) {
+    s_lastDrawAt = millis();
+    return;
+  }
+
+  bool skipped = false;
+  drawBootFrame(display, isFinal ? totalMs : t, skipped);
+  if (!skipped || isFinal) {
+    presentDisplay(false); // Dirty-page push (only modified eye/mouth pages)
+  }
+  s_lastDrawAt = millis();
+
+  if (isFinal) {
+    bootState = BootWakeState::Done;
+    rgbLedClearOverride();
+  }
+
+#if BOOT_TIMING_LOG
+  static bool firstWakeLogged = false;
+  if (!firstWakeLogged) {
+    firstWakeLogged = true;
+    Serial.printf("[BOOT_T] first_wake_frame t=%lu ms\n",
+                  (unsigned long)(millis() - bootSetupEnterAt));
+  }
+#endif
 }

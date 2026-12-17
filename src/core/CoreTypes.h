@@ -91,6 +91,9 @@ enum TouchAction {
   TOUCH_ACT_NONE,
   TOUCH_ACT_CAMEO
 };
+#define TOUCH_ACTION_COUNT 11
+static_assert((int)TOUCH_ACT_CAMEO + 1 == TOUCH_ACTION_COUNT,
+              "TOUCH_ACTION_COUNT mismatch");
 
 enum Emotion {
   EMOTION_IDLE,
@@ -126,6 +129,9 @@ enum Emotion {
   EMOTION_NERVOUS,
   EMOTION_CUTE
 };
+#define EMOTION_COUNT 31
+static_assert((int)EMOTION_CUTE + 1 == EMOTION_COUNT,
+              "EMOTION_COUNT mismatch");
 
 enum PetMood {
   PET_LOVE,
@@ -140,6 +146,8 @@ enum PetMood {
   PET_SURPRISED
 };
 #define PET_MOOD_COUNT 10
+static_assert((int)PET_SURPRISED + 1 == PET_MOOD_COUNT,
+              "PET_MOOD_COUNT mismatch");
 
 enum ThinkMood : uint8_t {
   THINK_QUIZZICAL_RIGHT = 0, // Wide left, squinted right, upward-right thought bubbles
@@ -150,6 +158,8 @@ enum ThinkMood : uint8_t {
   THINK_AHA_BREW             // Sly focused half-lids, cheeky smirk, twinkling idea star
 };
 #define THINK_MOOD_COUNT 6
+static_assert((int)THINK_AHA_BREW + 1 == THINK_MOOD_COUNT,
+              "THINK_MOOD_COUNT mismatch");
 
 enum Flourish { FL_NONE, FL_HEART, FL_SPARKLE, FL_NOTE, FL_MOON, FL_STAR };
 
@@ -158,15 +168,4 @@ enum EyeSkin : uint8_t {
   SKIN_EMO = 1            // EMO-style (#2, Large rounded-rectangular eyes, no pupils)
 };
 #define SKIN_COUNT 2
-
-// Compatibility aliases
-#define SKIN_DEFAULT SKIN_KIWI
-#define SKIN_VECTOR SKIN_KIWI
-#define SKIN_SQUIRCLE_BOLD SKIN_KIWI
-#define SKIN_RETRO8BIT SKIN_KIWI
-#define SKIN_SQUIRCLE_SOLID SKIN_KIWI
-#define SKIN_CAPSULE SKIN_KIWI
-#define SKIN_NEON_FRAME SKIN_KIWI
-#define SKIN_SQUIRCLE_OUTLINE SKIN_KIWI
-#define SKIN_SQUIRCLE_GLINT SKIN_KIWI
-#define SKIN_EMO_STYLE SKIN_EMO
+static_assert((int)SKIN_EMO + 1 == SKIN_COUNT, "SKIN_COUNT mismatch");

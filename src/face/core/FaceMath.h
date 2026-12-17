@@ -28,6 +28,10 @@ static inline float approachK(float cur, float tgt, float k) {
     return isfinite(cur) ? cur : 0.0f;
   if (!isfinite(cur) || !isfinite(k))
     return tgt;
+  if (k <= 0.0f)
+    return cur;
+  if (k >= 1.0f)
+    return tgt;
   return cur + (tgt - cur) * k;
 }
 
@@ -37,18 +41,23 @@ static inline float approach(float cur, float tgt, float rate, float dt) {
     return isfinite(cur) ? cur : 0.0f;
   if (!isfinite(cur) || !isfinite(rate) || !isfinite(dt))
     return tgt;
+  if (rate <= 0.0f || dt <= 0.0f)
+    return cur;
   if (fabsf(tgt - cur) < 1e-4f)
     return tgt;
   return cur + (tgt - cur) * (1.0f - expf(-rate * dt));
 }
 
-// Fast lookup for sqrt(1 - t^2) on t in [0..1] (avoids ~28 soft sqrtf/frame)
+// Fast lookup for sqrt(1 - t^2) on |t| in [0..1] (avoids ~28 soft sqrtf/frame)
 static inline float semiCircleHeight(float absT) {
   static const uint16_t kQ15[33] = {
       32768, 32752, 32704, 32624, 32511, 32365, 32187, 31975, 31730,
       31451, 31138, 30789, 30404, 29982, 29522, 29021, 28479, 27892,
       27260, 26579, 25846, 25056, 24205, 23285, 22290, 21208, 20025,
       18723, 17274, 15639, 13751, 11466, 0};
+  if (!isfinite(absT))
+    return 0.0f;
+  absT = fabsf(absT);
   if (absT >= 1.0f)
     return 0.0f;
   float pos = absT * 32.0f;
@@ -61,38 +70,9 @@ static inline float semiCircleHeight(float absT) {
   return (a + (b - a) * frac) * (1.0f / 32768.0f);
 }
 
-// Precomputed 256-entry Q15 fixed-point sin lookup table in Flash (0 bytes RAM)
+// Precomputed 256-entry Q15 fixed-point sin lookup table in Flash (single copy in FaceMath.cpp)
 static constexpr int SIN_LUT_SIZE = 256;
-static const int16_t SIN_Q15_LUT[SIN_LUT_SIZE] PROGMEM = {
-    0,      804,    1608,   2410,   3212,   4011,   4808,   5602,   6393,
-    7179,   7962,   8739,   9512,   10278,  11039,  11793,  12539,  13279,
-    14010,  14732,  15446,  16151,  16846,  17530,  18204,  18868,  19519,
-    20159,  20787,  21403,  22005,  22594,  23170,  23731,  24279,  24811,
-    25329,  25832,  26319,  26790,  27245,  27683,  28105,  28510,  28898,
-    29268,  29621,  29956,  30273,  30571,  30852,  31113,  31356,  31580,
-    31785,  31971,  32137,  32285,  32412,  32521,  32609,  32678,  32728,
-    32757,  32767,  32757,  32728,  32678,  32609,  32521,  32412,  32285,
-    32137,  31971,  31785,  31580,  31356,  31113,  30852,  30571,  30273,
-    29956,  29621,  29268,  28898,  28510,  28105,  27683,  27245,  26790,
-    26319,  25832,  25329,  24811,  24279,  23731,  23170,  22594,  22005,
-    21403,  20787,  20159,  19519,  18868,  18204,  17530,  16846,  16151,
-    15446,  14732,  14010,  13279,  12539,  11793,  11039,  10278,  9512,
-    8739,   7962,   7179,   6393,   5602,   4808,   4011,   3212,   2410,
-    1608,   804,    0,      -804,   -1608,  -2410,  -3212,  -4011,  -4808,
-    -5602,  -6393,  -7179,  -7962,  -8739,  -9512,  -10278, -11039, -11793,
-    -12539, -13279, -14010, -14732, -15446, -16151, -16846, -17530, -18204,
-    -18868, -19519, -20159, -20787, -21403, -22005, -22594, -23170, -23731,
-    -24279, -24811, -25329, -25832, -26319, -26790, -27245, -27683, -28105,
-    -28510, -28898, -29268, -29621, -29956, -30273, -30571, -30852, -31113,
-    -31356, -31580, -31785, -31971, -32137, -32285, -32412, -32521, -32609,
-    -32678, -32728, -32757, -32767, -32757, -32728, -32678, -32609, -32521,
-    -32412, -32285, -32137, -31971, -31785, -31580, -31356, -31113, -30852,
-    -30571, -30273, -29956, -29621, -29268, -28898, -28510, -28105, -27683,
-    -27245, -26790, -26319, -25832, -25329, -24811, -24279, -23731, -23170,
-    -22594, -22005, -21403, -20787, -20159, -19519, -18868, -18204, -17530,
-    -16846, -16151, -15446, -14732, -14010, -13279, -12539, -11793, -11039,
-    -10278, -9512,  -8739,  -7962,  -7179,  -6393,  -5602,  -4808,  -4011,
-    -3212,  -2410,  -1608,  -804};
+extern const int16_t SIN_Q15_LUT[SIN_LUT_SIZE] PROGMEM;
 
 static inline int16_t sinQ15(uint8_t idx) {
   return (int16_t)pgm_read_word(&SIN_Q15_LUT[idx]);
@@ -113,8 +93,11 @@ static inline float fastSinNorm(float turns) {
 
 
 static inline uint32_t periodOf(float div) {
-  uint32_t p = (uint32_t)(div * TWO_PI_F + 0.5f);
-  return p ? p : 1;
+  float clamped = (!isfinite(div) || div < 0.25f)
+                      ? 0.25f
+                      : (div > 1000000.0f ? 1000000.0f : div);
+  uint32_t p = (uint32_t)(clamped * TWO_PI_F + 0.5f);
+  return p >= 2 ? p : 2;
 }
 static inline float swing(uint32_t t, float div) {
   uint32_t p = periodOf(div);
@@ -125,5 +108,5 @@ static inline float cwing(uint32_t t, float div) {
   return fastSinNorm((float)(t % p) / (float)p + 0.25f);
 }
 
-static const uint8_t PROGMEM heartBmp[] = {0x6C, 0xFE, 0xFE, 0x7C, 0x38, 0x10};
+extern const uint8_t heartBmp[] PROGMEM;
 

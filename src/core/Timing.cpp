@@ -5,13 +5,15 @@
 void serviceUi() {
   static uint32_t lastServiceAt = 0;
   static uint32_t lastWdtAt = 0;
-  uint32_t now = millis();
-  lastProgressAt = now;
 
   // pumpUI() drives WebServer/touch/tone state on loopTask only; calling it
-  // from background FreeRTOS tasks is neither needed nor thread-safe.
+  // from background FreeRTOS tasks is neither needed nor thread-safe, and
+  // must not refresh loopTask's progress timestamp.
   if (loopTaskHandle == nullptr || xTaskGetCurrentTaskHandle() != loopTaskHandle)
     return;
+
+  uint32_t now = millis();
+  lastProgressAt = now;
 
   if (loopTaskWDTEnabled && (now - lastWdtAt >= 200)) {
     lastWdtAt = now;
@@ -24,13 +26,16 @@ void serviceUi() {
 }
 
 bool waitMs(uint32_t ms, bool (*cond)()) {
-  uint32_t t0 = millis();
-  while ((uint32_t)(millis() - t0) < ms) {
+  Deadline dl(ms);
+  while (!dl.expired()) {
     serviceUi();
     if (cond != nullptr && cond()) {
       return true;
     }
-    vTaskDelay(pdMS_TO_TICKS(ms <= 5 ? 1 : 5));
+    uint32_t rem = dl.remaining();
+    if (rem == 0)
+      break;
+    vTaskDelay(pdMS_TO_TICKS(rem <= 5 ? 1 : 5));
   }
   return false;
 }

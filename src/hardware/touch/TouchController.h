@@ -5,6 +5,7 @@
 extern TouchSensor touchT;
 
 void initTouch();
+bool armTouchDeepSleepWakeup();
 void resyncTouch();
 void updateTouch();
 bool isTickleActive();

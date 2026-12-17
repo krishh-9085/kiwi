@@ -15,9 +15,12 @@ static inline float noise1D(float x) {
   if (!isfinite(x))
     return 0.0f;
 
-  // Wrap x periodically over 64 units to prevent float precision loss after days
-  float xi = floorf(x);
-  float f = x - xi;
+  // Wrap x periodically over 64 units BEFORE int cast to prevent overflow/precision loss
+  float xw = fmodf(x, 64.0f);
+  if (xw < 0.0f)
+    xw += 64.0f;
+  float xi = floorf(xw);
+  float f = xw - xi;
   int i0 = ((int)xi) & 63;
   int i1 = (i0 + 1) & 63;
 
@@ -30,8 +33,8 @@ static inline float noise1D(float x) {
   float v1 = g1 * (f - 1.0f);
   float res = v0 + (v1 - v0) * u;
 
-  // Scale gradient-noise peak (~0.5) toward [-1, 1]
-  res *= 1.85f;
+  // Scale gradient-noise peak (~0.5) toward [-1, 1] without clipping peaks flat
+  res *= 1.45f;
   if (res < -1.0f)
     return -1.0f;
   if (res > 1.0f)

@@ -430,8 +430,20 @@ void checkGreetings() {
   if (curPeriod == lastGreetPeriod && curLogicalDay == lastGreetLogicalDay)
     return;
 
-  // Skip (and retry later) if disabled, in quiet hours, busy, sleeping, mid-animation, or displaying a screen
-  if (!greetingsEnabled || otaInProgress)
+  // Record period silently when greetings are disabled or right at the end of a period
+  if (!greetingsEnabled) {
+    lastGreetPeriod = curPeriod;
+    lastGreetLogicalDay = curLogicalDay;
+    return;
+  }
+  bool nearPeriodEnd = ((curHour == 11 || curHour == 16 || curHour == 20) &&
+                        timeinfo.tm_min >= 50);
+  if (nearPeriodEnd) {
+    lastGreetPeriod = curPeriod;
+    lastGreetLogicalDay = curLogicalDay;
+    return;
+  }
+  if (otaInProgress)
     return;
   if (isNightQuietTime())
     return;

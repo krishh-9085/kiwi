@@ -237,12 +237,24 @@ Emotion detectVocalEmotion(const String &text) {
         closed = true;
         break;
       }
+      if (ch == '!' || ch == '?' || ch == '.' || ch == ',') {
+        j++;
+        continue;
+      }
+      if (ch == ' ' && len == 0) {
+        j++;
+        continue;
+      }
       if (ch >= 'A' && ch <= 'Z')
         ch = (char)(ch - 'A' + 'a');
       tok[len++] = ch;
       j++;
     }
-    if (!closed || len == 0)
+    if (!closed)
+      continue;
+    while (len > 0 && tok[len - 1] == ' ')
+      len--;
+    if (len == 0)
       continue;
     tok[len] = '\0';
     for (size_t k = 0; k < sizeof(kVocalTags) / sizeof(kVocalTags[0]); k++) {
@@ -448,31 +460,41 @@ void handleQuestion(const String &qIn) {
       robotStateDesc = "Speaking...";
     }
 
-    // Bedtime / sleep fallback: If user asked to sleep or answer says good
-    // night / shubh ratri, queue sleep action so Kiwi falls asleep as soon as
-    // speaking completes!
+    // Bedtime / sleep fallback: guard against questions & negations
     if (!pendingSleepAction) {
       String qLower = q;
       qLower.toLowerCase();
       String aLower = answer;
       aLower.toLowerCase();
-      if (hasAny(qLower,
-                 {"so jao", "sone jao", "sone chalo", "soja", "so ja",
-                  "sleep mode", "go to sleep", "good night", "goodnight",
-                  "shubh ratri", "सोने जाओ", "सोने जा", "सो जाओ", "सो जा",
-                  "सोने चलो", "शुभ रात्रि", "गुड नाईट"}) ||
-          ((hasAny(aLower,
-                   {"शुभ रात्रि", "shubh ratri", "good night", "goodnight"}) ||
-            hasAny(aLower, {"so raha hoon", "so ja", "sone ja"})) &&
-           hasAny(qLower,
-                  {"so", "sleep", "night", "sone", "सो", "रात", "नींद"}))) {
+      bool isQuestionOrNeg =
+          (qLower.indexOf('?') >= 0) ||
+          hasWord(qLower, {"what", "why", "how", "meaning", "matlab", "kya",
+                           "kyu", "kyun", "dont", "don't", "not", "never",
+                           "mat", "nahi", "na"}) ||
+          hasAny(qLower, {"ka matlab", "meaning of", "mat so", "don't sleep",
+                          "do not sleep", "nahi sona"});
+      if (!isQuestionOrNeg &&
+          (hasAny(qLower,
+                  {"so jao", "sone jao", "sone chalo", "soja", "so ja",
+                   "sleep mode", "go to sleep", "good night", "goodnight",
+                   "shubh ratri", "सोने जाओ", "सोने जा", "सो जाओ", "सो जा",
+                   "सोने चलो", "शुभ रात्रि", "गुड नाईट"}) ||
+           ((hasAny(aLower,
+                    {"शुभ रात्रि", "shubh ratri", "good night", "goodnight"}) ||
+             hasAny(aLower, {"so raha hoon", "so ja", "sone ja"})) &&
+            hasAny(qLower,
+                   {"so", "sleep", "night", "sone", "सो", "रात", "नींद"})))) {
         pendingSleepAction = true;
       }
     }
 
     if (cancelRequest) {
+      pendingSleepAction = false;
+      clearDeferredActionSound();
       ttsTurnStreamEnd();
       ttsReplayEndTurn();
+      setEmotion(EMOTION_IDLE);
+      robotStateDesc = "Ready";
       return;
     }
 
@@ -538,11 +560,15 @@ void handleQuestion(const String &qIn) {
     bool ok = speakExpressiveSegments(answer, actionHeldEmotion, nullptr,
                                       &anySegSpoken);
     if (cancelRequest) {
+      pendingSleepAction = false;
       clearDeferredActionSound();
       ttsReplayEndTurn();
+      setEmotion(EMOTION_IDLE);
+      robotStateDesc = "Ready";
       return;
     }
     if (!ok && !anySegSpoken) {
+      pendingSleepAction = false;
       clearDeferredActionSound();
       ttsReplayEndTurn();
       robotStateDesc = "TTS Failed";

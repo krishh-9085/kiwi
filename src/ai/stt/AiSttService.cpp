@@ -143,7 +143,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     return String("");
   };
 
-  if (!psramFound() && ESP.getMaxAllocHeap() < 30000)
+  if (!psramFound() && ESP.getMaxAllocHeap() < 26000)
     return bail("low memory");
   if (WiFi.status() != WL_CONNECTED) {
     uint32_t tw = millis();
@@ -179,6 +179,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     connectedOk = ensureDns(host);
     if (connectedOk) {
       pumpUI();
+      client.setCACert(kiwiRootCasForHost(host.c_str()));
       connectedOk = tlsConnect(client, host, "STT-FB");
     }
   }
@@ -250,10 +251,10 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     ~SttMicGuard() { release(); }
   };
 
-  bool hasPreWake = !silentEntry && preWakeHasData();
-  if (hasPreWake) {
+  if (!silentEntry && preWakeIsBridgeActive()) {
     preWakeWaitBridgeStop(60);
   }
+  bool hasPreWake = !silentEntry && preWakeHasData();
   SttMicGuard micGuard;
   micGuard.acquire();
 
@@ -553,7 +554,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
       }
     }
     if (!drainBuf) {
-      const size_t fallbackSamples = 2048; // 4 KB bounded SRAM fallback
+      const size_t fallbackSamples = 8000; // Match 0.5s SRAM pre-wake ring buffer
       drainBuf = (int16_t *)malloc(fallbackSamples * sizeof(int16_t));
       if (drainBuf) {
         capSamples = fallbackSamples;
@@ -642,7 +643,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
       }
       heap_caps_free(drainBuf);
 
-      if (silenceSamples >= BLK * 2) {
+      if (silenceSamples >= BLK * 2 && speechSamples < MIN_SPEECH_SAMPLES) {
         speechStarted = false;
         speechSamples = 0;
         silenceSamples = 0;
@@ -657,7 +658,9 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
         Serial.println("[STT] Wake word concluded with pause; waiting for "
                        "command in live audio");
       } else {
-        silenceSamples = 0;
+        if (silenceSamples >= BLK * 2) {
+          silenceSamples = 0;
+        }
         aboveGateSpikes = 0;
         weakPostSpeechBlocks = 0;
       }
@@ -676,6 +679,8 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     float chunkAbsSum = 0.0f;
     int chunkFrames = 0;
     int activeSlot = getMicSlot();
+    if (activeSlot != 0 && activeSlot != 1)
+      activeSlot = 0;
     for (int i = 0; i < frames && sent < recordSamples; i++) {
       liveSent++;
       int32_t s32 = raw[i * 2 + activeSlot];
@@ -788,9 +793,12 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
 
   uint32_t capturedSamples = sent;
   soundLevelResetListening();
+  const bool hasEnoughSpeech =
+      (liveSpeechSamples >= BLK * 3) ||
+      (hasPreWake && speechSamples >= MIN_SPEECH_SAMPLES);
   const bool hadRealLiveSpeech =
       speechStarted && (speechSamples >= MIN_SPEECH_SAMPLES) &&
-      (liveSpeechSamples >= BLK * 3) &&
+      hasEnoughSpeech &&
       (peakSpeechEnergy >= max(420.0f, noiseFloor * 2.2f));
   if (!hadRealLiveSpeech) {
     Serial.printf("[STT] Silence/noise threshold not met (speech=%.2fs "
@@ -885,7 +893,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   } else {
     statusCode = sttReadHttpResponse(client, "STT", response, retryAfterVal,
                                      useKeepAlive, &keptAlive,
-                                     reusedPrimary ? 4000UL : 10000UL);
+                                     reusedPrimary ? 4000UL : 12000UL);
     if (keptAlive) {
       s_sttTls.host = host;
       s_sttTls.lastUsedAt = millis();
@@ -908,7 +916,8 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     }
   }
 
-  if ((statusCode == 0 || statusCode == 429 || statusCode >= 500) &&
+  if ((statusCode == 0 || statusCode == 401 || statusCode == 403 ||
+       statusCode == 429 || statusCode >= 500) &&
       !triedFallback && altAvailable && replayBuf.count > 0) {
     Serial.printf("[STT] Primary HTTP %d -> falling back to %s\n", statusCode,
                   altCfg.sarvam ? "sarvam" : "groq");

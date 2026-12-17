@@ -1,14 +1,18 @@
 #include "hardware/peripherals/RgbLed.h"
+#include "commands/actions/ActionExecutor.h"
+#include "commands/actions/ReminderService.h"
 #include "config/BehaviorConfig.h"
 #include "config/HardwareConfig.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/wakeword/SoundLevel.h"
 #include "integrations/MusicStreamService.h"
+#include <Preferences.h>
 #include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <math.h>
 
+static StaticSemaphore_t s_rgbMutexBuf;
 static SemaphoreHandle_t s_rgbMutex = NULL;
 static portMUX_TYPE s_rgbMuxInitLock = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_rgbStateMux = portMUX_INITIALIZER_UNLOCKED;
@@ -18,7 +22,7 @@ static inline bool ensureRgbMutex() {
     return true;
   portENTER_CRITICAL(&s_rgbMuxInitLock);
   if (!s_rgbMutex) {
-    s_rgbMutex = xSemaphoreCreateMutex();
+    s_rgbMutex = xSemaphoreCreateMutexStatic(&s_rgbMutexBuf);
   }
   portEXIT_CRITICAL(&s_rgbMuxInitLock);
   return s_rgbMutex != NULL;
@@ -92,10 +96,17 @@ static inline void rgbWriteIfChangedLocked(uint8_t r, uint8_t g, uint8_t b) {
 void rgbLedInit() {
   ensureRgbMutex();
   pinMode(PIN_RGB_LED, OUTPUT);
+  Preferences prefs;
+  if (prefs.begin("kiwi_led", true)) {
+    uint8_t savedBr = prefs.getUChar("br", 160);
+    s_brightness.store(savedBr);
+    prefs.end();
+  }
   // Turn off initially
   rgbLedShow(0, 0, 0);
-  Serial.printf("[RGB] Onboard WS2812 initialized on GPIO %d (enabled: %d)\n",
-                PIN_RGB_LED, (int)rgbLedEnabled.load());
+  Serial.printf("[RGB] Onboard WS2812 initialized on GPIO %d (enabled: %d, br: %u)\n",
+                PIN_RGB_LED, (int)rgbLedEnabled.load(),
+                (unsigned)s_brightness.load());
 }
 
 void rgbLedSetEnabled(bool en) {
@@ -110,7 +121,14 @@ bool rgbLedIsEnabled() {
 }
 
 void rgbLedSetBrightness(uint8_t b) {
-  s_brightness.store(b);
+  uint8_t prev = s_brightness.exchange(b);
+  if (prev != b) {
+    Preferences prefs;
+    if (prefs.begin("kiwi_led", false)) {
+      prefs.putUChar("br", b);
+      prefs.end();
+    }
+  }
 }
 
 uint8_t rgbLedGetBrightness() {
@@ -164,11 +182,16 @@ void rgbLedGetOverrideColor(uint8_t &r, uint8_t &g, uint8_t &b) {
 void rgbLedShow(uint8_t r, uint8_t g, uint8_t b) {
   if (!rgbLock(50))
     return;
-  s_currR = (float)r;
-  s_currG = (float)g;
-  s_currB = (float)b;
+  uint8_t br = s_brightness.load();
+  bool en = rgbLedEnabled.load();
+  uint8_t sr = en ? (uint8_t)(((uint16_t)r * br) / 255U) : 0;
+  uint8_t sg = en ? (uint8_t)(((uint16_t)g * br) / 255U) : 0;
+  uint8_t sb = en ? (uint8_t)(((uint16_t)b * br) / 255U) : 0;
+  s_currR = (float)sr;
+  s_currG = (float)sg;
+  s_currB = (float)sb;
   s_ditherErrR = s_ditherErrG = s_ditherErrB = 0.0f;
-  rgbWriteIfChangedLocked(r, g, b);
+  rgbWriteIfChangedLocked(sr, sg, sb);
   rgbUnlock();
 }
 
@@ -215,17 +238,33 @@ void rgbLedUpdate() {
   float targetB = 0.0f;
   float breathScale = 1.0f;
 
+  static uint32_t s_errorStartedAt = 0;
+  bool isErrorNow = (!ovrActive && !sleepState && emSnapshot == EMOTION_ERROR);
+  if (isErrorNow) {
+    if (s_errorStartedAt == 0)
+      s_errorStartedAt = now;
+  } else {
+    s_errorStartedAt = 0;
+  }
+
   if (ovrActive) {
     targetR = (float)ovrR;
     targetG = (float)ovrG;
     targetB = (float)ovrB;
+  } else if (isRobotTimerRinging() || isReminderRinging()) {
+    // Crisp amber/gold double-blink alert for active alarm/reminder
+    targetR = 255.0f;
+    targetG = 140.0f;
+    targetB = 0.0f;
+    uint32_t phase = now % 800UL;
+    breathScale = (phase < 160UL || (phase >= 260UL && phase < 420UL)) ? 1.0f : 0.12f;
   } else if (sleepState) {
-    // Night / Sleep mode: faint warm ember with gamma-corrected slow respiration
-    targetR = 5.0f;
-    targetG = 1.0f;
+    // Night / Sleep mode: visible warm ember without 50Hz dither flicker
+    targetR = 16.0f;
+    targetG = 4.0f;
     targetB = 0.0f;
     float w = 0.5f + 0.5f * periodicSin(now, 4189UL); // ~4.2s respiration
-    breathScale = 0.25f + 0.75f * powf(w, 2.2f);
+    breathScale = 0.35f + 0.65f * w;
   } else {
     // Preserve expressive emotional LED tint while speaking; use emerald green
     // only for neutral/thinking/default speech states.
@@ -244,10 +283,10 @@ void rgbLedUpdate() {
         targetG = 220.0f;
         targetB = 255.0f;
         float micLvl = soundLevelGetListening();
-        float dynamicBoost = (micLvl > 0.03f) ? (micLvl * 3.0f) : 0.0f;
-        if (dynamicBoost > 0.6f) dynamicBoost = 0.6f;
+        float dynamicBoost = (micLvl > 0.03f) ? (micLvl * 2.2f) : 0.0f;
+        if (dynamicBoost > 0.42f) dynamicBoost = 0.42f;
         uint32_t periodMs = soundLevelIsSpeechLocked() ? 571UL : 1047UL;
-        breathScale = 0.48f + 0.25f * periodicSin(now, periodMs) + dynamicBoost;
+        breathScale = 0.40f + 0.18f * periodicSin(now, periodMs) + dynamicBoost;
         break;
       }
 
@@ -257,9 +296,9 @@ void rgbLedUpdate() {
         targetG = 255.0f;
         targetB = 70.0f;
         float spk = getSpeechAmplitude();
-        float spkBoost = (spk > 0.02f) ? (spk * 2.8f) : 0.0f;
-        if (spkBoost > 0.65f) spkBoost = 0.65f;
-        breathScale = 0.45f + 0.15f * periodicSin(now, 1257UL) + spkBoost;
+        float spkBoost = (spk > 0.02f) ? (spk * 2.2f) : 0.0f;
+        if (spkBoost > 0.45f) spkBoost = 0.45f;
+        breathScale = 0.40f + 0.15f * periodicSin(now, 1257UL) + spkBoost;
         break;
       }
 
@@ -364,20 +403,33 @@ void rgbLedUpdate() {
         breathScale = 0.70f + 0.30f * periodicSin(now, 1571UL);
         break;
 
-      case EMOTION_ERROR:
-        // Quick Red Alert Strobe
+      case EMOTION_ERROR: {
+        // 3 quick blinks (1.2s) then steady red (seizure-friendly)
         targetR = 255.0f;
         targetG = 0.0f;
         targetB = 0.0f;
-        breathScale = ((now / 200) % 2 == 0) ? 1.0f : 0.1f;
+        uint32_t errElapsed = (uint32_t)(now - s_errorStartedAt);
+        if (errElapsed < 1200UL) {
+          breathScale = ((errElapsed / 200UL) % 2 == 0) ? 1.0f : 0.08f;
+        } else {
+          breathScale = 0.80f;
+        }
         break;
+      }
 
       case EMOTION_IDLE:
       default:
-        // Gentle soothing Teal / Warm Cyan ambient breath
-        targetR = 15.0f;
-        targetG = 130.0f;
-        targetB = 110.0f;
+        if (isRobotTimerActive()) {
+          // Subtle warm amber-teal tint while a timer is running
+          targetR = 70.0f;
+          targetG = 140.0f;
+          targetB = 85.0f;
+        } else {
+          // Gentle soothing Teal / Warm Cyan ambient breath
+          targetR = 15.0f;
+          targetG = 130.0f;
+          targetB = 110.0f;
+        }
         breathScale = 0.70f + 0.30f * periodicSin(now, 2513UL);
         break;
     }
@@ -391,14 +443,25 @@ void rgbLedUpdate() {
     }
   }
 
+  // Clamp breathScale to [0, 1] to preserve hue, then apply perceptual gamma
+  if (!(breathScale >= 0.0f))
+    breathScale = 0.0f;
+  else if (breathScale > 1.0f)
+    breathScale = 1.0f;
+  if (!ovrActive && !isErrorNow) {
+    breathScale = powf(breathScale, 1.8f);
+  }
+
   // Apply master brightness limit and breathing modulation
   float masterFactor = ((float)s_brightness.load() / 255.0f) * breathScale;
   targetR *= masterFactor;
   targetG *= masterFactor;
   targetB *= masterFactor;
 
-  // Faster beat snap during singing/music playback; smooth ease otherwise
-  float lerpStep = (!ovrActive && emSnapshot == EMOTION_SINGING) ? 0.42f : 0.18f;
+  // Crisp snap on error blink/alert; faster beat snap on singing; smooth ease otherwise
+  float lerpStep = (isErrorNow || isRobotTimerRinging() || isReminderRinging())
+                       ? 0.85f
+                       : ((!ovrActive && emSnapshot == EMOTION_SINGING) ? 0.42f : 0.18f);
   s_currR += (targetR - s_currR) * lerpStep;
   s_currG += (targetG - s_currG) * lerpStep;
   s_currB += (targetB - s_currB) * lerpStep;

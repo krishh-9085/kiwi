@@ -45,6 +45,7 @@
 // ============================================================
 // CUTE ROBOT VOCAL & TONE SYNTHESIZER (Wall-E / EMO Engine)
 // ============================================================
+static portMUX_TYPE s_toneMux = portMUX_INITIALIZER_UNLOCKED;
 static Tone toneQueue[32];
 static int toneCount = 0;
 static int toneIndex = 0;
@@ -62,8 +63,11 @@ std::atomic<float> s_speechStress{0.0f};
 std::atomic<float> s_toneMouthAmplitude{0.0f};
 std::atomic<float> s_tonePitchNorm{0.5f};
 static float tonePhase = 0.0f;
+static float bellPhase = 0.0f;
 static float vibPhase = 0.0f;
 static float tremPhase = 0.0f;
+static float s_breathLp = 0.0f;
+static float s_breathHpPrev = 0.0f;
 
 static inline uint32_t toneMsToSamples(int ms) {
   if (ms <= 0)
@@ -72,6 +76,7 @@ static inline uint32_t toneMsToSamples(int ms) {
 }
 
 void clearTonePlayerState() {
+  portENTER_CRITICAL(&s_toneMux);
   tonePlaying.store(false);
   toneCount = 0;
   toneIndex = 0;
@@ -79,49 +84,69 @@ void clearTonePlayerState() {
   toneNoteTotalSamples = 0;
   toneTotalSamplesSent = 0;
   toneTailUntilMs = 0;
+  portEXIT_CRITICAL(&s_toneMux);
   s_toneMouthAmplitude.store(0.0f);
 }
 
 void playToneQueue(const Tone *tones, int count, bool lipSync, float gainScale) {
   powerNotifyActivity();
-  if (spkOwner.load() == SPK_SPEECH) {
-    bool speechRecentlyActive = busyProcessing ||
-                                (millis() - s_lastSpeechPushAt.load() < 1000UL);
-    if (!speechRecentlyActive) {
-      // Auto-recover only if speech finished and lock was genuinely orphaned
-      spkOwner.store(SPK_NONE);
-    } else {
-      return;
-    }
-  }
   if (count <= 0 || !tones)
     return;
-  if (count > 32)
+  if (count > 32) {
+    Serial.printf("[TONE] WARN: tone count %d > 32, truncating\n", count);
     count = 32;
-  if (gainScale < 0.05f)
+  }
+  // Guard against NaN and out-of-range gainScale
+  if (!(gainScale >= 0.05f))
     gainScale = 0.05f;
   else if (gainScale > 1.0f)
     gainScale = 1.0f;
+
+  // Stage into local buffer before acquiring s_toneMux
+  Tone staging[32];
   for (int i = 0; i < count; i++)
-    toneQueue[i] = tones[i];
+    staging[i] = tones[i];
+
+  uint32_t now = millis();
+  portENTER_CRITICAL(&s_toneMux);
+  if (spkOwner.load() == SPK_SPEECH) {
+    bool speechRecentlyActive = busyProcessing ||
+                                (now - s_lastSpeechPushAt.load() < 1000UL);
+    if (!speechRecentlyActive) {
+      spkOwner.store(SPK_NONE);
+    } else {
+      portEXIT_CRITICAL(&s_toneMux);
+      return;
+    }
+  }
+  for (int i = 0; i < count; i++)
+    toneQueue[i] = staging[i];
   toneCount = count;
   toneIndex = 0;
-  toneStartTime = millis();
+  toneStartTime = now;
   toneNoteSamplesWritten = 0;
   toneNoteTotalSamples = toneMsToSamples(toneQueue[0].ms);
   toneTotalSamplesSent = 0;
   toneTailUntilMs = 0;
   tonePhase = 0.0f;
+  bellPhase = 0.0f;
   vibPhase = 0.0f;
   tremPhase = 0.0f;
+  s_breathLp = 0.0f;
+  s_breathHpPrev = 0.0f;
   txPos = 0;
   s_toneMoveMouth = lipSync;
   s_toneGainScale = gainScale;
+  tonePlaying.store(true);
+  spkOwner.store(SPK_TONE);
+  portEXIT_CRITICAL(&s_toneMux);
+
   if (!lipSync) {
     s_toneMouthAmplitude.store(0.0f);
   }
-  tonePlaying.store(true);
-  spkOwner.store(SPK_TONE);
+  if (!startRecording) {
+    wakeWordSuppressUntil(now + 600UL);
+  }
 }
 
 bool isTonePlaying() { return tonePlaying.load(); }
@@ -144,20 +169,23 @@ void updateTonePlayer() {
   // Wait cleanly for buffered DMA tail after final note samples were queued
   if (toneTailUntilMs != 0) {
     if ((int32_t)(now - toneTailUntilMs) >= 0) {
-      tonePlaying.store(false);
-      toneTailUntilMs = 0;
+      clearTonePlayerState();
       spkOwner.store(SPK_NONE);
-      s_toneMouthAmplitude.store(0.0f);
-      if (!busyProcessing && !startRecording) {
+      if (!startRecording) {
         wakeWordSuppressUntil(now + 500UL);
       }
     }
     return;
   }
 
+  // Keep wake word suppressed while tone audio is actively playing
+  if (!startRecording) {
+    wakeWordSuppressUntil(now + 600UL);
+  }
+
   // Pace synthesis cleanly inside the 96 ms (6 x 256) TX DMA ring.
-  constexpr uint32_t lookaheadMs = 64UL;
-  constexpr int maxBlocks = 4;
+  constexpr uint32_t lookaheadMs = 80UL;
+  constexpr int maxBlocks = 6;
   uint32_t elapsedMs = now - toneStartTime;
   uint32_t sentMs = (uint32_t)(((uint64_t)toneTotalSamplesSent * 1000ULL) /
                                (uint64_t)SAMPLE_RATE);
@@ -165,11 +193,40 @@ void updateTonePlayer() {
     return;
   }
 
+  // Snapshot active queue safely under s_toneMux so concurrent playToneQueue()
+  // never tears toneQueue mid-block.
+  Tone localQueue[32];
+  int localCount = 0;
+  int localIdx = 0;
+  uint32_t localStart = 0;
+  uint32_t localNoteWritten = 0;
+  uint32_t localNoteTotal = 0;
+  uint32_t localTotalSent = 0;
+  bool localMoveMouth = false;
+  float localGainScale = 1.0f;
+  portENTER_CRITICAL(&s_toneMux);
+  if (!tonePlaying.load()) {
+    portEXIT_CRITICAL(&s_toneMux);
+    return;
+  }
+  localCount = toneCount;
+  localIdx = toneIndex;
+  localStart = toneStartTime;
+  localNoteWritten = toneNoteSamplesWritten;
+  localNoteTotal = toneNoteTotalSamples;
+  localTotalSent = toneTotalSamplesSent;
+  localMoveMouth = s_toneMoveMouth;
+  localGainScale = s_toneGainScale;
+  for (int qi = 0; qi < localCount && qi < 32; qi++) {
+    localQueue[qi] = toneQueue[qi];
+  }
+  portEXIT_CRITICAL(&s_toneMux);
+
   constexpr float kInvSampleRate = 1.0f / (float)SAMPLE_RATE;
   constexpr float kTwoPiOverSr = (2.0f * (float)M_PI) * kInvSampleRate;
   int32_t *const buf = txBuf;
   const size_t blockBytes = (size_t)TONE_BLOCK_FRAMES * 2 * sizeof(int32_t);
-  const float amp = 32767.0f * TONE_PEAK_FRACTION * audioVolumeGain() * s_toneGainScale;
+  const float amp = 32767.0f * TONE_PEAK_FRACTION * audioVolumeGain() * localGainScale;
 
   int cachedNoteIdx = -1;
   float noteDuration = 0.0f;
@@ -188,61 +245,77 @@ void updateTonePlayer() {
   bool noteIsVocal = false;
 
   for (int blk = 0; blk < maxBlocks; blk++) {
-    elapsedMs = millis() - toneStartTime;
-    sentMs = (uint32_t)(((uint64_t)toneTotalSamplesSent * 1000ULL) /
+    elapsedMs = millis() - localStart;
+    sentMs = (uint32_t)(((uint64_t)localTotalSent * 1000ULL) /
                         (uint64_t)SAMPLE_RATE);
     if (sentMs > elapsedMs + lookaheadMs) {
       break;
     }
 
-    while (toneIndex < toneCount && toneNoteTotalSamples == 0) {
-      toneIndex++;
-      toneNoteSamplesWritten = 0;
-      if (toneIndex < toneCount) {
-        toneNoteTotalSamples = toneMsToSamples(toneQueue[toneIndex].ms);
+    while (localIdx < localCount && localNoteTotal == 0) {
+      localIdx++;
+      localNoteWritten = 0;
+      if (localIdx < localCount) {
+        localNoteTotal = toneMsToSamples(localQueue[localIdx].ms);
       }
     }
-    if (toneIndex >= toneCount) {
+    if (localIdx >= localCount) {
       uint32_t remainMs = (sentMs > elapsedMs) ? (sentMs - elapsedMs) : 0;
       if (remainMs == 0) {
-        tonePlaying.store(false);
+        clearTonePlayerState();
         spkOwner.store(SPK_NONE);
-        s_toneMouthAmplitude.store(0.0f);
-        if (!busyProcessing && !startRecording) {
+        if (!startRecording) {
           wakeWordSuppressUntil(millis() + 500UL);
         }
       } else {
-        toneTailUntilMs = millis() + remainMs;
+        portENTER_CRITICAL(&s_toneMux);
+        if (toneStartTime == localStart) {
+          toneIndex = localIdx;
+          toneNoteSamplesWritten = localNoteWritten;
+          toneNoteTotalSamples = localNoteTotal;
+          toneTotalSamplesSent = localTotalSent;
+          toneTailUntilMs = millis() + remainMs;
+        }
+        portEXIT_CRITICAL(&s_toneMux);
       }
       return;
     }
 
     bool blockHasVocal = false;
-    float blockEnvSum = 0.0f;
-    float blockFreqMid = toneQueue[toneIndex].freq;
+    float blockSqSum = 0.0f;
+    float blockFreqMid = localQueue[localIdx].freq;
     int activeFrames = 0;
 
     for (int i = 0; i < TONE_BLOCK_FRAMES; i++) {
-      while (toneIndex < toneCount &&
-             toneNoteSamplesWritten >= toneNoteTotalSamples) {
-        toneIndex++;
-        toneNoteSamplesWritten = 0;
-        tonePhase = 0.0f;
-        vibPhase = 0.0f;
-        if (toneIndex < toneCount) {
-          toneNoteTotalSamples = toneMsToSamples(toneQueue[toneIndex].ms);
+      while (localIdx < localCount && localNoteWritten >= localNoteTotal) {
+        bool prevWasSilence = (localQueue[localIdx].freq <= 1.0f);
+        localIdx++;
+        localNoteWritten = 0;
+        if (localIdx < localCount) {
+          localNoteTotal = toneMsToSamples(localQueue[localIdx].ms);
+          bool nextIsSilence = (localQueue[localIdx].freq <= 1.0f);
+          bool nextIsBell = (localQueue[localIdx].shape == SHAPE_BELL);
+          // Legato: keep phase continuous across consecutive voiced/slide notes;
+          // reset only after silence or before bell strikes.
+          if (prevWasSilence || nextIsSilence || nextIsBell) {
+            tonePhase = 0.0f;
+            bellPhase = 0.0f;
+            vibPhase = 0.0f;
+            s_breathLp = 0.0f;
+            s_breathHpPrev = 0.0f;
+          }
         }
       }
-      if (toneIndex >= toneCount) {
+      if (localIdx >= localCount) {
         buf[i * 2] = 0;
         buf[i * 2 + 1] = 0;
         continue;
       }
 
-      const Tone &cur = toneQueue[toneIndex];
-      if (cachedNoteIdx != toneIndex) {
-        cachedNoteIdx = toneIndex;
-        noteDuration = (float)toneNoteTotalSamples * kInvSampleRate;
+      const Tone &cur = localQueue[localIdx];
+      if (cachedNoteIdx != localIdx) {
+        cachedNoteIdx = localIdx;
+        noteDuration = (float)localNoteTotal * kInvSampleRate;
         noteAttack = fminf(0.015f, noteDuration * 0.25f);
         noteRelease = fminf(0.025f, noteDuration * 0.35f);
         noteInvAttack = (noteAttack > 0.001f) ? (1.0f / noteAttack) : 0.0f;
@@ -259,12 +332,12 @@ void updateTonePlayer() {
         noteHasVib = (cur.vibDepth > 0.1f && cur.vibRate > 0.1f);
         noteVibStep = noteHasVib ? (kTwoPiOverSr * cur.vibRate) : 0.0f;
         noteIsVocal =
-            s_toneMoveMouth &&
+            localMoveMouth &&
             (cur.shape == SHAPE_WARM_VOCAL || cur.shape == SHAPE_WARBLE ||
              cur.shape == SHAPE_CHIRP || cur.shape == SHAPE_PURR);
       }
 
-      uint32_t sampleIdx = toneNoteSamplesWritten++;
+      uint32_t sampleIdx = localNoteWritten++;
       activeFrames++;
 
       // Silence / rest pause if freq <= 1.0f
@@ -310,14 +383,13 @@ void updateTonePlayer() {
 
       // Smooth pitch interpolation (glissando / slide)
       float instFreq = cur.freq;
+      float noteProg = (noteInvDuration > 0.0f) ? (t * noteInvDuration) : 1.0f;
+      if (noteProg < 0.0f)
+        noteProg = 0.0f;
+      else if (noteProg > 1.0f)
+        noteProg = 1.0f;
       if (noteHasSlide) {
-        float progress =
-            (noteInvDuration > 0.0f) ? (t * noteInvDuration) : 1.0f;
-        if (progress < 0.0f)
-          progress = 0.0f;
-        else if (progress > 1.0f)
-          progress = 1.0f;
-        instFreq += noteFreqSpan * progress;
+        instFreq += noteFreqSpan * noteProg;
       }
 
       // Vibrato / FM modulation
@@ -333,8 +405,7 @@ void updateTonePlayer() {
       if (tonePhase >= 2.0f * (float)M_PI)
         tonePhase -= 2.0f * (float)M_PI;
 
-      const bool needBaseSin =
-          (cur.shape != SHAPE_WARBLE && cur.shape != SHAPE_BREATH);
+      const bool needBaseSin = (cur.shape != SHAPE_WARBLE);
       const float s1 = needBaseSin ? fastSinRad(tonePhase) : 0.0f;
       bool needSubHarm = false;
 #if SPEAKER_COIN_8OHM_1W
@@ -344,7 +415,8 @@ void updateTonePlayer() {
           needBaseSin &&
           (needSubHarm ||
            (cur.shape == SHAPE_WARM_VOCAL || cur.shape == SHAPE_PURR ||
-            cur.shape == SHAPE_CHIRP || cur.shape == SHAPE_BELL));
+            cur.shape == SHAPE_CHIRP || cur.shape == SHAPE_BELL ||
+            cur.shape == SHAPE_BREATH));
       const float s2 = needS2 ? (2.0f * s1 * fastCosRad(tonePhase)) : 0.0f;
       const bool needS3 =
           needBaseSin && (needSubHarm || (cur.shape == SHAPE_WARM_VOCAL));
@@ -353,9 +425,15 @@ void updateTonePlayer() {
       // Harmonic & timbre shaping
       float raw = 0.0f;
       switch (cur.shape) {
-      case SHAPE_WARM_VOCAL:
-        raw = s1 * 0.70f + s2 * 0.22f + s3 * 0.08f;
+      case SHAPE_WARM_VOCAL: {
+        // Subtle "oo" -> "aa" vowel formant shift across note duration
+        float vowelOpen = 0.5f - 0.5f * fastCosRad((float)M_PI * noteProg);
+        float w1 = 0.74f - 0.12f * vowelOpen;
+        float w2 = 0.18f + 0.10f * vowelOpen;
+        float w3 = 0.08f + 0.04f * vowelOpen;
+        raw = s1 * w1 + s2 * w2 + s3 * w3;
         break;
+      }
       case SHAPE_PURR: {
         tremPhase += kTwoPiOverSr * 25.0f;
         if (tremPhase >= 2.0f * (float)M_PI)
@@ -372,14 +450,16 @@ void updateTonePlayer() {
         raw = fastSinRad(tonePhase + fmMod) * 0.85f;
         break;
       }
-      case SHAPE_BELL:
-        raw = s1 * 0.74f + s2 * 0.16f + fastSinRad(2.756f * tonePhase) * 0.10f;
+      case SHAPE_BELL: {
+        bellPhase += kTwoPiOverSr * (instFreq * 2.756f);
+        if (bellPhase >= 2.0f * (float)M_PI)
+          bellPhase -= 2.0f * (float)M_PI;
+        raw = s1 * 0.74f + s2 * 0.16f + fastSinRad(bellPhase) * 0.10f;
         break;
+      }
       case SHAPE_BREATH: {
-        // Fast xorshift32 noise -> 1-pole resonant air filter tuned by instFreq
+        // Fast xorshift32 noise -> 1-pole resonant air filter + tonal body
         static uint32_t s_breathRng = 0x9E3779B9UL;
-        static float s_breathLp = 0.0f;
-        static float s_breathHpPrev = 0.0f;
         s_breathRng ^= s_breathRng << 13;
         s_breathRng ^= s_breathRng >> 17;
         s_breathRng ^= s_breathRng << 5;
@@ -413,41 +493,52 @@ void updateTonePlayer() {
       }
 #endif
 
+      float shaped = raw * env;
       if (noteIsVocal) {
         blockHasVocal = true;
-        blockEnvSum += env;
+        blockSqSum += shaped * shaped;
         if (i == TONE_BLOCK_FRAMES / 2) {
           blockFreqMid = instFreq;
         }
       }
 
-      float s = raw * amp * env;
+      float s = shaped * amp;
       int32_t v = audioToFrame32(s);
       buf[i * 2] = v;
       buf[i * 2 + 1] = v;
     }
 
     if (blockHasVocal && activeFrames > 0) {
-      float meanEnv = blockEnvSum / (float)activeFrames;
+      float rms = sqrtf(blockSqSum / (float)activeFrames);
       float pNorm = (blockFreqMid - 200.0f) / 900.0f;
       if (pNorm < 0.0f)
         pNorm = 0.0f;
       if (pNorm > 1.0f)
         pNorm = 1.0f;
-      s_toneMouthAmplitude.store(fminf(1.0f, meanEnv * 0.85f));
+      s_toneMouthAmplitude.store(fminf(1.0f, rms * 1.45f));
       s_tonePitchNorm.store(pNorm);
     } else {
       s_toneMouthAmplitude.store(0.0f);
     }
 
     if (!spkWriteAll(buf, blockBytes)) {
-      tonePlaying.store(false);
-      toneTailUntilMs = 0;
+      clearTonePlayerState();
       spkOwner.store(SPK_NONE);
-      s_toneMouthAmplitude.store(0.0f);
       return;
     }
-    toneTotalSamplesSent += TONE_BLOCK_FRAMES;
+    localTotalSent += TONE_BLOCK_FRAMES;
+    portENTER_CRITICAL(&s_toneMux);
+    if (toneStartTime == localStart) {
+      toneIndex = localIdx;
+      toneNoteSamplesWritten = localNoteWritten;
+      toneNoteTotalSamples = localNoteTotal;
+      toneTotalSamplesSent = localTotalSent;
+    } else {
+      // A newer playToneQueue() preempted us; abort remaining blocks cleanly
+      portEXIT_CRITICAL(&s_toneMux);
+      return;
+    }
+    portEXIT_CRITICAL(&s_toneMux);
   }
 }
 

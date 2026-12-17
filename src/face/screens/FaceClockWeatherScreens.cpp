@@ -97,24 +97,6 @@ void drawClockScreen() {
   display.setTextWrap(false);
   display.setTextColor(SSD1306_WHITE);
 
-  // Ambient peeking eyes behind the big clock digits (blinks & drifts subtly)
-  {
-    uint32_t clkNow = millis();
-    bool peekBlink = ((clkNow % 5200UL) < 130UL);
-    int peekDrift = (int)lroundf(sinf((float)(clkNow % 12000UL) * 0.00105f) * 5.0f);
-    int eyeH = peekBlink ? 2 : 11;
-    int eyeY = (peekBlink ? 12 : 7) + shiftY;
-    int exL = 44 + peekDrift + shiftX;
-    int exR = 70 + peekDrift + shiftX;
-    display.fillRoundRect(exL, eyeY, 14, eyeH, peekBlink ? 1 : 4, SSD1306_WHITE);
-    display.fillRoundRect(exR, eyeY, 14, eyeH, peekBlink ? 1 : 4, SSD1306_WHITE);
-    if (!peekBlink) {
-      int px = (peekDrift > 1) ? 2 : ((peekDrift < -1) ? -2 : 0);
-      display.fillCircle(exL + 7 + px, eyeY + 6, 2, SSD1306_BLACK);
-      display.fillCircle(exR + 7 + px, eyeY + 6, 2, SSD1306_BLACK);
-    }
-  }
-
   int hour12 = timeinfo.tm_hour % 12;
   if (hour12 == 0)
     hour12 = 12;
@@ -129,11 +111,9 @@ void drawClockScreen() {
   int topY = 3 + shiftY;
 
   if (twoDigitHr) {
-    display.fillRect(curX - 1, topY - 1, dw + 2, dh + 2, SSD1306_BLACK);
     drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(hour12 / 10));
     curX += dw + gap;
   }
-  display.fillRect(curX - 1, topY - 1, dw + 2, dh + 2, SSD1306_BLACK);
   drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(hour12 % 10));
   curX += dw;
 
@@ -145,10 +125,8 @@ void drawClockScreen() {
   }
   curX += colonW;
 
-  display.fillRect(curX - 1, topY - 1, dw + 2, dh + 2, SSD1306_BLACK);
   drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(timeinfo.tm_min / 10));
   curX += dw + gap;
-  display.fillRect(curX - 1, topY - 1, dw + 2, dh + 2, SSD1306_BLACK);
   drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(timeinfo.tm_min % 10));
 
   // Symmetric divider & centered footer strip (Date | Live Temp)

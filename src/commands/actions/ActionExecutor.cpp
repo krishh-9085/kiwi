@@ -1,25 +1,25 @@
 #include "commands/actions/ActionExecutor.h"
-#include "commands/voice/CommandHandler.h"
-#include "commands/actions/ReminderService.h"
+#include "ai/shared/AiService.h"
 #include "behavior/interaction/InteractionManager.h"
+#include "behavior/state/CircadianEngine.h"
+#include "commands/actions/ReminderService.h"
+#include "commands/voice/CommandHandler.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
 #include "core/CoreTypes.h"
 #include "core/Timing.h"
-#include "face/core/FaceDisplay.h"
-#include "integrations/MusicStreamService.h"
 #include "face/FaceEngine.h"
+#include "face/core/FaceDisplay.h"
 #include "face/emotions/FaceExpressions.h"
+#include "face/emotions/MoodState.h"
 #include "face/idle/FaceIdle.h"
 #include "face/screens/FaceScreens.h"
-#include "face/emotions/MoodState.h"
 #include "face/screens/SleepyWakeAnim.h"
-#include "behavior/state/CircadianEngine.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/peripherals/KiwiUsbHid.h"
 #include "hardware/peripherals/RgbLed.h"
 #include "hardware/wakeword/WakeWordEngine.h"
-#include "ai/shared/AiService.h"
+#include "integrations/MusicStreamService.h"
 #include "integrations/WeatherService.h"
 #include "net/WifiManager.h"
 #include "web/server/WebPortal.h"
@@ -77,8 +77,11 @@ struct RobotTimerSlot {
   bool isHindi = false;
 };
 static RobotTimerSlot s_timers[kMaxTimers];
+static RobotTimerSlot s_undoTimers[kMaxTimers];
+static bool s_hasUndoTimers = false;
 
 bool pendingSleepAction = false;
+static std::atomic<uint32_t> s_pendingSleepAt{0};
 static bool robotTimerActive = false;
 static bool robotTimerRinging = false;
 static uint32_t robotTimerEndMs = 0;
@@ -172,34 +175,89 @@ bool snoozeRobotTimer(uint32_t snoozeSec) {
   cancelRequest = true;
   spkEndSpeech();
   startRobotTimer(snoozeSec, lbl, isHi);
-  Serial.printf("[TIMER] Snoozed '%s' for %us\n", lbl.c_str(), (unsigned)snoozeSec);
+  Serial.printf("[TIMER] Snoozed '%s' for %us\n", lbl.c_str(),
+                (unsigned)snoozeSec);
   addTerminalLog("[TIMER] Snoozed '" + lbl + "' +5 min");
   setEmotion(EMOTION_HAPPY);
   returnIdleAt = millis() + 2000UL;
   return true;
 }
 
-void cancelRobotTimer() {
-  bool hadAny = robotTimerActive || robotTimerRinging;
+void cancelRobotTimer(const String &targetLabel) {
+  String lblLow = targetLabel;
+  lblLow.toLowerCase();
+  lblLow.trim();
+  bool specific = (lblLow.length() > 0 && lblLow != "all" && lblLow != "sab" &&
+                   lblLow != "saare");
+
+  bool hadAny = false;
+  RobotTimerSlot snapshot[kMaxTimers];
   for (int i = 0; i < kMaxTimers; i++) {
-    s_timers[i].active = false;
+    snapshot[i] = s_timers[i];
+    if (s_timers[i].active) {
+      if (!specific) {
+        s_timers[i].active = false;
+        hadAny = true;
+      } else {
+        String curLow = s_timers[i].label;
+        curLow.toLowerCase();
+        if (curLow.indexOf(lblLow) >= 0) {
+          s_timers[i].active = false;
+          hadAny = true;
+        }
+      }
+    }
   }
-  robotTimerActive = false;
-  robotTimerRinging = false;
+  if (hadAny) {
+    for (int i = 0; i < kMaxTimers; i++) {
+      s_undoTimers[i] = snapshot[i];
+    }
+    s_hasUndoTimers = true;
+  }
+
+  if (!specific && robotTimerRinging) {
+    robotTimerRinging = false;
+    hadAny = true;
+  }
+  syncSoonestTimerState();
   if (hadAny) {
     cancelRequest = true;
     spkEndSpeech();
-    Serial.println("[TIMER] All timers cancelled");
-    addTerminalLog("[TIMER] Timer cancelled");
+    Serial.println(specific
+                       ? ("[TIMER] Cancelled timer matching: " + targetLabel)
+                       : "[TIMER] All timers cancelled");
+    addTerminalLog(specific ? ("[TIMER] Cancelled: " + targetLabel)
+                            : "[TIMER] Timer cancelled");
     soundPetSparkle();
     setEmotion(EMOTION_IDLE);
     returnIdleAt = 0;
   }
 }
 
-void startRobotTimer(uint32_t seconds, const String &label, bool isHindi) {
+bool undoLastTimerCancel() {
+  if (!s_hasUndoTimers)
+    return false;
+  s_hasUndoTimers = false;
+  uint32_t now = millis();
+  int restored = 0;
+  for (int i = 0; i < kMaxTimers; i++) {
+    if (s_undoTimers[i].active && (int32_t)(s_undoTimers[i].endMs - now) > 0) {
+      s_timers[i] = s_undoTimers[i];
+      restored++;
+    }
+  }
+  syncSoonestTimerState();
+  if (restored > 0) {
+    soundPetSparkle();
+    addTerminalLog("[TIMER] Restored " + String(restored) + " timer(s)");
+    return true;
+  }
+  return false;
+}
+
+bool startRobotTimer(uint32_t seconds, const String &label, bool isHindi) {
   if (seconds == 0)
-    return;
+    return false;
   if (seconds > kMaxTimerSeconds)
     seconds = kMaxTimerSeconds;
   if (robotTimerRinging) {
@@ -210,6 +268,7 @@ void startRobotTimer(uint32_t seconds, const String &label, bool isHindi) {
   bool hiFlag = isHindi || (replyLang == "hi") || (sttLang == "hi");
 
   int slot = -1;
+  bool replacedSameLabel = false;
   String lowFinal = finalLabel;
   lowFinal.toLowerCase();
   for (int i = 0; i < kMaxTimers; i++) {
@@ -218,6 +277,7 @@ void startRobotTimer(uint32_t seconds, const String &label, bool isHindi) {
       curLow.toLowerCase();
       if (curLow == lowFinal) {
         slot = i;
+        replacedSameLabel = true;
         break;
       }
     }
@@ -231,13 +291,12 @@ void startRobotTimer(uint32_t seconds, const String &label, bool isHindi) {
     }
   }
   if (slot < 0) {
-    // Replace the soonest-to-expire slot if all 4 are active
-    slot = 0;
-    for (int i = 1; i < kMaxTimers; i++) {
-      if ((int32_t)(s_timers[i].endMs - s_timers[slot].endMs) < 0) {
-        slot = i;
-      }
-    }
+    // Refuse silently overwriting active timers when all 4 slots are full
+    Serial.println("[TIMER] All 4 timer slots full; refusing new timer");
+    addTerminalLog("[TIMER] All 4 timers full!");
+    robotStateDesc = "Timers full (4/4)";
+    soundError();
+    return false;
   }
 
   s_timers[slot].active = true;
@@ -249,11 +308,15 @@ void startRobotTimer(uint32_t seconds, const String &label, bool isHindi) {
 
   Serial.printf("[TIMER] Started slot %d: %u seconds (%s)\n", slot,
                 (unsigned)seconds, finalLabel.c_str());
+  if (replacedSameLabel) {
+    robotStateDesc = "Replaced '" + finalLabel + "' timer";
+  }
   soundPetSparkle();
 
   // Natural response without interrupting OLED face or error-beeping
   setEmotion(EMOTION_IDLE);
   returnIdleAt = 0;
+  return true;
 }
 
 void checkRobotTimer() {
@@ -347,10 +410,9 @@ void checkRobotTimer() {
                                " is done! Tap me to stop!"
                          : "Time is up! Your timer is done! Tap me to stop!";
         } else {
-          alertMsg = isCustom
-                         ? "Time is up for " + robotTimerLabel +
-                               "! Tap sensor to dismiss!"
-                         : "Time is up! Tap sensor to dismiss the alarm!";
+          alertMsg = isCustom ? "Time is up for " + robotTimerLabel +
+                                    "! Tap sensor to dismiss!"
+                              : "Time is up! Tap sensor to dismiss the alarm!";
         }
       }
 
@@ -379,7 +441,8 @@ bool setEyeSkinByName(const String &nameIn) {
   if (n == "next" || n == "cycle" || n == "change" || n == "अगला" ||
       n == "बदलो") {
     FaceStateGuard guard;
-    currentEyeSkin = (EyeSkin)(((uint8_t)currentEyeSkin.load() + 1) % SKIN_COUNT);
+    currentEyeSkin =
+        (EyeSkin)(((uint8_t)currentEyeSkin.load() + 1) % SKIN_COUNT);
     return true;
   }
 
@@ -396,11 +459,12 @@ bool setEyeSkinByName(const String &nameIn) {
     return true;
   }
 
-  // Reject unrecognized eye skin names instead of silently overwriting active skin
+  // Reject unrecognized eye skin names instead of silently overwriting active
+  // skin
   return false;
 }
 
-void triggerSoundByName(const String &nameIn) {
+bool triggerSoundByName(const String &nameIn) {
   String s = nameIn;
   s.toLowerCase();
   s.trim();
@@ -454,23 +518,32 @@ void triggerSoundByName(const String &nameIn) {
   else if (s == "applause" || s == "tada")
     soundFanfare();
   else if (s == "dance" || s == "shinchan" || s == "balle" || s == "shava")
-    executeShinchanDanceAction();
+    return executeShinchanDanceAction();
   else
-    soundPetSparkle();
+    return false;
+  return true;
 }
 
 static bool s_deferSoundActions = false;
-static String s_deferredActionSound = "";
+static constexpr int kMaxDeferredSounds = 4;
+static String s_deferredSounds[kMaxDeferredSounds];
+static int s_deferredSoundCount = 0;
 
-void clearDeferredActionSound() { s_deferredActionSound = ""; }
+void clearDeferredActionSound() {
+  for (int i = 0; i < kMaxDeferredSounds; i++)
+    s_deferredSounds[i] = "";
+  s_deferredSoundCount = 0;
+}
 
 bool playDeferredActionSound() {
-  if (!s_deferredActionSound.length())
+  if (s_deferredSoundCount <= 0)
     return false;
-  String param = s_deferredActionSound;
-  s_deferredActionSound = "";
-  triggerSoundByName(param);
-  return true;
+  String param = s_deferredSounds[0];
+  for (int i = 1; i < s_deferredSoundCount; i++) {
+    s_deferredSounds[i - 1] = s_deferredSounds[i];
+  }
+  s_deferredSounds[--s_deferredSoundCount] = "";
+  return triggerSoundByName(param);
 }
 
 namespace {
@@ -483,11 +556,11 @@ static bool onShinchanDanceTick(uint32_t elapsedMs, void *rawCtx) {
   int8_t beat = (int8_t)(elapsedMs / 420UL);
   if (beat != ctx->lastBeat) {
     ctx->lastBeat = beat;
-    static const Emotion BEAT_EMOTIONS[4] = {
-        EMOTION_PARTY, EMOTION_SINGING, EMOTION_EXCITED, EMOTION_SMUG};
-    static const uint8_t PARTY_RGB[6][3] = {
-        {255, 0, 175}, {255, 195, 0}, {0, 220, 255},
-        {0, 255, 95},  {255, 65, 0},  {165, 0, 255}};
+    static const Emotion BEAT_EMOTIONS[4] = {EMOTION_PARTY, EMOTION_SINGING,
+                                             EMOTION_EXCITED, EMOTION_SMUG};
+    static const uint8_t PARTY_RGB[6][3] = {{255, 0, 175}, {255, 195, 0},
+                                            {0, 220, 255}, {0, 255, 95},
+                                            {255, 65, 0},  {165, 0, 255}};
     setEmotion(BEAT_EMOTIONS[beat & 3]);
     setFlourish((beat & 1) ? FL_NOTE : FL_STAR);
     const uint8_t *c = PARTY_RGB[beat % 6];
@@ -565,7 +638,15 @@ bool executeShinchanDanceAction() {
 // SINGLE ACTION EXECUTOR
 // ============================================================
 void triggerPendingSleepAction() {
+  if (!pendingSleepAction)
+    return;
+  uint32_t queuedAt = s_pendingSleepAt.load();
   pendingSleepAction = false;
+  s_pendingSleepAt.store(0);
+  if (queuedAt != 0 && (uint32_t)(millis() - queuedAt) > 30000UL) {
+    Serial.println("[ACTION] Pending sleep expired (>30s); ignoring");
+    return;
+  }
   startManualSleep();
   addTerminalLog("[ACTION] Falling asleep...");
   Serial.println("[ACTION] Sleep mode activated (manualSleep=1, fall-asleep "
@@ -600,7 +681,8 @@ bool applyPersonalityMode(const String &modeIn, bool resetHistory, bool save,
   Emotion targetEmo = getPersonalityEmotion(norm);
 
   if (withFeedback) {
-    // Non-blocking feedback so Core 1 WebServer / loop / WakeWord never stall for 2.6s!
+    // Non-blocking feedback so Core 1 WebServer / loop / WakeWord never stall
+    // for 2.6s!
     setEmotion(targetEmo);
     if (!busyProcessing) {
       returnIdleAt = millis() + 2600;
@@ -617,7 +699,59 @@ bool applyPersonalityMode(const String &modeIn, bool resetHistory, bool save,
   return true;
 }
 
-bool executeRobotAction(const String &actionCmd) {
+static bool isExpressiveOnlyAction(const String &cmd) {
+  String c = cmd;
+  c.trim();
+  int sp = c.indexOf(' ');
+  String act = (sp > 0) ? c.substring(0, sp) : c;
+  String param = (sp > 0) ? c.substring(sp + 1) : "";
+  act.trim();
+  act.toLowerCase();
+  param.trim();
+  param.toLowerCase();
+  if (act == "sound" || act == "sfx") {
+    if (param == "dance" || param == "shinchan" || param == "balle" ||
+        param == "shava") {
+      return false;
+    }
+    return true;
+  }
+  return act == "emotion" || act == "face" || act == "mood" || act == "chai" ||
+         act == "cookie" || act == "sneeze" || act == "bubble" ||
+         act == "book" || act == "lofi" || act == "stretch" || act == "whistle";
+}
+
+static bool hasNegationOrQuestion(const String &qLow) {
+  if (qLow.indexOf('?') >= 0)
+    return true;
+  if (hasWord(qLow, {"dont", "don't", "not", "never", "mat", "nahi", "na",
+                     "kya", "karu", "karun", "should"})) {
+    return true;
+  }
+  if (hasAny(qLow, {"मत", "नहीं", "क्या", "करूं", "करूँ"})) {
+    return true;
+  }
+  return false;
+}
+
+static bool isBlockingAction(const String &cmd) {
+  int sp = cmd.indexOf(' ');
+  String act = (sp > 0) ? cmd.substring(0, sp) : cmd;
+  act.trim();
+  act.toLowerCase();
+  return act == "music" || act == "song" || act == "dance" ||
+         act == "shinchan" || act == "balle" || act == "sleep" ||
+         act == "night";
+}
+
+bool executeRobotAction(const String &actionCmd, ActionSource src,
+                        const String &userUtterance) {
+  if ((src == ACT_SRC_BOREDOM || src == ACT_SRC_EMAIL) &&
+      !isExpressiveOnlyAction(actionCmd)) {
+    addTerminalLog("[ACTION] Blocked by source allowlist: " + actionCmd);
+    return false;
+  }
+
   String cmd = actionCmd;
   cmd.trim();
   int spaceIdx = cmd.indexOf(' ');
@@ -626,8 +760,13 @@ bool executeRobotAction(const String &actionCmd) {
   actionType.toLowerCase();
   param.trim();
 
-  Serial.printf("[ACTION] Dispatching: type='%s' param='%s'\n",
-                actionType.c_str(), param.c_str());
+  const String &rawUtterance =
+      (userUtterance.length() > 0) ? userUtterance : lastTranscribedQuestion;
+  String qLow = rawUtterance;
+  qLow.toLowerCase();
+
+  Serial.printf("[ACTION] Dispatching (src=%d): type='%s' param='%s'\n",
+                (int)src, actionType.c_str(), param.c_str());
 
   // 1. VOLUME CONTROL
   if (actionType == "volume" || actionType == "vol" ||
@@ -674,7 +813,8 @@ bool executeRobotAction(const String &actionCmd) {
     return false;
   }
 
-  // 3. FACIAL EMOTION CHANGE (face only; avoid extra chime/charm before or after speech)
+  // 3. FACIAL EMOTION CHANGE (face only; avoid extra chime/charm before or
+  // after speech)
   if (actionType == "emotion" || actionType == "face" || actionType == "mood") {
     if (triggerEmotionByName(param, 4000, false)) {
       addTerminalLog("[ACTION] Facial emotion set to: " + param);
@@ -686,10 +826,24 @@ bool executeRobotAction(const String &actionCmd) {
   // 4. COUNTDOWN TIMER
   if (actionType == "timer" || actionType == "countdown" ||
       actionType == "alarm") {
-    if (param == "cancel" || param == "stop" || param == "off" ||
-        param == "dismiss") {
-      cancelRobotTimer();
-      stopRobotTimerAlarm();
+    String pLow = param;
+    pLow.toLowerCase();
+    pLow.trim();
+    if (pLow == "undo") {
+      return undoLastTimerCancel();
+    }
+    if (pLow == "cancel" || pLow == "stop" || pLow == "off" ||
+        pLow == "dismiss" || pLow.startsWith("cancel ") ||
+        pLow.startsWith("stop ")) {
+      if (src == ACT_SRC_USER_VOICE && hasNegationOrQuestion(qLow)) {
+        addTerminalLog("[ACTION] Blocked negated/question timer cancel");
+        return false;
+      }
+      int sp = pLow.indexOf(' ');
+      String targetLbl = (sp > 0) ? param.substring(sp + 1) : "";
+      cancelRobotTimer(targetLbl);
+      if (!targetLbl.length())
+        stopRobotTimerAlarm();
       return true;
     }
     int pSpace = param.indexOf(' ');
@@ -704,21 +858,41 @@ bool executeRobotAction(const String &actionCmd) {
     lbl = sanitizeActionText(lbl, kMaxTimerLabelChars);
     if (!lbl.length())
       lbl = "Timer";
-    startRobotTimer(sec, lbl);
-    addTerminalLog("[ACTION] Timer set for " + String(sec) + "s (" + lbl + ")");
-    return true;
+    bool ok = startRobotTimer(sec, lbl);
+    if (ok) {
+      addTerminalLog("[ACTION] Timer set for " + String(sec) + "s (" + lbl +
+                     ")");
+    }
+    return ok;
   }
 
-  // 4b. VOICE REMINDER ACTION ([ACTION: reminder HH:MM LABEL] or [+SECS LABEL] or cancel)
+  // 4b. VOICE REMINDER ACTION ([ACTION: reminder HH:MM LABEL] or [+SECS LABEL]
+  // or cancel)
   if (actionType == "reminder" || actionType == "remind") {
-    if (param == "cancel" || param == "stop" || param == "clear" ||
-        param == "dismiss") {
+    String pLow = param;
+    pLow.toLowerCase();
+    pLow.trim();
+    if (pLow == "cancel" || pLow == "stop" || pLow == "clear" ||
+        pLow == "dismiss" || pLow.startsWith("cancel ") ||
+        pLow.startsWith("stop ")) {
+      if (src == ACT_SRC_USER_VOICE && hasNegationOrQuestion(qLow)) {
+        addTerminalLog("[ACTION] Blocked negated/question reminder cancel");
+        return false;
+      }
+      int sp = pLow.indexOf(' ');
+      String targetLbl = (sp > 0) ? param.substring(sp + 1) : "";
+      targetLbl.trim();
+      if (targetLbl.length() > 0 && !targetLbl.equalsIgnoreCase("all")) {
+        int n = cancelRemindersMatching(targetLbl);
+        return n > 0;
+      }
       cancelAllReminders();
       return true;
     }
     int pSpace = param.indexOf(' ');
     String timeTok = (pSpace > 0) ? param.substring(0, pSpace) : param;
-    String lbl = (pSpace > 0) ? param.substring(pSpace + 1) : String("Reminder");
+    String lbl =
+        (pSpace > 0) ? param.substring(pSpace + 1) : String("Reminder");
     timeTok.trim();
     lbl.trim();
     if (!lbl.length())
@@ -726,8 +900,14 @@ bool executeRobotAction(const String &actionCmd) {
     if (timeTok.startsWith("+") || timeTok.startsWith("*")) {
       bool recurring = timeTok.startsWith("*");
       long sec = 0;
+      static constexpr long kMaxReminderSec = 30L * 86400L; // 30 days
       if (parseStrictActionInt(timeTok.substring(1), sec, false) && sec > 0) {
-        bool ok = addReminderInSeconds((uint32_t)sec, lbl, recurring ? (uint32_t)sec : 0);
+        if (recurring && sec < 60)
+          sec = 60;
+        if (sec > kMaxReminderSec)
+          sec = kMaxReminderSec;
+        bool ok = addReminderInSeconds((uint32_t)sec, lbl,
+                                       recurring ? (uint32_t)sec : 0);
         if (ok) {
           addTerminalLog("[ACTION] Reminder " + timeTok + "s: " + lbl);
         }
@@ -777,6 +957,7 @@ bool executeRobotAction(const String &actionCmd) {
   if (actionType == "sleep" || actionType == "night") {
     if (kiwiIsOutputting() || busyProcessing) {
       pendingSleepAction = true;
+      s_pendingSleepAt.store(millis() ? millis() : 1);
       Serial.println("[ACTION] Speech in progress -> Queuing sleep action "
                      "until speech ends");
       return true;
@@ -787,45 +968,64 @@ bool executeRobotAction(const String &actionCmd) {
 
   // 7. WAKE UP
   if (actionType == "wake" || actionType == "morning") {
+    pendingSleepAction = false;
+    s_pendingSleepAt.store(0);
     wakeKiwiFromSleep(true, CIRCADIAN_TEMP_WAKE_MS, true);
     addTerminalLog("[ACTION] Woke up from Sleep Mode");
     return true;
   }
 
-  // 7a. LIVING-PET IDLE CAMEO ([ACTION: chai|cookie|sneeze|bubble|book|lofi|stretch])
+  // 7a. LIVING-PET IDLE CAMEO ([ACTION:
+  // chai|cookie|sneeze|bubble|book|lofi|stretch])
   if (tryTriggerCameoByName(actionType, !s_deferSoundActions)) {
     addTerminalLog("[ACTION] Triggered cameo: " + actionType);
     return true;
   }
 
-  // 7b. HOST PC / LAPTOP USB HID CONTROL ([ACTION: pc sleep/wake/lock/play/next/prev/mute/vol_up/vol_dn])
+  // 7b. HOST PC / LAPTOP USB HID CONTROL ([ACTION: pc
+  // sleep/wake/lock/play/next/prev/mute/vol_up/vol_dn])
   if (actionType == "pc" || actionType == "laptop" ||
       actionType == "computer") {
-    String qLow = lastTranscribedQuestion;
-    qLow.toLowerCase();
-    bool hasPcTarget =
-        hasWord(qLow, {"pc", "laptop", "computer", "desktop", "system",
-                       "windows", "mac", "screen"}) ||
-        hasAny(qLow, {"लैपटॉप", "कंप्यूटर", "पीसी"});
-    String pLow = param;
-    pLow.toLowerCase();
-    pLow.trim();
-    bool isLockOrSleep = (pLow == "lock" || pLow == "sleep");
-    bool hasExplicitCmd =
-        hasWord(qLow, {"lock", "sleep", "wake", "play", "pause", "next",
-                       "prev", "previous", "mute", "unmute", "volume", "vol"}) ||
-        hasAny(qLow, {"लॉक", "स्लीप", "बंद"});
-    if (!hasPcTarget && !(isLockOrSleep ? false : hasExplicitCmd)) {
-      addTerminalLog("[ACTION] Blocked unrequested PC HID '" + param + "'");
+    if (src != ACT_SRC_USER_VOICE && src != ACT_SRC_WEB) {
+      addTerminalLog("[ACTION] Blocked PC HID from non-user source");
       return false;
     }
-    if (isLockOrSleep && !hasPcTarget && !hasWord(qLow, {"lock", "sleep"}) &&
-        !hasAny(qLow, {"लॉक", "स्लीप"})) {
-      addTerminalLog("[ACTION] Blocked unrequested PC lock/sleep '" + param + "'");
-      return false;
+    if (src == ACT_SRC_USER_VOICE) {
+      if (hasNegationOrQuestion(qLow)) {
+        addTerminalLog("[ACTION] Blocked negated/question PC HID '" + param +
+                       "'");
+        return false;
+      }
+      bool hasPcTarget =
+          hasWord(qLow, {"pc", "laptop", "computer", "desktop", "system",
+                         "windows", "mac", "screen"}) ||
+          hasAny(qLow, {"लैपटॉप", "कंप्यूटर", "पीसी"});
+      String pLow = param;
+      pLow.toLowerCase();
+      pLow.trim();
+      bool isLockOrSleep = (pLow == "lock" || pLow == "sleep");
+      bool hasExplicitCmd =
+          hasWord(qLow,
+                  {"lock", "sleep", "wake", "play", "pause", "next", "prev",
+                   "previous", "mute", "unmute", "volume", "vol"}) ||
+          hasAny(qLow, {"लॉक", "स्लीप", "बंद"});
+      if (!hasPcTarget && !(isLockOrSleep ? false : hasExplicitCmd)) {
+        addTerminalLog("[ACTION] Blocked unrequested PC HID '" + param + "'");
+        return false;
+      }
+      if (isLockOrSleep && !hasPcTarget && !hasWord(qLow, {"lock", "sleep"}) &&
+          !hasAny(qLow, {"लॉक", "स्लीप"})) {
+        addTerminalLog("[ACTION] Blocked unrequested PC lock/sleep '" + param +
+                       "'");
+        return false;
+      }
     }
     bool ok = executeUsbPcAction(param);
-    addTerminalLog("[ACTION] PC HID '" + param + "': " + String(ok ? "OK" : "FAIL"));
+    if (!ok) {
+      robotStateDesc = "PC HID not connected";
+    }
+    addTerminalLog("[ACTION] PC HID '" + param +
+                   "': " + String(ok ? "OK" : "FAIL"));
     return ok;
   }
 
@@ -842,18 +1042,21 @@ bool executeRobotAction(const String &actionCmd) {
     if (!hasExplicitMusicKeyword(qUser) &&
         (isSpokenRecitationOrStoryQuery(qUser) ||
          isSpokenRecitationOrStoryQuery(qParam))) {
-      addTerminalLog("[ACTION] Ignored music action for recitation/story query: " + q);
+      addTerminalLog(
+          "[ACTION] Ignored music action for recitation/story query: " + q);
       return false;
     }
     if (q.length() > 0 && isMusicBridgeConfigured()) {
       bool ok = streamMusicFromBridge(q);
-      addTerminalLog("[ACTION] Music stream '" + q + "': " + String(ok ? "OK" : "FAIL"));
+      addTerminalLog("[ACTION] Music stream '" + q +
+                     "': " + String(ok ? "OK" : "FAIL"));
       return ok;
     }
     return false;
   }
 
-  // 8. WEATHER DISPLAY (non-blocking screen activation without duplicate speech)
+  // 8. WEATHER DISPLAY (non-blocking screen activation without duplicate
+  // speech)
   if (actionType == "weather" || actionType == "forecast") {
     showClockScreen = false;
     clockScreenUntil.store(0);
@@ -869,7 +1072,8 @@ bool executeRobotAction(const String &actionCmd) {
     return true;
   }
 
-  // 9. TIME / CLOCK DISPLAY (non-blocking screen activation without duplicate speech)
+  // 9. TIME / CLOCK DISPLAY (non-blocking screen activation without duplicate
+  // speech)
   if (actionType == "time" || actionType == "clock") {
     showWeatherScreen = false;
     weatherScreenUntil.store(0);
@@ -888,13 +1092,19 @@ bool executeRobotAction(const String &actionCmd) {
   // 10. SOUND FX
   if (actionType == "sound" || actionType == "sfx") {
     if (s_deferSoundActions) {
-      s_deferredActionSound = param;
-      addTerminalLog("[ACTION] Queued sound after speech: " + param);
+      if (s_deferredSoundCount < kMaxDeferredSounds) {
+        s_deferredSounds[s_deferredSoundCount++] = param;
+        addTerminalLog("[ACTION] Queued sound after speech: " + param);
+        return true;
+      }
+      return false;
     } else {
-      triggerSoundByName(param);
-      addTerminalLog("[ACTION] Played sound: " + param);
+      bool ok = triggerSoundByName(param);
+      if (ok) {
+        addTerminalLog("[ACTION] Played sound: " + param);
+      }
+      return ok;
     }
-    return true;
   }
 
   // 11. SHINCHAN BALLE BALLE DANCE
@@ -906,6 +1116,10 @@ bool executeRobotAction(const String &actionCmd) {
   // 12. PERSONALITY MODE SWITCH
   if (actionType == "personality" || actionType == "persona" ||
       actionType == "vibe") {
+    if (src == ACT_SRC_USER_VOICE && hasNegationOrQuestion(qLow)) {
+      addTerminalLog("[ACTION] Blocked negated/question personality switch");
+      return false;
+    }
     if (param.length() > 0) {
       return applyPersonalityMode(param, true, true, true);
     }
@@ -915,6 +1129,10 @@ bool executeRobotAction(const String &actionCmd) {
   // 13. NEW TOPIC / CHAT HISTORY RESET
   if (actionType == "new_topic" || actionType == "reset_chat" ||
       actionType == "clear_chat") {
+    if (src == ACT_SRC_USER_VOICE && hasNegationOrQuestion(qLow)) {
+      addTerminalLog("[ACTION] Blocked negated/question history reset");
+      return false;
+    }
     clearConversationHistory();
     addTerminalLog("[ACTION] Conversation history reset");
     return true;
@@ -925,22 +1143,11 @@ bool executeRobotAction(const String &actionCmd) {
 
 int lastActionsExecuted = 0;
 
-// ============================================================
-// SCAN, EXECUTE AND STRIP [ACTION: ...] TAGS FROM LLM
-// ============================================================
-static bool isExpressiveOnlyAction(const String &cmd) {
-  int sp = cmd.indexOf(' ');
-  String act = (sp > 0) ? cmd.substring(0, sp) : cmd;
-  act.trim();
-  act.toLowerCase();
-  return act == "emotion" || act == "face" || act == "mood" ||
-         act == "sound" || act == "sfx" || act == "chai" ||
-         act == "cookie" || act == "sneeze" || act == "bubble" ||
-         act == "book" || act == "lofi" || act == "stretch" ||
-         act == "whistle";
-}
-
-int parseAndExecuteActions(String &text, bool expressiveOnly) {
+int parseAndExecuteActions(String &text, bool expressiveOnly, ActionSource src,
+                           const String &userUtterance) {
+  if (expressiveOnly && src == ACT_SRC_USER_VOICE) {
+    src = ACT_SRC_BOREDOM;
+  }
   String queuedCmds[kMaxActionsPerTurn];
   int tagsProcessed = 0;
   while (true) {
@@ -965,7 +1172,7 @@ int parseAndExecuteActions(String &text, bool expressiveOnly) {
     if (end < 0)
       break;
 
-  if (tagsProcessed < kMaxActionsPerTurn) {
+    if (tagsProcessed < kMaxActionsPerTurn) {
       int k = start + 1;
       while (k < end && text[k] == ' ')
         k++;
@@ -993,18 +1200,27 @@ int parseAndExecuteActions(String &text, bool expressiveOnly) {
   }
   text.trim();
 
-  // Defer [ACTION: sound ...] until after TTS completes if spoken text accompanies it
+  // Defer [ACTION: sound ...] until after TTS completes if spoken text
+  // accompanies it
   String remainingSpeech = stripAudioCues(stripRobotTags(text));
   remainingSpeech.trim();
   s_deferSoundActions = (remainingSpeech.length() > 0);
   int actionCount = 0;
-  for (int i = 0; i < tagsProcessed; i++) {
-    if (expressiveOnly && !isExpressiveOnlyAction(queuedCmds[i])) {
-      addTerminalLog("[ACTION] Blocked non-expressive action: " + queuedCmds[i]);
-      continue;
-    }
-    if (executeRobotAction(queuedCmds[i])) {
-      actionCount++;
+  // Pass 1: run immediate/non-blocking actions first so music/dance/sleep don't
+  // delay volume/emotion/timers
+  for (int pass = 0; pass < 2; pass++) {
+    for (int i = 0; i < tagsProcessed; i++) {
+      bool blk = isBlockingAction(queuedCmds[i]);
+      if ((pass == 0 && blk) || (pass == 1 && !blk))
+        continue;
+      if (expressiveOnly && !isExpressiveOnlyAction(queuedCmds[i])) {
+        addTerminalLog("[ACTION] Blocked non-expressive action: " +
+                       queuedCmds[i]);
+        continue;
+      }
+      if (executeRobotAction(queuedCmds[i], src, userUtterance)) {
+        actionCount++;
+      }
     }
   }
   s_deferSoundActions = false;

@@ -6,6 +6,13 @@
 // LLM TOOL / SMART ACTION EXECUTOR
 // ============================================================
 
+enum ActionSource : uint8_t {
+  ACT_SRC_USER_VOICE = 0,
+  ACT_SRC_WEB = 1,
+  ACT_SRC_BOREDOM = 2,
+  ACT_SRC_EMAIL = 3,
+};
+
 extern int lastActionsExecuted;
 extern bool pendingSleepAction;
 void triggerPendingSleepAction();
@@ -13,10 +20,14 @@ void triggerPendingSleepAction();
 // Scans text for [ACTION: ...] tags, executes all requested robot actions,
 // and removes the tags so speech/TTS and chat logs remain clean and natural.
 // Returns count of executed actions.
-int parseAndExecuteActions(String &text, bool expressiveOnly = false);
+int parseAndExecuteActions(String &text, bool expressiveOnly = false,
+                           ActionSource src = ACT_SRC_USER_VOICE,
+                           const String &userUtterance = "");
 
 // Executes a single action command string, e.g. "volume 80", "skin cat", "timer 60 Study"
-bool executeRobotAction(const String &actionCmd);
+bool executeRobotAction(const String &actionCmd,
+                        ActionSource src = ACT_SRC_USER_VOICE,
+                        const String &userUtterance = "");
 
 // Maps friendly skin name to EyeSkin enum
 bool setEyeSkinByName(const String &nameIn);
@@ -30,19 +41,20 @@ Emotion getPersonalityEmotion(const String &modeIn);
 bool applyPersonalityMode(const String &modeIn, bool resetHistory = true,
                           bool save = true, bool withFeedback = true);
 
-// Plays named sound effect
-void triggerSoundByName(const String &nameIn);
+// Plays named sound effect (returns false if sound name is unknown)
+bool triggerSoundByName(const String &nameIn);
 void clearDeferredActionSound();
 bool playDeferredActionSound();
 
 // Performs Kiwi's Shinchan "Balle Balle Te Shava Shava" dance choreography
 bool executeShinchanDanceAction();
 
-// Countdown timer subsystem (multi-timer with names + snooze)
+// Countdown timer subsystem (multi-timer with names + snooze + undo)
 void checkRobotTimer();
-void startRobotTimer(uint32_t seconds, const String &label = "Timer",
+bool startRobotTimer(uint32_t seconds, const String &label = "Timer",
                      bool isHindi = false);
-void cancelRobotTimer();
+void cancelRobotTimer(const String &targetLabel = "");
+bool undoLastTimerCancel();
 void stopRobotTimerAlarm();
 bool snoozeRobotTimer(uint32_t snoozeSec = 300);
 bool isRobotTimerActive();

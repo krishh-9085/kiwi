@@ -1,40 +1,12 @@
 #include "hardware/wakeword/WakeWordEngine.h"
 #include "hardware/wakeword/WakeWordPreRollInternal.h"
-#include "config/BehaviorConfig.h"
-#include "config/HardwareConfig.h"
-#include "config/NetworkConfig.h"
-#include "face/FaceEngine.h"
-#include "face/screens/SleepyWakeAnim.h"
-#include "hardware/audio/AudioEngine.h"
-#include "hardware/wakeword/SoundLevel.h"
-#include "hardware/wakeword/models/alexa_model_z.h"
-#include "hardware/wakeword/models/hey_kiwi_model_z.h"
-#include "hardware/wakeword/models/kiwi_model_z.h"
-#include "power/PowerManager.h"
-#include "web/server/WebPortal.h"
 
-extern "C" {
-#include <miniz.h>
-}
-
-#include <Preferences.h>
+#include <Arduino.h>
 #include <atomic>
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
-#include <freertos/task.h>
-#include <math.h>
-#include <new>
-
-#include <frontend.h>
-#include <frontend_util.h>
-
-#include <tensorflow/lite/core/c/common.h>
-#include <tensorflow/lite/micro/micro_allocator.h>
-#include <tensorflow/lite/micro/micro_interpreter.h>
-#include <tensorflow/lite/micro/micro_mutable_op_resolver.h>
-#include <tensorflow/lite/micro/micro_resource_variable.h>
-#include <tensorflow/lite/schema/schema_generated.h>
+#include <string.h>
 
 
 // ============================================================
@@ -218,8 +190,6 @@ size_t preWakeDrain(int16_t *dest, size_t maxSamples) {
 
 void preWakeArmBridgeOnWake() {
   if (preWakeLock(50)) {
-    s_preWakeHead = 0;
-    s_preWakeTotalCount = 0;
     s_wakeWordDetectedTrigger.store(true, std::memory_order_seq_cst);
     s_preWakeBridgeActive.store(true, std::memory_order_seq_cst);
     s_bridgeStartAt.store(millis());

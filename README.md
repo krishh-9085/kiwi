@@ -3,7 +3,7 @@
 **Kiwi** is a dual-core **ESP32-S3** AI desk companion robot featuring a 1.3" 128×64 SH1106 OLED vector face (with 0.96" SSD1306 compile-time option), INMP441 I2S microphone, MAX98357A I2S Class-D amplifier (8Ω 2W speaker with voice DSP), onboard WS2812 RGB LED (`GPIO48`), USB HID host PC control, and capacitive touch input.
 
 - **Firmware:** `v2.0` (`FIRMWARE_VERSION` in [CoreConfig.h](src/config/CoreConfig.h#L9))
-- **MCU:** ESP32-S3 Dual-Core @ 240 MHz, 4 MB Flash ([partitions.csv](partitions.csv): dual `1.93 MB` OTA slots + NVS), 2 MB Quad PSRAM
+- **MCU:** ESP32-S3 Dual-Core @ 240 MHz, 4 MB Flash ([partitions_usb_4mb.csv](partitions_usb_4mb.csv): single `3.87 MB` app slot for USB flashing; switch to [partitions_ota_4mb.csv](partitions_ota_4mb.csv) in [platformio.ini](platformio.ini) anytime for dual `1.93 MB` Web OTA slots), 2 MB Quad PSRAM
 - **Web UI:** React 19 / Preact + Vite SPA embedded in PROGMEM Gzip ([dashboard_html_gz.h](src/web/assets/dashboard_html_gz.h))
 - **Build System:** PlatformIO (`default_envs = esp32s3`, `-Os`) — Arduino IDE is not supported
 
@@ -42,7 +42,7 @@ Defined in [HardwareConfig.h](src/config/HardwareConfig.h):
   - **Overlay Screens:** 12h Clock, Live Weather (Open-Meteo), Gmail Alert, Ringing Reminder/Timer, and Marquee Banner.
 - **Cloud AI & Integrations:**
   - **STT:** Sarvam `saaras:v4` / Groq `whisper-large-v3` with PSRAM capture & failover.
-  - **LLM:** Groq / Google Gemini with live time, weather, and active reminder context, 5 personalities + custom mode, and 16-turn PSRAM history + 16-fact NVS diary.
+  - **LLM:** Groq / Google Gemini with live time, weather, and active reminder context, shared `BASE_PROMPT` + 5 personality deltas (`friendly`, `funny`, `serious`, `savage`, `cute`) + `custom` layered on base, and 16-turn PSRAM history + 16-fact NVS diary.
   - **TTS:** Sarvam `bulbul:v3`/`v4`, Gemini TTS, and Fish Audio with PSRAM async PCM ring & 0 ms last-reply replay.
   - **Integrations:** Persistent NVS reminders (`MAX_REMINDERS = 6`), Tamagotchi meal/petting system, Gmail bridge (`EmailService`), Laptop Music Relay (`MusicStreamService`), and USB HID PC control (`KiwiUsbHid`).
 
@@ -119,7 +119,8 @@ Available simulators: `emotion_mood_sim`, `night_yawn_sim`, `stt_vad_sim`, `touc
 ```text
 Kiwi.ino                         Main sketch: setup(), loop(), boot & OTA rollback
 platformio.ini                   PlatformIO config (esp32s3, -Os, Quad PSRAM)
-partitions.csv                   4 MB Dual OTA + NVS layout
+partitions_usb_4mb.csv           4 MB single-app USB flash layout (~3.87 MB App)
+partitions_ota_4mb.csv           4 MB dual-slot OTA layout (1.93 MB x2) + NVS
 assets/models/                   TFLite wake-word models & JSON manifests
 Hey_kiwi.ipynb                   Colab training notebook for wake-word models
 react_ui/                        React/Preact + Vite dashboard source
@@ -150,7 +151,7 @@ src/
     peripherals/                 RgbLed, KiwiUsbHid
   face/
     FaceEngine.h/.cpp            Core 0 display/LED loop & transitions
-    core/                        FaceDisplay, FaceMath, Noise1D, SpringValue
+    core/                        FaceDisplay, FaceMath.h/.cpp, Noise1D, SpringValue
     emotions/                    FaceExpressions, FaceEmotionTargets, MoodState
     idle/                        FaceIdle, FaceEyeBlinkGaze, FaceCameos, NightYawnLogic
     render/                      FaceRenderer, FaceMotion, FaceSpecialEyes, FaceMouth, FaceSkins, FaceSkinEmo
@@ -169,4 +170,4 @@ src/
 - **Windows long path error:** Enable `LongPathsEnabled = 1` in Windows Registry.
 - **No Serial logs:** Ensure `-DKIWI_DISABLE_SERIAL_LOGS=0` in [platformio.ini](platformio.ini).
 - **No audio:** Check MAX98357A `DIN` (`GPIO1`), `BCLK` (`GPIO43`), `WS` (`GPIO44`), 5V, and GND.
-- **OTA failure:** Confirm `.bin` is built for `esp32s3` with `partitions.csv` (`1.93 MB` max).
+- **OTA failure:** Confirm `board_build.partitions = partitions_ota_4mb.csv` is active in [platformio.ini](platformio.ini) (`1.93 MB` max per slot; `partitions_usb_4mb.csv` disables Web OTA).

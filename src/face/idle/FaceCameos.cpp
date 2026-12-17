@@ -102,30 +102,43 @@ static void drawChaiCupSprite(int cx, int cy, float sipAmt, int eyeClearBotY,
   }
 }
 
-// Crisp chocolate-chip cookie with progressive 3-bite notches & falling crumbs
-static void drawCookieSprite(int cx, int cy, uint8_t bitesTaken, uint32_t tMs) {
+// Crisp chocolate-chip cookie with progressive 3-bite notches, shrink-out & falling crumbs
+static void drawCookieSprite(int cx, int cy, uint8_t bitesTaken, uint32_t tMs,
+                             uint32_t durMs) {
   if (cy >= SCREEN_HEIGHT - 1)
     return;
-  if (bitesTaken < 3) {
-    display.fillCircle(cx, cy, 7, SSD1306_BLACK);
-    display.fillCircle(cx, cy, 6, SSD1306_WHITE);
-    // Chocolate chips
-    display.drawPixel(cx - 2, cy - 2, SSD1306_BLACK);
-    display.drawPixel(cx + 2, cy - 1, SSD1306_BLACK);
-    display.drawPixel(cx - 1, cy + 2, SSD1306_BLACK);
-    display.drawPixel(cx + 2, cy + 3, SSD1306_BLACK);
-    // Progressive bite cuts from upper-left mouth side
-    if (bitesTaken >= 1) {
+  uint32_t b1 = (uint32_t)(0.20f * durMs);
+  uint32_t b2 = (uint32_t)(0.44f * durMs);
+  uint32_t b3 = (uint32_t)(0.67f * durMs);
+
+  int rad = 6;
+  if (bitesTaken >= 3) {
+    uint32_t shrinkElapsed = (tMs > b3) ? (tMs - b3) : 0;
+    if (shrinkElapsed >= 240UL) {
+      rad = 0;
+    } else {
+      rad = 6 - (int)((shrinkElapsed * 6UL) / 240UL);
+    }
+  }
+  if (rad >= 2) {
+    display.fillCircle(cx, cy, rad + 1, SSD1306_BLACK);
+    display.fillCircle(cx, cy, rad, SSD1306_WHITE);
+    if (rad >= 5) {
+      display.drawPixel(cx - 2, cy - 2, SSD1306_BLACK);
+      display.drawPixel(cx + 2, cy - 1, SSD1306_BLACK);
+      display.drawPixel(cx - 1, cy + 2, SSD1306_BLACK);
+      display.drawPixel(cx + 2, cy + 3, SSD1306_BLACK);
+    }
+    if (bitesTaken >= 1 && rad >= 4) {
       display.fillCircle(cx - 4, cy - 3, 3, SSD1306_BLACK);
     }
-    if (bitesTaken >= 2) {
+    if (bitesTaken >= 2 && rad >= 5) {
       display.fillCircle(cx - 3, cy + 2, 4, SSD1306_BLACK);
       display.fillCircle(cx + 1, cy - 4, 3, SSD1306_BLACK);
     }
   }
-  // Tiny falling crumbs right after each bite window
   auto drawCrumbs = [&](uint32_t biteT) {
-    if (tMs < biteT || tMs > biteT + 750UL)
+    if (tMs < biteT || tMs > biteT + 700UL)
       return;
     int fall = (int)((tMs - biteT) / 80UL);
     int y1 = cy + 2 + fall;
@@ -135,9 +148,9 @@ static void drawCookieSprite(int cx, int cy, uint8_t bitesTaken, uint32_t tMs) {
     if (y2 < SCREEN_HEIGHT - 1)
       display.drawPixel(cx + 1, y2, SSD1306_WHITE);
   };
-  drawCrumbs(1650UL);
-  drawCrumbs(3350UL);
-  drawCrumbs(5050UL);
+  drawCrumbs(b1);
+  drawCrumbs(b2);
+  drawCrumbs(b3);
 }
 
 // Realistic 3D perspective open V-book (36x14) with bookmark & curling page-flip
@@ -210,12 +223,32 @@ void drawSlantedRectBar(int cx, int cy, int w, int thick, int innerDropPx,
 static void drawOneFlourishGlyph(Flourish fl, int x, int y, bool smallOnly);
 
 
+static void playCameoSoundOnce(uint32_t t0, uint8_t tag, const Tone *tones,
+                               int count) {
+  static uint32_t s_lastT0 = 0;
+  static uint8_t s_firedMask = 0;
+  if (t0 != s_lastT0) {
+    s_lastT0 = t0;
+    s_firedMask = 0;
+  }
+  if (tag >= 8 || (s_firedMask & (1U << tag)))
+    return;
+  s_firedMask |= (1U << tag);
+  if (speakerVolume > 0 && !busyProcessing && !isSpeechPlaying() &&
+      !isTonePlaying()) {
+    playToneQueue(tones, count, false, 0.22f);
+  }
+}
+
 CameoPose computeCameoPose(Emotion em, uint32_t now) {
   CameoPose cp;
-  if (em != EMOTION_IDLE || idleCameoWeight <= 0.05f)
+  if (em != EMOTION_IDLE || idleCameoWeight <= 0.05f ||
+      reducedMotionEnabled.load())
     return cp;
   uint32_t t0 = idleCameoStartAt.load();
   IdleCameoType tp = (IdleCameoType)idleCameoType.load();
+  if (t0 != idleCameoStartAt.load())
+    return cp; // Torn-read guard
   uint32_t dur = getIdleCameoDurationMs(tp);
   if (t0 == 0 || tp <= CAMEO_NONE || tp >= CAMEO_COUNT || dur == 0)
     return cp;
@@ -229,6 +262,20 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
   cp.t = t;
   cp.dur = dur;
   cp.weight = idleCameoWeight;
+
+  // Common 300ms ease-in / 300ms ease-out envelope for smooth cameo entry/exit
+  float env = 1.0f;
+  if (t < 300UL) {
+    float p = (float)t / 300.0f;
+    env = p * p * (3.0f - 2.0f * p);
+  } else if (t > dur - 300UL) {
+    float p = (float)(dur - t) / 300.0f;
+    env = p * p * (3.0f - 2.0f * p);
+  }
+
+  auto msAt = [&](float frac) -> uint32_t {
+    return (uint32_t)(frac * (float)dur);
+  };
 
   auto calcSlide = [&](uint32_t inMs, uint32_t outMs, int maxPx) -> int {
     if (t < inMs) {
@@ -244,76 +291,89 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
 
   switch (tp) {
   case CAMEO_CHAI: {
-    cp.slideY = calcSlide(550UL, 600UL, 18);
-    auto evalSip = [&](uint32_t winStart) {
-      if (t < winStart || t >= winStart + 1400UL)
+    cp.slideY = calcSlide(msAt(0.07f), msAt(0.08f), 18);
+    auto evalSip = [&](uint32_t winStart, uint8_t sipTag) {
+      uint32_t winLen = msAt(0.19f);
+      if (t < winStart || t >= winStart + winLen)
         return;
       uint32_t u = t - winStart;
       float lift = 1.0f;
-      if (u < 320UL)
-        lift = 0.5f - 0.5f * cosf(((float)u / 320.0f) * PI_F);
-      else if (u >= 1050UL)
-        lift = 0.5f + 0.5f * cosf(((float)(u - 1050UL) / 350.0f) * PI_F);
+      uint32_t upMs = winLen / 4;
+      uint32_t dnMs = winLen / 4;
+      if (u < upMs)
+        lift = 0.5f - 0.5f * cosf(((float)u / (float)upMs) * PI_F);
+      else if (u >= winLen - dnMs)
+        lift = 0.5f + 0.5f * cosf(((float)(u - (winLen - dnMs)) / (float)dnMs) * PI_F);
+      if (u >= upMs) {
+        static const Tone kSip[] = {
+            {1150.0f, 220, 2050.0f, SHAPE_BREATH, 0, 0},
+            {340.0f, 140, 440.0f, SHAPE_WARM_VOCAL, 12, 6},
+        };
+        playCameoSoundOnce(t0, sipTag, kSip, 2);
+      }
       cp.propLift = fmaxf(cp.propLift, lift);
       float closeK = 0.0f;
-      if (u >= 200UL && u < 1260UL) {
-        if (u < 380UL)
-          closeK = (float)(u - 200UL) / 180.0f;
-        else if (u < 1060UL)
+      uint32_t c0 = upMs / 2;
+      uint32_t c1 = winLen - dnMs / 2;
+      if (u >= c0 && u < c1) {
+        if (u < c0 + 180UL)
+          closeK = (float)(u - c0) / 180.0f;
+        else if (u < c1 - 180UL)
           closeK = 1.0f;
         else
-          closeK = (float)(1260UL - u) / 200.0f;
+          closeK = (float)(c1 - u) / 180.0f;
       }
       float ck = clampf(closeK, 0.0f, 1.0f);
       cp.closeAmtL = fmaxf(cp.closeAmtL, ck);
       cp.closeAmtR = fmaxf(cp.closeAmtR, ck);
     };
-    evalSip(1250UL);
-    evalSip(4150UL);
-    cp.showAfterSparkle = (t >= 5600UL && t < 6850UL);
-    // Warm cozy dreamy lids while sniffing steam -> relaxed rectangular bars on sip
+    evalSip(msAt(0.17f), 1);
+    evalSip(msAt(0.55f), 2);
+    cp.showAfterSparkle = (t >= msAt(0.75f) && t < msAt(0.92f));
     cp.extraLidIn = 4.2f * (1.0f - fminf(1.0f, cp.propLift));
     cp.extraLidOut = 3.4f * (1.0f - fminf(1.0f, cp.propLift));
     cp.overrideGaze = true;
-    cp.gazeX = (cp.propLift >= 0.35f) ? 1.8f : (4.2f + swing(now, 900.0f) * 0.35f);
-    cp.gazeY = (cp.propLift >= 0.35f) ? 1.5f : 2.6f;
-    cp.tilt = -1.6f * cp.propLift + swing(now, 800.0f) * 0.4f;
+    // Smooth continuous gaze & mouth interpolation with propLift (no threshold jump)
+    float l = clampf(cp.propLift, 0.0f, 1.0f);
+    cp.gazeX = (4.2f + swing(t, 900.0f) * 0.35f) * (1.0f - l) + 1.8f * l;
+    cp.gazeY = 2.6f * (1.0f - l) + 1.5f * l;
+    cp.tilt = -1.6f * l + swing(t, 800.0f) * 0.4f;
     cp.blush = 0.72f * cp.weight;
     cp.mouthMode = 1;
-    if (cp.propLift > 0.55f) {
-      cp.mouthW = 5;
-      cp.mouthH = 4;
-      cp.mouthCurve = 0.0f;
-    } else {
-      cp.mouthW = 13;
-      cp.mouthH = 3;
-      cp.mouthCurve = 0.85f;
-    }
+    cp.mouthW = iround(13.0f - 8.0f * l);
+    cp.mouthH = iround(3.0f + 1.0f * l);
+    cp.mouthCurve = 0.85f * (1.0f - l);
     break;
   }
 
   case CAMEO_COOKIE: {
-    cp.slideY = calcSlide(520UL, 600UL, 18);
-    if (t >= 1650UL) cp.bitesTaken = 1;
-    if (t >= 3350UL) cp.bitesTaken = 2;
-    if (t >= 5050UL) cp.bitesTaken = 3;
+    cp.slideY = calcSlide(msAt(0.07f), msAt(0.08f), 18);
+    if (t >= msAt(0.20f)) cp.bitesTaken = 1;
+    if (t >= msAt(0.44f)) cp.bitesTaken = 2;
+    if (t >= msAt(0.67f)) cp.bitesTaken = 3;
+
+    if (cp.bitesTaken >= 1) {
+      static const Tone kCrunch[] = {{280, 35}, {190, 40}};
+      playCameoSoundOnce(t0, cp.bitesTaken, kCrunch, 2);
+    }
 
     bool isChompOpen = false;
     bool isChewHappy = false;
     bool isBiteTwo = false;
     auto evalBite = [&](uint32_t winStart, bool secondBite) {
-      if (t < winStart || t >= winStart + 1250UL)
+      uint32_t winLen = msAt(0.17f);
+      if (t < winStart || t >= winStart + winLen)
         return;
       uint32_t u = t - winStart;
       float lift = 1.0f;
       if (u < 280UL)
         lift = 0.5f - 0.5f * cosf(((float)u / 280.0f) * PI_F);
-      else if (u >= 720UL)
-        lift = 0.5f + 0.5f * cosf(((float)(u - 720UL) / 530.0f) * PI_F);
+      else if (u >= winLen - 500UL)
+        lift = 0.5f + 0.5f * cosf(((float)(u - (winLen - 500UL)) / 500.0f) * PI_F);
       cp.propLift = fmaxf(cp.propLift, lift);
-      if (u >= 180UL && u < 480UL)
+      if (u >= 180UL && u < 450UL)
         isChompOpen = true;
-      if (u >= 500UL && u < 1180UL) {
+      if (u >= 450UL && u < winLen - 70UL) {
         isChewHappy = true;
         if (secondBite)
           isBiteTwo = true;
@@ -323,19 +383,18 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
         }
       }
     };
-    evalBite(1150UL, false);
-    evalBite(2850UL, true);
-    evalBite(4550UL, false);
+    evalBite(msAt(0.16f), false);
+    evalBite(msAt(0.40f), true);
+    evalBite(msAt(0.63f), false);
     if (isBiteTwo) {
-      cp.closeAmtR = 1.0f; // Cheeky rectangular bar wink on Bite 2!
+      cp.closeAmtR = 1.0f;
     }
-    // Wide eager hungry puppy eyes staring at cookie before bites!
     if (!isChewHappy && cp.bitesTaken < 3) {
       cp.eyePerk = 4.0f;
       cp.scale = 1.06f;
     }
-    if (t >= 5500UL && t < 6600UL) {
-      float ck = 1.0f - (float)(t - 5500UL) / 1100.0f;
+    if (t >= msAt(0.76f) && t < msAt(0.92f)) {
+      float ck = 1.0f - (float)(t - msAt(0.76f)) / (float)msAt(0.16f);
       cp.closeAmtL = fmaxf(cp.closeAmtL, ck);
       cp.closeAmtR = fmaxf(cp.closeAmtR, ck);
       cp.showAfterSparkle = true;
@@ -343,7 +402,7 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
     cp.overrideGaze = true;
     cp.gazeX = (cp.bitesTaken >= 3) ? 0.0f : (4.2f * (1.0f - 0.5f * cp.propLift));
     cp.gazeY = (cp.bitesTaken >= 3) ? 0.0f : 2.8f;
-    cp.tilt = isChewHappy ? swing(now, 170.0f) * 1.6f : -1.2f * cp.propLift;
+    cp.tilt = isChewHappy ? swing(t, 170.0f) * 1.6f : -1.2f * cp.propLift;
     cp.blush = 0.78f * cp.weight;
     cp.mouthMode = 1;
     if (isChompOpen) {
@@ -351,7 +410,7 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
       cp.mouthH = 7;
       cp.mouthCurve = 0.0f;
     } else if (isChewHappy) {
-      int chewOsc = iround(fabsf(swing(now, 150.0f)) * 4.0f);
+      int chewOsc = iround(fabsf(swing(t, 150.0f)) * 4.0f);
       cp.mouthW = 11 + chewOsc;
       cp.mouthH = 2 + (chewOsc & 1);
       cp.mouthCurve = 0.8f;
@@ -365,18 +424,20 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
 
   case CAMEO_SNEEZE: {
     cp.overrideGaze = true;
-    if (t < 1450UL) {
-      // Cute human itchy-nose buildup leaning back slowly -> tight "\ /" rect squeeze
-      float p = (float)t / 1450.0f;
+    uint32_t tStrike = msAt(0.345f); // ~1450ms
+    uint32_t tSettle = msAt(0.464f); // ~1950ms
+    if (t < tStrike) {
+      float p = (float)t / (float)tStrike;
       float ease = p * p;
-      cp.offY = -3.4f * ease + ((p > 0.45f) ? swing(now, 45.0f) * 0.8f : 0.0f);
+      cp.offY = -3.4f * ease + ((p > 0.45f) ? swing(t, 110.0f) * 0.8f : 0.0f);
       cp.tilt = -3.6f * ease;
-      if (t >= 850UL) {
+      if (t >= msAt(0.27f)) {
         cp.slantedCloseDir = 6;
       } else {
-        cp.eyePerk = -11.0f * ease;
-        cp.extraLidIn = 7.5f * ease;
-        cp.extraLidOut = 4.0f * ease;
+        float pinch = (float)t / (float)msAt(0.27f);
+        cp.eyePerk = -14.0f * pinch;
+        cp.extraLidIn = 9.0f * pinch;
+        cp.extraLidOut = 6.0f * pinch;
       }
       cp.gazeX = 0.0f;
       cp.gazeY = -1.6f * ease;
@@ -384,22 +445,27 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
       cp.mouthW = 6;
       cp.mouthH = 3;
       cp.mouthCurve = -0.55f;
-    } else if (t < 1950UL) {
-      // Realistic human reflex: EYES SLAM TIGHTLY SHUT ("\ /" rect bars) AT SNEEZE!
-      float u = (float)(t - 1450UL) / 500.0f;
+    } else if (t < tSettle) {
+      static const Tone kAchoo[] = {{520, 55}, {780, 75}, {340, 110}};
+      playCameoSoundOnce(t0, 0, kAchoo, 3);
+
+      uint32_t dtS = t - tStrike;
+      float strikeDur = (float)(tSettle - tStrike);
+      float u = (float)dtS / strikeDur;
+      // 90ms (2-3 frames) smooth interpolation from -3.4 -> +4.8 (no 8px teleport!)
+      float ramp = (dtS < 90UL) ? ((float)dtS / 90.0f) : 1.0f;
       float snap = expf(-u * 4.2f);
       cp.slantedCloseDir = 6;
-      cp.offY = 4.8f * snap;
-      cp.offX = -2.2f * snap;
-      cp.tilt = 3.5f * snap * cosf(u * 14.0f);
-      cp.scale = 1.0f + 0.08f * snap;
+      cp.offY = -3.4f * (1.0f - ramp) + (4.8f * snap) * ramp;
+      cp.offX = -2.2f * snap * ramp;
+      cp.tilt = -3.6f * (1.0f - ramp) + (3.5f * snap * cosf(u * 14.0f)) * ramp;
+      cp.scale = 1.0f + 0.08f * snap * ramp;
       cp.mouthMode = 1;
       cp.mouthW = 12;
       cp.mouthH = 8;
       cp.mouthCurve = 0.0f;
     } else {
-      // Post-sneeze asymmetric blink open + shy embarrassed blush & side glance
-      float rp = (float)(t - 1950UL) / 2250.0f;
+      float rp = (float)(t - tSettle) / (float)(dur - tSettle);
       float shy = (rp < 0.78f) ? 1.0f : (1.0f - (rp - 0.78f) / 0.22f);
       cp.extraLidIn = 5.5f * (1.0f - fminf(1.0f, rp * 1.8f));
       cp.extraLidOut = 4.0f * (1.0f - fminf(1.0f, rp * 1.8f));
@@ -418,12 +484,11 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
 
   case CAMEO_WHISTLE: {
     cp.overrideGaze = true;
-    // Innocent whistling look: eyes glance upward-sideways with subtle squint & head bob
-    cp.gazeX = 4.0f + swing(now, 1400.0f) * 1.4f;
-    cp.gazeY = -3.8f + swing(now, 900.0f) * 0.6f;
+    cp.gazeX = 4.0f + swing(t, 1400.0f) * 1.4f;
+    cp.gazeY = -3.8f + swing(t, 900.0f) * 0.6f;
     cp.extraLidIn = 1.6f;
     cp.extraLidOut = 1.6f;
-    cp.offY = swing(now, 420.0f) * 0.9f;
+    cp.offY = swing(t, 420.0f) * 0.9f;
     cp.blush = 0.55f * cp.weight;
     cp.mouthMode = 1;
     cp.mouthStyle = MOUTH_WHISTLE;
@@ -434,11 +499,12 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
 
   case CAMEO_BUBBLE: {
     cp.overrideGaze = true;
-    if (t < 3950UL) {
-      // Slightly cross-eyed concentrated puffing stare right at growing bubble
-      float puffFrac = (float)t / 3950.0f;
+    uint32_t tPop = msAt(0.617f);
+    uint32_t tWink = msAt(0.703f);
+    if (t < tPop) {
+      float puffFrac = (float)t / (float)tPop;
       cp.eyeConvergence = 2.5f + puffFrac * 2.0f;
-      cp.gazeX = swing(now, 800.0f) * 0.4f;
+      cp.gazeX = swing(t, 800.0f) * 0.4f;
       cp.gazeY = 3.4f;
       cp.extraLidIn = 4.2f;
       cp.extraLidOut = 2.0f;
@@ -447,9 +513,11 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
       cp.mouthW = 4;
       cp.mouthH = 3;
       cp.mouthCurve = 0.0f;
-    } else if (t < 4500UL) {
-      // POP! Startled O_O shock eyes with wide jump!
-      float snap = 1.0f - (float)(t - 3950UL) / 550.0f;
+    } else if (t < tWink) {
+      static const Tone kPop[] = {{920, 45}, {620, 35}};
+      playCameoSoundOnce(t0, 0, kPop, 2);
+
+      float snap = 1.0f - (float)(t - tPop) / (float)(tWink - tPop);
       cp.wideShockEyes = true;
       cp.scale = 1.0f + 0.14f * snap;
       cp.eyePerk = 6.0f * snap;
@@ -458,17 +526,18 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
       cp.mouthH = 7;
       cp.mouthCurve = 0.0f;
     } else {
-      // Cheeky playful rectangular wink + giggle recovery
-      float gp = (float)(t - 4500UL) / 1900.0f;
+      float gp = (float)(t - tWink) / (float)(dur - tWink);
       float k = (gp < 0.7f) ? 1.0f : (1.0f - (gp - 0.7f) / 0.3f);
-      if (t < 5450UL) {
-        cp.closeAmtR = 1.0f;
-      } else {
-        cp.closeAmtL = k;
-        cp.closeAmtR = k;
+      uint32_t dtW = t - tWink;
+      float rRamp = (dtW < 120UL) ? ((float)dtW / 120.0f) : 1.0f;
+      uint32_t tBoth = msAt(0.85f);
+      cp.closeAmtR = k * rRamp;
+      if (t >= tBoth) {
+        float lRamp = (t - tBoth < 120UL) ? ((float)(t - tBoth) / 120.0f) : 1.0f;
+        cp.closeAmtL = k * lRamp;
       }
       cp.blush = 0.85f * k;
-      cp.offY = swing(now, 240.0f) * 1.0f * k;
+      cp.offY = swing(t, 240.0f) * 1.0f * k;
       cp.mouthMode = 1;
       cp.mouthW = 16;
       cp.mouthH = 5;
@@ -478,24 +547,25 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
   }
 
   case CAMEO_BOOK: {
-    cp.slideY = calcSlide(480UL, 560UL, 16);
+    cp.slideY = calcSlide(msAt(0.06f), msAt(0.07f), 16);
     cp.offY = -2.2f;
-    // Studious slightly squinted left lid + curious perked right brow!
     cp.extraLidIn = 4.2f;
     cp.extraLidOut = 2.4f;
     cp.extraLidInR = 1.8f;
     cp.hRScale = 1.08f;
-    cp.mouthMode = 2; // Hide bottom mouth cleanly behind 3D open book
+    cp.mouthMode = 2;
     cp.overrideGaze = true;
     uint32_t lineMs = t % 1100UL;
-    if (t >= 3750UL && t < 4250UL) {
-      // Page turn moment: glance to center + quick natural blink
+    uint32_t tTurn0 = msAt(0.47f);
+    uint32_t tTurn1 = msAt(0.53f);
+    if (t >= tTurn0 && t < tTurn1) {
       cp.gazeX = 0.0f;
       cp.gazeY = 2.8f;
-      if (t >= 3900UL && t < 4100UL) {
-        cp.closeAmtL = 1.0f;
-        cp.closeAmtR = 1.0f;
-      }
+      // Smooth sine blink during page turn (no instant bar pop)
+      float bp = (float)(t - tTurn0) / (float)(tTurn1 - tTurn0);
+      float bk = sinf(bp * PI_F);
+      cp.closeAmtL = bk;
+      cp.closeAmtR = bk;
     } else if (lineMs < 880UL) {
       float lp = (float)lineMs / 880.0f;
       cp.gazeX = -5.8f + lp * 11.6f;
@@ -505,8 +575,7 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
       cp.gazeX = 5.8f - rp * 11.6f;
       cp.gazeY = 3.0f;
     }
-    if (t >= 5800UL && t < 6900UL) {
-      // Brief "Aha! interesting line" bright-eyed focus
+    if (t >= msAt(0.72f) && t < msAt(0.86f)) {
       cp.extraLidIn = 1.0f;
       cp.extraLidInR = 0.0f;
       cp.eyePerk = 2.5f;
@@ -515,22 +584,22 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
   }
 
   case CAMEO_LOFI: {
-    cp.slideY = calcSlide(520UL, 600UL, 18);
+    cp.slideY = calcSlide(msAt(0.06f), msAt(0.07f), 18);
     float fade = 1.0f;
-    if (t < 450UL)
-      fade = (float)t / 450.0f;
-    else if (t > dur - 550UL)
-      fade = (float)(dur - t) / 550.0f;
-    cp.offY = 3.2f * fade + swing(now, 350.0f) * 1.7f * fade;
-    cp.tilt = swing(now, 700.0f) * 1.6f * fade;
+    if (t < msAt(0.06f))
+      fade = (float)t / (float)msAt(0.06f);
+    else if (t > dur - msAt(0.07f))
+      fade = (float)(dur - t) / (float)msAt(0.07f);
+    cp.offY = 3.2f * fade + swing(t, 350.0f) * 1.7f * fade;
+    cp.tilt = swing(t, 700.0f) * 1.6f * fade;
     cp.extraLidIn = 8.2f * fade;
     cp.extraLidOut = 7.2f * fade;
-    if (t >= 4800UL && t < 6100UL) {
-      cp.closeAmtL = fade; // Blissed-out chorus beat rectangular bar close
+    if (t >= msAt(0.56f) && t < msAt(0.72f)) {
+      cp.closeAmtL = fade;
       cp.closeAmtR = fade;
     }
     cp.overrideGaze = true;
-    cp.gazeX = swing(now, 1400.0f) * 1.8f;
+    cp.gazeX = swing(t, 1400.0f) * 1.8f;
     cp.gazeY = 1.4f;
     cp.blush = 0.45f * fade;
     cp.mouthMode = 1;
@@ -542,20 +611,20 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
 
   case CAMEO_STRETCH: {
     cp.overrideGaze = true;
-    if (t < 1900UL) {
-      // Intense tight "/ \" upward rectangular morning stretch rising high!
+    uint32_t tHold = msAt(0.42f);
+    uint32_t tExhale = msAt(0.64f);
+    if (t < tHold) {
       float k = (t < 420UL) ? ((float)t / 420.0f) : 1.0f;
       cp.slantedCloseDir = -4;
       cp.offY = -4.2f * k;
       cp.scale = 1.0f + 0.09f * k;
-      cp.tilt = swing(now, 380.0f) * 2.2f * k;
+      cp.tilt = swing(t, 380.0f) * 2.2f * k;
       cp.mouthMode = 1;
       cp.mouthW = 9;
       cp.mouthH = 6;
       cp.mouthCurve = 0.0f;
-    } else if (t < 2900UL) {
-      // Lazy heavy-eyelid exhale drop
-      float ep = (float)(t - 1900UL) / 1000.0f;
+    } else if (t < tExhale) {
+      float ep = (float)(t - tHold) / (float)(tExhale - tHold);
       cp.offY = -4.2f * (1.0f - ep);
       cp.scale = 1.0f + 0.09f * (1.0f - ep);
       cp.extraLidIn = 7.5f;
@@ -566,8 +635,7 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
       cp.mouthH = 4;
       cp.mouthCurve = 0.7f;
     } else {
-      // Satisfied cozy post-stretch glow
-      float k = 1.0f - (float)(t - 2900UL) / (float)(dur - 2900UL);
+      float k = 1.0f - (float)(t - tExhale) / (float)(dur - tExhale);
       cp.extraLidIn = 3.0f * k;
       cp.extraLidOut = 3.0f * k;
       cp.blush = 0.75f * k;
@@ -582,6 +650,16 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
   default:
     break;
   }
+
+  // Apply common 300ms ease-in / 300ms ease-out envelope across pose offsets
+  cp.gazeX *= env;
+  cp.gazeY *= env;
+  cp.tilt *= env;
+  cp.offY *= env;
+  cp.offX *= env;
+  cp.extraLidIn *= env;
+  cp.extraLidOut *= env;
+  cp.blush *= env;
   return cp;
 }
 
@@ -602,7 +680,7 @@ void drawCameoProps(const CameoPose &cp, int mx, int myBase, int eyeLeftOuter,
   case CAMEO_COOKIE: {
     int ckX = mx + 17 - iround(cp.propLift * 11.0f);
     int ckY = maxI(48, myBase + 2) - iround(cp.propLift * 3.0f) + cp.slideY;
-    drawCookieSprite(ckX, ckY, cp.bitesTaken, cp.t);
+    drawCookieSprite(ckX, ckY, cp.bitesTaken, cp.t, cp.dur);
     break;
   }
 
@@ -709,7 +787,11 @@ void drawCameoProps(const CameoPose &cp, int mx, int myBase, int eyeLeftOuter,
     break;
   }
 
-  (void)cp.showAfterSparkle;
+  if (cp.showAfterSparkle) {
+    bool smallSp = ((cp.t / 220UL) & 1U) != 0;
+    drawOneFlourishGlyph(FL_SPARKLE, minI(122, eyeRightOuter + 4),
+                         maxI(3, eyeTopR + 2), smallSp);
+  }
 }
 
 static void drawOneFlourishGlyph(Flourish fl, int x, int y, bool smallOnly) {

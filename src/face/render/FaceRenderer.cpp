@@ -45,6 +45,9 @@ void drawFace(float soundLevel) {
   uint32_t infoUntil = bootInfoUntil.load();
   if (infoUntil != 0 && (int32_t)(millis() - infoUntil) < 0)
     return;
+  DisplayLockGuard displayGuard;
+  if (!displayGuard.locked())
+    return;
   uint32_t now = millis();
   if (!isfinite(soundLevel))
     soundLevel = 0.0f;
@@ -73,17 +76,22 @@ void drawFace(float soundLevel) {
   lastRenderAt = now;
   dt = clampf(dt, 0.001f, 0.08f);
 
+  static bool s_snapped = false;
   if (rs.tweenMs <= 0 || skinChanged) {
     faceNow = rs.tgt;
     initOrSnapFaceMotion(rs.tgt);
-    resetMouthSpeechState();
-    s_spkExprNextAt = 0;
-    s_spkExprIdx = 0;
-    s_spkScaleL = s_spkScaleR = 1.0f;
-    s_spkLidL = s_spkLidR = 0.0f;
-    s_spkCheekL = s_spkCheekR = 0.0f;
-    s_spkExprTilt = 0.0f;
+    if (skinChanged || !s_snapped) {
+      resetMouthSpeechState();
+      s_spkExprNextAt = 0;
+      s_spkExprIdx = 0;
+      s_spkScaleL = s_spkScaleR = 1.0f;
+      s_spkLidL = s_spkLidR = 0.0f;
+      s_spkCheekL = s_spkCheekR = 0.0f;
+      s_spkExprTilt = 0.0f;
+      s_snapped = true;
+    }
   } else {
+    s_snapped = false;
     onEmotionMotionChange(rs.emotion, now);
     float speedScale = clampf(220.0f / (float)rs.tweenMs, 0.35f, 2.5f);
     stepFaceMotion(rs, clampf(dt * speedScale, 0.001f, 0.09f));
@@ -598,7 +606,7 @@ void drawFace(float soundLevel) {
   } else if (rs.emotion == EMOTION_COOL) {
     drawCoolSunglasses(cxL, cyL, cxR, cyR, wL, wR, hL, hR, now);
   } else if (rs.emotion == EMOTION_DIZZY) {
-    int maxR = maxI(12, minI(wL, hL) / 2);
+    int maxR = maxI(6, minI(wL, hL) / 2);
     drawDizzySpiral(cxL, cyL, maxR, now, false);
     drawDizzySpiral(cxR, cyR, maxR, now, true);
   } else if (rs.emotion == EMOTION_DEAD) {

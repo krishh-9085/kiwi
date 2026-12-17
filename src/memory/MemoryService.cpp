@@ -37,13 +37,25 @@ static bool containsPromptTag(const String &s) {
 static String sanitizeMemoryValue(const String &raw, size_t maxBytes) {
   String clean;
   clean.reserve(min(raw.length(), maxBytes));
-  for (size_t i = 0; i < raw.length(); i++) {
+  size_t i = 0;
+  while (i < raw.length()) {
     uint8_t c = (uint8_t)raw[i];
-    if (c < 0x20 || c == 0x7F)
+    if (c < 0x20 || c == 0x7F) {
+      i++;
       continue;
-    if (clean.length() >= maxBytes)
+    }
+    size_t charLen = 1;
+    if ((c & 0xE0) == 0xC0) charLen = 2;
+    else if ((c & 0xF0) == 0xE0) charLen = 3;
+    else if ((c & 0xF8) == 0xF0) charLen = 4;
+    if (i + charLen > raw.length())
       break;
-    clean += (char)c;
+    if (clean.length() + charLen > maxBytes)
+      break;
+    for (size_t k = 0; k < charLen; k++) {
+      clean += raw[i + k];
+    }
+    i += charLen;
   }
   clean.trim();
   if (containsPromptTag(clean)) {
@@ -105,9 +117,11 @@ void initMemory() {
     uint32_t actualCrc = calcMemoryCrc();
     if (storedCrc != actualCrc) {
       Serial.printf(
-          "[MEMORY] Warning: NVS CRC mismatch (stored=0x%08lX actual=0x%08lX); re-syncing\n",
+          "[MEMORY] Warning: NVS CRC mismatch (stored=0x%08lX actual=0x%08lX); resetting to defaults\n",
           (unsigned long)storedCrc, (unsigned long)actualCrc);
-      s_memoryDirty = true;
+      kiwiMemory = {"", "", {}, 0, "", 0, false};
+      s_followUpDueEpoch = 0;
+      s_memoryDirty = false;
     }
   }
   memPrefs.end();

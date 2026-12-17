@@ -637,13 +637,25 @@ bool executeShinchanDanceAction() {
 // ============================================================
 // SINGLE ACTION EXECUTOR
 // ============================================================
-void triggerPendingSleepAction() {
-  if (!pendingSleepAction)
-    return;
-  uint32_t queuedAt = s_pendingSleepAt.load();
+void queuePendingSleepAction() {
+  pendingSleepAction = true;
+  uint32_t now = millis();
+  s_pendingSleepAt.store(now ? now : 1);
+}
+
+void clearPendingSleepAction() {
   pendingSleepAction = false;
   s_pendingSleepAt.store(0);
-  if (queuedAt != 0 && (uint32_t)(millis() - queuedAt) > 30000UL) {
+}
+
+void triggerPendingSleepAction(bool requirePending) {
+  uint32_t queuedAt = s_pendingSleepAt.load();
+  if (requirePending && !pendingSleepAction)
+    return;
+  pendingSleepAction = false;
+  s_pendingSleepAt.store(0);
+  if (requirePending && queuedAt != 0 &&
+      (uint32_t)(millis() - queuedAt) > 30000UL) {
     Serial.println("[ACTION] Pending sleep expired (>30s); ignoring");
     return;
   }
@@ -956,20 +968,18 @@ bool executeRobotAction(const String &actionCmd, ActionSource src,
   // 6. SLEEP MODE
   if (actionType == "sleep" || actionType == "night") {
     if (kiwiIsOutputting() || busyProcessing) {
-      pendingSleepAction = true;
-      s_pendingSleepAt.store(millis() ? millis() : 1);
+      queuePendingSleepAction();
       Serial.println("[ACTION] Speech in progress -> Queuing sleep action "
                      "until speech ends");
       return true;
     }
-    triggerPendingSleepAction();
+    triggerPendingSleepAction(false);
     return true;
   }
 
   // 7. WAKE UP
   if (actionType == "wake" || actionType == "morning") {
-    pendingSleepAction = false;
-    s_pendingSleepAt.store(0);
+    clearPendingSleepAction();
     wakeKiwiFromSleep(true, CIRCADIAN_TEMP_WAKE_MS, true);
     addTerminalLog("[ACTION] Woke up from Sleep Mode");
     return true;

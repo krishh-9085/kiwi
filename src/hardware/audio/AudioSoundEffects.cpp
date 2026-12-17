@@ -523,6 +523,9 @@ bool playAdpcmClip(const uint8_t *data, size_t byteLen, uint32_t sampleRate,
   if (!data || byteLen == 0 || sampleRate < 4000U ||
       sampleRate > (uint32_t)SAMPLE_RATE * 2U || !txHandle)
     return false;
+  if (spkOwner.load() == SPK_SPEECH || isSpeechPlaying() || s_adpcmActive.load()) {
+    return false;
+  }
 
   uint32_t maxSamples = (uint32_t)byteLen * 2U;
   if (totalSamples == 0 || totalSamples > maxSamples)

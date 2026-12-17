@@ -150,10 +150,9 @@ bool requestEmotion(const EmotionRequest &reqIn) {
   Emotion prev = currentEmotion.load();
   uint8_t curPrio = s_activePrio.load();
 
-  // Respect higher-priority active emotion unless returning to IDLE or
-  // preempted by equal/higher priority (or deadline already expired).
-  if (e != EMOTION_IDLE && prev != EMOTION_IDLE &&
-      (uint8_t)reqIn.priority < curPrio) {
+  // Respect higher-priority active emotion unless preempted by equal/higher
+  // priority (or deadline already expired).
+  if (prev != EMOTION_IDLE && (uint8_t)reqIn.priority < curPrio) {
     uint32_t dl = s_holdFaceDeadline.load();
     uint32_t ar = emotionAutoReturnAt.load();
     uint32_t ri = returnIdleAt.load();
@@ -167,7 +166,7 @@ bool requestEmotion(const EmotionRequest &reqIn) {
     }
   }
 
-  // Same emotion + same intensity early-return (avoids resetting timers/moods)
+  // Same emotion + same intensity early-return (avoids resetting springs/moods)
   float prevIntensity = s_lastAppliedIntensity.load();
   if (e == prev && fabsf(intensity - prevIntensity) < 0.01f &&
       e != EMOTION_THINKING && e != EMOTION_PETTED) {
@@ -176,8 +175,11 @@ bool requestEmotion(const EmotionRequest &reqIn) {
       s_holdFaceDeadline.store(dl);
       emotionAutoReturnAt.store(dl);
       returnIdleAt.store(dl);
-      s_activePrio.store((uint8_t)reqIn.priority);
+    } else if (reqIn.durationMs == 0) {
+      clearAllEmotionDeadlines();
     }
+    s_activePrio.store((e == EMOTION_IDLE) ? (uint8_t)EMO_PRIO_IDLE_MOOD
+                                           : (uint8_t)reqIn.priority);
     return true;
   }
 
@@ -537,11 +539,11 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
                            : (holdMs > 0 ? holdMs : m.defaultMs);
       req.priority = EMO_PRIO_LLM;
       req.source = EMO_SRC_LLM;
-      requestEmotion(req);
+      bool accepted = requestEmotion(req);
       if (wasOverlay && m.e == EMOTION_IDLE) {
         updateDisplayBrightnessMode();
       }
-      if (withSound && m.soundFn != nullptr) {
+      if (accepted && withSound && m.soundFn != nullptr) {
         m.soundFn();
       }
       return true;

@@ -13,7 +13,7 @@ const RIGHT_TABS = [
 
 const ALL_TABS = [...LEFT_TABS, ...RIGHT_TABS]
 
-function DockTabButton({ item, active, onSelect, setButtonRef }) {
+function DockTabButton({ item, active, onSelect, onFocusTab, onBlurTab, setButtonRef }) {
   const Icon = item.icon
   return (
     <button
@@ -21,8 +21,11 @@ function DockTabButton({ item, active, onSelect, setButtonRef }) {
       data-tab-id={item.id}
       type="button"
       onClick={() => onSelect(item.id)}
+      onFocus={() => onFocusTab(item.id)}
+      onBlur={onBlurTab}
       className={`mobile-dock-btn ${active ? 'active' : ''}`}
       aria-label={item.ariaLabel}
+      aria-current={active ? 'page' : undefined}
     >
       <Icon size={18} strokeWidth={active ? 2.3 : 1.9} />
       <span className="mobile-dock-label">{item.label}</span>
@@ -44,11 +47,14 @@ export default function MobileBottomDock({
     active: false,
     pointerId: null,
     startClientX: 0,
-    navInnerLeft: 0,
-    grabOffset: 0,
+    lastClientX: 0,
+    lastMoveAt: 0,
+    vx: 0,
+    startLeft: 0,
     width: 0,
     minLeft: 0,
     maxLeft: 0,
+    micCenter: 0,
     metrics: [],
     dragging: false,
     previewTab: null,
@@ -58,12 +64,17 @@ export default function MobileBottomDock({
   const [dragPreviewTab, setDragPreviewTab] = useState(null)
   const [isDraggingPill, setIsDraggingPill] = useState(false)
 
-  const applyPillPosition = useCallback((leftPx, widthPx, animate = true, dragging = false) => {
+  const prefersReducedMotion = () =>
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+
+  const applyPillPosition = useCallback((leftPx, widthPx, animate = true, dragging = false, opacity = 1) => {
     const pill = pillRef.current
     if (!pill) return
+    const noAnim = !animate || prefersReducedMotion()
     if (dragging) {
       pill.style.transition = 'opacity 0.14s ease, box-shadow 0.16s ease'
-    } else if (!animate) {
+    } else if (noAnim) {
       pill.style.transition = 'none'
     } else {
       if (pill.style.transition) {
@@ -74,8 +85,8 @@ export default function MobileBottomDock({
       }
     }
     pill.style.width = `${widthPx}px`
-    pill.style.opacity = widthPx > 0 ? '1' : '0'
-    pill.style.transform = dragging
+    pill.style.opacity = widthPx > 0 ? String(opacity) : '0'
+    pill.style.transform = dragging && !prefersReducedMotion()
       ? `translate3d(${leftPx}px, -50%, 0) scale(1.04)`
       : `translate3d(${leftPx}px, -50%, 0)`
   }, [])
@@ -137,20 +148,52 @@ export default function MobileBottomDock({
   }, [activeTab, syncPillToTab])
 
   useEffect(() => {
+    const interpolateWidth = (metrics, center) => {
+      if (metrics.length === 0) return 0
+      if (center <= metrics[0].center) return metrics[0].width
+      if (center >= metrics[metrics.length - 1].center) return metrics[metrics.length - 1].width
+      for (let i = 0; i < metrics.length - 1; i++) {
+        const a = metrics[i]
+        const b = metrics[i + 1]
+        if (center >= a.center && center <= b.center) {
+          const span = b.center - a.center
+          const t = span > 0 ? (center - a.center) / span : 0
+          return a.width + (b.width - a.width) * t
+        }
+      }
+      return metrics[0].width
+    }
+
     const handlePointerMove = (e) => {
       const d = dragRef.current
       if (!d.active || e.pointerId !== d.pointerId) return
 
+      const now = performance.now()
       const dx = e.clientX - d.startClientX
       if (!d.dragging) {
         if (Math.abs(dx) < 6) return
         d.dragging = true
+        d.lastClientX = e.clientX
+        d.lastMoveAt = now
+        d.vx = 0
         setIsDraggingPill(true)
+      } else {
+        const dt = now - d.lastMoveAt
+        if (dt > 0) {
+          const instVx = (e.clientX - d.lastClientX) / dt
+          d.vx = d.vx * 0.5 + instVx * 0.5
+        }
+        d.lastClientX = e.clientX
+        d.lastMoveAt = now
       }
 
-      const pointerNavX = e.clientX - d.navInnerLeft
-      const rawLeft = Math.max(d.minLeft, Math.min(d.maxLeft, pointerNavX - d.grabOffset))
+      const rawLeft = Math.max(d.minLeft, Math.min(d.maxLeft, d.startLeft + dx))
       const pillCenter = rawLeft + d.width / 2
+      const smoothWidth = interpolateWidth(d.metrics, pillCenter)
+
+      // Fade pill gently as it crosses behind the center mic button
+      const micDist = Math.abs(pillCenter - d.micCenter)
+      const micOpacity = micDist < 34 ? Math.max(0.22, micDist / 34) : 1
 
       let nearest = d.metrics[0]
       let bestDist = Infinity
@@ -163,7 +206,7 @@ export default function MobileBottomDock({
       }
 
       if (!nearest) return
-      applyPillPosition(rawLeft, nearest.width, false, true)
+      applyPillPosition(rawLeft, smoothWidth, false, true, micOpacity)
       if (nearest.id !== d.previewTab) {
         d.previewTab = nearest.id
         setDragPreviewTab(nearest.id)
@@ -179,10 +222,20 @@ export default function MobileBottomDock({
 
     const finishDrag = (e, commit) => {
       const d = dragRef.current
-      if (!d.active || e.pointerId !== d.pointerId) return
+      if (!d.active || (e && e.pointerId !== d.pointerId)) return
 
       const wasDragging = d.dragging
-      const targetTab = d.previewTab
+      let targetTab = d.previewTab
+      if (wasDragging && commit && Math.abs(d.vx) > 0.35 && d.metrics.length > 1) {
+        const idx = d.metrics.findIndex((m) => m.id === (targetTab || activeTab))
+        if (idx >= 0) {
+          const nextIdx = d.vx > 0
+            ? Math.min(d.metrics.length - 1, idx + 1)
+            : Math.max(0, idx - 1)
+          targetTab = d.metrics[nextIdx].id
+        }
+      }
+
       const targetMetric = d.metrics.find((m) => m.id === (commit ? targetTab : activeTab)) ||
         d.metrics.find((m) => m.id === activeTab)
 
@@ -190,13 +243,14 @@ export default function MobileBottomDock({
       d.dragging = false
       d.pointerId = null
       d.previewTab = null
+      d.vx = 0
       setIsDraggingPill(false)
       setDragPreviewTab(null)
 
       if (wasDragging) {
-        d.suppressClickUntil = Date.now() + 280
+        d.suppressClickUntil = Date.now() + 150
         if (targetMetric) {
-          applyPillPosition(targetMetric.left, targetMetric.width, true, false)
+          applyPillPosition(targetMetric.left, targetMetric.width, true, false, 1)
         }
         if (commit && targetTab && targetTab !== activeTab) {
           onTabChange(targetTab)
@@ -206,14 +260,21 @@ export default function MobileBottomDock({
 
     const handlePointerUp = (e) => finishDrag(e, true)
     const handlePointerCancel = (e) => finishDrag(e, false)
+    const handleScrollCancel = () => {
+      if (dragRef.current.active) {
+        finishDrag(null, false)
+      }
+    }
 
     window.addEventListener('pointermove', handlePointerMove)
     window.addEventListener('pointerup', handlePointerUp)
     window.addEventListener('pointercancel', handlePointerCancel)
+    window.addEventListener('scroll', handleScrollCancel, { passive: true })
     return () => {
       window.removeEventListener('pointermove', handlePointerMove)
       window.removeEventListener('pointerup', handlePointerUp)
       window.removeEventListener('pointercancel', handlePointerCancel)
+      window.removeEventListener('scroll', handleScrollCancel)
     }
   }, [activeTab, applyPillPosition, onTabChange])
 
@@ -226,28 +287,42 @@ export default function MobileBottomDock({
     const metrics = getTabMetrics()
     if (metrics.length < 2) return
 
-    const navRect = nav.getBoundingClientRect()
-    const navInnerLeft = navRect.left + (nav.clientLeft || 0)
-    const pointerNavX = e.clientX - navInnerLeft
-    const pressedBtn = e.target.closest?.('[data-tab-id]')
-    const startTabId = pressedBtn?.getAttribute('data-tab-id') || activeTab
-    const anchorMetric = metrics.find((m) => m.id === startTabId) || metrics[0]
+    const anchorMetric = metrics.find((m) => m.id === activeTab) || metrics[0]
+    const micEl = nav.querySelector('.mobile-dock-mic')
+    const micCenter = micEl
+      ? micEl.offsetLeft + micEl.offsetWidth / 2
+      : nav.clientWidth / 2
 
     dragRef.current = {
       ...dragRef.current,
       active: true,
       pointerId: e.pointerId,
       startClientX: e.clientX,
-      navInnerLeft,
-      grabOffset: pointerNavX - anchorMetric.left,
+      lastClientX: e.clientX,
+      lastMoveAt: performance.now(),
+      vx: 0,
+      startLeft: anchorMetric.left,
       width: anchorMetric.width,
       minLeft: metrics[0].left,
       maxLeft: metrics[metrics.length - 1].left,
+      micCenter,
       metrics,
       dragging: false,
-      previewTab: startTabId
+      previewTab: activeTab
     }
   }
+
+  const handleFocusTab = useCallback((tabId) => {
+    if (!dragRef.current.dragging) {
+      syncPillToTab(tabId, true)
+    }
+  }, [syncPillToTab])
+
+  const handleBlurTab = useCallback(() => {
+    if (!dragRef.current.dragging) {
+      syncPillToTab(activeTab, true)
+    }
+  }, [activeTab, syncPillToTab])
 
   const handleSelectTab = (tabId) => {
     if (Date.now() < dragRef.current.suppressClickUntil) return
@@ -275,6 +350,8 @@ export default function MobileBottomDock({
           item={item}
           active={displayedTab === item.id}
           onSelect={handleSelectTab}
+          onFocusTab={handleFocusTab}
+          onBlurTab={handleBlurTab}
           setButtonRef={(el) => { btnRefs.current[item.id] = el }}
         />
       ))}
@@ -285,6 +362,7 @@ export default function MobileBottomDock({
         onClick={onMicClick}
         className={`mobile-dock-mic ${isListening ? 'is-recording' : ''}`}
         aria-label={isListening ? 'Cancel Voice' : 'Voice AI Assistant'}
+        aria-pressed={Boolean(isListening)}
       >
         <div className="mobile-mic-inner">
           {isListening ? (
@@ -333,6 +411,8 @@ export default function MobileBottomDock({
           item={item}
           active={displayedTab === item.id}
           onSelect={handleSelectTab}
+          onFocusTab={handleFocusTab}
+          onBlurTab={handleBlurTab}
           setButtonRef={(el) => { btnRefs.current[item.id] = el }}
         />
       ))}

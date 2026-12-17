@@ -15,7 +15,9 @@ enum ActionSource : uint8_t {
 
 extern int lastActionsExecuted;
 extern bool pendingSleepAction;
-void triggerPendingSleepAction();
+void queuePendingSleepAction();
+void clearPendingSleepAction();
+void triggerPendingSleepAction(bool requirePending = true);
 
 // Scans text for [ACTION: ...] tags, executes all requested robot actions,
 // and removes the tags so speech/TTS and chat logs remain clean and natural.

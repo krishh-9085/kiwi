@@ -1158,7 +1158,7 @@ String askLLM(const String &question, SentenceCallback onSentence,
     String personaBeforeActions = personalityMode;
     uint32_t histEpochBefore = getConversationHistoryEpoch();
     if (executeActions) {
-      parseAndExecuteActions(ans);
+      parseAndExecuteActions(ans, false, ACT_SRC_USER_VOICE, question);
       parseAndSaveMemoriesFromLlm(ans);
     }
     if (saveChatHistory && personalityMode == personaBeforeActions &&

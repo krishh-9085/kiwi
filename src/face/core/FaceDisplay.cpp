@@ -502,23 +502,28 @@ static void setDisplayPowerLocked(bool on) {
   if (powerKnown && on == curPower && (uint32_t)(now - powerSentAt) < 5000)
     return;
 
-  displayPowerState.store(on);
-  powerKnown = true;
-  powerSentAt = now;
+  bool cmdOk = true;
 #if OLED_DRIVER_SH1106
   if (on) {
     const uint8_t wakeCmds[4] = {0xAD, 0x8B, 0x33, 0xAF};
-    sh1106WriteCmdList(wakeCmds, sizeof(wakeCmds));
+    cmdOk = sh1106WriteCmdList(wakeCmds, sizeof(wakeCmds));
   } else {
     const uint8_t offCmd = 0xAE;
-    sh1106WriteCmdList(&offCmd, 1);
+    cmdOk = sh1106WriteCmdList(&offCmd, 1);
   }
 #else
   display.ssd1306_command(on ? SSD1306_DISPLAYON : SSD1306_DISPLAYOFF);
 #endif
 
-  if (on)
-    markDisplayDirty();
+  if (cmdOk) {
+    displayPowerState.store(on);
+    powerKnown = true;
+    powerSentAt = now;
+    if (on)
+      markDisplayDirty();
+  } else {
+    powerKnown = false;
+  }
 }
 
 static void setDisplayBrightnessLocked(uint8_t percent) {
@@ -555,17 +560,21 @@ static void setDisplayBrightnessLocked(uint8_t percent) {
       (uint32_t)(now - brightnessSentAt) < 5000)
     return;
 
-  currentAppliedBrightness.store(percent);
-  brightnessKnown = true;
-  brightnessSentAt = now;
-
+  bool cmdOk = true;
 #if OLED_DRIVER_SH1106
   const uint8_t brCmds[2] = {0x81, percentToContrast(percent)};
-  sh1106WriteCmdList(brCmds, sizeof(brCmds));
+  cmdOk = sh1106WriteCmdList(brCmds, sizeof(brCmds));
 #else
   display.ssd1306_command(SSD1306_SETCONTRAST);
   display.ssd1306_command(percentToContrast(percent));
 #endif
+  if (cmdOk) {
+    currentAppliedBrightness.store(percent);
+    brightnessKnown = true;
+    brightnessSentAt = now;
+  } else {
+    brightnessKnown = false;
+  }
 }
 
 static void updateDisplayBrightnessModeLocked() {

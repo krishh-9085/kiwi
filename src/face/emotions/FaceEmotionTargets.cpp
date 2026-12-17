@@ -578,6 +578,10 @@ void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
       faceTgt.mouthCurve = 0.9f;
       break;
     default:
+      setFace(34, 30, 30, 29, 7, 0, 0, 12, 0.5f);
+      faceTgt.mouthW = 22;
+      faceTgt.mouthH = 3;
+      faceTgt.mouthCurve = 0.6f;
       break;
     }
     break;

@@ -2,6 +2,12 @@
 #include <Arduino.h>
 #include "core/CoreTypes.h"
 
+enum TtsPlayResult : int {
+  TTS_NONE = 0,
+  TTS_COMPLETE = 1,
+  TTS_PARTIAL = 2
+};
+
 void initTtsBuffers();
 bool speakText(const String &text, bool alreadyCleaned = false);
 bool speakFishAudio(const String &text, uint32_t maxPlayMs = 0,

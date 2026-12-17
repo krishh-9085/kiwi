@@ -80,9 +80,10 @@ void clearOtaPendingVerify() {
     esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
     if (err != ESP_OK) {
       Serial.printf("[POWER] WARN: esp_ota_mark_app_valid_cancel_rollback failed: 0x%x\n", err);
-    } else {
-      Serial.println("[POWER] OTA firmware marked valid (rollback cancelled).");
+      isOtaPendingCacheInitialized = true;
+      return;
     }
+    Serial.println("[POWER] OTA firmware marked valid (rollback cancelled).");
   }
   isOtaPendingCacheInitialized = true;
   s_otaPendingVerifyCached = false;
@@ -208,25 +209,40 @@ static void enterLightSleep(uint64_t wakeUs, const char *reason) {
     }
     s_inHardwareSleep = false;
     WiFi.setSleep(false);
-    isOledDimmed = false;
-    setDisplayPower(true);
-    setOledDim(false);
-    updateDisplayBrightnessMode();
+    // Keep OLED off if still in sleep mode (prevents 1-minute timer wake flash)
+    if (!powerIsSleepRequested() || isRobotTimerRinging() ||
+        isReminderRinging() || getNextReminderSeconds() == 1) {
+      isOledDimmed = false;
+      setDisplayPower(true);
+      setOledDim(false);
+      updateDisplayBrightnessMode();
+    }
   } else {
     s_inHardwareSleep = false;
     WiFi.setSleep(false);
-    isOledDimmed = false;
-    setDisplayPower(true);
-    setOledDim(false);
-    updateDisplayBrightnessMode();
+    // Keep OLED off if still in sleep mode (prevents 1-minute timer wake flash)
+    if (!powerIsSleepRequested() || isRobotTimerRinging() ||
+        isReminderRinging() || getNextReminderSeconds() == 1) {
+      isOledDimmed = false;
+      setDisplayPower(true);
+      setOledDim(false);
+      updateDisplayBrightnessMode();
+    }
   }
 }
 
 static uint64_t computeDeepSleepWakeUs(int scheduleSec, bool allowFallbackMax) {
   static constexpr uint32_t kManualDeepMaxSec = 8UL * 3600UL;
+  uint32_t remSec = getNextReminderSeconds();
+  if (remSec == 1) {
+    // Reminder is due right now — do not enter deep sleep
+    return 0ULL;
+  }
   uint32_t wakeSec = (scheduleSec > 0) ? (uint32_t)scheduleSec
                                        : (allowFallbackMax ? kManualDeepMaxSec : 0);
-  uint32_t remSec = getNextReminderSeconds();
+  if (wakeSec > kManualDeepMaxSec) {
+    wakeSec = kManualDeepMaxSec;
+  }
   if (remSec > 0 && (wakeSec == 0 || remSec < wakeSec)) {
     wakeSec = remSec;
   }

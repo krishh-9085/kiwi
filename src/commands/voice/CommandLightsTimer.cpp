@@ -125,8 +125,33 @@ bool handleReminderCommand(const String &qIn) {
       return true;
     }
     int nCleared = 0;
-    if (hasWord(q, {"water", "paani", "pani"}) || hasAny(q, {"पानी"})) {
-      nCleared = cancelRemindersMatching("paani") + cancelRemindersMatching("water");
+    bool wantAll = hasWord(q, {"all", "saare", "sare", "sab", "sabhi", "every"});
+    String targetKw = "";
+    if (!wantAll) {
+      if (hasWord(q, {"water", "paani", "pani"}) || hasAny(q, {"पानी"})) {
+        targetKw = "paani";
+      } else {
+        int remIdx = q.indexOf("reminder");
+        if (remIdx > 0) {
+          String prefix = q.substring(0, remIdx);
+          prefix.trim();
+          int sp = prefix.lastIndexOf(' ');
+          String lastW = (sp >= 0) ? prefix.substring(sp + 1) : prefix;
+          lastW.trim();
+          if (lastW.length() >= 3 && lastW != "cancel" && lastW != "stop" &&
+              lastW != "delete" && lastW != "remove" && lastW != "clear" &&
+              lastW != "mera" && lastW != "mere" && lastW != "my" &&
+              lastW != "the" && lastW != "wala" && lastW != "ka") {
+            targetKw = lastW;
+          }
+        }
+      }
+    }
+    if (targetKw.length() > 0) {
+      nCleared = cancelRemindersMatching(targetKw);
+      if (nCleared == 0 && targetKw == "paani") {
+        nCleared = cancelRemindersMatching("water");
+      }
     } else {
       nCleared = cancelAllReminders();
     }
@@ -358,13 +383,28 @@ bool handleTimerCommand(const String &qIn) {
   KIWI_NORMALIZE_CMD_QUERY(qIn, q)
   bool useHi = shouldReplyHindiForTimer(qIn, q);
 
+  // 0. Snooze ringing reminder or timer via voice
+  if ((isReminderRinging() || isRobotTimerRinging()) &&
+      (hasWord(q, {"snooze", "later"}) ||
+       hasAny(q, {"paanch minute", "5 minute", "thodi der baad", "baad me"}))) {
+    if (isReminderRinging()) {
+      snoozeReminder(300);
+    }
+    if (isRobotTimerRinging()) {
+      snoozeRobotTimer(300);
+    }
+    speakText(useHi ? "5 minute ke liye snooze kar diya!" : "Snoozed for 5 minutes!");
+    return true;
+  }
+
   if (!hasWord(q, {"timer", "countdown", "alarm", "alaram"}) &&
       !hasAny(q, {"टाइमर", "अलार्म", "काउन्टडाउन", "काउंटडाउन"})) {
     return false;
   }
 
-  // Negative filter: Do not hijack explanatory / educational questions about timers
-  if (hasAny(q, {"how does", "what is", "explain", "ic ", "555 timer",
+  // Negative filter: Do not hijack negations or explanatory questions about timers
+  if (hasNegationIntent(q) || isQuestionFormQuery(qIn, q) ||
+      hasAny(q, {"how does", "what is", "explain", "ic ", "555 timer",
                  "kya hota", "kaam kaise"})) {
     return false;
   }
@@ -390,7 +430,23 @@ bool handleTimerCommand(const String &qIn) {
       return true;
     }
     if (isRobotTimerActive()) {
-      cancelRobotTimer();
+      String targetLabel = "";
+      if (!hasWord(q, {"all", "saare", "sare", "sab", "sabhi"})) {
+        int tIdx = q.indexOf("timer");
+        if (tIdx > 0) {
+          String prefix = q.substring(0, tIdx);
+          prefix.trim();
+          int sp = prefix.lastIndexOf(' ');
+          String lastW = (sp >= 0) ? prefix.substring(sp + 1) : prefix;
+          lastW.trim();
+          if (lastW.length() >= 3 && lastW != "cancel" && lastW != "stop" &&
+              lastW != "mera" && lastW != "mere" && lastW != "my" &&
+              lastW != "the" && lastW != "wala" && lastW != "ka") {
+            targetLabel = lastW;
+          }
+        }
+      }
+      cancelRobotTimer(targetLabel);
       if (!prevCancel)
         cancelRequest = false;
       speakText(useHi ? "Timer cancel kar diya!" : "Timer cancelled!");
@@ -512,7 +568,11 @@ bool handleTimerCommand(const String &qIn) {
     if (label.length() == 0 || label.length() > 20)
       label = "Timer";
 
-    startRobotTimer(totalSec, label, useHi);
+    if (!startRobotTimer(totalSec, label, useHi)) {
+      speakText(useHi ? "Saare 4 timers full hain. Pehle koi timer band karo."
+                      : "All 4 timer slots are full. Cancel one first.");
+      return true;
+    }
 
     String durationDesc;
     if (totalSec >= 60) {

@@ -128,6 +128,14 @@ void drawClockScreen() {
   drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(timeinfo.tm_min / 10));
   curX += dw + gap;
   drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(timeinfo.tm_min % 10));
+  curX += dw;
+
+  // Compact AM / PM indicator
+  const char *ampm = (timeinfo.tm_hour >= 12) ? "PM" : "AM";
+  display.setTextSize(1);
+  int ampmX = (curX + 14 <= SCREEN_WIDTH) ? (curX + 2) : (SCREEN_WIDTH - 13);
+  display.setCursor(ampmX, topY + 2);
+  display.print(ampm);
 
   // Symmetric divider & centered footer strip (Date | Live Temp)
   display.drawFastHLine(10 + shiftX, 48 + shiftY, 108, SSD1306_WHITE);
@@ -328,8 +336,10 @@ void drawWeatherScreen() {
   display.setCursor(11, 1);
   display.print(fitText(weatherCity, 76));
 
-  bool pulseOn = ((now / 650UL) & 1) == 0;
-  char badgeStr[8] = "LIVE";
+  bool isFresh = !shouldRefreshWeather(1800000UL) && !hasWeatherFetchError();
+  bool pulseOn = isFresh && (((now / 650UL) & 1) == 0);
+  char badgeStr[8];
+  snprintf(badgeStr, sizeof(badgeStr), "%s", isFresh ? "LIVE" : "OLD");
   struct tm ti;
   if (timeSynced && getLocalTime(&ti, 0)) {
     snprintf(badgeStr, sizeof(badgeStr), "%02d:%02d", ti.tm_hour, ti.tm_min);
@@ -339,9 +349,13 @@ void drawWeatherScreen() {
   display.getTextBounds(badgeStr, 0, 0, &bx1, &by1, &btw, &bth);
   int badgeX = SCREEN_WIDTH - (int)btw - 3;
   int dotX = badgeX - 6;
-  display.fillCircle(dotX, 4, 1, SSD1306_WHITE);
-  if (pulseOn) {
-    display.drawCircle(dotX, 4, 3, SSD1306_WHITE);
+  if (isFresh) {
+    display.fillCircle(dotX, 4, 1, SSD1306_WHITE);
+    if (pulseOn) {
+      display.drawCircle(dotX, 4, 3, SSD1306_WHITE);
+    }
+  } else {
+    display.drawCircle(dotX, 4, 2, SSD1306_WHITE);
   }
   display.setCursor(badgeX, 1);
   display.print(badgeStr);

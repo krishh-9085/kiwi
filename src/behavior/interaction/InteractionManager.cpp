@@ -484,12 +484,12 @@ void handleQuestion(const String &qIn) {
              hasAny(aLower, {"so raha hoon", "so ja", "sone ja"})) &&
             hasAny(qLower,
                    {"so", "sleep", "night", "sone", "सो", "रात", "नींद"})))) {
-        pendingSleepAction = true;
+        queuePendingSleepAction();
       }
     }
 
     if (cancelRequest) {
-      pendingSleepAction = false;
+      clearPendingSleepAction();
       clearDeferredActionSound();
       ttsTurnStreamEnd();
       ttsReplayEndTurn();
@@ -520,6 +520,7 @@ void handleQuestion(const String &qIn) {
     }
 
     if (cancelRequest) {
+      clearPendingSleepAction();
       ttsTurnStreamEnd();
       clearDeferredActionSound();
       ttsReplayEndTurn();
@@ -537,11 +538,13 @@ void handleQuestion(const String &qIn) {
       }
       ttsTurnStreamEnd();
       if (cancelRequest) {
+        clearPendingSleepAction();
         clearDeferredActionSound();
         ttsReplayEndTurn();
         return;
       }
       if (!ok && !anySegSpoken) {
+        clearPendingSleepAction();
         clearDeferredActionSound();
         ttsReplayEndTurn();
         robotStateDesc = "TTS Failed";
@@ -560,7 +563,7 @@ void handleQuestion(const String &qIn) {
     bool ok = speakExpressiveSegments(answer, actionHeldEmotion, nullptr,
                                       &anySegSpoken);
     if (cancelRequest) {
-      pendingSleepAction = false;
+      clearPendingSleepAction();
       clearDeferredActionSound();
       ttsReplayEndTurn();
       setEmotion(EMOTION_IDLE);
@@ -568,7 +571,7 @@ void handleQuestion(const String &qIn) {
       return;
     }
     if (!ok && !anySegSpoken) {
-      pendingSleepAction = false;
+      clearPendingSleepAction();
       clearDeferredActionSound();
       ttsReplayEndTurn();
       robotStateDesc = "TTS Failed";

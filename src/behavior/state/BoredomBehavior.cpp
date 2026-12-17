@@ -1,4 +1,5 @@
 #include "behavior/state/BoredomBehavior.h"
+#include "behavior/state/CircadianEngine.h"
 #include "ai/llm/AiChatHistory.h"
 #include "ai/llm/AiLlmService.h"
 #include "ai/shared/AiService.h"
@@ -143,16 +144,22 @@ static String buildDynamicIdlePrompt() {
     int curWday = timeinfo.tm_wday;
 
     String timePhase;
-    if (curHour >= 5 && curHour < 12) {
+    switch (getKiwiDayPeriod(curHour)) {
+    case DAY_PERIOD_MORNING:
       timePhase = "Morning (fresh start, chai/coffee mood)";
-    } else if (curHour >= 12 && curHour < 16) {
+      break;
+    case DAY_PERIOD_AFTERNOON:
       timePhase = "Afternoon (lunch / midday focus)";
-    } else if (curHour >= 16 && curHour < 20) {
+      break;
+    case DAY_PERIOD_EVENING:
       timePhase = "Evening (winding down / evening break)";
-    } else if (curHour >= 20 && curHour < 24) {
-      timePhase = "Night (dinner / late evening desk work)";
-    } else {
-      timePhase = "Late Midnight (quiet night-owl hours, rest reminder)";
+      break;
+    case DAY_PERIOD_NIGHT:
+    default:
+      timePhase = (curHour >= 21)
+                      ? "Night (dinner / late evening desk work)"
+                      : "Late Midnight (quiet night-owl hours, rest reminder)";
+      break;
     }
 
     const char *days[] = {
@@ -515,7 +522,7 @@ void checkAutonomousBoredom() {
         return;
       }
 
-      parseAndExecuteActions(thought, true);
+      parseAndExecuteActions(thought, true, ACT_SRC_BOREDOM);
 
       if (returnIdleAt == 0 || (int32_t)(millis() - returnIdleAt) >= 0 ||
           currentEmotion == EMOTION_THINKING) {

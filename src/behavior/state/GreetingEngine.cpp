@@ -1,4 +1,5 @@
 #include "behavior/state/GreetingEngine.h"
+#include "behavior/state/CircadianEngine.h"
 #include "face/emotions/MoodState.h"
 #include "behavior/state/HungerEngine.h"
 #include "commands/actions/ActionExecutor.h"
@@ -52,13 +53,7 @@ static int lastGreetPeriod = -1;
 static int lastGreetLogicalDay = -1;
 
 static inline int getGreetPeriod(int hour) {
-  if (hour >= 5 && hour < 12)
-    return 0; // 05:00 to 11:59 -> morning
-  if (hour >= 12 && hour < 17)
-    return 1; // 12:00 to 16:59 -> afternoon
-  if (hour >= 17 && hour < 21)
-    return 2; // 17:00 to 20:59 -> evening
-  return 3;   // 21:00 to 04:59 -> night
+  return (int)getKiwiDayPeriod(hour);
 }
 
 // Shifts clock back by 5h so 21:00..04:59 shares one continuous night key across midnight.
@@ -284,7 +279,7 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
 
   Serial.println("[GREETING] Requesting dynamic LLM greeting...");
   String res = askLLM(prompt, nullptr, false, false); // false = no history, no side-effect actions
-  parseAndExecuteActions(res, true);
+  parseAndExecuteActions(res, true, ACT_SRC_BOREDOM);
   res = stripRobotTags(res);
   res.replace("\"", "");
   res.replace("*", "");
@@ -430,15 +425,9 @@ void checkGreetings() {
   if (curPeriod == lastGreetPeriod && curLogicalDay == lastGreetLogicalDay)
     return;
 
-  // Record period silently when greetings are disabled or right at the end of a period
-  if (!greetingsEnabled) {
-    lastGreetPeriod = curPeriod;
-    lastGreetLogicalDay = curLogicalDay;
-    return;
-  }
-  bool nearPeriodEnd = ((curHour == 11 || curHour == 16 || curHour == 20) &&
-                        timeinfo.tm_min >= 50);
-  if (nearPeriodEnd) {
+  // Record period silently when greetings are disabled or past the opening 90-min window
+  if (!greetingsEnabled ||
+      getKiwiDayPeriodMinutesIn(curHour, timeinfo.tm_min) >= 90) {
     lastGreetPeriod = curPeriod;
     lastGreetLogicalDay = curLogicalDay;
     return;

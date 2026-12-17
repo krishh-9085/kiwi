@@ -45,6 +45,10 @@ bool handleVolumeCommand(const String &qIn) {
     return false;
   }
 
+  if (hasNegationIntent(q) || isQuestionFormQuery(qIn, q)) {
+    return false;
+  }
+
   bool hasVolWord = hasWord(q, {"volume", "vol", "aawaz", "awaz", "sound",
                                 "loudness", "mute", "audio"}) ||
                     hasAny(q, {"volume", "aawaz", "awaz", "awaaz",
@@ -174,6 +178,10 @@ bool handleSleepCommand(const String &qIn) {
   if (!isSleep)
     return false;
 
+  if (hasNegationIntent(q) || isQuestionFormQuery(qIn, q)) {
+    return false;
+  }
+
   Serial.println("[CMD] Fast-path: sleep mode requested");
   soundPetSleepy();
   String reply = (sttLang == "hi" || containsDevanagari(qIn) ||
@@ -182,7 +190,7 @@ bool handleSleepCommand(const String &qIn) {
                      : "Alright, going to sleep. Good night!";
   speakText(reply);
   if (!cancelRequest) {
-    triggerPendingSleepAction();
+    triggerPendingSleepAction(false);
   }
   return true;
 }
@@ -225,7 +233,7 @@ bool handleHungerCommand(const String &qIn) {
                   "kahan", "kaun", "konsa", "btao", "batao", "bataiye",
                   "banate", "banau", "samjhao", "suggest", "recommend"}) ||
       hasAny(q, {"फायदे", "क्या", "कैसे", "बताओ", "रेसिपी"});
-  if (!isFoodQuestion &&
+  if (!isFoodQuestion && !hasNegationIntent(q) &&
       (hasAny(q,
               {"khana khao", "khana kha lo", "kuch khao", "feed kiwi",
                "khana khila", "pet bhar lo", "kuch khale", "खाना खाओ",
@@ -375,8 +383,8 @@ bool handleNewTopicCommand(const String &qIn) {
   bool preferEn = (replyLang == "en") ||
                   (sttLang == "en" && !containsDevanagari(qIn) &&
                    !hasAny(q, {"naya", "bhool", "jao"}));
-  speakText(preferEn ? "Alright, starting fresh! Ask me anything new."
-                     : "Theek hai, sab bhool gaya. Naya sawal poocho!");
+  speakText(preferEn ? "Alright, I cleared our recent chat! Ask me anything new."
+                     : "Theek hai, purani chat saaf kar di! Naya sawal poocho.");
   setEmotion(EMOTION_CONFUSED);
   returnIdleAt = millis() + 2000UL;
   emotionAutoReturnAt = 0;
@@ -393,6 +401,10 @@ bool handleRepeatCommand(const String &qIn) {
                   "firse bolo", "phirse bolo", "fir se bolo", "phir se bolo",
                   "dobara bolo", "ek baar aur", "kya bola", "kya kaha",
                   "फिर से बोलो", "दोबारा बोलो", "रिपीट"})) {
+    return false;
+  }
+
+  if (hasNegationIntent(q)) {
     return false;
   }
 
@@ -487,8 +499,9 @@ bool handleMusicStreamCommand(const String &qIn) {
     return false;
   }
 
-  // Negative filter for informational questions about songs/music
-  if (hasAny(q, {"who sang", "who wrote", "lyrics", "meaning", "what is",
+  // Negative filter for informational questions or negations about songs/music
+  if (hasNegationIntent(q) || isQuestionFormQuery(qIn, q) ||
+      hasAny(q, {"who sang", "who wrote", "lyrics", "meaning", "what is",
                  "kisne gaya", "kaise", "kyu", "kyun"})) {
     return false;
   }

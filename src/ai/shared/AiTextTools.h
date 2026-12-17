@@ -11,7 +11,7 @@ String urlEncode(const String &in);
 void trimToFirstSentence(String &res, int minLen = 15);
 String cleanForSpeech(const String &s, bool keepAudioCues = false);
 String cleanForSpeechForProvider(const String &s, bool keepAudioCues,
-                                 bool forFishAudio, int maxChars = 600);
+                                 bool forFishAudio, int maxChars = 0);
 bool nextSpeechChunk(const String &s, size_t &offset, int maxChars,
                      String &outChunk);
 String stripAudioCues(const String &text);

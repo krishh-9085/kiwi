@@ -442,11 +442,11 @@ void eyesUpdateAnim(uint32_t now) {
         newY = -1.5f;
       } else {
         int gMode = random(0, 6);
-        if (gMode == 1) newX = -6.0f;
-        else if (gMode == 2) newX = 6.0f;
-        else if (gMode == 3) newY = -3.0f;
-        else if (gMode == 4) { newX = -4.0f; newY = 2.0f; }
-        else if (gMode == 5) { newX = 4.0f; newY = 2.0f; }
+        if (gMode == 1) newX = -2.5f;
+        else if (gMode == 2) newX = 2.5f;
+        else if (gMode == 3) newY = -1.5f;
+        else if (gMode == 4) { newX = -2.0f; newY = 1.0f; }
+        else if (gMode == 5) { newX = 2.0f; newY = 1.0f; }
       }
 
       {

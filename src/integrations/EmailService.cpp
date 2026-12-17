@@ -656,7 +656,7 @@ bool fetchEmails(const char *mode, int limit,
       *outError = "HTTPS begin failed";
     return false;
   }
-  if (tok.length() > 0) {
+  if (tok.length() > 0 && !isGasBridge) {
     http.addHeader("X-Kiwi-Token", tok);
   }
 

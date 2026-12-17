@@ -118,32 +118,43 @@ void initReminders() {
   memset(s_reminders, 0, sizeof(s_reminders));
   s_missedBootCount = 0;
   s_missedBootLabels = "";
+  bool migratedFromV2 = false;
   Preferences p;
   if (p.begin("kiwi_rem", true)) {
     size_t len = p.getBytesLength("slots");
-    if (len >= kRemHeaderBytes && len <= kRemHeaderBytes + sizeof(KiwiReminderSlot) * 16) {
-      uint8_t hdr[kRemHeaderBytes];
+    if (len >= 1 + sizeof(KiwiReminderSlot) &&
+        len <= kRemHeaderBytes + sizeof(KiwiReminderSlot) * 16) {
       uint8_t *buf = (uint8_t *)malloc(len);
       if (buf) {
         p.getBytes("slots", buf, len);
-        memcpy(hdr, buf, kRemHeaderBytes);
-        if (hdr[0] == kRemBlobVer && hdr[1] > 0 &&
-            len == kRemHeaderBytes + (size_t)hdr[1] * sizeof(KiwiReminderSlot)) {
-          uint32_t storedCrc = 0;
-          memcpy(&storedCrc, hdr + 2, sizeof(storedCrc));
-          size_t payloadLen = len - kRemHeaderBytes;
-          if (calcRemCrc32(buf + kRemHeaderBytes, payloadLen) == storedCrc) {
-            size_t copySlots = (hdr[1] < MAX_REMINDERS) ? hdr[1] : MAX_REMINDERS;
-            memcpy(s_reminders, buf + kRemHeaderBytes,
-                   copySlots * sizeof(KiwiReminderSlot));
-          } else {
-            Serial.println("[REMINDER] WARN: NVS CRC mismatch; ignoring corrupt blob");
+        if (buf[0] == 2 && len == 1 + sizeof(s_reminders)) {
+          memcpy(s_reminders, buf + 1, sizeof(s_reminders));
+          migratedFromV2 = true;
+          Serial.println("[REMINDER] Migrated NVS slots from v2 -> v3");
+        } else if (len >= kRemHeaderBytes) {
+          uint8_t hdr[kRemHeaderBytes];
+          memcpy(hdr, buf, kRemHeaderBytes);
+          if (hdr[0] == kRemBlobVer && hdr[1] > 0 &&
+              len == kRemHeaderBytes + (size_t)hdr[1] * sizeof(KiwiReminderSlot)) {
+            uint32_t storedCrc = 0;
+            memcpy(&storedCrc, hdr + 2, sizeof(storedCrc));
+            size_t payloadLen = len - kRemHeaderBytes;
+            if (calcRemCrc32(buf + kRemHeaderBytes, payloadLen) == storedCrc) {
+              size_t copySlots = (hdr[1] < MAX_REMINDERS) ? hdr[1] : MAX_REMINDERS;
+              memcpy(s_reminders, buf + kRemHeaderBytes,
+                     copySlots * sizeof(KiwiReminderSlot));
+            } else {
+              Serial.println("[REMINDER] WARN: NVS CRC mismatch; ignoring corrupt blob");
+            }
           }
         }
         free(buf);
       }
     }
     p.end();
+  }
+  if (migratedFromV2) {
+    saveRemindersToNvs();
   }
 
   uint32_t nowMs = millis();

@@ -372,7 +372,7 @@ static String generateHungerSpeechLlm(HungerEvent event, MealType meal,
 
   Serial.println("[HUNGER] Requesting dynamic LLM hunger speech...");
   String res = askLLM(prompt, nullptr, false, false);
-  parseAndExecuteActions(res, true);
+  parseAndExecuteActions(res, true, ACT_SRC_BOREDOM);
   res = stripRobotTags(res);
   res.replace("\"", "");
   res.replace("*", "");

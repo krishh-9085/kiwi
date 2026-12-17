@@ -29,7 +29,7 @@ static uint8_t s_reconnectFailures = 0;
 static uint32_t s_lastReconnectTryAt = 0;
 static uint8_t s_tryWifiSlot = 0;
 static uint8_t s_slotsTried = 1;
-static int8_t s_lastSavedWifiSlot = -1;
+static String s_lastSavedWifiSsid = "";
 
 static uint8_t loadLastGoodWifiSlot() {
   if (wifiSavedCount <= 1)
@@ -37,24 +37,32 @@ static uint8_t loadLastGoodWifiSlot() {
   Preferences prefs;
   if (!prefs.begin("kiwi_wifi", true))
     return 0;
-  uint8_t slot = prefs.getUChar("lastSlot", 0);
+  String lastSsid = prefs.getString("lastSsid", "");
+  uint8_t fallbackSlot = prefs.getUChar("lastSlot", 0);
   prefs.end();
-  return (slot < wifiSavedCount) ? slot : 0;
+  if (lastSsid.length() > 0) {
+    for (int i = 0; i < wifiSavedCount; i++) {
+      if (wifiSsidList[i] == lastSsid) {
+        s_lastSavedWifiSsid = lastSsid;
+        return (uint8_t)i;
+      }
+    }
+  }
+  return (fallbackSlot < wifiSavedCount) ? fallbackSlot : 0;
 }
 
-static void saveLastGoodWifiSlot(uint8_t slot) {
-  if (wifiSavedCount <= 1 || slot >= wifiSavedCount)
+static void saveLastGoodWifiSsid(const String &ssid) {
+  if (wifiSavedCount <= 1 || ssid.length() == 0)
     return;
-  if ((int8_t)slot == s_lastSavedWifiSlot)
+  if (ssid == s_lastSavedWifiSsid)
     return;
   Preferences prefs;
   if (!prefs.begin("kiwi_wifi", false))
     return;
-  prefs.putUChar("lastSlot", slot);
+  prefs.putString("lastSsid", ssid);
   prefs.end();
-  s_lastSavedWifiSlot = (int8_t)slot;
-  Serial.printf("[WIFI] Saved last-good Wi-Fi slot #%u (%s)\n",
-                (unsigned)(slot + 1), wifiSsidList[slot].c_str());
+  s_lastSavedWifiSsid = ssid;
+  Serial.printf("[WIFI] Saved last-good Wi-Fi SSID (%s)\n", ssid.c_str());
 }
 static bool s_apPendingRetry = false;
 static uint8_t s_apRetryCount = 0;
@@ -197,7 +205,7 @@ bool isWifiConnecting() {
 }
 
 void finalizeWifiConnected() {
-  saveLastGoodWifiSlot(s_tryWifiSlot);
+  saveLastGoodWifiSsid(WiFi.SSID());
   wifiConnecting = false;
   stopSoftApIfActive();
   WiFi.mode(WIFI_STA);
@@ -241,12 +249,20 @@ void maintainWiFi() {
     return;
 
   if (WiFi.status() == WL_CONNECTED) {
-    if (s_tryWifiSlot < wifiSavedCount &&
-        wifiSSID != wifiSsidList[s_tryWifiSlot]) {
-      wifiSSID = wifiSsidList[s_tryWifiSlot];
-      wifiPassword = wifiPassList[s_tryWifiSlot];
+    String connSsid = WiFi.SSID();
+    if (connSsid.length() > 0) {
+      for (int i = 0; i < wifiSavedCount; i++) {
+        if (wifiSsidList[i] == connSsid) {
+          s_tryWifiSlot = (uint8_t)i;
+          break;
+        }
+      }
+      if (wifiSSID != connSsid && s_tryWifiSlot < wifiSavedCount) {
+        wifiSSID = wifiSsidList[s_tryWifiSlot];
+        wifiPassword = wifiPassList[s_tryWifiSlot];
+      }
+      saveLastGoodWifiSsid(connSsid);
     }
-    saveLastGoodWifiSlot(s_tryWifiSlot);
     s_disconnectSinceAt = 0;
     s_reconnectFailures = 0;
     s_lastReconnectTryAt = 0;

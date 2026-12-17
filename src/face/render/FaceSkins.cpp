@@ -274,10 +274,10 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
       (h > 3) && (emotion == EMOTION_HEARTS ||
                   (emotion == EMOTION_PETTED && pm == PET_LOVE));
 
-  // Crisp happy/wink closure once the cheek closes the lower eye:
-  // Kiwi skin uses a solid rectangular bar; other skins use a curved arch.
+  // Crisp happy/wink closure only once the cheek has nearly closed the eye
+  // opening, avoiding a sudden 1-frame jump to a flat rectangular bar.
   if (!isHeartMood && h > 3 &&
-      ((cheek >= 11 && cheek >= (h * 38) / 100) || (cheek >= 9 && h <= 16))) {
+      ((h - cheek <= 6 && cheek >= 9) || (cheek >= (h * 45) / 100 && h <= 14))) {
     if (skin == SKIN_KIWI) {
       int barH = (h <= 16) ? 4 : 5;
       display.fillRoundRect(x0, cy - barH / 2 - 1, w, barH, 1, SSD1306_WHITE);

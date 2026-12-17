@@ -352,6 +352,7 @@ void handleStatus() {
       totalSketch > 0 ? (int)(((uint64_t)sketchSize * 100) / totalSketch) : 0;
   uint32_t flashChip = ESP.getFlashChipSize();
   const char *slotLabel = runningPart ? runningPart->label : "unknown";
+  bool hasOtaSlot = (esp_ota_get_next_update_partition(nullptr) != nullptr);
   bool canRollback = esp_ota_check_rollback_is_possible();
   bool pendingVerify = false;
   esp_ota_img_states_t otaImgState = ESP_OTA_IMG_UNDEFINED;
@@ -363,7 +364,8 @@ void handleStatus() {
        ",\"free\":" + String(freeSketch) + ",\"total\":" + String(totalSketch) +
        ",\"chip\":" + String(flashChip) + ",\"pct\":" + String(flashPct) +
        ",\"slot\":\"" + escJson(String(slotLabel)) +
-       "\",\"canRollback\":" + String(canRollback ? "true" : "false") +
+       "\",\"hasOtaSlot\":" + String(hasOtaSlot ? "true" : "false") +
+       ",\"canRollback\":" + String(canRollback ? "true" : "false") +
        ",\"pendingVerify\":" + String(pendingVerify ? "true" : "false") + "}";
   j += ",\"system\":{\"resetReason\":\"" + escJson(bootResetReason) + "\"}";
   String owner = getOwnerName();

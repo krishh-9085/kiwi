@@ -216,7 +216,6 @@ void sleepyWakeCancel() {
   portEXIT_CRITICAL(&s_sleepyMux);
   if (wasActive) {
     rgbLedClearOverride();
-    setEmotion(EMOTION_IDLE);
     updateDisplayBrightnessMode();
   }
 }

@@ -198,10 +198,13 @@ void preWakeArmBridgeOnWake() {
 }
 
 void preWakeCleanup() {
-  if (s_preWakeRingBuf) {
-    free(s_preWakeRingBuf);
-    s_preWakeRingBuf = nullptr;
-    s_preWakeCap = 0;
+  if (preWakeLock(100)) {
+    if (s_preWakeRingBuf) {
+      free(s_preWakeRingBuf);
+      s_preWakeRingBuf = nullptr;
+      s_preWakeCap = 0;
+    }
+    preWakeUnlock();
   }
   SemaphoreHandle_t pwm = s_preWakeMutex.exchange(nullptr);
   if (pwm) {

@@ -627,7 +627,7 @@ bool nextSpeechChunk(const String &s, size_t &offset, int maxChars,
 
 String cleanForSpeech(const String &in, bool keepAudioCues) {
   bool isFish = (ttsProvider == "fish" || ttsProvider == "fishaudio");
-  return cleanForSpeechForProvider(in, keepAudioCues, isFish);
+  return cleanForSpeechForProvider(in, keepAudioCues, isFish, 0);
 }
 
 bool parseUrl(const String &url, String &host, String &path) {

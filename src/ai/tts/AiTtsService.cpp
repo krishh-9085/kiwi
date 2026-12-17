@@ -44,16 +44,19 @@ static bool isGeminiProvider() {
 }
 
 static bool hasGeminiTtsKey() {
-  return (geminiTtsKey.length() > 0 || llmKey.length() > 0);
+  if (geminiTtsKey.length() > 0)
+    return true;
+  return ((llmProvider == "gemini" || llmKey.startsWith("AIza")) &&
+          llmKey.length() > 0);
 }
 
 static int speakTtsChunk(const String &chunk, const String &provider,
                          bool allowFallback) {
   lastProgressAt = millis();
-  int res = 0;
+  int res = TTS_NONE;
   if (provider == "fish" || provider == "fishaudio") {
     res = ttsFishAudio(chunk);
-    if (allowFallback && res != 1 && !cancelRequest) {
+    if (allowFallback && res == TTS_NONE && !cancelRequest) {
       String fallbackTxt = stripAudioCues(chunk);
       fallbackTxt.trim();
       if (fallbackTxt.length() > 0) {
@@ -70,7 +73,7 @@ static int speakTtsChunk(const String &chunk, const String &provider,
     }
   } else if (provider == "gemini" || provider == "google") {
     res = ttsGemini(chunk);
-    if (allowFallback && res != 1 && !cancelRequest && chunk.length() > 0) {
+    if (allowFallback && res == TTS_NONE && !cancelRequest && chunk.length() > 0) {
       if (ttsKey.length() > 0) {
         Serial.println("[TTS] Gemini TTS failed -> falling back to Sarvam TTS");
         addTerminalLog("[TTS] Gemini failed -> falling back to Sarvam");
@@ -83,7 +86,7 @@ static int speakTtsChunk(const String &chunk, const String &provider,
     }
   } else {
     res = ttsSarvam(chunk);
-    if (allowFallback && res != 1 && !cancelRequest && chunk.length() > 0) {
+    if (allowFallback && res == TTS_NONE && !cancelRequest && chunk.length() > 0) {
       if (hasGeminiTtsKey()) {
         Serial.println("[TTS] Sarvam TTS failed -> falling back to Gemini TTS");
         addTerminalLog("[TTS] Sarvam failed -> falling back to Gemini");
@@ -158,16 +161,23 @@ bool speakText(const String &text, bool alreadyCleaned) {
     }
     bool allowFallback = (chunkIdx == 0);
     int res = speakTtsChunk(chunk, activeProv, allowFallback);
-    if (res != 1 && chunkIdx > 0 && !cancelRequest) {
+    if (res == TTS_NONE && chunkIdx > 0 && !cancelRequest) {
       waitMs((activeProv == "gemini") ? 800 : 300,
              []() -> bool { return (bool)cancelRequest; });
       if (!cancelRequest) {
         res = speakTtsChunk(chunk, activeProv, false);
       }
     }
-    if (res == 1) {
+    if (res == TTS_COMPLETE) {
       anyOk = true;
       chunkIdx++;
+    } else if (res == TTS_PARTIAL) {
+      anyOk = true;
+      if (!cancelRequest) {
+        addTerminalLog("[TTS] Partial chunk played; stopped at chunk " +
+                       String(chunkIdx + 1));
+      }
+      break;
     } else {
       if (chunkIdx > 0 && !cancelRequest) {
         addTerminalLog("[TTS] Stopped mid-reply at chunk " +
@@ -912,7 +922,10 @@ int ttsSarvam(const String &text) {
     }
   }
   finishTtsTlsUse(host, hs, dec.aborted, serverClosed);
-  return dec.finishPlayback(net) ? 1 : 0;
+  if (!dec.finishPlayback(net))
+    return TTS_NONE;
+  bool streamComplete = (st == S_DONE) && !dec.aborted && !cancelRequest;
+  return streamComplete ? TTS_COMPLETE : TTS_PARTIAL;
 }
 
 int ttsGemini(const String &text) {
@@ -1131,7 +1144,11 @@ int ttsGemini(const String &text) {
     }
   }
   finishTtsTlsUse(host, hs, dec.aborted, serverClosed);
-  return dec.finishPlayback(net) ? 1 : 0;
+  if (!dec.finishPlayback(net))
+    return TTS_NONE;
+  bool streamComplete = (hs.finished || serverClosed) && gst != G_DECODE &&
+                        !dec.aborted && !cancelRequest;
+  return streamComplete ? TTS_COMPLETE : TTS_PARTIAL;
 }
 
 static String normalizeFishRefId(const String &raw) {
@@ -1253,18 +1270,18 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
   }
   finishTtsTlsUse(host, hs, hitMaxPlay, serverClosed || (maxPlayMs > 0));
   bool streamComplete = hs.finished || serverClosed || hitMaxPlay;
-  bool audioPlayed = false;
-  if (!cancelRequest && playing && streamComplete) {
+  TtsPlayResult res = TTS_NONE;
+  if (!cancelRequest && playing) {
     if (!prebuf.asyncDirect) {
       if (!hitMaxPlay) {
         prebuf.flushRemaining();
-        audioPlayed = true;
+        res = streamComplete ? TTS_COMPLETE : TTS_PARTIAL;
       } else if (prebuf.done) {
-        audioPlayed = true;
+        res = streamComplete ? TTS_COMPLETE : TTS_PARTIAL;
       }
       spkFlush();
     } else {
-      audioPlayed = true;
+      res = streamComplete ? TTS_COMPLETE : TTS_PARTIAL;
     }
   }
   if (!prebuf.asyncDirect) {
@@ -1272,7 +1289,7 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
     gFaceFrameMs = prevFaceMs;
   }
   net.leave();
-  return audioPlayed ? 1 : 0;
+  return res;
 }
 
 bool speakFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {

@@ -142,6 +142,7 @@ static int16_t s_ignore_windows = -6;
 
 static TaskHandle_t s_wakeWordTaskHandle = nullptr;
 static std::atomic<bool> s_wakeWordRunning{false};
+static std::atomic<bool> s_wakeWordStopRequested{false};
 static std::atomic<bool> s_isListening{false};
 static std::atomic<uint32_t> s_suppressWakeWordUntil{0};
 
@@ -216,8 +217,17 @@ static bool registerOps(tflite::MicroMutableOpResolver<12> &resolver) {
 static void wakeWordCleanupResources() {
   if (s_wakeWordTaskHandle) {
     s_wakeWordRunning.store(false);
-    vTaskDelete(s_wakeWordTaskHandle);
-    s_wakeWordTaskHandle = nullptr;
+    s_wakeWordStopRequested.store(true, std::memory_order_release);
+    uint32_t t0 = millis();
+    while (s_wakeWordTaskHandle != nullptr &&
+           (uint32_t)(millis() - t0) < 300UL) {
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (s_wakeWordTaskHandle != nullptr) {
+      vTaskDelete(s_wakeWordTaskHandle);
+      s_wakeWordTaskHandle = nullptr;
+    }
+    s_wakeWordStopRequested.store(false, std::memory_order_release);
   }
   if (s_interpreter) {
     delete s_interpreter;
@@ -493,7 +503,12 @@ bool wakeWordInit() {
   }
 
   // Sync runtime settings from AppConfig
-  s_gain.store(wakeWordGain);
+  float g = wakeWordGain;
+  if (!isfinite(g) || g < 0.2f || g > 10.0f) {
+    g = 1.0f;
+    wakeWordGain = g;
+  }
+  s_gain.store(g);
   s_enable_spike_trigger.store(wakeWordSpikeTrigger);
 
   // 1. Setup Mel-filterbank preprocessor frontend
@@ -632,14 +647,17 @@ void wakeWordStop() {
 void wakeWordSuppressUntil(uint32_t untilMs) {
   uint32_t now = millis();
   uint32_t cur = s_suppressWakeWordUntil.load();
+  bool wasSuppressed = (cur != 0 && (int32_t)(cur - now) > 0);
   // Never let a short chime tail overwrite a longer active suppression window
-  if (cur == 0 || (int32_t)(cur - now) < 0 || (int32_t)(untilMs - cur) > 0) {
+  if (!wasSuppressed || (int32_t)(untilMs - cur) > 0) {
     s_suppressWakeWordUntil.store(untilMs);
   }
   // Defer mutex-guarded reset to wakeWordTask on Core 0 so Core 1 never stalls
   // on portMAX_DELAY mid-inference at TTS end/abort/tones.
   s_resetPending.store(true, std::memory_order_release);
-  preWakeReset();
+  if (!wasSuppressed) {
+    preWakeReset();
+  }
 }
 
 bool wakeWordAcquireMic(uint32_t maxWaitMs) {
@@ -1008,6 +1026,11 @@ static void wakeWordTask(void *params) {
   uint32_t lastI2sWarnAt = 0;
 
   for (;;) {
+    if (s_wakeWordStopRequested.load(std::memory_order_acquire)) {
+      s_wakeWordTaskHandle = nullptr;
+      vTaskDelete(nullptr);
+      return;
+    }
     // -------------------------------------------------------------------
     // Yield RX mic cleanly whenever Core 1 (STT / sleep) owns rxHandle
     // -------------------------------------------------------------------

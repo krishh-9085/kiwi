@@ -31,9 +31,28 @@ bool matchWord(const String &s, const char *word);
 bool hasWord(const String &s, std::initializer_list<const char *> words);
 bool hasAny(const String &s, std::initializer_list<const char *> words);
 
+inline bool hasHindiNaNegation(const String &qLower) {
+  if (!hasWord(qLower, {"na"}))
+    return false;
+  String padded = " " + qLower + " ";
+  padded.trim();
+  // Trailing "na" in Hindi imperatives ("kar do na", "chala do na", "batao na")
+  // is a polite request particle, not a negation.
+  if (qLower.endsWith(" na") || qLower.endsWith(" naa") ||
+      qLower.indexOf("do na") >= 0 || qLower.indexOf("lo na") >= 0 ||
+      qLower.indexOf("de na") >= 0 || qLower.indexOf("karo na") >= 0 ||
+      qLower.indexOf("jao na") >= 0 || qLower.indexOf("batao na") >= 0 ||
+      qLower.indexOf("chalao na") >= 0 || qLower.indexOf("lagao na") >= 0 ||
+      qLower.indexOf("sunao na") >= 0 || qLower.indexOf("rakho na") >= 0) {
+    return false;
+  }
+  return true;
+}
+
 inline bool hasNegationIntent(const String &qLower) {
-  return hasWord(qLower, {"dont", "never", "not", "mat", "nahi", "nahin", "mt", "na"}) ||
-         hasAny(qLower, {"don't", "do not", "नहीं", "मत"});
+  return hasWord(qLower, {"dont", "never", "not", "mat", "nahi", "nahin", "mt"}) ||
+         hasAny(qLower, {"don't", "do not", "नहीं", "मत"}) ||
+         hasHindiNaNegation(qLower);
 }
 
 inline bool isQuestionFormQuery(const String &qIn, const String &qLower) {

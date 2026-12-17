@@ -166,12 +166,6 @@ bool isMusicStreaming() { return s_musicActive.load(std::memory_order_acquire); 
 void stopMusicStream() {
   s_stopRequested.store(true, std::memory_order_release);
   s_paused.store(false, std::memory_order_release);
-  portENTER_CRITICAL(&s_clientMux);
-  WiFiClient *c = s_activeClient;
-  if (c) {
-    c->stop();
-  }
-  portEXIT_CRITICAL(&s_clientMux);
 }
 
 void pauseMusicStream() { s_paused.store(true, std::memory_order_release); }
@@ -419,8 +413,8 @@ bool streamMusicFromBridge(const String &songQuery) {
 
   audioDrainRxDmaOnly();
   wakeWordSuppressUntil(millis() + 1200UL);
-  bool playedAudio = (s_samplesPlayed.load(std::memory_order_relaxed) > 0) &&
-                     !streamTimedOut;
+  bool playedAudio = (s_samplesPlayed.load(std::memory_order_relaxed) > 0);
+  (void)streamTimedOut;
   s_musicActive.store(false, std::memory_order_release);
   return playedAudio;
 }

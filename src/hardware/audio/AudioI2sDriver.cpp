@@ -397,6 +397,9 @@ void audioDrainRxDmaOnly() {
 }
 
 bool startAudio() {
+  if (txHandle && rxHandle) {
+    return true;
+  }
   ensureRxMutex();
   i2s_chan_config_t chan =
       I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
@@ -663,7 +666,7 @@ bool spkWriteAll(const void *data, size_t bytes) {
   int stalls = 0;
 
   while (off < bytes) {
-    if (cancelRequest)
+    if (cancelRequest && spkOwner.load() == SPK_SPEECH)
       return false;
     size_t w = 0;
     esp_err_t e = i2s_channel_write(txHandle, p + off, bytes - off, &w, 50);

@@ -50,12 +50,18 @@ String getWeatherAdvice() {
   return "";
 }
 
+static constexpr uint32_t kWeatherMaxAgeMs = 3UL * 3600000UL; // 3 hours
+
 bool hasValidWeatherData() {
+  uint32_t now = millis();
   if (!displayLock(100)) {
-    return lastWeatherFetchAt != 0 && weatherCode >= 0;
+    return lastWeatherFetchAt != 0 &&
+           (uint32_t)(now - lastWeatherFetchAt) <= kWeatherMaxAgeMs &&
+           weatherCode >= 0;
   }
-  bool ok = (lastWeatherFetchAt != 0 && weatherCode >= 0 &&
-             weatherDesc.length() > 0);
+  bool ok = (lastWeatherFetchAt != 0 &&
+             (uint32_t)(now - lastWeatherFetchAt) <= kWeatherMaxAgeMs &&
+             weatherCode >= 0 && weatherDesc.length() > 0);
   displayUnlock();
   return ok;
 }

@@ -301,8 +301,8 @@ void executeTouchAction(TouchAction act, uint8_t pin) {
   moodOnTouch(0.5f);
 
   if (isReminderRinging()) {
-    Serial.println("[TOUCH] Action -> Dismissing Reminder Alarm");
-    stopReminderAlarm();
+    Serial.println("[TOUCH] Action -> Snoozing Reminder (+5m)");
+    snoozeReminder(300);
     return;
   }
   if (isRobotTimerRinging()) {
@@ -458,14 +458,14 @@ void executeTouchAction(TouchAction act, uint8_t pin) {
   case TOUCH_ACT_VOL_UP:
     speakerVolume = min(100, speakerVolume + 10);
     soundVolUp();
-    saveVolumeNvsOnly();
+    saveConfig();
     Serial.printf("[TOUCH] Action VOL_UP -> %d%%\n", speakerVolume);
     break;
 
   case TOUCH_ACT_VOL_DOWN:
     speakerVolume = max(0, speakerVolume - 10);
     soundVolDown();
-    saveVolumeNvsOnly();
+    saveConfig();
     Serial.printf("[TOUCH] Action VOL_DOWN -> %d%%\n", speakerVolume);
     break;
 
@@ -703,6 +703,10 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       return;
     }
     if (out.event == GESTURE_BARGE_IN_OR_BUSY_TAP) {
+      if (isReminderRinging()) {
+        snoozeReminder(300);
+        return;
+      }
       if (isRobotTimerRinging()) {
         snoozeRobotTimer(300);
         return;
@@ -722,6 +726,10 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
       return;
     }
     if (out.event == GESTURE_HOLD_LISTEN) {
+      if (isReminderRinging()) {
+        stopReminderAlarm();
+        return;
+      }
       if (isRobotTimerRinging()) {
         stopRobotTimerAlarm();
         return;
@@ -736,6 +744,10 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
   if (out.event == GESTURE_SINGLE_TAP || out.event == GESTURE_DOUBLE_TAP ||
       out.event == GESTURE_TRIPLE_TAP) {
     clearTouchHoldLed();
+    if (isReminderRinging()) {
+      snoozeReminder(300);
+      return;
+    }
     if (isRobotTimerRinging()) {
       snoozeRobotTimer(300);
       return;
@@ -746,6 +758,10 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now) {
 
   if (out.event == GESTURE_HOLD_FEED) {
     clearTouchHoldLed();
+    if (isReminderRinging()) {
+      stopReminderAlarm();
+      return;
+    }
     if (isRobotTimerRinging()) {
       stopRobotTimerAlarm();
       return;

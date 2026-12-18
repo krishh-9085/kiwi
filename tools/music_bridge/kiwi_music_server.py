@@ -45,8 +45,12 @@ SAMPLE_RATE = 16000
 _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
-def _subproc_kwargs() -> dict:
-    kw: dict = {"stdin": subprocess.DEVNULL}
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def _subproc_kwargs(with_stdin: bool = True) -> dict:
+    kw: dict = {"stdin": subprocess.DEVNULL} if with_stdin else {}
     if _WIN_NO_WINDOW:
         kw["creationflags"] = _WIN_NO_WINDOW
     return kw
@@ -134,36 +138,78 @@ def find_ytdlp() -> list[str]:
     return [sys.executable, "-m", "yt_dlp"]
 
 
-def resolve_youtube_audio(query: str) -> tuple[str | None, str]:
+def resolve_youtube_track(query: str) -> tuple[str | None, str, bool]:
+    """Return (watch_url, title, timed_out). Retries once on search timeout."""
     cmd = find_ytdlp() + [
         "--no-playlist",
         "--no-warnings",
-        "-f",
-        "bestaudio/best",
-        "--get-title",
-        "--get-url",
+        "--print",
+        "%(id)s\t%(title)s",
         f"ytsearch1:{query}",
     ]
-    res = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=25,
-        encoding="utf-8",
-        errors="replace",
-        **_subproc_kwargs(),
-    )
-    if res.returncode != 0:
-        err = (res.stderr or "").strip()
-        print(f"[MUSIC] yt-dlp error for '{query}': {err}", flush=True)
-        return None, ""
+    for attempt in range(1, 3):
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=25,
+                encoding="utf-8",
+                errors="replace",
+                **_subproc_kwargs(),
+            )
+            if res.returncode != 0:
+                err = (res.stderr or "").strip()
+                log(f"[MUSIC] yt-dlp search error for '{query}': {err[-300:]}")
+                return None, "", False
 
-    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-    if len(lines) >= 2:
-        return lines[-1], lines[0]
-    if len(lines) == 1 and lines[0].startswith("http"):
-        return lines[0], query
-    return None, ""
+            for ln in res.stdout.splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                if "\t" in ln:
+                    vid, title = ln.split("\t", 1)
+                    vid = vid.strip()
+                    title = title.strip() or query
+                    if vid:
+                        return f"https://www.youtube.com/watch?v={vid}", title, False
+                elif len(ln) >= 6 and " " not in ln:
+                    return f"https://www.youtube.com/watch?v={ln}", query, False
+            return None, "", False
+        except subprocess.TimeoutExpired:
+            log(f"[MUSIC] yt-dlp search timeout (attempt {attempt}/2) for '{query}'")
+            if attempt == 2:
+                return None, "", True
+    return None, "", False
+
+
+def _stop_proc(proc: subprocess.Popen | None, label: str) -> str:
+    """Terminate a child process cleanly without raising TimeoutExpired; return stderr tail."""
+    if proc is None:
+        return ""
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        except Exception:
+            pass
+    err_tail = ""
+    if proc.stderr is not None:
+        try:
+            err_raw = proc.stderr.read().decode("utf-8", "replace").strip()
+            if err_raw:
+                err_tail = err_raw[-500:]
+        except Exception:
+            pass
+    if err_tail:
+        log(f"[{label}] {err_tail}")
+    return err_tail
 
 
 class MusicBridgeHandler(BaseHTTPRequestHandler):
@@ -171,7 +217,7 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args) -> None:
         # Use client IP directly; BaseHTTPRequestHandler.address_string() runs blocking reverse DNS
-        print(f"[HTTP] {self.client_address[0]} - {format % args}", flush=True)
+        log(f"[HTTP] {self.client_address[0]} - {format % args}")
 
     def _send_json(self, code: int, payload: dict) -> None:
         body = json.dumps(payload).encode("utf-8")
@@ -203,26 +249,32 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": "ffmpeg not found"})
             return
 
-        print(f"[MUSIC] Searching: '{query}' ...", flush=True)
-        audio_url, title = resolve_youtube_audio(query)
-        if not audio_url:
+        log(f"[MUSIC] Searching: '{query}' ...")
+        watch_url, title, timed_out = resolve_youtube_track(query)
+        if timed_out:
+            self._send_json(504, {"ok": False, "error": "search_timeout"})
+            return
+        if not watch_url:
             self._send_json(404, {"ok": False, "error": "Song not found"})
             return
 
-        print(f"[MUSIC] Streaming: {title}", flush=True)
+        log(f"[MUSIC] Streaming (pipe): {title}")
+        ytdlp_cmd = find_ytdlp() + [
+            "--no-playlist",
+            "--no-warnings",
+            "-f",
+            "bestaudio/best",
+            "-o",
+            "-",
+            watch_url,
+        ]
         ff_cmd = [
             ffmpeg_exe,
             "-nostdin",
             "-loglevel",
             "error",
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_delay_max",
-            "5",
             "-i",
-            audio_url,
+            "pipe:0",
             "-vn",
             "-acodec",
             "pcm_s16le",
@@ -245,46 +297,70 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
             "pipe:1",
         ]
 
-        proc = subprocess.Popen(
-            ff_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=8192,
-            **_subproc_kwargs(),
-        )
-
+        ytdlp_proc: subprocess.Popen | None = None
+        ff_proc: subprocess.Popen | None = None
         try:
+            ytdlp_proc = subprocess.Popen(
+                ytdlp_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **_subproc_kwargs(),
+            )
+            ff_proc = subprocess.Popen(
+                ff_cmd,
+                stdin=ytdlp_proc.stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=8192,
+                **_subproc_kwargs(with_stdin=False),
+            )
+            # Close parent's copy of ytdlp stdout so ytdlp receives broken-pipe if ffmpeg exits
+            if ytdlp_proc.stdout is not None:
+                ytdlp_proc.stdout.close()
+
+            assert ff_proc.stdout is not None
+            first_chunk = ff_proc.stdout.read(4096)
+            if len(first_chunk) == 1:
+                more = ff_proc.stdout.read(1)
+                first_chunk += more
+
+            if len(first_chunk) < 2:
+                log(f"[MUSIC] Stream failed before first PCM byte for '{query}'")
+                self._send_json(502, {"ok": False, "error": "stream_failed"})
+                return
+
             self.send_response(200)
             self.send_header("Content-Type", "audio/L16; rate=16000; channels=1")
             self.send_header("X-Kiwi-Title", title[:80].encode("ascii", "ignore").decode("ascii"))
             self.send_header("Connection", "close")
             self.end_headers()
 
-            assert proc.stdout is not None
+            carry = b""
+            if len(first_chunk) & 1:
+                carry = first_chunk[-1:]
+                first_chunk = first_chunk[:-1]
+            self.wfile.write(first_chunk)
+            self.wfile.flush()
+
             while True:
-                chunk = proc.stdout.read(4096)
+                chunk = ff_proc.stdout.read(4096)
                 if not chunk:
                     break
-                # Ensure 2-byte sample alignment
+                if carry:
+                    chunk = carry + chunk
+                    carry = b""
                 if len(chunk) & 1:
+                    carry = chunk[-1:]
                     chunk = chunk[:-1]
                 if not chunk:
                     continue
                 self.wfile.write(chunk)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            print("[MUSIC] Client disconnected (stopped).", flush=True)
+            log("[MUSIC] Client disconnected (stopped).")
         finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-            if proc.stderr:
-                err_out = proc.stderr.read().decode("utf-8", "replace").strip()
-                if err_out:
-                    print(f"[FFMPEG] {err_out}", flush=True)
+            _stop_proc(ff_proc, "FFMPEG")
+            _stop_proc(ytdlp_proc, "YTDLP")
 
 
 class ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
@@ -301,13 +377,13 @@ def main() -> None:
     stop_existing_instances()
     ffmpeg_exe = find_ffmpeg()
     ip = get_lan_ip()
-    print("=" * 56, flush=True)
-    print("  Kiwi Laptop Music Relay Bridge", flush=True)
-    print(f"  PID: {os.getpid()}", flush=True)
-    print(f"  Paste this URL in Kiwi Settings -> Music Bridge URL:", flush=True)
-    print(f"    http://{ip}:{PORT}", flush=True)
-    print(f"  ffmpeg: {ffmpeg_exe or 'MISSING (install imageio-ffmpeg)'}", flush=True)
-    print("=" * 56, flush=True)
+    log("=" * 56)
+    log("  Kiwi Laptop Music Relay Bridge")
+    log(f"  PID: {os.getpid()}")
+    log(f"  Paste this URL in Kiwi Settings -> Music Bridge URL:")
+    log(f"    http://{ip}:{PORT}")
+    log(f"  ffmpeg: {ffmpeg_exe or 'MISSING (install imageio-ffmpeg)'}")
+    log("=" * 56)
 
     server = None
     last_err: Exception | None = None
@@ -319,13 +395,13 @@ def main() -> None:
             last_err = exc
             time.sleep(0.5)
     if server is None:
-        print(f"[MUSIC] FATAL: Could not bind 0.0.0.0:{PORT}: {last_err}", flush=True)
+        log(f"[MUSIC] FATAL: Could not bind 0.0.0.0:{PORT}: {last_err}")
         sys.exit(1)
 
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n[MUSIC] Server stopped.", flush=True)
+        log("[MUSIC] Server stopped.")
         server.server_close()
 
 

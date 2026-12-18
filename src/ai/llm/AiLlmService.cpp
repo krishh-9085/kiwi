@@ -185,10 +185,15 @@ static bool extractJsonStringByKey(const String &json, const char *keyName,
 }
 
 static String extractSseDeltaToken(const String &json, bool preferTextKey) {
-  // Supports Gemini ("text") and Groq / Grok ("content") in preferred order
-  const char *keys[2] = {preferTextKey ? "text" : "content",
-                         preferTextKey ? "content" : "text"};
+  // Gemini SSE uses "text"; OpenAI-compatible SSE (Groq, OpenRouter) uses "content" only
+  // so reasoning_details[{"text":...}] is never spoken by TTS.
   String token;
+  if (!preferTextKey) {
+    if (extractJsonStringByKey(json, "content", token))
+      return token;
+    return "";
+  }
+  const char *keys[2] = {"text", "content"};
   for (int k = 0; k < 2; k++) {
     if (extractJsonStringByKey(json, keys[k], token))
       return token;
@@ -325,18 +330,32 @@ struct LlmTlsSession {
   }
 };
 
-static LlmTlsSession s_llmTls;
+static LlmTlsSession s_geminiTls;
+static SemaphoreHandle_t s_geminiTlsMux = nullptr;
+static bool s_geminiHeapLoggedOnce = false;
+
+static SemaphoreHandle_t getGeminiTlsMutex() {
+  if (!s_geminiTlsMux) {
+    s_geminiTlsMux = xSemaphoreCreateMutex();
+  }
+  return s_geminiTlsMux;
+}
 
 static String processSseStream(HTTPClient &http, WiFiClient *stream,
                                SentenceCallback onSentence,
                                bool preferTextKey,
                                bool *outCleanKeepAlive = nullptr,
-                               bool *outTruncated = nullptr) {
+                               bool *outTruncated = nullptr,
+                               uint32_t reqSentAt = 0,
+                               uint32_t *outTtftMs = nullptr) {
   bool anySpokenToStream = false;
+  bool gotFirstToken = false;
   if (outCleanKeepAlive)
     *outCleanKeepAlive = false;
   if (outTruncated)
     *outTruncated = false;
+  if (outTtftMs)
+    *outTtftMs = 0;
 
   static constexpr size_t kMaxLlmAnswerBytes = 8192;
   String fullAnswer;
@@ -428,6 +447,12 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
       }
       String delta = extractSseDeltaToken(payload, preferTextKey);
       if (delta.length() > 0) {
+        if (!gotFirstToken) {
+          gotFirstToken = true;
+          if (outTtftMs && reqSentAt > 0) {
+            *outTtftMs = millis() - reqSentAt;
+          }
+        }
         thinkBuf += delta;
         while (thinkBuf.length() > 0) {
           if (!inThink) {
@@ -676,63 +701,122 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
     *outStatusCode = -1;
   ensureDns(host);
 
+  const bool isGeminiPersist = (strcmp(tag, "GEMINI") == 0);
+  SemaphoreHandle_t tlsMux = isGeminiPersist ? getGeminiTlsMutex() : nullptr;
+  bool tlsLocked = false;
+  if (tlsMux) {
+    tlsLocked = (xSemaphoreTake(tlsMux, pdMS_TO_TICKS(15000)) == pdTRUE);
+    if (!tlsLocked) {
+      Serial.println("[GEMINI] TLS mutex busy.");
+      return "";
+    }
+  }
+
+  WiFiClientSecure localClient;
+  WiFiClientSecure *activeClient =
+      isGeminiPersist ? &s_geminiTls.client : &localClient;
+
   String fullAns;
   String resp;
   int code = -1;
   uint32_t t0 = millis();
 
   for (int attempt = 0; attempt < 2 && !cancelRequest; attempt++) {
-    uint32_t now = millis();
-    bool canReuse = (attempt == 0) && (s_llmTls.host == host) &&
-                    (s_llmTls.lastUsedAt != 0) &&
-                    ((uint32_t)(now - s_llmTls.lastUsedAt) < 25000UL) &&
-                    s_llmTls.client.connected();
-    if (!canReuse) {
-      s_llmTls.reset();
-      s_llmTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
+    bool canReuse = false;
+    uint32_t connectMs = 0;
+    if (isGeminiPersist) {
+      canReuse = (attempt == 0) && (s_geminiTls.host == host) &&
+                 (s_geminiTls.lastUsedAt != 0) && s_geminiTls.client.connected();
+      if (!canReuse) {
+        s_geminiTls.reset();
+        s_geminiTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
+      }
+    } else {
+      localClient.stop();
+      localClient.setCACert(kiwiRootCasForHost(host.c_str()));
     }
-    uint16_t readTimeoutMs = canReuse ? 5500 : 10000;
-    int32_t connTimeoutMs = 5000;
 
-    s_llmTls.client.setTimeout(readTimeoutMs);
-    s_llmTls.client.setHandshakeTimeout(8);
-    s_llmTls.client.setNoDelay(true);
+    uint16_t readTimeoutMs = canReuse ? 6000 : 10000;
+    int32_t connTimeoutMs = 5000;
+    activeClient->setTimeout(readTimeoutMs);
+    activeClient->setHandshakeTimeout(8);
+    activeClient->setNoDelay(true);
+
+    if (isGeminiPersist && !canReuse) {
+      uint32_t heapBefore = ESP.getFreeHeap();
+      uint32_t c0 = millis();
+      bool connOk = s_geminiTls.client.connect(host.c_str(), 443);
+      connectMs = millis() - c0;
+      if (!connOk) {
+        s_geminiTls.reset();
+        Serial.printf("[GEMINI] Connect failed in %lums (try %d)\n",
+                      (unsigned long)connectMs, attempt + 1);
+        if (attempt == 0 && !cancelRequest) {
+          ensureDns(host);
+          waitMs(200, []() -> bool { return (bool)cancelRequest; });
+          continue;
+        }
+        break;
+      }
+      uint32_t heapAfter = ESP.getFreeHeap();
+      if (!s_geminiHeapLoggedOnce) {
+        s_geminiHeapLoggedOnce = true;
+        Serial.printf("[GEMINI] TLS heapBefore=%u heapAfter=%u cost=%d bytes\n",
+                      (unsigned)heapBefore, (unsigned)heapAfter,
+                      (int)heapBefore - (int)heapAfter);
+      }
+      s_geminiTls.host = host;
+      s_geminiTls.lastUsedAt = millis();
+    }
 
     HTTPClient http;
-    http.setReuse(true);
+    http.setReuse(isGeminiPersist);
     http.setTimeout(readTimeoutMs);
     http.setConnectTimeout(connTimeoutMs);
 
-    Serial.printf("[%s] Asking (streaming, %s, try %d)...\n", tag,
-                  canReuse ? "warm-TLS" : "fresh-TLS", attempt + 1);
-    if (!http.begin(s_llmTls.client, endpoint)) {
+    if (!http.begin(*activeClient, endpoint)) {
       Serial.printf("[%s] Bad URL.\n", tag);
       if (logBadUrl) {
         addTerminalLog(String("[") + tag + "] Error: Could not connect to endpoint " +
                        endpoint);
       }
-      s_llmTls.reset();
+      if (isGeminiPersist)
+        s_geminiTls.reset();
+      else
+        localClient.stop();
+      if (tlsLocked)
+        xSemaphoreGive(tlsMux);
       return "";
     }
 
     const char *sseHdrs[] = {"Transfer-Encoding", "Retry-After"};
     http.collectHeaders(sseHdrs, 2);
     http.addHeader("Content-Type", "application/json");
-    http.addHeader("Connection", "keep-alive");
+    http.addHeader("Connection", isGeminiPersist ? "keep-alive" : "close");
     http.addHeader(authHeaderName, authHeaderValue);
 
+    uint32_t reqSentAt = millis();
+    uint32_t ttftMs = 0;
     code = http.POST(body);
     if (code == 200) {
       WiFiClient *stream = http.getStreamPtr();
       bool cleanKeepAlive = false;
       fullAns = processSseStream(http, stream, onSentence, preferTextKey,
-                                 &cleanKeepAlive, outTruncated);
+                                 &cleanKeepAlive, outTruncated, reqSentAt,
+                                 &ttftMs);
+      uint32_t totalMs = millis() - reqSentAt;
       http.end();
-      if (cleanKeepAlive && fullAns.length() > 0) {
-        s_llmTls.host = host;
-        s_llmTls.lastUsedAt = millis();
-      } else {
-        s_llmTls.reset();
+      if (isGeminiPersist) {
+        if (cleanKeepAlive && fullAns.length() > 0 && !cancelRequest) {
+          s_geminiTls.host = host;
+          s_geminiTls.lastUsedAt = millis();
+        } else {
+          s_geminiTls.reset();
+        }
+        Serial.printf(
+            "[GEMINI] reused=%d connect=%lums ttft=%lums total=%lums ansLen=%u\n",
+            canReuse ? 1 : 0, (unsigned long)connectMs, (unsigned long)ttftMs,
+            (unsigned long)totalMs, (unsigned)fullAns.length());
       }
       break;
     }
@@ -742,7 +826,10 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
       resp = resp.substring(0, errRespMaxLen);
     String retryAfter = http.header("Retry-After");
     http.end();
-    s_llmTls.reset();
+    if (isGeminiPersist)
+      s_geminiTls.reset();
+    else
+      localClient.stop();
 
     if (logRateLimit && code == 429 && retryAfter.length() > 0) {
       addTerminalLog(String("[") + tag + "] Rate limited (429), Retry-After: " +
@@ -755,6 +842,9 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
       waitMs(200, []() -> bool { return (bool)cancelRequest; });
     }
   }
+
+  if (tlsLocked)
+    xSemaphoreGive(tlsMux);
 
   if (outStatusCode)
     *outStatusCode = code;
@@ -815,6 +905,17 @@ static int collectRecentPromptHistory(int *outIndices, int maxTurns,
   return count;
 }
 
+static float getPersonalityTemperature() {
+  String norm = normalizePersonalityMode(personalityMode);
+  if (norm == "serious")
+    return 0.3f;
+  if (norm == "cute")
+    return 0.8f;
+  if (norm == "funny" || norm == "savage")
+    return 0.9f;
+  return 0.7f; // friendly, custom, or default
+}
+
 static String askGeminiInternal(const String &question, SentenceCallback onSentence,
                                 bool includeHistory, bool *outTruncated) {
   if (outTruncated)
@@ -848,17 +949,28 @@ static String askGeminiInternal(const String &question, SentenceCallback onSente
     }
   }
 
+  auto geminiThinkingLevelForModel = [](const String &mLow) -> const char * {
+    if (mLow.startsWith("gemini-3.5-flash-lite") ||
+        mLow.startsWith("gemini-3.1-flash-lite")) {
+      return "minimal";
+    }
+    if (mLow.startsWith("gemini-4-") || mLow.startsWith("gemini-3.8-flash") ||
+        mLow.startsWith("gemini-")) {
+      return "low";
+    }
+    return nullptr;
+  };
+
   auto buildGeminiBody = [&](const String &m, String &outBodyWithThink,
                              String &outPlainBody) {
     String mLow = m;
     mLow.toLowerCase();
     String tCfg = "";
-    if (mLow.indexOf("gemini-3") >= 0 || mLow.indexOf("3.") >= 0) {
-      tCfg = ",\"thinkingConfig\":{\"thinkingLevel\":\"minimal\"}";
-    } else if (mLow.indexOf("2.5") >= 0 || mLow.indexOf("thinking") >= 0 ||
-               mLow.indexOf("latest") >= 0) {
-      int budget = (mLow.indexOf("2.5-pro") >= 0) ? 128 : 0;
-      tCfg = ",\"thinkingConfig\":{\"thinkingBudget\":" + String(budget) + "}";
+    const char *thinkLevel = geminiThinkingLevelForModel(mLow);
+    if (thinkLevel != nullptr) {
+      tCfg = String(",\"thinkingConfig\":{\"thinkingLevel\":\"") + thinkLevel + "\"}";
+    } else if (mLow.indexOf("thinking") >= 0 || mLow.indexOf("latest") >= 0) {
+      tCfg = ",\"thinkingConfig\":{\"thinkingBudget\":0}";
     }
     String prefix = body + "{\"role\":\"user\",\"parts\":[{\"text\":\"" +
                     jsonEscape(question) +
@@ -867,12 +979,36 @@ static String askGeminiInternal(const String &question, SentenceCallback onSente
                     jsonEscape(sys) +
                     "\"}]},"
                     "\"generationConfig\":{\"maxOutputTokens\":" +
-                    String(LLM_MAX_TOKENS) + ",\"temperature\":0.85";
+                    String(LLM_MAX_TOKENS) + ",\"temperature\":" +
+                    String(getPersonalityTemperature(), 1);
     outBodyWithThink = prefix + tCfg + "}}";
     outPlainBody = prefix + "}}";
   };
 
+  static String s_deadGeminiModels[6];
+  static int s_deadGeminiCount = 0;
+  auto isDeadGeminiModel = [&](const String &m) -> bool {
+    for (int i = 0; i < s_deadGeminiCount; i++) {
+      if (s_deadGeminiModels[i] == m)
+        return true;
+    }
+    return false;
+  };
+  auto markDeadGeminiModel = [&](const String &m) {
+    if (m.length() == 0 || isDeadGeminiModel(m))
+      return;
+    if (s_deadGeminiCount < 6) {
+      s_deadGeminiModels[s_deadGeminiCount++] = m;
+      Serial.printf("[GEMINI] Marked dead model for this boot (404): %s\n",
+                    m.c_str());
+    }
+  };
+
   auto runGeminiModel = [&](const String &m, int &outStatus) -> String {
+    if (isDeadGeminiModel(m)) {
+      outStatus = 404;
+      return "";
+    }
     String targetEp = llmEndpoint;
     if (targetEp == DEFAULT_LLM_URL ||
         targetEp.indexOf("generativelanguage.googleapis.com") >= 0) {
@@ -889,11 +1025,19 @@ static String askGeminiInternal(const String &question, SentenceCallback onSente
     String ans = executeLlmStreamingPost(
         "GEMINI", targetEp, host, "x-goog-api-key", key, bodyWithThink,
         onSentence, true, 200, false, false, outTruncated, &outStatus);
+    if (outStatus == 404) {
+      markDeadGeminiModel(m);
+      return "";
+    }
     if (outStatus == 400 && bodyWithThink.length() != plainBody.length() &&
         !cancelRequest) {
       ans = executeLlmStreamingPost(
           "GEMINI", targetEp, host, "x-goog-api-key", key, plainBody,
           onSentence, true, 200, false, false, outTruncated, &outStatus);
+      if (outStatus == 404) {
+        markDeadGeminiModel(m);
+        return "";
+      }
     }
     return ans;
   };
@@ -908,9 +1052,10 @@ static String askGeminiInternal(const String &question, SentenceCallback onSente
   if ((statusCode == 404 || statusCode == 400) && !cancelRequest &&
       llmEndpoint.indexOf("generativelanguage.googleapis.com") >= 0) {
     static const char *const kGeminiFallbacks[] = {"gemini-3.5-flash-lite",
-                                                   "gemini-2.5-flash"};
+                                                   "gemini-3.1-flash-lite",
+                                                   "gemini-3.8-flash"};
     for (const char *fb : kGeminiFallbacks) {
-      if (cancelRequest || model == fb)
+      if (cancelRequest || model == fb || isDeadGeminiModel(fb))
         continue;
       int fbStatus = -1;
       String fbOut = runGeminiModel(String(fb), fbStatus);
@@ -922,63 +1067,111 @@ static String askGeminiInternal(const String &question, SentenceCallback onSente
   return out;
 }
 
-static String askGroqInternal(const String &question, SentenceCallback onSentence,
-                              bool includeHistory, bool *outTruncated) {
+static String askOpenAiCompatInternal(const char *tag, const String &endpoint,
+                                      const char *defaultHost, const String &key,
+                                      const String &model,
+                                      const String &extraJsonFields,
+                                      const String &question,
+                                      SentenceCallback onSentence,
+                                      bool includeHistory, bool *outTruncated) {
   if (outTruncated)
     *outTruncated = false;
 
-  String key = groqKey;
   if (!key.length()) {
-    Serial.println("[GROQ] No API key.");
-    addTerminalLog("[GROQ] Error: No Groq API key set in Web Portal!");
+    Serial.printf("[%s] No API key.\n", tag);
+    addTerminalLog(String("[") + tag + "] Error: No API key set in Web Portal!");
     return "";
   }
   if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("[GROQ] No Wi-Fi.");
-    addTerminalLog("[GROQ] Error: Wi-Fi disconnected!");
+    Serial.printf("[%s] No Wi-Fi.\n", tag);
+    addTerminalLog(String("[") + tag + "] Error: Wi-Fi disconnected!");
     return "";
   }
 
   String sys = buildLlmSystemPrompt();
 
-  String model = groqModel;
-  if (!model.length()) {
-    model = DEFAULT_GROQ_MODEL;
-  }
+  auto buildOpenAiBody = [&](bool includeTemp) -> String {
+    String b;
+    b.reserve(4096U);
+    b = "{\"model\":\"" + jsonEscape(model) +
+        "\",\"messages\":["
+        "{\"role\":\"system\",\"content\":\"" +
+        jsonEscape(sys) + "\"}";
 
-  String body;
-  body.reserve(4096U);
-  body = "{\"model\":\"" + jsonEscape(model) +
-         "\",\"messages\":["
-         "{\"role\":\"system\",\"content\":\"" +
-         jsonEscape(sys) + "\"}";
+    if (includeHistory) {
+      int histIdx[4];
+      int nHist = collectRecentPromptHistory(histIdx, 4, 1400U);
+      for (int k = 0; k < nHist; k++) {
+        int i = histIdx[k];
+        b += ",{\"role\":\"user\",\"content\":\"" +
+             jsonEscape(chatHistory[i].question.toString()) + "\"}";
+        b += ",{\"role\":\"assistant\",\"content\":\"" +
+             jsonEscape(chatHistory[i].answer.toString()) + "\"}";
+      }
+    }
 
-  if (includeHistory) {
-    int histIdx[4];
-    int nHist = collectRecentPromptHistory(histIdx, 4, 1400U);
-    for (int k = 0; k < nHist; k++) {
-      int i = histIdx[k];
-      body += ",{\"role\":\"user\",\"content\":\"" +
-              jsonEscape(chatHistory[i].question.toString()) + "\"}";
-      body += ",{\"role\":\"assistant\",\"content\":\"" +
-              jsonEscape(chatHistory[i].answer.toString()) + "\"}";
+    b += ",{\"role\":\"user\",\"content\":\"" + jsonEscape(question) +
+         "\"}],\"max_tokens\":" + String(LLM_MAX_TOKENS);
+    if (includeTemp) {
+      b += ",\"temperature\":" + String(getPersonalityTemperature(), 1);
+    }
+    b += ",\"top_p\":0.95";
+    if (extraJsonFields.length() > 0) {
+      b += extraJsonFields;
+    }
+    b += ",\"stream\":true}";
+    return b;
+  };
+
+  String host = extractUrlHost(endpoint, defaultHost);
+  String body = buildOpenAiBody(true);
+  String ans = executeLlmStreamingPost(tag, endpoint, host, "Authorization",
+                                       "Bearer " + key, body, onSentence, false,
+                                       300, true, true, outTruncated);
+  if (ans.length() == 0 && !cancelRequest &&
+      s_lastLlmError.startsWith("HTTP 400")) {
+    String errLow = s_lastLlmError;
+    errLow.toLowerCase();
+    if (errLow.indexOf("temperature") >= 0) {
+      String noTempBody = buildOpenAiBody(false);
+      ans = executeLlmStreamingPost(tag, endpoint, host, "Authorization",
+                                    "Bearer " + key, noTempBody, onSentence,
+                                    false, 300, true, true, outTruncated);
     }
   }
+  return ans;
+}
 
-  body += ",{\"role\":\"user\",\"content\":\"" + jsonEscape(question) +
-          "\"}],\"max_tokens\":" +
-          String(LLM_MAX_TOKENS) + ",\"temperature\":0.85,\"top_p\":0.95";
+static String askGroqInternal(const String &question, SentenceCallback onSentence,
+                              bool includeHistory, bool *outTruncated) {
+  String model = groqModel.length() ? groqModel : String(DEFAULT_GROQ_MODEL);
+  String extra = (model.indexOf("gpt-oss") >= 0)
+                     ? String(",\"reasoning_effort\":\"low\",\"reasoning_format\":\"hidden\"")
+                     : String("");
+  return askOpenAiCompatInternal("GROQ", groqEndpoint, "api.groq.com", groqKey,
+                                 model, extra, question, onSentence,
+                                 includeHistory, outTruncated);
+}
 
-  if (model.indexOf("gpt-oss") >= 0) {
-    body += ",\"reasoning_effort\":\"low\",\"reasoning_format\":\"hidden\"";
+static String askOpenRouterInternal(const String &question,
+                                    SentenceCallback onSentence,
+                                    bool includeHistory, bool *outTruncated) {
+  String model = openrouterModel.length() ? openrouterModel
+                                          : String(DEFAULT_OPENROUTER_MODEL);
+  String extraLow = ",\"reasoning\":{\"effort\":\"low\",\"exclude\":true}";
+  String ans = askOpenAiCompatInternal("OPENROUTER", openrouterEndpoint,
+                                       "openrouter.ai", openrouterKey, model,
+                                       extraLow, question, onSentence,
+                                       includeHistory, outTruncated);
+  if (ans.length() == 0 && !cancelRequest &&
+      s_lastLlmError.startsWith("HTTP 400")) {
+    String extraMin = ",\"reasoning\":{\"effort\":\"minimal\",\"exclude\":true}";
+    ans = askOpenAiCompatInternal("OPENROUTER", openrouterEndpoint,
+                                  "openrouter.ai", openrouterKey, model,
+                                  extraMin, question, onSentence,
+                                  includeHistory, outTruncated);
   }
-
-  body += ",\"stream\":true}";
-
-  String host = extractUrlHost(groqEndpoint, "api.groq.com");
-  return executeLlmStreamingPost("GROQ", groqEndpoint, host, "Authorization",
-                                 "Bearer " + key, body, onSentence, false, 300,
-                                 true, true, outTruncated);
+  return ans;
 }
 
 static bool hasCompleteSentenceEnd(const String &raw) {
@@ -1060,8 +1253,35 @@ static String trimTruncatedReply(const String &raw) {
   return s;
 }
 
+static bool hasLlmKeyFor(const String &prov) {
+  if (prov == "openrouter")
+    return openrouterKey.length() > 0;
+  if (prov == "groq")
+    return groqKey.length() > 0;
+  return llmKey.length() > 0;
+}
+
+static String callLlmFor(const String &prov, const String &question,
+                         SentenceCallback onSentence, bool includeHistory,
+                         bool *outTruncated) {
+  if (prov == "openrouter")
+    return askOpenRouterInternal(question, onSentence, includeHistory,
+                                 outTruncated);
+  if (prov == "groq")
+    return askGroqInternal(question, onSentence, includeHistory, outTruncated);
+  return askGeminiInternal(question, onSentence, includeHistory, outTruncated);
+}
+
+static const char *llmDisplayLabel(const String &prov) {
+  if (prov == "openrouter")
+    return "OpenRouter";
+  if (prov == "groq")
+    return "Groq";
+  return "Gemini";
+}
+
 String askLLM(const String &question, SentenceCallback onSentence,
-              bool saveChatHistory, bool executeActions) {
+              bool saveChatHistory, bool executeActions, bool allowFailover) {
   checkChatHistoryTimeout();
   s_lastLlmError = "";
 
@@ -1069,38 +1289,46 @@ String askLLM(const String &question, SentenceCallback onSentence,
 
   String ans;
   bool ansTruncated = false;
-  bool useGroq = (llmProvider == "groq");
-  if (useGroq && !groqKey.length() && llmKey.length() > 0) {
-    useGroq = false;
-  } else if (!useGroq && !llmKey.length() && groqKey.length() > 0) {
-    useGroq = true;
+  String activeProv =
+      (llmProvider == "openrouter" || llmProvider == "gemini") ? llmProvider
+                                                               : String("groq");
+  const char *fallbackOrder[] = {"groq", "gemini", "openrouter"};
+  if (!hasLlmKeyFor(activeProv)) {
+    for (const char *cand : fallbackOrder) {
+      if (hasLlmKeyFor(cand)) {
+        activeProv = cand;
+        break;
+      }
+    }
   }
   Serial.printf("[LLM] Provider = %s | Memory turns = %d (history=%s, streaming)\n",
-                useGroq ? "Groq" : "Gemini", chatHistoryCount,
+                llmDisplayLabel(activeProv), chatHistoryCount,
                 saveChatHistory ? "yes" : "no");
 
-  ans = useGroq ? askGroqInternal(question, onSentence, saveChatHistory,
-                                  &ansTruncated)
-                : askGeminiInternal(question, onSentence, saveChatHistory,
-                                    &ansTruncated);
+  ans = callLlmFor(activeProv, question, onSentence, saveChatHistory,
+                   &ansTruncated);
 
   // Runtime failover: if primary provider failed (429 / timeout / 5xx / empty)
-  // and alternate provider has an API key, fail over automatically!
-  bool hasAltKey = useGroq ? (llmKey.length() > 0) : (groqKey.length() > 0);
-  if (ans.length() == 0 && !cancelRequest && hasAltKey) {
-    bool altGroq = !useGroq;
-    Serial.printf("[LLM] %s failed -> failing over to %s\n",
-                  useGroq ? "Groq" : "Gemini", altGroq ? "Groq" : "Gemini");
-    addTerminalLog(String("[LLM] Primary failed -> failover to ") +
-                   (altGroq ? "Groq" : "Gemini"));
-    s_llmTls.reset();
-    ansTruncated = false;
-    ans = altGroq ? askGroqInternal(question, onSentence, saveChatHistory,
-                                    &ansTruncated)
-                  : askGeminiInternal(question, onSentence, saveChatHistory,
-                                      &ansTruncated);
-    if (ans.length() > 0) {
-      useGroq = altGroq;
+  // and a secondary provider has an API key, fail over once cleanly.
+  if (allowFailover && ans.length() == 0 && !cancelRequest) {
+    String altProv = "";
+    for (const char *cand : fallbackOrder) {
+      if (activeProv != cand && hasLlmKeyFor(cand)) {
+        altProv = cand;
+        break;
+      }
+    }
+    if (altProv.length() > 0) {
+      Serial.printf("[LLM] %s failed -> failing over to %s\n",
+                    llmDisplayLabel(activeProv), llmDisplayLabel(altProv));
+      addTerminalLog(String("[LLM] Primary failed -> failover to ") +
+                     llmDisplayLabel(altProv));
+      ansTruncated = false;
+      ans = callLlmFor(altProv, question, onSentence, saveChatHistory,
+                       &ansTruncated);
+      if (ans.length() > 0) {
+        activeProv = altProv;
+      }
     }
   }
 
@@ -1120,9 +1348,7 @@ String askLLM(const String &question, SentenceCallback onSentence,
         "\"\nFinish ONLY that incomplete sentence naturally in 1 short sentence "
         "(do NOT repeat words already written above).";
     bool contTrunc = false;
-    String cont = useGroq
-                      ? askGroqInternal(contPrompt, nullptr, false, &contTrunc)
-                      : askGeminiInternal(contPrompt, nullptr, false, &contTrunc);
+    String cont = callLlmFor(activeProv, contPrompt, nullptr, false, &contTrunc);
     cont = stripRobotTags(cont);
     cont.replace("\"", "");
     cont.trim();
@@ -1170,4 +1396,61 @@ String askLLM(const String &question, SentenceCallback onSentence,
   }
 
   return ans;
+}
+
+static void prewarmGeminiTlsTask(void *arg) {
+  (void)arg;
+  if (WiFi.status() == WL_CONNECTED) {
+    String host = extractUrlHost(llmEndpoint, "generativelanguage.googleapis.com");
+    if (host.length() > 0) {
+      SemaphoreHandle_t mux = getGeminiTlsMutex();
+      if (mux && xSemaphoreTake(mux, pdMS_TO_TICKS(5000)) == pdTRUE) {
+        if (!s_geminiTls.client.connected()) {
+          uint32_t heapBefore = ESP.getFreeHeap();
+          ensureDns(host);
+          s_geminiTls.reset();
+          s_geminiTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
+          s_geminiTls.client.setTimeout(10000);
+          s_geminiTls.client.setHandshakeTimeout(8);
+          s_geminiTls.client.setNoDelay(true);
+          uint32_t c0 = millis();
+          if (s_geminiTls.client.connect(host.c_str(), 443)) {
+            uint32_t ms = millis() - c0;
+            uint32_t heapAfter = ESP.getFreeHeap();
+            s_geminiTls.host = host;
+            s_geminiTls.lastUsedAt = millis();
+            if (!s_geminiHeapLoggedOnce) {
+              s_geminiHeapLoggedOnce = true;
+              Serial.printf(
+                  "[GEMINI] TLS heapBefore=%u heapAfter=%u cost=%d bytes\n",
+                  (unsigned)heapBefore, (unsigned)heapAfter,
+                  (int)heapBefore - (int)heapAfter);
+            }
+            Serial.printf("[GEMINI] Pre-warm TLS ok in %lums (heap=%u)\n",
+                          (unsigned long)ms, (unsigned)heapAfter);
+          } else {
+            s_geminiTls.reset();
+            Serial.println("[GEMINI] Pre-warm TLS failed (non-fatal)");
+          }
+        }
+        xSemaphoreGive(mux);
+      }
+    }
+  }
+  vTaskDelete(nullptr);
+}
+
+void prewarmGeminiTlsAsync() {
+  if (llmProvider != "gemini" && llmKey.length() == 0)
+    return;
+  if (WiFi.status() != WL_CONNECTED)
+    return;
+  static bool s_prewarmStarted = false;
+  if (s_prewarmStarted)
+    return;
+  s_prewarmStarted = true;
+  if (xTaskCreatePinnedToCore(prewarmGeminiTlsTask, "gemini_prewarm", 6144,
+                              nullptr, 1, nullptr, 0) != pdPASS) {
+    s_prewarmStarted = false;
+  }
 }

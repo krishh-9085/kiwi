@@ -26,6 +26,7 @@ void spkBeginSpeech();
 void spkBeginMusic();
 void spkEndSpeech();
 void spkAbortSpeech();
+void spkSetSpeechWhisperMode(bool enabled);
 void audioSleepPrepare();
 void audioSleepWake();
 void makeWavHeader(uint8_t *h, uint32_t dataSize);

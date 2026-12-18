@@ -1,4 +1,5 @@
 #include "net/WifiManager.h"
+#include "ai/llm/AiLlmService.h"
 #include <Preferences.h>
 #include "behavior/interaction/OfflineBrain.h"
 #include "config/BehaviorConfig.h"
@@ -218,6 +219,7 @@ void finalizeWifiConnected() {
   startNtpAsync();
   lastNtpTryAt = millis();
   invalidateWeatherCache();
+  prewarmGeminiTlsAsync();
   Serial.printf("[WIFI] Connected! IP: %s\n",
                 WiFi.localIP().toString().c_str());
 }

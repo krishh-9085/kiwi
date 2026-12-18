@@ -457,7 +457,10 @@ void handleConfigApi() {
        "\",\"model\":\"" + escJson(llmModel) + "\",";
   j += "\"groqUrl\":\"" + escJson(groqEndpoint) + "\",\"groqKey\":\"" +
        escJson(maskSecret(groqKey)) + "\",\"groqModel\":\"" +
-       escJson(groqModel) + "\"},";
+       escJson(groqModel) + "\",";
+  j += "\"openrouterUrl\":\"" + escJson(openrouterEndpoint) +
+       "\",\"openrouterKey\":\"" + escJson(maskSecret(openrouterKey)) +
+       "\",\"openrouterModel\":\"" + escJson(openrouterModel) + "\"},";
   j += "\"tts\":{\"provider\":\"" + escJson(ttsProvider) + "\",\"url\":\"" +
        escJson(ttsEndpoint) + "\",\"key\":\"" + escJson(maskSecret(ttsKey)) +
        "\",\"model\":\"" + escJson(ttsModel) + "\",\"voice\":\"" +
@@ -468,7 +471,10 @@ void handleConfigApi() {
   j += "\"geminiUrl\":\"" + escJson(geminiTtsEndpoint) + "\",\"geminiKey\":\"" +
        escJson(maskSecret(geminiTtsKey)) + "\",\"geminiModel\":\"" +
        escJson(geminiTtsModel) + "\",\"geminiVoice\":\"" +
-       escJson(geminiTtsVoice) + "\"},";
+       escJson(geminiTtsVoice) + "\",";
+  j += "\"openrouterUrl\":\"" + escJson(openrouterTtsEndpoint) +
+       "\",\"openrouterModel\":\"" + escJson(openrouterTtsModel) +
+       "\",\"openrouterVoice\":\"" + escJson(openrouterTtsVoice) + "\"},";
   j += "\"volume\":" + String(speakerVolume) + ",\"replyLang\":\"" +
        escJson(replyLang) + "\",\"personality\":\"" +
        escJson(personalityMode) + "\",\"prompt\":\"" + escJson(systemPrompt) +

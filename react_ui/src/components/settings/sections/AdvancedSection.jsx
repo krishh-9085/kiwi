@@ -7,6 +7,8 @@ import { subPanelStyle, SettingRow, SecretField } from '../fields'
 const ENDPOINT_FIELDS = [
   { name: 'llmurl', label: 'Gemini LLM Endpoint' },
   { name: 'groqurl', label: 'Groq LLM Endpoint' },
+  { name: 'orurl', label: 'OpenRouter LLM Endpoint' },
+  { name: 'orttsurl', label: 'OpenRouter TTS Endpoint' },
   { name: 'stturl', label: 'Sarvam STT Endpoint' },
   { name: 'groqstturl', label: 'Groq STT Endpoint' },
   { name: 'ttsurl', label: 'Sarvam TTS Endpoint' },

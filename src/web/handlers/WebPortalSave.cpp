@@ -291,7 +291,12 @@ void handleSave() {
       wifiChanged = true;
     }
   }
-  if (in.has("pass")) {
+  if (in.has("pass_clear") && in.arg("pass_clear") == "1") {
+    if (wifiPassword.length() > 0) {
+      wifiPassword = "";
+      wifiChanged = true;
+    }
+  } else if (in.has("pass")) {
     String incomingPass = in.arg("pass");
     incomingPass.trim();
     if (incomingPass.length() > 63) {
@@ -304,10 +309,6 @@ void handleSave() {
       wifiPassword = incomingPass;
       wifiChanged = true;
     }
-  } else if (in.has("pass_clear") && in.arg("pass_clear") == "1" &&
-             wifiPassword.length() > 0) {
-    wifiPassword = "";
-    wifiChanged = true;
   }
 
   if (in.has("ap_pass")) {
@@ -335,22 +336,38 @@ void handleSave() {
 
   if (in.has("stturl"))
     sttEndpoint = sanitizeUrl(in.arg("stturl"), DEFAULT_STT_URL);
-  if (in.has("sttkey") && in.arg("sttkey").length() > 0 &&
-      !isMaskedSecret(in.arg("sttkey"))) {
+  if (in.has("sttkey_clear") && in.arg("sttkey_clear") == "1") {
+    sttKey = "";
+  } else if (in.has("sttkey") && in.arg("sttkey").length() > 0 &&
+             !isMaskedSecret(in.arg("sttkey"))) {
     sttKey = sanitizeField(in.arg("sttkey"));
   }
-  if (in.has("sttmodel"))
+  if (in.has("sttmodel")) {
     sttModel = sanitizeField(in.arg("sttmodel"), DEFAULT_STT_MODEL);
+    if (sttModel == "saaras:v3") {
+      Serial.printf("[MODEL] migrated %s -> %s\n", sttModel.c_str(),
+                    DEFAULT_STT_MODEL);
+      sttModel = DEFAULT_STT_MODEL;
+    }
+  }
 
   if (in.has("groqstturl"))
     groqSttEndpoint = sanitizeUrl(in.arg("groqstturl"), DEFAULT_GROQ_STT_URL);
-  if (in.has("groqsttkey") && in.arg("groqsttkey").length() > 0 &&
-      !isMaskedSecret(in.arg("groqsttkey"))) {
+  if (in.has("groqsttkey_clear") && in.arg("groqsttkey_clear") == "1") {
+    groqSttKey = "";
+  } else if (in.has("groqsttkey") && in.arg("groqsttkey").length() > 0 &&
+             !isMaskedSecret(in.arg("groqsttkey"))) {
     groqSttKey = sanitizeField(in.arg("groqsttkey"));
   }
-  if (in.has("groqsttmodel"))
+  if (in.has("groqsttmodel")) {
     groqSttModel =
         sanitizeField(in.arg("groqsttmodel"), DEFAULT_GROQ_STT_MODEL);
+    if (groqSttModel == "distil-whisper-large-v3-en") {
+      Serial.printf("[MODEL] migrated %s -> %s\n", groqSttModel.c_str(),
+                    DEFAULT_GROQ_STT_MODEL);
+      groqSttModel = DEFAULT_GROQ_STT_MODEL;
+    }
+  }
 
   if (in.has("replang")) {
     replyLang = sanitizeField(in.arg("replang"));
@@ -376,17 +393,26 @@ void handleSave() {
     llmProvider = in.arg("llmprovider");
     llmProvider.trim();
     llmProvider.toLowerCase();
-    if (llmProvider != "gemini" && llmProvider != "groq")
+    if (llmProvider != "gemini" && llmProvider != "groq" &&
+        llmProvider != "openrouter")
       llmProvider = "groq";
   }
   if (in.has("llmurl"))
     llmEndpoint = sanitizeUrl(in.arg("llmurl"), DEFAULT_LLM_URL);
-  if (in.has("llmkey") && in.arg("llmkey").length() > 0 &&
-      !isMaskedSecret(in.arg("llmkey"))) {
+  if (in.has("llmkey_clear") && in.arg("llmkey_clear") == "1") {
+    llmKey = "";
+  } else if (in.has("llmkey") && in.arg("llmkey").length() > 0 &&
+             !isMaskedSecret(in.arg("llmkey"))) {
     llmKey = sanitizeField(in.arg("llmkey"));
   }
-  if (in.has("llmmodel"))
+  if (in.has("llmmodel")) {
     llmModel = sanitizeField(in.arg("llmmodel"), DEFAULT_LLM_MODEL);
+    if (llmModel.startsWith("gemini-2.5-")) {
+      Serial.printf("[GEMINI] migrated retired model %s -> %s\n",
+                    llmModel.c_str(), DEFAULT_LLM_MODEL);
+      llmModel = DEFAULT_LLM_MODEL;
+    }
+  }
   if (llmProvider == "gemini" &&
       llmEndpoint.indexOf("generativelanguage.googleapis.com") >= 0) {
     llmEndpoint = "https://generativelanguage.googleapis.com/v1beta/models/" +
@@ -394,25 +420,53 @@ void handleSave() {
   }
   if (in.has("groqurl"))
     groqEndpoint = sanitizeUrl(in.arg("groqurl"), DEFAULT_GROQ_URL);
-  if (in.has("groqkey") && in.arg("groqkey").length() > 0 &&
-      !isMaskedSecret(in.arg("groqkey"))) {
+  if (in.has("groqkey_clear") && in.arg("groqkey_clear") == "1") {
+    groqKey = "";
+  } else if (in.has("groqkey") && in.arg("groqkey").length() > 0 &&
+             !isMaskedSecret(in.arg("groqkey"))) {
     groqKey = sanitizeField(in.arg("groqkey"));
   }
   if (in.has("groqmodel"))
     groqModel = sanitizeField(in.arg("groqmodel"), DEFAULT_GROQ_MODEL);
 
+  if (in.has("orurl"))
+    openrouterEndpoint =
+        sanitizeUrl(in.arg("orurl"), DEFAULT_OPENROUTER_URL);
+  if (in.has("orkey_clear") && in.arg("orkey_clear") == "1") {
+    openrouterKey = "";
+  } else if (in.has("orkey") && in.arg("orkey").length() > 0 &&
+             !isMaskedSecret(in.arg("orkey"))) {
+    openrouterKey = sanitizeField(in.arg("orkey"));
+  }
+  if (in.has("ormodel")) {
+    openrouterModel =
+        sanitizeField(in.arg("ormodel"), DEFAULT_OPENROUTER_MODEL);
+    if (openrouterModel == "meta/muse-ember-1.1:free") {
+      Serial.printf("[MODEL] migrated %s -> %s\n", openrouterModel.c_str(),
+                    DEFAULT_OPENROUTER_MODEL);
+      openrouterModel = DEFAULT_OPENROUTER_MODEL;
+    }
+  }
+
   if (in.has("ttsprovider"))
     ttsProvider = normalizeTtsProvider(in.arg("ttsprovider"));
   if (in.has("ttsurl"))
     ttsEndpoint = sanitizeUrl(in.arg("ttsurl"), DEFAULT_TTS_URL);
-  if (in.has("ttskey") && in.arg("ttskey").length() > 0 &&
-      !isMaskedSecret(in.arg("ttskey"))) {
+  if (in.has("ttskey_clear") && in.arg("ttskey_clear") == "1") {
+    ttsKey = "";
+  } else if (in.has("ttskey") && in.arg("ttskey").length() > 0 &&
+             !isMaskedSecret(in.arg("ttskey"))) {
     ttsKey = sanitizeField(in.arg("ttskey"));
   }
   if (in.has("ttsmodel"))
     ttsModel = sanitizeField(in.arg("ttsmodel"), DEFAULT_TTS_MODEL);
   if (in.has("ttsvoice"))
     ttsVoice = sanitizeField(in.arg("ttsvoice"), DEFAULT_TTS_VOICE);
+  if (ttsModel == "bulbul:v4-flash" && ttsVoice.indexOf('_') < 0) {
+    Serial.printf("[MODEL] migrated %s voice %s -> shubh_enhi_ads\n",
+                  ttsModel.c_str(), ttsVoice.c_str());
+    ttsVoice = "shubh_enhi_ads";
+  }
   if (in.has("tts_pace")) {
     float sp = in.arg("tts_pace").toFloat();
     if (sp >= 0.50f && sp <= 2.00f) {
@@ -421,12 +475,21 @@ void handleSave() {
   }
   if (in.has("fishurl"))
     fishEndpoint = sanitizeUrl(in.arg("fishurl"), DEFAULT_FISH_TTS_URL);
-  if (in.has("fishkey") && in.arg("fishkey").length() > 0 &&
-      !isMaskedSecret(in.arg("fishkey"))) {
+  if (in.has("fishkey_clear") && in.arg("fishkey_clear") == "1") {
+    fishKey = "";
+  } else if (in.has("fishkey") && in.arg("fishkey").length() > 0 &&
+             !isMaskedSecret(in.arg("fishkey"))) {
     fishKey = sanitizeField(in.arg("fishkey"));
   }
-  if (in.has("fishmodel"))
+  if (in.has("fishmodel")) {
     fishModel = sanitizeField(in.arg("fishmodel"), DEFAULT_FISH_TTS_MODEL);
+    if (fishModel == "s2.1-pro-free" || fishModel == "s1" ||
+        fishModel == "speech-1.5") {
+      Serial.printf("[MODEL] migrated %s -> %s\n", fishModel.c_str(),
+                    DEFAULT_FISH_TTS_MODEL);
+      fishModel = DEFAULT_FISH_TTS_MODEL;
+    }
+  }
   if (in.has("fishvoice")) {
     fishVoice = sanitizeField(in.arg("fishvoice"));
     if (fishVoice.equalsIgnoreCase("default")) {
@@ -444,8 +507,10 @@ void handleSave() {
   if (in.has("geminittsurl"))
     geminiTtsEndpoint =
         sanitizeUrl(in.arg("geminittsurl"), DEFAULT_GEMINI_TTS_URL);
-  if (in.has("geminittskey") && in.arg("geminittskey").length() > 0 &&
-      !isMaskedSecret(in.arg("geminittskey"))) {
+  if (in.has("geminittskey_clear") && in.arg("geminittskey_clear") == "1") {
+    geminiTtsKey = "";
+  } else if (in.has("geminittskey") && in.arg("geminittskey").length() > 0 &&
+             !isMaskedSecret(in.arg("geminittskey"))) {
     geminiTtsKey = sanitizeField(in.arg("geminittskey"));
   }
   if (in.has("geminittsmodel"))
@@ -454,6 +519,15 @@ void handleSave() {
   if (in.has("geminittsvoice"))
     geminiTtsVoice =
         sanitizeField(in.arg("geminittsvoice"), DEFAULT_GEMINI_TTS_VOICE);
+  if (in.has("orttsurl"))
+    openrouterTtsEndpoint =
+        sanitizeUrl(in.arg("orttsurl"), DEFAULT_OPENROUTER_TTS_URL);
+  if (in.has("orttsmod"))
+    openrouterTtsModel =
+        sanitizeField(in.arg("orttsmod"), DEFAULT_OPENROUTER_TTS_MODEL);
+  if (in.has("orttsvox"))
+    openrouterTtsVoice =
+        sanitizeField(in.arg("orttsvox"), DEFAULT_OPENROUTER_TTS_VOICE);
   if (geminiTtsEndpoint.indexOf("generativelanguage.googleapis.com") >= 0 &&
       geminiTtsModel.length() > 0) {
     geminiTtsEndpoint =
@@ -890,6 +964,9 @@ void handleSave() {
   groqEndpoint.trim();
   groqKey.trim();
   groqModel.trim();
+  openrouterEndpoint.trim();
+  openrouterKey.trim();
+  openrouterModel.trim();
   ttsEndpoint.trim();
   ttsKey.trim();
   ttsModel.trim();
@@ -902,6 +979,9 @@ void handleSave() {
   geminiTtsKey.trim();
   geminiTtsModel.trim();
   geminiTtsVoice.trim();
+  openrouterTtsEndpoint.trim();
+  openrouterTtsModel.trim();
+  openrouterTtsVoice.trim();
 
   bool cfgOk = saveConfigImmediate();
   if (schedOrTzChanged) {

@@ -130,7 +130,7 @@ export function useHomeControls(status, config, connected, isListeningProp, onMi
     ? (wwModel === 1 ? 'Kiwi' : 'Alexa')
     : (status?.wakeWord?.name || config?.wakeWord?.name || (wwModel === 1 ? 'Kiwi' : 'Alexa'))
 
-  const boredomEnabled = localBoredomEnabled ?? status?.boredom ?? config?.boredom?.enabled ?? true
+  const boredomEnabled = localBoredomEnabled ?? status?.boredom ?? config?.boredom?.enabled ?? false
   const boredomMins = String(localBoredomMins ?? status?.boredom_mins ?? config?.boredom?.minutes ?? 2)
   const greetingsEnabled = localGreetings ?? status?.greetings?.enabled ?? config?.greetings?.enabled ?? false
   const hungerEnabled = localHungerEnabled ?? status?.hunger_en ?? config?.hunger?.enabled ?? true
@@ -249,7 +249,7 @@ export function useHomeControls(status, config, connected, isListeningProp, onMi
     const res = await onTriggerAction(`/do?boredom_mins=${mins}`)
     setLocalBoredomMins(null)
     if (!res || res.ok === false) return onToast('Device offline — interval not updated')
-    onToast(`Idle interval set to every ${mins} minute(s)`)
+    onToast(`Idle chatter ~every ${mins}m (backs off if unanswered, paused in quiet hours)`)
   }
 
   const handleGreetingsToggle = (checked) =>
@@ -276,7 +276,7 @@ export function useHomeControls(status, config, connected, isListeningProp, onMi
     if (!hungerEnabled) return onToast('Enable Meal & Hunger Routine first')
     const res = await onTriggerAction('/do?hunger=snack')
     if (!res || res.ok === false) return onToast('Device offline — could not trigger snack')
-    onToast('Kiwi feels hungry! Feed within 2 minutes.')
+    onToast('Kiwi feels hungry! Feed within 5 minutes.')
   }
 
   const handleStartTimer = async (sec) => {
@@ -315,6 +315,7 @@ export function useHomeControls(status, config, connected, isListeningProp, onMi
       setLocalSleeping(prevSleeping)
       return onToast('Device offline — could not snooze')
     }
+    setLocalSleeping(null)
     onToast(`Snoozed sleep for ${mins} minutes`)
   }
 

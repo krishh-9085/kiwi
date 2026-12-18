@@ -550,18 +550,34 @@ bool handleMusicStreamCommand(const String &qIn) {
   Serial.printf("[CMD] Streaming song on Kiwi speaker: '%s' (%s)\n",
                 song.c_str(), musicBridgeUrl.c_str());
   bool ok = streamMusicFromBridge(song);
+  int st = getLastMusicStreamStatus();
+  bool shouldRetry =
+      (!ok && !cancelRequest && !startRecording &&
+       (st == 502 || st == 504 || st == 200 || st == -2));
+  if (shouldRetry) {
+    Serial.printf("[MUSIC] q=%s status=%d played=0 ping=skip (retrying once)\n",
+                  song.c_str(), st);
+    ok = streamMusicFromBridge(song);
+    st = getLastMusicStreamStatus();
+  }
+
   if (!ok && !cancelRequest && !startRecording) {
-    int st = getLastMusicStreamStatus();
+    bool pingOk = (st > 0 || st == -2) ? true : pingMusicBridge();
+    Serial.printf("[MUSIC] q=%s status=%d played=0 ping=%s\n", song.c_str(),
+                  st, pingOk ? "ok" : "fail");
     setEmotion(EMOTION_CONFUSED);
     if (st == 404) {
-      speakText("Yeh gaana YouTube par nahi mila — koi aur song bol ke dekho!");
+      speakText("Ye gaana nahi mila, doosra naam try karo");
     } else if (st == 500) {
       speakText("Laptop music bridge par ffmpeg missing hai — setup check karo!");
-    } else if (st == -11) {
-      speakText("Laptop music server se gaana load hone me zyada time lag gaya — phir try karo!");
+    } else if (st == 502 || st == 504 || st == 200 || st == -2 || pingOk) {
+      speakText("Gaana mila lekin stream fail ho gaya, ek baar phir try karo");
     } else {
-      speakText("Laptop music server se connect nahi ho paya — check karo script chal raha hai ya IP sahi hai!");
+      speakText("PC server connect nahi ho raha, script chal raha hai kya check karo");
     }
+  } else if (ok) {
+    Serial.printf("[MUSIC] q=%s status=%d played=1 ping=ok\n", song.c_str(),
+                  st);
   }
   setEmotion(EMOTION_IDLE);
   returnIdleAt = 0;

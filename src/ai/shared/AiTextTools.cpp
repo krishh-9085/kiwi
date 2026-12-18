@@ -355,39 +355,137 @@ String stripRobotTags(const String &text) {
   return s;
 }
 
-static const char *mapSupportedFishTag(const String &rawLower) {
-  if (rawLower == "laugh" || rawLower == "laughs" ||
-      rawLower == "laughter" || rawLower == "laughing")
-    return "laughing";
-  if (rawLower == "crying" || rawLower == "sob" || rawLower == "sobbing")
-    return "sobbing";
-  if (rawLower == "chuckle" || rawLower == "chuckles" ||
-      rawLower == "chuckling")
-    return "chuckle";
-  if (rawLower == "giggle" || rawLower == "giggles" || rawLower == "giggling")
-    return "giggle";
-  if (rawLower == "whisper" || rawLower == "whispers" ||
-      rawLower == "whispering")
-    return "whisper";
-  if (rawLower == "sigh" || rawLower == "sighs" || rawLower == "sighing")
-    return "sigh";
-  if (rawLower == "gasp" || rawLower == "gasps")
-    return "gasp";
-  if (rawLower == "pant" || rawLower == "panting")
-    return "panting";
-  if (rawLower == "groan" || rawLower == "groaning")
-    return "groaning";
+static const char *const FISH_DOCUMENTED_TAGS[] = {
+    // Sorted alphabetically for binary search (71 documented + 5 intensity/NL examples = 76)
+    "angry",              "anxious",           "ashamed",
+    "audience laughing",  "background laughter", "bored",
+    "break",              "calm",              "chuckling",
+    "clear throat",       "compassionate",     "confident",
+    "confused",           "contemptuous",      "crowd laughing",
+    "crying loudly",      "curious",           "delighted",
+    "depressed",          "determined",        "disappointed",
+    "disdainful",         "disgusted",         "doubtful",
+    "ecstatic",           "embarrassed",       "empathetic",
+    "emphasis",           "envious",           "excited",
+    "frustrated",         "furious",           "gasping",
+    "grateful",           "groaning",          "guilty",
+    "happy",              "hopeful",           "hysterical",
+    "in a hurry tone",    "indifferent",       "interested",
+    "jealous",            "laughing",          "lonely",
+    "long-break",         "moved",             "mysterious",
+    "nervous",            "nostalgic",         "optimistic",
+    "panting",            "pessimistic",       "proud",
+    "regretful",          "relaxed",           "resigned",
+    "sad",                "sarcastic",         "satisfied",
+    "scared",             "screaming",         "shouting",
+    "sighing",            "snoring",           "sobbing",
+    "soft tone",          "surprised",         "sympathetic",
+    "terrified",          "uncertain",         "unhappy",
+    "upset",              "whispering",        "worried",
+    "yawning"};
 
-  static const char *const directTags[] = {
-      "sad",       "angry",     "excited",   "calm",     "nervous",
-      "confident", "surprised", "scared",    "worried",  "proud",
-      "delighted", "satisfied", "emphasis",  "soft",
-      "breathy",   nullptr};
-  for (int i = 0; directTags[i] != nullptr; i++) {
-    if (rawLower == directTags[i])
-      return directTags[i];
+static bool isDocumentedFishTag(const char *s) {
+  int lo = 0;
+  int hi = (int)(sizeof(FISH_DOCUMENTED_TAGS) / sizeof(FISH_DOCUMENTED_TAGS[0])) - 1;
+  while (lo <= hi) {
+    int mid = lo + (hi - lo) / 2;
+    int cmp = strcmp(s, FISH_DOCUMENTED_TAGS[mid]);
+    if (cmp == 0)
+      return true;
+    if (cmp < 0)
+      hi = mid - 1;
+    else
+      lo = mid + 1;
+  }
+  return false;
+}
+
+static bool isKiwiFaceOnlyTag(const char *s) {
+  static const char *const kStripTags[] = {
+      "blush",       "cool",      "cry",       "crying face", "crying-face",
+      "cute",        "dead",      "dizzy",     "error",       "evil",
+      "heart",       "hearts",    "idle",      "kiss",        "ko",
+      "listening",   "love",      "party",     "pet",         "petted",
+      "shy",         "singing",   "sleepy",    "smug",        "speaking",
+      "thinking",    "tickle",    "wink",      nullptr};
+  for (int i = 0; kStripTags[i] != nullptr; i++) {
+    if (strcmp(s, kStripTags[i]) == 0)
+      return true;
+  }
+  return false;
+}
+
+static const char *mapFishAlias(const String &rawLower) {
+  struct AliasEntry {
+    const char *alias;
+    const char *target;
+  };
+  static const AliasEntry kAliases[] = {
+      {"whisper", "whispering"},     {"whispers", "whispering"},
+      {"sigh", "sighing"},           {"sighs", "sighing"},
+      {"gasp", "gasping"},           {"gasps", "gasping"},
+      {"chuckle", "chuckling"},      {"chuckles", "chuckling"},
+      {"laugh", "laughing"},         {"laughs", "laughing"},
+      {"laughter", "laughing"},      {"crying", "sobbing"},
+      {"sob", "sobbing"},            {"giggle", "chuckling"},
+      {"giggles", "chuckling"},      {"giggling", "chuckling"},
+      {"soft", "soft tone"},         {"breathy", "soft tone"},
+      {"pant", "panting"},           {"groan", "groaning"},
+      {"yawn", "yawning"},           {"snore", "snoring"},
+      {"hurry", "in a hurry tone"},  {"hurried", "in a hurry tone"},
+      {"shout", "shouting"},         {"scream", "screaming"},
+      {"pause", "break"},            {"long pause", "long-break"}};
+  for (size_t i = 0; i < sizeof(kAliases) / sizeof(kAliases[0]); i++) {
+    if (rawLower == kAliases[i].alias)
+      return kAliases[i].target;
   }
   return nullptr;
+}
+
+static bool isValidNaturalFishCue(const String &rawLower) {
+  const int len = (int)rawLower.length();
+  if (len == 0 || len > 32)
+    return false;
+  if (rawLower.startsWith("action:") || rawLower.startsWith("mem:") ||
+      rawLower.startsWith("followup:") || rawLower.startsWith("mood:"))
+    return false;
+  int words = 1;
+  bool prevSpace = false;
+  for (int i = 0; i < len; i++) {
+    char c = rawLower[i];
+    if (c == ' ') {
+      if (prevSpace || i == 0 || i == len - 1)
+        return false;
+      words++;
+      if (words > 4)
+        return false;
+      prevSpace = true;
+    } else if (c == '-') {
+      if (i == 0 || i == len - 1)
+        return false;
+      prevSpace = false;
+    } else if (c >= 'a' && c <= 'z') {
+      prevSpace = false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+static const char *mapSupportedFishTag(const String &rawLower) {
+  if (isKiwiFaceOnlyTag(rawLower.c_str()))
+    return nullptr;
+  const char *alias = mapFishAlias(rawLower);
+  if (alias)
+    return alias;
+  if (isDocumentedFishTag(rawLower.c_str()))
+    return rawLower.c_str();
+  return nullptr;
+}
+
+bool isFishDocumentedOrAliasedTag(const String &tagLower) {
+  return mapSupportedFishTag(tagLower) != nullptr;
 }
 
 String normalizeFishAudioTags(const String &text) {
@@ -402,7 +500,7 @@ String normalizeFishAudioTags(const String &text) {
     if (ch == '[' || ch == '(') {
       char closeCh = (ch == '[') ? ']' : ')';
       int closePos = text.indexOf(closeCh, i + 1);
-      if (closePos > i && (closePos - i) <= 32) {
+      if (closePos > i && (closePos - i) <= 36) {
         String inner = text.substring(i + 1, closePos);
         inner.trim();
         String lower = inner;
@@ -416,8 +514,12 @@ String normalizeFishAudioTags(const String &text) {
           continue;
         }
         if (ch == '[') {
-          // Strip unrecognized bracketed tags (e.g. [curious], [shy], [cute])
-          // so Fish Audio never reads them aloud.
+          if (!isKiwiFaceOnlyTag(lower.c_str()) &&
+              isValidNaturalFishCue(lower)) {
+            out += '[';
+            out += lower;
+            out += ']';
+          }
           i = closePos;
           continue;
         }
@@ -429,6 +531,204 @@ String normalizeFishAudioTags(const String &text) {
     out += ch;
   }
   out.trim();
+  return out;
+}
+
+static int findFishScopedTagId(const String &tagLower) {
+  static const char *const kScopedTags[7] = {
+      "whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful"};
+  for (int i = 0; i < 7; i++) {
+    if (tagLower == kScopedTags[i])
+      return i;
+  }
+  return -1;
+}
+
+static String processFishScopedTags(const String &s, bool keepForFish) {
+  if (s.indexOf('<') < 0)
+    return s;
+
+  static const char *const kScopedTags[7] = {
+      "whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful"};
+  const int n = (int)s.length();
+  String out;
+  out.reserve(n + 16);
+
+  if (!keepForFish) {
+    for (int i = 0; i < n; i++) {
+      if (s[i] == '<') {
+        int closePos = s.indexOf('>', i + 1);
+        if (closePos > i && (closePos - i) <= 24) {
+          i = closePos;
+          continue;
+        }
+      }
+      out += s[i];
+    }
+    return out;
+  }
+
+  // Two-pass validation for Fish S3 Pro paired tags: only emit tags whose
+  // open/close pair is properly balanced (max depth 8, zero heap).
+  struct TagSpan {
+    int start;
+    int end;
+    int id;
+    bool isClose;
+    bool valid;
+  };
+  static constexpr int MAX_SPANS = 32;
+  TagSpan spans[MAX_SPANS];
+  int spanCount = 0;
+  int stack[8];
+  int stackTop = 0;
+
+  for (int i = 0; i < n && spanCount < MAX_SPANS; i++) {
+    if (s[i] != '<')
+      continue;
+    int closePos = s.indexOf('>', i + 1);
+    if (closePos <= i || (closePos - i) > 24)
+      continue;
+    String raw = s.substring(i + 1, closePos);
+    raw.trim();
+    bool isClose = raw.startsWith("/");
+    if (isClose) {
+      raw.remove(0, 1);
+      raw.trim();
+    }
+    raw.toLowerCase();
+    int id = findFishScopedTagId(raw);
+    if (id < 0) {
+      // Unknown HTML-like tag: strip it
+      spans[spanCount++] = {i, closePos, -1, isClose, false};
+      i = closePos;
+      continue;
+    }
+    if (!isClose) {
+      if (stackTop < 8) {
+        stack[stackTop++] = spanCount;
+        spans[spanCount++] = {i, closePos, id, false, false};
+      } else {
+        spans[spanCount++] = {i, closePos, -1, false, false};
+      }
+    } else {
+      if (stackTop > 0 && spans[stack[stackTop - 1]].id == id) {
+        int openIdx = stack[--stackTop];
+        spans[openIdx].valid = true;
+        spans[spanCount++] = {i, closePos, id, true, true};
+      } else {
+        // Unbalanced or crossed nesting: invalidate stack up to match (if any)
+        int matchAt = -1;
+        for (int k = stackTop - 1; k >= 0; k--) {
+          if (spans[stack[k]].id == id) {
+            matchAt = k;
+            break;
+          }
+        }
+        if (matchAt >= 0) {
+          stackTop = matchAt; // drop unclosed inner tags and this crossed pair
+        }
+        spans[spanCount++] = {i, closePos, -1, true, false};
+      }
+    }
+    i = closePos;
+  }
+
+  int spIdx = 0;
+  for (int i = 0; i < n; i++) {
+    if (spIdx < spanCount && i == spans[spIdx].start) {
+      const TagSpan &sp = spans[spIdx++];
+      if (sp.valid && sp.id >= 0) {
+        out += sp.isClose ? "</" : "<";
+        out += kScopedTags[sp.id];
+        out += '>';
+      }
+      i = sp.end;
+      continue;
+    }
+    out += s[i];
+  }
+  return out;
+}
+
+static int countWordsPlain(const String &s, int from, int to) {
+  int words = 0;
+  bool inWord = false;
+  bool inTag = false;
+  for (int i = from; i < to; i++) {
+    char c = s[i];
+    if (c == '<' || c == '[') {
+      inTag = true;
+      inWord = false;
+      continue;
+    }
+    if (inTag) {
+      if (c == '>' || c == ']')
+        inTag = false;
+      continue;
+    }
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      inWord = false;
+    } else if (!inWord) {
+      inWord = true;
+      words++;
+    }
+  }
+  return words;
+}
+
+static String convertLongWhisperSpans(const String &s) {
+  if (s.indexOf("<whisper>") < 0)
+    return s;
+
+  String out;
+  out.reserve(s.length() + 24);
+  const int n = (int)s.length();
+  int segStart = 0;
+
+  for (int i = 0; i <= n; i++) {
+    bool isBoundary = (i == n);
+    int segEnd = i;
+    if (!isBoundary) {
+      char c = s[i];
+      if (c == '.' || c == '!' || c == '?' || c == '\n') {
+        segEnd = i + 1;
+        isBoundary = true;
+      } else if (i + 2 < n && (uint8_t)s[i] == 0xE0 &&
+                 (uint8_t)s[i + 1] == 0xA5 &&
+                 ((uint8_t)s[i + 2] == 0xA4 || (uint8_t)s[i + 2] == 0xA5)) {
+        segEnd = i + 3;
+        i += 2;
+        isBoundary = true;
+      }
+    }
+    if (!isBoundary)
+      continue;
+
+    String seg = s.substring(segStart, segEnd);
+    int leadSpaces = 0;
+    while (leadSpaces < (int)seg.length() && seg[leadSpaces] == ' ')
+      leadSpaces++;
+
+    int wOpen = seg.indexOf("<whisper>");
+    int wClose = (wOpen >= 0) ? seg.indexOf("</whisper>", wOpen + 9) : -1;
+    if (wOpen >= 0 && wClose > wOpen) {
+      int totalWords = countWordsPlain(seg, 0, (int)seg.length());
+      int whisperWords = countWordsPlain(seg, wOpen + 9, wClose);
+      if (whisperWords > 6 || (totalWords > 0 && whisperWords * 100 > totalWords * 60)) {
+        seg.replace("<whisper>", "");
+        seg.replace("</whisper>", "");
+        String trimmed = seg.substring(leadSpaces);
+        if (!trimmed.startsWith("[whispering]")) {
+          seg = seg.substring(0, leadSpaces) + String("[whispering] ") + trimmed;
+        }
+      }
+    }
+    out += seg;
+    segStart = segEnd;
+    if (segEnd > i)
+      i = segEnd - 1;
+  }
   return out;
 }
 
@@ -450,6 +750,10 @@ String cleanForSpeechForProvider(const String &in, bool keepAudioCues,
 
   // Always strip internal robot control tags ([ACTION:], [MEM:], [FOLLOWUP:])
   s = stripRobotTags(s);
+  s = processFishScopedTags(s, !keepAudioCues && forFishAudio);
+  if (!keepAudioCues && forFishAudio) {
+    s = convertLongWhisperSpans(s);
+  }
 
   if (!keepAudioCues) {
     if (forFishAudio) {

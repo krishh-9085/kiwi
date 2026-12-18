@@ -16,6 +16,7 @@ int ttsSarvam(const String &text);
 int ttsFishAudio(const String &text, uint32_t maxPlayMs = 0,
                  Emotion playEmotion = EMOTION_SPEAKING);
 int ttsGemini(const String &text);
+int ttsOpenRouter(const String &text);
 
 // PSRAM 0ms Last-Reply Audio Replay
 void ttsReplayBeginTurn();

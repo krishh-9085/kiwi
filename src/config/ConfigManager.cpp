@@ -35,6 +35,9 @@ static uint32_t calcConfigCrc() {
   crc = crcFeedStr(crc, groqEndpoint);
   crc = crcFeedStr(crc, groqModel);
   crc = crcFeedStr(crc, groqKey);
+  crc = crcFeedStr(crc, openrouterEndpoint);
+  crc = crcFeedStr(crc, openrouterModel);
+  crc = crcFeedStr(crc, openrouterKey);
   crc = crcFeedStr(crc, ttsProvider);
   crc = crcFeedStr(crc, ttsEndpoint);
   crc = crcFeedStr(crc, ttsModel);
@@ -48,6 +51,9 @@ static uint32_t calcConfigCrc() {
   crc = crcFeedStr(crc, geminiTtsModel);
   crc = crcFeedStr(crc, geminiTtsVoice);
   crc = crcFeedStr(crc, geminiTtsKey);
+  crc = crcFeedStr(crc, openrouterTtsEndpoint);
+  crc = crcFeedStr(crc, openrouterTtsModel);
+  crc = crcFeedStr(crc, openrouterTtsVoice);
   crc = crcFeedStr(crc, replyLang);
   crc = crcFeedStr(crc, weatherCity);
   crc = crcFeedStr(crc, weatherLat);
@@ -178,11 +184,13 @@ String normalizeTtsProvider(const String &v) {
   s.toLowerCase();
 
   if (s == "sarvam" || s == "fish" || s == "fishaudio" || s == "gemini" ||
-      s == "google") {
+      s == "google" || s == "openrouter" || s == "or") {
     if (s == "fishaudio")
       return "fish";
     if (s == "google")
       return "gemini";
+    if (s == "or")
+      return "openrouter";
     return s;
   }
 
@@ -195,6 +203,8 @@ String normalizeLlmProvider(const String &v) {
   s.toLowerCase();
   if (s == "gemini" || s == "google")
     return "gemini";
+  if (s == "openrouter" || s == "or")
+    return "openrouter";
   if (s == "groq")
     return "groq";
   return "groq";
@@ -226,6 +236,13 @@ static String sanitizeGeminiModel(const String &val, const char *defaultVal) {
   s.trim();
   if (s.length() == 0)
     return String(defaultVal);
+  // Migrate retired Gemini 2.5 models to current default (3.5-flash-lite)
+  if (s.startsWith("gemini-2.5-") || s == "gemini-2.5-flash" ||
+      s == "gemini-2.5-flash-lite") {
+    Serial.printf("[GEMINI] migrated retired model %s -> %s\n", s.c_str(),
+                  defaultVal);
+    return String(defaultVal);
+  }
   // Accept anything that starts with a known Gemini family prefix
   if (s.startsWith("gemini-") || s.startsWith("learnlm") ||
       s.startsWith("gemma")) {
@@ -249,6 +266,14 @@ String sanitizeField(const String &val, const char *defaultVal) {
   }
 
   return s;
+}
+
+static void persistMigratedNvsField(const char *key, const String &val) {
+  prefs.end();
+  prefs.begin("myrobot", false);
+  prefs.putString(key, val);
+  prefs.end();
+  prefs.begin("myrobot", true);
 }
 
 static String sanitizeKeepSpaces(const String &val, const char *defaultVal = "") {
@@ -312,6 +337,12 @@ void loadConfig() {
 
   sttModel = sanitizeField(prefs.getString("sttmodel", DEFAULT_STT_MODEL),
                            DEFAULT_STT_MODEL);
+  if (sttModel == "saaras:v3") {
+    Serial.printf("[MODEL] migrated %s -> %s\n", sttModel.c_str(),
+                  DEFAULT_STT_MODEL);
+    sttModel = DEFAULT_STT_MODEL;
+    persistMigratedNvsField("sttmodel", sttModel);
+  }
 
   groqSttEndpoint = sanitizeUrl(
       prefs.getString("groqstturl", DEFAULT_GROQ_STT_URL), DEFAULT_GROQ_STT_URL, true);
@@ -321,6 +352,12 @@ void loadConfig() {
   groqSttModel =
       sanitizeField(prefs.getString("groqsttmodel", DEFAULT_GROQ_STT_MODEL),
                     DEFAULT_GROQ_STT_MODEL);
+  if (groqSttModel == "distil-whisper-large-v3-en") {
+    Serial.printf("[MODEL] migrated %s -> %s\n", groqSttModel.c_str(),
+                  DEFAULT_GROQ_STT_MODEL);
+    groqSttModel = DEFAULT_GROQ_STT_MODEL;
+    persistMigratedNvsField("groqsttmodel", groqSttModel);
+  }
 
   String legacyPrompt =
       sanitizeField(prefs.getString("prompt", DEFAULT_PROMPT), DEFAULT_PROMPT);
@@ -386,6 +423,22 @@ void loadConfig() {
 
   groqKey = sanitizeField(prefs.getString("groqkey", ""));
 
+  openrouterEndpoint =
+      sanitizeUrl(prefs.getString("orurl", DEFAULT_OPENROUTER_URL),
+                  DEFAULT_OPENROUTER_URL, true);
+  openrouterModel =
+      sanitizeField(prefs.getString("ormodel", DEFAULT_OPENROUTER_MODEL),
+                    DEFAULT_OPENROUTER_MODEL);
+  if (openrouterModel.length() == 0) {
+    openrouterModel = DEFAULT_OPENROUTER_MODEL;
+  } else if (openrouterModel == "meta/muse-ember-1.1:free") {
+    Serial.printf("[MODEL] migrated %s -> %s\n", openrouterModel.c_str(),
+                  DEFAULT_OPENROUTER_MODEL);
+    openrouterModel = DEFAULT_OPENROUTER_MODEL;
+    persistMigratedNvsField("ormodel", openrouterModel);
+  }
+  openrouterKey = sanitizeField(prefs.getString("orkey", ""));
+
   ttsProvider = normalizeTtsProvider(
       sanitizeField(prefs.getString("ttsprov", "sarvam"), "sarvam"));
 
@@ -397,6 +450,12 @@ void loadConfig() {
 
   ttsVoice = sanitizeField(prefs.getString("ttsvoice", DEFAULT_TTS_VOICE),
                            DEFAULT_TTS_VOICE);
+  if (ttsModel == "bulbul:v4-flash" && ttsVoice.indexOf('_') < 0) {
+    Serial.printf("[MODEL] migrated %s voice %s -> shubh_enhi_ads\n",
+                  ttsModel.c_str(), ttsVoice.c_str());
+    ttsVoice = "shubh_enhi_ads";
+    persistMigratedNvsField("ttsvoice", ttsVoice);
+  }
 
   {
     float rawPace = prefs.getFloat("tts_pace", 1.0f);
@@ -411,6 +470,13 @@ void loadConfig() {
   fishModel =
       sanitizeField(prefs.getString("fishmodel", DEFAULT_FISH_TTS_MODEL),
                     DEFAULT_FISH_TTS_MODEL);
+  if (fishModel == "s2.1-pro-free" || fishModel == "s1" ||
+      fishModel == "speech-1.5") {
+    Serial.printf("[MODEL] migrated %s -> %s\n", fishModel.c_str(),
+                  DEFAULT_FISH_TTS_MODEL);
+    fishModel = DEFAULT_FISH_TTS_MODEL;
+    persistMigratedNvsField("fishmodel", fishModel);
+  }
 
   fishVoice = sanitizeField(prefs.getString("fishvoice", ""));
 
@@ -429,6 +495,22 @@ void loadConfig() {
       DEFAULT_GEMINI_TTS_VOICE);
 
   geminiTtsKey = sanitizeField(prefs.getString("gemttskey", ""));
+
+  openrouterTtsEndpoint = sanitizeUrl(
+      prefs.getString("orttsurl", DEFAULT_OPENROUTER_TTS_URL),
+      DEFAULT_OPENROUTER_TTS_URL, true);
+  openrouterTtsModel = sanitizeField(
+      prefs.getString("orttsmod", DEFAULT_OPENROUTER_TTS_MODEL),
+      DEFAULT_OPENROUTER_TTS_MODEL);
+  if (openrouterTtsModel.length() == 0) {
+    openrouterTtsModel = DEFAULT_OPENROUTER_TTS_MODEL;
+  }
+  openrouterTtsVoice = sanitizeField(
+      prefs.getString("orttsvox", DEFAULT_OPENROUTER_TTS_VOICE),
+      DEFAULT_OPENROUTER_TTS_VOICE);
+  if (openrouterTtsVoice.length() == 0) {
+    openrouterTtsVoice = DEFAULT_OPENROUTER_TTS_VOICE;
+  }
 
   if (geminiTtsEndpoint.indexOf("generativelanguage.googleapis.com") >= 0 &&
       geminiTtsModel.length() > 0) {
@@ -789,6 +871,9 @@ bool saveConfigImmediate() {
       {"groqurl", &groqEndpoint},
       {"groqmodel", &groqModel},
       {"groqkey", &groqKey},
+      {"orurl", &openrouterEndpoint},
+      {"ormodel", &openrouterModel},
+      {"orkey", &openrouterKey},
       {"ttsprov", &ttsProvider},
       {"ttsurl", &ttsEndpoint},
       {"ttsmodel", &ttsModel},
@@ -802,6 +887,9 @@ bool saveConfigImmediate() {
       {"gemttsmodel", &geminiTtsModel},
       {"gemttsvoice", &geminiTtsVoice},
       {"gemttskey", &geminiTtsKey},
+      {"orttsurl", &openrouterTtsEndpoint},
+      {"orttsmod", &openrouterTtsModel},
+      {"orttsvox", &openrouterTtsVoice},
       {"replang", &replyLang},
       {"mail_url", &emailBridgeUrl},
       {"mail_tok", &emailBridgeToken},
@@ -980,6 +1068,7 @@ void clearConfig() {
   }
   llmKey = "";
   groqKey = "";
+  openrouterKey = "";
   ttsKey = "";
   sttKey = "";
   groqSttKey = "";

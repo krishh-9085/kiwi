@@ -50,53 +50,121 @@ static bool hasGeminiTtsKey() {
           llmKey.length() > 0);
 }
 
+enum TtsProvIdx {
+  TTS_IDX_SARVAM = 0,
+  TTS_IDX_GEMINI = 1,
+  TTS_IDX_FISH = 2,
+  TTS_IDX_OPENROUTER = 3
+};
+static constexpr uint32_t TTS_QUOTA_COOLDOWN_MS = 10UL * 60UL * 1000UL;
+static uint32_t s_ttsCooldownUntil[4] = {0, 0, 0, 0};
+
+static bool isTtsProviderHealthy(TtsProvIdx idx) {
+  uint32_t until = s_ttsCooldownUntil[idx];
+  if (until == 0)
+    return true;
+  if ((int32_t)(millis() - until) >= 0) {
+    s_ttsCooldownUntil[idx] = 0;
+    return true;
+  }
+  return false;
+}
+
+static void markTtsProviderCooldown(TtsProvIdx idx, const char *label,
+                                    int httpStatus) {
+  uint32_t until = millis() + TTS_QUOTA_COOLDOWN_MS;
+  s_ttsCooldownUntil[idx] = (until == 0) ? 1 : until;
+  Serial.printf("[TTS] %s marked unhealthy for 10m (HTTP %d)\n", label,
+                httpStatus);
+  addTerminalLog(String("[TTS] ") + label + " paused 10m (HTTP " +
+                 String(httpStatus) + " quota/credits)");
+}
+
+static bool hasAvailableTtsProvider() {
+  if (ttsKey.length() > 0 && isTtsProviderHealthy(TTS_IDX_SARVAM))
+    return true;
+  if (hasGeminiTtsKey() && isTtsProviderHealthy(TTS_IDX_GEMINI))
+    return true;
+  if (openrouterKey.length() > 0 && isTtsProviderHealthy(TTS_IDX_OPENROUTER))
+    return true;
+  if (fishKey.length() > 0 && isTtsProviderHealthy(TTS_IDX_FISH))
+    return true;
+  return false;
+}
+
+static bool isTtsQuotaError(int status, const String &errBody) {
+  if (status == 402)
+    return true;
+  if (status != 429)
+    return false;
+  String low = errBody;
+  low.toLowerCase();
+  return low.indexOf("quota") >= 0 || low.indexOf("credit") >= 0 ||
+         low.indexOf("insufficient") >= 0 || low.indexOf("balance") >= 0 ||
+         low.indexOf("exhausted") >= 0 || low.indexOf("billing") >= 0 ||
+         low.indexOf("resource_exhausted") >= 0;
+}
+
+static bool canUseTtsFallback(const char *prov) {
+  if (strcmp(prov, "sarvam") == 0)
+    return ttsKey.length() > 0 && isTtsProviderHealthy(TTS_IDX_SARVAM);
+  if (strcmp(prov, "gemini") == 0)
+    return hasGeminiTtsKey() && isTtsProviderHealthy(TTS_IDX_GEMINI);
+  if (strcmp(prov, "openrouter") == 0)
+    return openrouterKey.length() > 0 && isTtsProviderHealthy(TTS_IDX_OPENROUTER);
+  if (strcmp(prov, "fish") == 0)
+    return fishKey.length() > 0 && isTtsProviderHealthy(TTS_IDX_FISH);
+  return false;
+}
+
+static int runTtsProviderByName(const char *prov, const String &txt) {
+  if (strcmp(prov, "sarvam") == 0)
+    return ttsSarvam(txt);
+  if (strcmp(prov, "gemini") == 0)
+    return ttsGemini(txt);
+  if (strcmp(prov, "openrouter") == 0)
+    return ttsOpenRouter(txt);
+  return ttsFishAudio(txt);
+}
+
+static bool chunkContainsWhisperCue(const String &chunk) {
+  String low = chunk;
+  low.toLowerCase();
+  return low.indexOf("[whispering]") >= 0 || low.indexOf("<whisper>") >= 0;
+}
+
 static int speakTtsChunk(const String &chunk, const String &provider,
                          bool allowFallback) {
   lastProgressAt = millis();
-  int res = TTS_NONE;
-  if (provider == "fish" || provider == "fishaudio") {
-    res = ttsFishAudio(chunk);
-    if (allowFallback && res == TTS_NONE && !cancelRequest) {
-      String fallbackTxt = stripAudioCues(chunk);
-      fallbackTxt.trim();
-      if (fallbackTxt.length() > 0) {
-        if (ttsKey.length() > 0) {
-          Serial.println("[TTS] Fish Audio failed -> falling back to Sarvam TTS");
-          addTerminalLog("[TTS] Fish failed -> falling back to Sarvam");
-          res = ttsSarvam(fallbackTxt);
-        } else if (hasGeminiTtsKey()) {
-          Serial.println("[TTS] Fish Audio failed -> falling back to Gemini TTS");
-          addTerminalLog("[TTS] Fish failed -> falling back to Gemini");
-          res = ttsGemini(fallbackTxt);
-        }
-      }
-    }
-  } else if (provider == "gemini" || provider == "google") {
-    res = ttsGemini(chunk);
-    if (allowFallback && res == TTS_NONE && !cancelRequest && chunk.length() > 0) {
-      if (ttsKey.length() > 0) {
-        Serial.println("[TTS] Gemini TTS failed -> falling back to Sarvam TTS");
-        addTerminalLog("[TTS] Gemini failed -> falling back to Sarvam");
-        res = ttsSarvam(chunk);
-      } else if (fishKey.length() > 0) {
-        Serial.println("[TTS] Gemini TTS failed -> falling back to Fish Audio");
-        addTerminalLog("[TTS] Gemini failed -> falling back to Fish Audio");
-        res = ttsFishAudio(chunk);
-      }
-    }
-  } else {
-    res = ttsSarvam(chunk);
-    if (allowFallback && res == TTS_NONE && !cancelRequest && chunk.length() > 0) {
-      if (hasGeminiTtsKey()) {
-        Serial.println("[TTS] Sarvam TTS failed -> falling back to Gemini TTS");
-        addTerminalLog("[TTS] Sarvam failed -> falling back to Gemini");
-        res = ttsGemini(chunk);
-      } else if (fishKey.length() > 0) {
-        Serial.println("[TTS] Sarvam TTS failed -> falling back to Fish Audio");
-        addTerminalLog("[TTS] Sarvam failed -> falling back to Fish Audio");
-        res = ttsFishAudio(chunk);
-      }
-    }
+  spkSetSpeechWhisperMode(chunkContainsWhisperCue(chunk));
+  const char *prim = "sarvam";
+  if (provider == "fish" || provider == "fishaudio")
+    prim = "fish";
+  else if (provider == "gemini" || provider == "google")
+    prim = "gemini";
+  else if (provider == "openrouter")
+    prim = "openrouter";
+
+  int res = runTtsProviderByName(prim, chunk);
+  if (!allowFallback || res != TTS_NONE || cancelRequest)
+    return res;
+
+  String fallbackTxt = (strcmp(prim, "fish") == 0) ? stripAudioCues(chunk) : chunk;
+  fallbackTxt.trim();
+  if (fallbackTxt.length() == 0)
+    return res;
+
+  static const char *const kFallbackOrder[4] = {"sarvam", "gemini",
+                                                "openrouter", "fish"};
+  for (const char *cand : kFallbackOrder) {
+    if (strcmp(cand, prim) == 0 || !canUseTtsFallback(cand))
+      continue;
+    Serial.printf("[TTS] %s failed -> falling back to %s\n", prim, cand);
+    addTerminalLog(String("[TTS] ") + prim + " failed -> falling back to " +
+                   cand);
+    res = runTtsProviderByName(cand, fallbackTxt);
+    if (res != TTS_NONE || cancelRequest)
+      break;
   }
   return res;
 }
@@ -118,6 +186,10 @@ bool speakText(const String &text, bool alreadyCleaned) {
   if (!txHandle) {
     Serial.println("[TTS] Error: I2S speaker driver (txHandle) is NULL!");
     addTerminalLog("[TTS] Error: Speaker driver not initialized!");
+    return false;
+  }
+  if (!hasAvailableTtsProvider()) {
+    Serial.println("[TTS] All configured TTS providers in quota cooldown; skipping.");
     return false;
   }
   if (!toSpeak.length()) {
@@ -161,7 +233,8 @@ bool speakText(const String &text, bool alreadyCleaned) {
     }
     bool allowFallback = (chunkIdx == 0);
     int res = speakTtsChunk(chunk, activeProv, allowFallback);
-    if (res == TTS_NONE && chunkIdx > 0 && !cancelRequest) {
+    if (res == TTS_NONE && chunkIdx > 0 && !cancelRequest &&
+        hasAvailableTtsProvider()) {
       waitMs((activeProv == "gemini") ? 800 : 300,
              []() -> bool { return (bool)cancelRequest; });
       if (!cancelRequest) {
@@ -190,7 +263,7 @@ bool speakText(const String &text, bool alreadyCleaned) {
   if (useAsync && anyOk && localCueCount > 0 && !cancelRequest) {
     size_t uttEndSample = s_ringTotalPushed.load(std::memory_order_acquire);
     size_t span = (uttEndSample > uttStartSample) ? (uttEndSample - uttStartSample) : 0;
-    if (span >= 8000) {
+    if (span >= 1600) {
       for (int k = 0; k < localCueCount; k++) {
         if (localCues[k].progress01 <= 0.02f) continue;
         size_t atSample =
@@ -389,9 +462,15 @@ static bool readTtsHttpResponse(const char *tag, WiFiClientSecure &client,
                                 HttpStream &hs, bool logChunked,
                                 bool logTerminalErr,
                                 bool *outServerClosed = nullptr,
-                                uint32_t headerWaitMs = 15000) {
+                                uint32_t headerWaitMs = 15000,
+                                int *outHttpStatus = nullptr,
+                                bool *outQuotaError = nullptr) {
   if (outServerClosed)
     *outServerClosed = false;
+  if (outHttpStatus)
+    *outHttpStatus = 0;
+  if (outQuotaError)
+    *outQuotaError = false;
   String line;
   if (!httpReadLine(client, line, headerWaitMs)) {
     client.stop();
@@ -437,6 +516,10 @@ static bool readTtsHttpResponse(const char *tag, WiFiClientSecure &client,
       addTerminalLog("[" + String(tag) + "] HTTP " + String(status) +
                      (errBody.length() ? (": " + errBody) : String("")));
     }
+    if (outHttpStatus)
+      *outHttpStatus = status;
+    if (outQuotaError)
+      *outQuotaError = isTtsQuotaError(status, errBody);
     client.stop();
     return false;
   }
@@ -464,7 +547,13 @@ static bool performTtsHttpPost(const char *tag, const String &url,
                                bool &serverClosed, bool checkRedirect = true,
                                bool useKeepAlive = true,
                                uint32_t handshakeTimeoutSec = 8,
-                               const String &extraHeaderLine = "") {
+                               const String &extraHeaderLine = "",
+                               int *outHttpStatus = nullptr,
+                               bool *outQuotaError = nullptr) {
+  if (outHttpStatus)
+    *outHttpStatus = 0;
+  if (outQuotaError)
+    *outQuotaError = false;
   String path;
   for (int attempt = 0; attempt < 2 && !cancelRequest; attempt++) {
     bool reused = false;
@@ -501,10 +590,20 @@ static bool performTtsHttpPost(const char *tag, const String &url,
     }
     hs = HttpStream();
     serverClosed = false;
+    int httpStatus = 0;
+    bool quotaErr = false;
     if (!readTtsHttpResponse(tag, client, hs, checkRedirect, !reused || attempt > 0,
                              &serverClosed,
-                             reused ? reusedHeaderWaitMs : firstHeaderWaitMs)) {
+                             reused ? reusedHeaderWaitMs : firstHeaderWaitMs,
+                             &httpStatus, &quotaErr)) {
       s_ttsTls.reset();
+      if (outHttpStatus)
+        *outHttpStatus = httpStatus;
+      if (outQuotaError)
+        *outQuotaError = quotaErr;
+      if (quotaErr || (httpStatus >= 400 && httpStatus < 500 && httpStatus != 429)) {
+        return false;
+      }
       if (attempt == 0 && !cancelRequest) {
         if (!reused)
           waitMs(250, []() -> bool { return (bool)cancelRequest; });
@@ -775,6 +874,8 @@ struct StreamWavPcmDecoder {
 };
 
 int ttsSarvam(const String &text) {
+  if (!isTtsProviderHealthy(TTS_IDX_SARVAM))
+    return 0;
   String key = ttsKey;
   String host, path;
   TtsNetGuard net;
@@ -823,9 +924,14 @@ int ttsSarvam(const String &text) {
 
   HttpStream hs;
   bool serverClosed = false;
+  int httpStatus = 0;
+  bool quotaErr = false;
   if (!performTtsHttpPost("TTS/Sarvam", ttsEndpoint, key,
                           "api-subscription-key: " + key, body, 8000, 15000UL,
-                          2500UL, net, host, hs, serverClosed)) {
+                          2500UL, net, host, hs, serverClosed, true, true, 8,
+                          "", &httpStatus, &quotaErr)) {
+    if (quotaErr)
+      markTtsProviderCooldown(TTS_IDX_SARVAM, "Sarvam", httpStatus);
     return 0;
   }
 
@@ -929,6 +1035,8 @@ int ttsSarvam(const String &text) {
 }
 
 int ttsGemini(const String &text) {
+  if (!isTtsProviderHealthy(TTS_IDX_GEMINI))
+    return 0;
   String fallbackKey =
       (llmProvider == "gemini" || llmKey.startsWith("AIza")) ? llmKey : String("");
   String key = geminiTtsKey.length() ? geminiTtsKey : fallbackKey;
@@ -967,9 +1075,14 @@ int ttsGemini(const String &text) {
   TtsNetGuard net;
   HttpStream hs;
   bool serverClosed = false;
+  int httpStatus = 0;
+  bool quotaErr = false;
   if (!performTtsHttpPost("TTS/Gemini", url, key, "x-goog-api-key: " + key,
                           body, 12000, 15000UL, 10000UL, net, host, hs,
-                          serverClosed)) {
+                          serverClosed, true, true, 8, "", &httpStatus,
+                          &quotaErr)) {
+    if (quotaErr)
+      markTtsProviderCooldown(TTS_IDX_GEMINI, "Gemini", httpStatus);
     return 0;
   }
 
@@ -1167,6 +1280,8 @@ static String normalizeFishRefId(const String &raw) {
 }
 
 int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
+  if (!isTtsProviderHealthy(TTS_IDX_FISH))
+    return 0;
   String host, path;
   TtsNetGuard net;
 
@@ -1183,29 +1298,44 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
   Serial.printf("[TTS/Fish] model='%s' ref='%s' len=%d\n",
                 fishModel.c_str(), refId.length() ? refId.c_str() : "(default)",
                 (int)text.length());
+  {
+    String preview =
+        (text.length() > 180) ? (text.substring(0, 180) + "...") : text;
+    Serial.printf("[TTS/Fish] payload=\"%s\"\n", preview.c_str());
+  }
 
   HttpStream hs;
   bool serverClosed = false;
   String activeModel = fishModel;
   String extraHdr =
       (activeModel.length() > 0) ? ("model: " + activeModel + "\r\n") : String("");
+  int httpStatus = 0;
+  bool quotaErr = false;
   bool postOk = performTtsHttpPost("TTS/FishAudio", fishEndpoint, fishKey,
                                    "Authorization: Bearer " + fishKey, body,
                                    15000, 15000UL, 2500UL, net, host, hs,
                                    serverClosed, false, (maxPlayMs == 0), 12,
-                                   extraHdr);
-  if (!postOk && !cancelRequest && activeModel != "s1") {
-    Serial.printf("[TTS/Fish] model '%s' failed, retrying with 's1' (ref='%s')\n",
-                  activeModel.c_str(),
-                  refId.length() ? refId.c_str() : "(default)");
-    addTerminalLog("[TTS/Fish] " + activeModel + " failed -> retrying s1");
+                                   extraHdr, &httpStatus, &quotaErr);
+  if (quotaErr) {
+    markTtsProviderCooldown(TTS_IDX_FISH, "Fish Audio", httpStatus);
+    return 0;
+  }
+  if (!postOk && !cancelRequest && activeModel != "s3-pro-free") {
+    Serial.printf(
+        "[TTS/Fish] model '%s' failed, retrying with 's3-pro-free' (ref='%s')\n",
+        activeModel.c_str(), refId.length() ? refId.c_str() : "(default)");
+    addTerminalLog("[TTS/Fish] " + activeModel + " failed -> retrying s3-pro-free");
     hs = HttpStream();
     serverClosed = false;
     postOk = performTtsHttpPost("TTS/FishAudio", fishEndpoint, fishKey,
                                 "Authorization: Bearer " + fishKey, body,
                                 15000, 15000UL, 2500UL, net, host, hs,
                                 serverClosed, false, (maxPlayMs == 0), 12,
-                                "model: s1\r\n");
+                                "model: s3-pro-free\r\n", &httpStatus, &quotaErr);
+    if (quotaErr) {
+      markTtsProviderCooldown(TTS_IDX_FISH, "Fish Audio", httpStatus);
+      return 0;
+    }
   }
   if (!postOk)
     return 0;
@@ -1283,6 +1413,164 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
     } else {
       res = streamComplete ? TTS_COMPLETE : TTS_PARTIAL;
     }
+  }
+  if (!prebuf.asyncDirect) {
+    spkEndSpeech();
+    gFaceFrameMs = prevFaceMs;
+  }
+  net.leave();
+  return res;
+}
+
+int ttsOpenRouter(const String &text) {
+  if (!isTtsProviderHealthy(TTS_IDX_OPENROUTER))
+    return TTS_NONE;
+  if (!openrouterKey.length()) {
+    Serial.println("[TTS/OpenRouter] No OpenRouter API key configured.");
+    return TTS_NONE;
+  }
+
+  String model = openrouterTtsModel.length()
+                     ? openrouterTtsModel
+                     : String(DEFAULT_OPENROUTER_TTS_MODEL);
+  String voice = openrouterTtsVoice.length()
+                     ? openrouterTtsVoice
+                     : String(DEFAULT_OPENROUTER_TTS_VOICE);
+  String url = openrouterTtsEndpoint.length()
+                   ? openrouterTtsEndpoint
+                   : String(DEFAULT_OPENROUTER_TTS_URL);
+
+  (void)ttsGetCurrentProsody();
+  Serial.printf("[TTS/OpenRouter] Model=%s Voice=%s len=%d\n", model.c_str(),
+                voice.c_str(), (int)text.length());
+
+  String body;
+  body.reserve(text.length() + 196);
+  body = "{\"model\":\"" + jsonEscape(model) + "\",\"input\":\"" +
+         jsonEscape(text) + "\",\"voice\":\"" + jsonEscape(voice) +
+         "\",\"response_format\":\"pcm\",\"stream_format\":\"audio\"}";
+
+  String host;
+  TtsNetGuard net;
+  HttpStream hs;
+  bool serverClosed = false;
+  int httpStatus = 0;
+  bool quotaErr = false;
+  if (!performTtsHttpPost("TTS/OpenRouter", url, openrouterKey,
+                          "Authorization: Bearer " + openrouterKey, body, 15000,
+                          15000UL, 5000UL, net, host, hs, serverClosed, true,
+                          true, 10, "", &httpStatus, &quotaErr)) {
+    if (quotaErr)
+      markTtsProviderCooldown(TTS_IDX_OPENROUTER, "OpenRouter", httpStatus);
+    return TTS_NONE;
+  }
+
+  uint32_t prevFaceMs = gFaceFrameMs.load();
+  gFaceFrameMs = FACE_FRAME_MS_ACTIVE;
+  bool playing = false, haveLo = false;
+  uint8_t lo = 0;
+  uint8_t *rbuf = ttsRbuf;
+  uint32_t readStart = millis();
+  uint32_t lastUiPump = 0;
+
+  TtsPrebuf prebuf;
+  prebuf.asyncDirect = ttsIsAsyncActive();
+
+  // Streaming 44.1 kHz -> SAMPLE_RATE (16 kHz) anti-aliased downsampler:
+  // 2nd-order Butterworth LPF at fc=7kHz, fs=44.1kHz + linear interpolation.
+  static constexpr float kB0 = 0.1435f;
+  static constexpr float kB1 = 0.2870f;
+  static constexpr float kB2 = 0.1435f;
+  static constexpr float kA1 = -0.6807f;
+  static constexpr float kA2 = 0.2547f;
+  static constexpr float kResampStep = 44100.0f / (float)SAMPLE_RATE;
+
+  float x1 = 0.0f, x2 = 0.0f, y1 = 0.0f, y2 = 0.0f;
+  float prevFilt = 0.0f;
+  bool havePrevFilt = false;
+  float phase = 0.0f;
+
+  while (!cancelRequest) {
+    int n = httpReadBlock(hs, rbuf, ttsRbufMax);
+    if (n < 0)
+      break;
+    if (n == 0) {
+      if (millis() - readStart > 15000)
+        break;
+      serviceUi();
+      vTaskDelay(pdMS_TO_TICKS(1));
+      continue;
+    }
+    readStart = millis();
+    lastProgressAt = readStart;
+
+    for (int i = 0; i < n; i++) {
+      if (!haveLo) {
+        lo = rbuf[i];
+        haveLo = true;
+        continue;
+      }
+      int16_t rawS = (int16_t)(lo | (rbuf[i] << 8));
+      haveLo = false;
+
+      float x0 = (float)rawS;
+      float y0 = kB0 * x0 + kB1 * x1 + kB2 * x2 - kA1 * y1 - kA2 * y2;
+      x2 = x1;
+      x1 = x0;
+      y2 = y1;
+      y1 = y0;
+
+      if (!havePrevFilt) {
+        prevFilt = y0;
+        havePrevFilt = true;
+        prebuf.push((int16_t)constrain((long)lroundf(y0), -32768L, 32767L));
+        if (!playing) {
+          playing = true;
+          if (!ttsIsTurnStreamOpen() &&
+              (currentEmotion == EMOTION_IDLE ||
+               currentEmotion == EMOTION_THINKING)) {
+            setEmotion(EMOTION_SPEAKING);
+          }
+        }
+        continue;
+      }
+
+      phase += 1.0f;
+      while (phase >= kResampStep) {
+        phase -= kResampStep;
+        float frac = 1.0f - phase; // position in [0..1] between prevFilt and y0
+        if (frac < 0.0f) frac = 0.0f;
+        if (frac > 1.0f) frac = 1.0f;
+        float interp = prevFilt + (y0 - prevFilt) * frac;
+        prebuf.push((int16_t)constrain((long)lroundf(interp), -32768L, 32767L));
+        if (!playing) {
+          playing = true;
+          if (!ttsIsTurnStreamOpen() &&
+              (currentEmotion == EMOTION_IDLE ||
+               currentEmotion == EMOTION_THINKING)) {
+            setEmotion(EMOTION_SPEAKING);
+          }
+        }
+      }
+      prevFilt = y0;
+    }
+
+    if (millis() - lastUiPump >= 25) {
+      serviceUi();
+      lastUiPump = millis();
+    }
+    taskYIELD();
+  }
+
+  finishTtsTlsUse(host, hs, cancelRequest, serverClosed);
+  bool streamComplete = hs.finished || serverClosed;
+  TtsPlayResult res = TTS_NONE;
+  if (!cancelRequest && playing) {
+    if (!prebuf.asyncDirect) {
+      prebuf.flushRemaining();
+      spkFlush();
+    }
+    res = streamComplete ? TTS_COMPLETE : TTS_PARTIAL;
   }
   if (!prebuf.asyncDirect) {
     spkEndSpeech();

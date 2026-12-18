@@ -684,9 +684,12 @@ bool applyPersonalityMode(const String &modeIn, bool resetHistory, bool save,
                           bool withFeedback) {
   String norm = normalizePersonalityMode(modeIn);
   bool changed = (personalityMode != norm);
+  if (!changed) {
+    return true;
+  }
   personalityMode = norm;
 
-  if (resetHistory && changed) {
+  if (resetHistory) {
     clearConversationHistory();
   }
 

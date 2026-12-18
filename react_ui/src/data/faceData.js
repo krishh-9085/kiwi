@@ -41,7 +41,7 @@ export const SKIN_FACES = {
   "emo": [["r",11,8,18,16,5,1],["r",35,8,18,16,5,1]]
 };
 
-export const ALL_42_EMOTIONS = [
+export const ALL_EMOTIONS = [
   {
     "id": "idle",
     "key": "idle",
@@ -50,6 +50,15 @@ export const ALL_42_EMOTIONS = [
     "category": "Core",
     "catId": "core",
     "color": "#00D2FF"
+  },
+  {
+    "id": "petted",
+    "key": "cute",
+    "title": "Petted",
+    "desc": "Affectionate blush",
+    "category": "Pet",
+    "catId": "pet",
+    "color": "#EC4899"
   },
   {
     "id": "shy",

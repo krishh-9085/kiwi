@@ -40,7 +40,7 @@ export function PasswordEyeBtn({ visible, onClick, label }) {
 
 export function SettingRow({ id, label, children, compactLabel = false, hint }) {
   return (
-    <div>
+    <div style={{ minWidth: 0, maxWidth: '100%' }}>
       {label && (
         <label
           htmlFor={id}
@@ -58,7 +58,15 @@ export function SettingRow({ id, label, children, compactLabel = false, hint }) 
 export function Select({ id, name, value, onChange, options, label, compact = false, compactLabel = false }) {
   return (
     <SettingRow id={id} label={label} compactLabel={compactLabel}>
-      <FluxSelect id={id} name={name} value={value} onChange={onChange} options={options} compact={compact} />
+      <FluxSelect
+        id={id}
+        name={name}
+        value={value}
+        onChange={onChange}
+        options={options}
+        compact={compact}
+        style={{ width: '100%', maxWidth: '100%', minWidth: 0 }}
+      />
     </SettingRow>
   )
 }

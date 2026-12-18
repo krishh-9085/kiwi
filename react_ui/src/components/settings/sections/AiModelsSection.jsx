@@ -26,10 +26,12 @@ export default function AiModelsSection({
   onToast
 }) {
   const [customFishVoice, setCustomFishVoice] = useState(false)
+  const [customOrModel, setCustomOrModel] = useState(false)
 
   const sttProv = PROVIDERS.stt[form.sttprovider] || PROVIDERS.stt.sarvam
   const llmProv = PROVIDERS.llm[form.llmprovider] || PROVIDERS.llm.gemini
   const ttsProv = PROVIDERS.tts[form.ttsprovider] || PROVIDERS.tts.sarvam
+  const ttsVoices = (ttsProv.voicesByModel && ttsProv.voicesByModel[form[ttsProv.modelField]]) || ttsProv.voices
   const fishVoices = PROVIDERS.tts.fish.voices
 
   return (
@@ -60,7 +62,46 @@ export default function AiModelsSection({
         </h3>
         <div className="flux-grid-2">
           <Select id="cfg-llmprovider" name="llmprovider" label="LLM PROVIDER" value={form.llmprovider} onChange={handleChange} options={providerOptions('llm')} />
-          <Select id={`cfg-${llmProv.modelField}`} name={llmProv.modelField} label="MODEL" value={form[llmProv.modelField]} onChange={handleChange} options={llmProv.models} />
+          {form.llmprovider === 'openrouter' ? (
+            <>
+              <Select
+                id="cfg-ormodel-sel"
+                name="ormodel_select"
+                label="MODEL"
+                value={
+                  customOrModel
+                    ? '__custom__'
+                    : (llmProv.models.some((m) => m.val === form.ormodel && m.val !== '__custom__')
+                      ? form.ormodel
+                      : '__custom__')
+                }
+                onChange={(e) => {
+                  const sel = e.target.value
+                  if (sel === '__custom__') setCustomOrModel(true)
+                  else {
+                    setCustomOrModel(false)
+                    setField('ormodel', sel)
+                  }
+                }}
+                options={llmProv.models}
+              />
+              {(customOrModel || !llmProv.models.some((m) => m.val === form.ormodel && m.val !== '__custom__')) && (
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <label htmlFor="cfg-ormodel-custom" className="u35 u3 u2 u46">CUSTOM OPENROUTER MODEL ID</label>
+                  <input
+                    id="cfg-ormodel-custom"
+                    type="text"
+                    value={form.ormodel}
+                    onChange={(e) => setField('ormodel', e.target.value)}
+                    placeholder="e.g. nvidia/nemotron-3.5-lightning:free"
+                    className="flux-input"
+                  />
+                </div>
+              )}
+            </>
+          ) : (
+            <Select id={`cfg-${llmProv.modelField}`} name={llmProv.modelField} label="MODEL" value={form[llmProv.modelField]} onChange={handleChange} options={llmProv.models} />
+          )}
           <Select id="cfg-replang" name="replang" label="REPLY LANGUAGE" value={form.replang} onChange={handleChange} options={REPLY_LANG_OPTIONS} />
           <Select id="cfg-chat-hist" name="chat_hist" label="CONVERSATION MEMORY" value={String(form.chat_hist)} onChange={handleChange} options={CHAT_HIST_OPTIONS} />
         </div>
@@ -73,7 +114,23 @@ export default function AiModelsSection({
         </h3>
         <div className="flux-grid-2">
           <Select id="cfg-ttsprovider" name="ttsprovider" label="TTS PROVIDER" value={form.ttsprovider} onChange={handleChange} options={providerOptions('tts')} />
-          <Select id={`cfg-${ttsProv.modelField}`} name={ttsProv.modelField} label="MODEL" value={form[ttsProv.modelField]} onChange={handleChange} options={ttsProv.models} />
+          <Select
+            id={`cfg-${ttsProv.modelField}`}
+            name={ttsProv.modelField}
+            label="MODEL"
+            value={form[ttsProv.modelField]}
+            onChange={(e) => {
+              handleChange(e)
+              const nextModel = e.target.value
+              if (ttsProv.voicesByModel) {
+                const validVoices = ttsProv.voicesByModel[nextModel] || ttsProv.voices
+                if (validVoices && validVoices.length && !validVoices.some((v) => v.val === form[ttsProv.voiceField])) {
+                  setField(ttsProv.voiceField, validVoices[0].val)
+                }
+              }
+            }}
+            options={ttsProv.models}
+          />
 
           {form.ttsprovider === 'fish' ? (
             <div style={{ gridColumn: '1 / -1' }}>
@@ -113,7 +170,7 @@ export default function AiModelsSection({
             </div>
           ) : (
             <div style={{ gridColumn: '1 / -1' }}>
-              <Select id={`cfg-${ttsProv.voiceField}`} name={ttsProv.voiceField} label="VOICE" value={form[ttsProv.voiceField]} onChange={handleChange} options={ttsProv.voices} />
+              <Select id={`cfg-${ttsProv.voiceField}`} name={ttsProv.voiceField} label="VOICE" value={form[ttsProv.voiceField]} onChange={handleChange} options={ttsVoices} />
             </div>
           )}
         </div>

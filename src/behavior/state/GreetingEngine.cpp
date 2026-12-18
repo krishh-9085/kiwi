@@ -94,6 +94,9 @@ static String buildPeriodicGreeting(int period, const String &ownerName) {
 }
 
 static bool hasActiveLlmKey() {
+  if (llmProvider == "openrouter") {
+    return openrouterKey.length() > 0;
+  }
   if (llmProvider == "groq") {
     return groqKey.length() > 0;
   }
@@ -278,7 +281,7 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
               "- Output ONLY the spoken words. No quotes, no asterisks, no emojis, no explanations.");
 
   Serial.println("[GREETING] Requesting dynamic LLM greeting...");
-  String res = askLLM(prompt, nullptr, false, false); // false = no history, no side-effect actions
+  String res = askLLM(prompt, nullptr, false, false, false); // single attempt, no history/actions/failover
   parseAndExecuteActions(res, true, ACT_SRC_BOREDOM);
   res = stripRobotTags(res);
   res.replace("\"", "");
@@ -425,9 +428,26 @@ void checkGreetings() {
   if (curPeriod == lastGreetPeriod && curLogicalDay == lastGreetLogicalDay)
     return;
 
-  // Record period silently when greetings are disabled or past the opening 90-min window
-  if (!greetingsEnabled ||
-      getKiwiDayPeriodMinutesIn(curHour, timeinfo.tm_min) >= 90) {
+  // Record period silently when greetings are disabled or past the opening 90-min window.
+  // For morning (05:00..11:59), anchor the 90-min window to quiet-end / wake time (default 07:00)
+  // so 05:00..06:30 quiet hours don't swallow the morning greeting.
+  bool pastOpeningWindow = false;
+  if (curPeriod == DAY_PERIOD_MORNING) {
+    int wakeH = circadianSleepEnabled ? circadianSleepEnd : 7;
+    int wakeM = circadianSleepEnabled ? circadianSleepEndMin : 0;
+    int morningStartMin = wakeH * 60 + wakeM;
+    if (morningStartMin < 5 * 60) morningStartMin = 5 * 60;
+    if (morningStartMin > 11 * 60 + 30) morningStartMin = 11 * 60 + 30;
+    int curMinOfDay = curHour * 60 + timeinfo.tm_min;
+    if (curMinOfDay < morningStartMin) {
+      return;
+    }
+    pastOpeningWindow = (curMinOfDay - morningStartMin) >= 90;
+  } else {
+    pastOpeningWindow = getKiwiDayPeriodMinutesIn(curHour, timeinfo.tm_min) >= 90;
+  }
+
+  if (!greetingsEnabled || pastOpeningWindow) {
     lastGreetPeriod = curPeriod;
     lastGreetLogicalDay = curLogicalDay;
     return;

@@ -25,6 +25,8 @@ extern const char *DEFAULT_LLM_URL;
 extern const char *DEFAULT_LLM_MODEL;
 extern const char *DEFAULT_GROQ_URL;
 extern const char *DEFAULT_GROQ_MODEL;
+extern const char *DEFAULT_OPENROUTER_URL;
+extern const char *DEFAULT_OPENROUTER_MODEL;
 
 extern const char *DEFAULT_TTS_URL;
 extern const char *DEFAULT_TTS_MODEL;
@@ -36,6 +38,9 @@ extern const char *DEFAULT_FISH_TTS_MODEL;
 extern const char *DEFAULT_GEMINI_TTS_URL;
 extern const char *DEFAULT_GEMINI_TTS_MODEL;
 extern const char *DEFAULT_GEMINI_TTS_VOICE;
+extern const char *DEFAULT_OPENROUTER_TTS_URL;
+extern const char *DEFAULT_OPENROUTER_TTS_MODEL;
+extern const char *DEFAULT_OPENROUTER_TTS_VOICE;
 
 // ============================================================
 // STT, LLM, TTS & PERSONALITY CONFIGURATION
@@ -71,6 +76,9 @@ extern String llmKey;
 extern String groqEndpoint;
 extern String groqModel;
 extern String groqKey;
+extern String openrouterEndpoint;
+extern String openrouterModel;
+extern String openrouterKey;
 
 extern String ttsProvider;
 extern String ttsEndpoint;
@@ -85,6 +93,9 @@ extern String geminiTtsEndpoint;
 extern String geminiTtsModel;
 extern String geminiTtsVoice;
 extern String geminiTtsKey;
+extern String openrouterTtsEndpoint;
+extern String openrouterTtsModel;
+extern String openrouterTtsVoice;
 bool isTtsKeyConfigured(bool strictActiveOnly = false);
 
 extern String replyLang;

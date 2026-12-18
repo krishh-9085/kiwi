@@ -8,9 +8,7 @@ export const PROVIDERS = {
       models: [
         { val: 'gemini-3.5-flash-lite', lbl: 'gemini-3.5-flash-lite (Fastest)' },
         { val: 'gemini-3.8-flash', lbl: 'gemini-3.8-flash' },
-        { val: 'gemini-3.1-flash-lite', lbl: 'gemini-3.1-flash-lite' },
-        { val: 'gemini-2.5-flash', lbl: 'gemini-2.5-flash' },
-        { val: 'gemini-2.5-flash-lite', lbl: 'gemini-2.5-flash-lite (Legacy)' }
+        { val: 'gemini-3.1-flash-lite', lbl: 'gemini-3.1-flash-lite' }
       ],
       endpointFor: (m) =>
         `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`
@@ -25,6 +23,21 @@ export const PROVIDERS = {
         { val: 'openai/gpt-oss-20b', lbl: 'openai/gpt-oss-20b' }
       ],
       endpointFor: () => 'https://api.groq.com/openai/v1/chat/completions'
+    },
+    openrouter: {
+      label: 'OpenRouter',
+      keyField: 'orkey',
+      modelField: 'ormodel',
+      urlField: 'orurl',
+      models: [
+        { val: 'nvidia/nemotron-3.5-lightning:free', lbl: 'nvidia/nemotron-3.5-lightning:free (Fastest Free)' },
+        { val: 'nvidia/nemotron-3-ultra-550b-a55b:free', lbl: 'nvidia/nemotron-3-ultra-550b-a55b:free' },
+        { val: 'nvidia/nemotron-3.5-super-vl:free', lbl: 'nvidia/nemotron-3.5-super-vl:free' },
+        { val: 'openrouter/free', lbl: 'openrouter/free' },
+        { val: 'meta/muse-ember-1.1', lbl: 'meta/muse-ember-1.1 (Paid)' },
+        { val: '__custom__', lbl: 'Custom Model ID...' }
+      ],
+      endpointFor: () => 'https://openrouter.ai/api/v1/chat/completions'
     }
   },
   stt: {
@@ -35,8 +48,7 @@ export const PROVIDERS = {
       modelField: 'sttmodel',
       urlField: 'stturl',
       models: [
-        { val: 'saaras:v4', lbl: 'saaras:v4' },
-        { val: 'saaras:v3', lbl: 'saaras:v3' }
+        { val: 'saaras:v4', lbl: 'saaras:v4' }
       ],
       endpointFor: () => 'https://api.sarvam.ai/speech-to-text'
     },
@@ -48,8 +60,7 @@ export const PROVIDERS = {
       urlField: 'groqstturl',
       models: [
         { val: 'whisper-large-v3-turbo', lbl: 'whisper-large-v3-turbo (fast)' },
-        { val: 'whisper-large-v3', lbl: 'whisper-large-v3 (accurate)' },
-        { val: 'distil-whisper-large-v3-en', lbl: 'distil-whisper-large-v3-en' }
+        { val: 'whisper-large-v3', lbl: 'whisper-large-v3 (accurate)' }
       ],
       endpointFor: () => 'https://api.groq.com/openai/v1/audio/transcriptions'
     }
@@ -96,6 +107,14 @@ export const PROVIDERS = {
         { val: 'mani', lbl: 'Mani (Male)' },
         { val: 'gokul', lbl: 'Gokul (Male)' }
       ],
+      voicesByModel: {
+        'bulbul:v4-flash': [
+          { val: 'shubh_enhi_ads', lbl: 'Shubh (Hinglish · Default)' },
+          { val: 'simran_en_customer', lbl: 'Simran (English)' },
+          { val: 'ishita_hi_devotional', lbl: 'Ishita (Hindi)' },
+          { val: 'ritu_en_edtech', lbl: 'Ritu (English)' }
+        ]
+      },
       endpointFor: () => 'https://api.sarvam.ai/text-to-speech'
     },
     gemini: {
@@ -151,11 +170,8 @@ export const PROVIDERS = {
       voiceField: 'fishvoice',
       urlField: 'fishurl',
       models: [
-        { val: 's2.1-pro-free', lbl: 's2.1-pro-free' },
-        { val: 's3-pro-free', lbl: 's3-pro-free' },
-        { val: 's3-pro', lbl: 's3-pro' },
-        { val: 's1', lbl: 's1' },
-        { val: 'speech-1.5', lbl: 'speech-1.5' }
+        { val: 's3-pro-free', lbl: 's3-pro-free (Default · Free)' },
+        { val: 's3-pro', lbl: 's3-pro' }
       ],
       voices: [
         { val: '', lbl: 'Default Voice (Fish Audio)' },
@@ -167,6 +183,29 @@ export const PROVIDERS = {
         { val: '__custom__', lbl: 'Custom Reference ID...' }
       ],
       endpointFor: () => 'https://api.fish.audio/v1/tts'
+    },
+    openrouter: {
+      label: 'OpenRouter (HeyGen free)',
+      keyField: 'orkey',
+      modelField: 'orttsmod',
+      voiceField: 'orttsvox',
+      urlField: 'orttsurl',
+      models: [
+        { val: 'heygen/heygen-voice-1-turbo:free', lbl: 'heygen/heygen-voice-1-turbo:free' }
+      ],
+      voices: [
+        { val: 'nadine', lbl: 'Nadine (Default)' },
+        { val: 'tabitha', lbl: 'Tabitha' },
+        { val: 'bram', lbl: 'Bram' },
+        { val: 'gareth', lbl: 'Gareth' },
+        { val: 'noelle', lbl: 'Noelle' },
+        { val: 'meredith', lbl: 'Meredith' },
+        { val: 'sabrina', lbl: 'Sabrina' },
+        { val: 'lucian', lbl: 'Lucian' },
+        { val: 'weston', lbl: 'Weston' },
+        { val: 'vincent', lbl: 'Vincent' }
+      ],
+      endpointFor: () => 'https://openrouter.ai/api/v1/audio/speech'
     }
   }
 }
@@ -176,6 +215,7 @@ export const API_KEY_FIELDS = [
   { name: 'ttskey', label: 'SARVAM AI API', placeholder: 'sk_...' },
   { name: 'sttkey', label: 'SARVAM STT API (OPTIONAL)', placeholder: 'Shares Sarvam AI key if blank' },
   { name: 'groqkey', label: 'GROQ CLOUD API', placeholder: 'gsk_...' },
+  { name: 'orkey', label: 'OPENROUTER API', placeholder: 'sk-or-v1-...' },
   { name: 'groqsttkey', label: 'GROQ STT API (OPTIONAL)', placeholder: 'Shares Groq Cloud key if blank' },
   { name: 'fishkey', label: 'FISH AUDIO API', placeholder: 'fa_...' },
   { name: 'geminittskey', label: 'GEMINI TTS API (OPTIONAL)', placeholder: 'Shares Google Gemini key if blank' }

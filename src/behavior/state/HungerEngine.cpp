@@ -206,6 +206,9 @@ static String getTargetName() {
 }
 
 static bool hasActiveLlmKey() {
+  if (llmProvider == "openrouter") {
+    return openrouterKey.length() > 0;
+  }
   if (llmProvider == "groq") {
     return groqKey.length() > 0;
   }

@@ -41,10 +41,10 @@ Defined in [HardwareConfig.h](src/config/HardwareConfig.h):
   - **Idle Life:** Weighted idle mood rotation, realistic 4-phase day/night yawns, desk sighs, and **8 idle cameos** (`chai`, `cookie`, `sneeze`, `bubble`, `book`, `lofi`, `stretch`, `whistle`).
   - **Overlay Screens:** 12h Clock, Live Weather (Open-Meteo), Gmail Alert, Ringing Reminder/Timer, and Marquee Banner.
 - **Cloud AI & Integrations:**
-  - **STT:** Sarvam `saaras:v4` / Groq `whisper-large-v3` with PSRAM capture & failover.
-  - **LLM:** Groq / Google Gemini with live time, weather, and active reminder context, shared `BASE_PROMPT` + 5 personality deltas (`friendly`, `funny`, `serious`, `savage`, `cute`) + `custom` layered on base, and 16-turn PSRAM history + 16-fact NVS diary.
-  - **TTS:** Sarvam `bulbul:v3`/`v4`, Gemini TTS, and Fish Audio with PSRAM async PCM ring & 0 ms last-reply replay.
-  - **Integrations:** Persistent NVS reminders (`MAX_REMINDERS = 6`), Tamagotchi meal/petting system, Gmail bridge (`EmailService`), Laptop Music Relay (`MusicStreamService`), and USB HID PC control (`KiwiUsbHid`).
+  - **STT:** Sarvam `saaras:v4` / Groq `whisper-large-v3-turbo` & `whisper-large-v3` with PSRAM capture & failover.
+  - **LLM:** Google Gemini (`gemini-3.5-flash-lite` default, keep-alive TLS, per-boot 404 skip & live fallback) / Groq / OpenRouter with live time, weather, and active reminder context, shared `BASE_PROMPT` + 5 personality deltas (`friendly`, `funny`, `serious`, `savage`, `cute`) + `custom` layered on base, and 16-turn PSRAM history + 16-fact NVS diary.
+  - **TTS:** Sarvam `bulbul:v3` / `bulbul:v4-flash` (per-model voices), Gemini TTS (`gemini-3.8-flash-lite-tts` / `gemini-3.8-flash-tts`), OpenRouter (HeyGen Voice Turbo), and Fish Audio (`s3-pro-free` / `s3-pro` with S3 Pro emotion tags & face sync) with PSRAM async PCM ring & 0 ms last-reply replay.
+  - **Integrations:** Persistent NVS reminders (`MAX_REMINDERS = 6`), Tamagotchi meal/petting system, Gmail bridge (`EmailService`), Laptop Music Relay (`MusicStreamService` + `yt-dlp`→`ffmpeg` pipe bridge with `/ping` check & 502/504 handling), and USB HID PC control (`KiwiUsbHid`).
 
 ---
 
@@ -90,7 +90,8 @@ Defined in [HardwareConfig.h](src/config/HardwareConfig.h):
 
 ```bash
 pio run -e esp32s3                # Build firmware
-pio run -e esp32s3 -t upload     # Flash via USB
+pio run -e esp32s3 -t upload     # Build & flash via USB
+pio run -t nobuild -t upload     # Flash existing firmware.bin without recompiling
 pio device monitor -b 115200     # Serial monitor (when KIWI_DISABLE_SERIAL_LOGS=0)
 ```
 

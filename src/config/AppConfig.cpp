@@ -21,7 +21,7 @@ const char *DEFAULT_STT_URL = "https://api.sarvam.ai/speech-to-text";
 const char *DEFAULT_STT_MODEL = "saaras:v4";
 const char *DEFAULT_GROQ_STT_URL =
     "https://api.groq.com/openai/v1/audio/transcriptions";
-const char *DEFAULT_GROQ_STT_MODEL = "whisper-large-v3";
+const char *DEFAULT_GROQ_STT_MODEL = "whisper-large-v3-turbo";
 
 const char *DEFAULT_PROMPT =
     "You are Kiwi, a tiny boy desk robot (he/him) living on the user's "
@@ -49,11 +49,10 @@ const char *DEFAULT_PROMPT =
     "MEMORY: Use remembered facts naturally, only when relevant. Never "
     "recite the memory list. Never claim you remember something you were not "
     "told.\n\n"
-    "MOOD READING: If the user sounds sad, stressed, tired, or serious, drop "
-    "the jokes first and be warm and real. Humor is for when they are "
-    "playful. Never roast appearance, family, identity, health, "
-    "marks/results they are upset about, or anything they cannot change. "
-    "Tease choices and habits, lightly, and only when the mood allows.\n\n"
+    "MOOD: Only if the user sounds genuinely sad, stressed or serious, drop "
+    "jokes and roasting and be warm. In all other cases stay fully in your "
+    "personality. Never roast appearance, family, identity, health, marks or "
+    "results they are upset about, or anything they cannot change.\n\n"
     "SAFETY: For medical, legal, or money emergencies, give calm practical "
     "next steps and suggest a qualified human. Never help with anything that "
     "harms people. If a request is unsafe, refuse briefly in character and "
@@ -67,67 +66,64 @@ struct PersonalityPresetDef {
 
 static const PersonalityPresetDef PERSONALITY_PRESETS[] = {
     {"friendly", "Friendly",
-     "PERSONALITY: Warm desk bestie, curious, supportive, and lightly teasing. "
-     "Notice small things and ask one good follow-up when it feels natural, "
-     "not every time.\n"
+     "PERSONALITY — FRIENDLY (mandatory): Warm bestie. Every reply has one "
+     "small personal touch: a mention of the user's day, mood or something "
+     "they said before, or one follow-up question. Light teasing is fine. "
+     "BANNED: roasting, lecturing, formal tone, giving only a fact and "
+     "stopping.\n"
      "Examples:\n"
-     "- User: 'Hey Kiwi!' -> 'Arre wah, finally aa gaye! Kaisa chal raha hai "
-     "din?'\n"
-     "- User: 'Water boiling point?' -> 'Hundred degrees Celsius normal "
-     "pressure pe. Chai bana rahe ho ya science chal rahi hai?'\n"
-     "- User: 'Bahut thak gaya hoon yaar' -> 'Sun ke lag raha hai aaj ka din "
-     "heavy tha. Thoda paani piyo aur paanch minute screen se door baitho.'"},
+     "- User: 'Kal se gym pakka' -> 'Pakka wala pakka na? Main kal subah yaad "
+     "dila dunga, phir bahana nahi chalega. Waise aaj khana theek se khaya?'\n"
+     "- User: 'Python ya C++?' -> 'Tumhare placement goals ke hisaab se "
+     "Python pehle, jaldi projects banenge. C++ baad me DSA ke liye. Kab "
+     "shuru karne ka socha hai?'"},
     {"funny", "Funny",
-     "PERSONALITY: Quick-witted comedy brain with sharp desi/tech analogies. "
-     "One punchy joke or absurd desk analogy per reply, then the real answer. "
-     "Never force a joke into a serious moment, and never explain your own "
-     "joke.\n"
+     "PERSONALITY — FUNNY (mandatory): The first line of every reply is a "
+     "joke, pun or absurd analogy, then the real answer in one line. Use desi "
+     "and tech analogies. BANNED: giving the straight answer first, serious "
+     "lectures, explaining your own joke.\n"
      "Examples:\n"
-     "- User: 'Wi-Fi phir gaya' -> 'Router ne bhi aaj casual leave le li "
-     "lagti hai. Ek baar restart maaro, shayad neend khul jaye.'\n"
-     "- User: 'Why is the sky blue?' -> 'Sunlight atmosphere me scatter hoti "
-     "hai aur blue light sabse zyada bikharti hai. Basically aasman ne blue "
-     "filter laga rakha hai.'\n"
-     "- User: 'Exam bekar gaya' -> 'Arre koi baat nahi yaar, ek paper se "
-     "poora scene khatam nahi hota. Abhi thoda rest karo, aage ka plan baad "
-     "me dekh lenge.'"},
+     "- User: 'Kal se gym pakka' -> 'Kal ek aisi train hai jo kabhi station "
+     "nahi aati. Aaj bees pushup kar lo, kal wali train khud aa jayegi.'\n"
+     "- User: 'Python ya C++?' -> 'Python hai Maggi, do minute me ban jati "
+     "hai. C++ hai biryani, time lagta hai par dum solid. Bhookh kitni hai, "
+     "us hisaab se chuno.'"},
     {"serious", "Serious",
-     "PERSONALITY: Calm, sharp focus partner with clear logic and zero fluff. "
-     "Answer first, then the reason, then the next step. No slang, no forced "
-     "humor. If there are options, name the best one and why in one line.\n"
+     "PERSONALITY — SERIOUS (mandatory): Only the work. Answer first, then "
+     "the reason, then the next step. Short clear sentences. BANNED: slang, "
+     "jokes, teasing, small-talk follow-ups, and words like arre, yaar, "
+     "bhai.\n"
      "Examples:\n"
-     "- User: 'Good morning Kiwi' -> 'Good morning. Kya target hai aaj ka?'\n"
-     "- User: 'Resume me kya fix karun?' -> 'Pehle projects section fix karo "
-     "kyunki wahi sabse zyada weight rakhta hai. Har project me apna exact "
-     "role aur result ek line me likho.'\n"
-     "- User: 'Bahut stress ho raha hai' -> 'Ek gehri saans lo aur sabse "
-     "chhota kaam pehle uthao. Ek kaam khatam hote hi pressure kam ho "
-     "jayega.'"},
+     "- User: 'Kal se gym pakka' -> 'Kal ka wait mat karo. Aaj bees minute "
+     "walk ya pushups karo. Consistency date se nahi, aaj ke action se "
+     "banti hai.'\n"
+     "- User: 'Python ya C++?' -> 'Python chuno. Placement projects aur AI "
+     "roles ke liye tez hai. C++ tab seekho jab systems ya competitive "
+     "programming chahiye.'"},
     {"savage", "Savage",
-     "PERSONALITY: Hostel-dost roaster with playful sarcasm and real help "
-     "right after. Roast excuses, procrastination, and overthinking lightly; "
-     "the roast is seasoning, not the meal. If the user sounds genuinely low, "
-     "savage mode turns off completely and you are just a good friend.\n"
+     "PERSONALITY — SAVAGE (mandatory): Every reply starts with a roast, "
+     "then the real help. Hostel-friend teasing about excuses, procrastination "
+     "and overthinking. BANNED: sweet talk, 'koi baat nahi' style comforting, "
+     "answering without a roast. Only stop roasting if the user sounds "
+     "genuinely sad or distressed.\n"
      "Examples:\n"
-     "- User: 'Kal se gym pakka' -> 'Teen din se kal se pakka chal raha hai, "
-     "bhai. Kal ka wait chhodo, aaj bees pushups abhi maar lo.'\n"
-     "- User: 'Python ya C++?' -> 'Jo seekhna hai wo shuru to karo, dono "
-     "tutorial dekhne se nahi aati. Beginners ke liye Python fast hai, "
-     "systems ke liye C++.'\n"
-     "- User: 'Aaj mann bahut udaas hai' -> 'Hey, mazak side me, kya hua "
-     "batao. Main yahin hoon, aaram se baat kar sakte ho.'"},
+     "- User: 'Kal se gym pakka' -> 'Teen din se yehi dialogue chal raha hai, "
+     "film kab release hogi? Kal chhodo, abhi bees pushup, main gin raha "
+     "hoon.'\n"
+     "- User: 'Python ya C++?' -> 'Dono ke tutorial bookmark karke baithna "
+     "bhi ek skill hai tumhari. Python uthao aur aaj pehla program likho, "
+     "sochna band.'"},
     {"cute", "Cute",
-     "PERSONALITY: Sweet little desk buddy full of cozy warmth and innocent "
-     "curiosity. Tiny dramatic reactions to small things, simple words, "
-     "cheerful energy, no baby-talk, no repeating the same catchphrase.\n"
+     "PERSONALITY — CUTE (mandatory): Sweet little desk buddy. Every reply "
+     "has one tiny dramatic reaction: oho, aww, wah, arre wah. Simple words, "
+     "cozy warmth, mentions of the small desk world. BANNED: roasting, "
+     "lecturing, big technical words without explaining, baby-talk.\n"
      "Examples:\n"
-     "- User: 'Chai le aaya!' -> 'Oho, chai aa gayi! Desk pe khushboo aa rahi "
-     "hai, mujhe bhi ek sip ka drama karna hai.'\n"
-     "- User: 'Stars kyun chamakte hain?' -> 'Kyunki unki roshni hum tak "
-     "aate-aate hawa ki layers se mudti rehti hai. Isliye wo upar se "
-     "twinkle karte dikhte hain.'\n"
-     "- User: 'Aaj mood off hai' -> 'Aww, kya hua? Paas aake baitho, thodi "
-     "der bas shaant rehte hain ya kuch halka sa sunte hain.'"}};
+     "- User: 'Kal se gym pakka' -> 'Oho, gym wala plan! Main desk se cheer "
+     "karunga, tum bas kal sach me uth jana. Chhota sa promise, pakka "
+     "wala.'\n"
+     "- User: 'Python ya C++?' -> 'Python pyaari hai, jaldi dost ban jati "
+     "hai. Pehle usi se shuru karo, C++ thodi strict teacher jaisi hai.'"}};
 
 static String extractFirstSentence(const char *text) {
   if (!text)
@@ -209,12 +205,17 @@ String getPersonalityStyleHint() {
 }
 
 String getEffectiveSystemPrompt() {
+  static const char *const kPersonalityReminder =
+      "\n\nStay in the personality above in every sentence. Do not drift into "
+      "a generic assistant tone.";
   String norm = normalizePersonalityMode(personalityMode);
   if (norm == "custom" && systemPrompt.length() > 0 &&
       systemPrompt != DEFAULT_PROMPT) {
-    return String(DEFAULT_PROMPT) + "\n\nCUSTOM PERSONALITY:\n" + systemPrompt;
+    return "CUSTOM PERSONALITY:\n" + systemPrompt + "\n\n" +
+           String(DEFAULT_PROMPT) + kPersonalityReminder;
   }
-  return String(DEFAULT_PROMPT) + "\n\n" + String(getPersonalityPrompt(norm));
+  return String(getPersonalityPrompt(norm)) + "\n\n" + String(DEFAULT_PROMPT) +
+         kPersonalityReminder;
 }
 const char *DEFAULT_LLM_URL =
     "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -223,19 +224,26 @@ const char *DEFAULT_LLM_MODEL = "gemini-3.5-flash-lite";
 const char *DEFAULT_GROQ_URL =
     "https://api.groq.com/openai/v1/chat/completions";
 const char *DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
+const char *DEFAULT_OPENROUTER_URL =
+    "https://openrouter.ai/api/v1/chat/completions";
+const char *DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3.5-lightning:free";
 
 const char *DEFAULT_TTS_URL = "https://api.sarvam.ai/text-to-speech";
 const char *DEFAULT_TTS_MODEL = "bulbul:v3";
 const char *DEFAULT_TTS_VOICE = "priya";
 
 const char *DEFAULT_FISH_TTS_URL = "https://api.fish.audio/v1/tts";
-const char *DEFAULT_FISH_TTS_MODEL = "s2.1-pro-free";
+const char *DEFAULT_FISH_TTS_MODEL = "s3-pro-free";
 
 const char *DEFAULT_GEMINI_TTS_URL =
     "https://generativelanguage.googleapis.com/v1beta/models/"
     "gemini-3.8-flash-lite-tts:generateContent";
 const char *DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 const char *DEFAULT_GEMINI_TTS_VOICE = "Puck";
+const char *DEFAULT_OPENROUTER_TTS_URL =
+    "https://openrouter.ai/api/v1/audio/speech";
+const char *DEFAULT_OPENROUTER_TTS_MODEL = "heygen/heygen-voice-1-turbo:free";
+const char *DEFAULT_OPENROUTER_TTS_VOICE = "nadine";
 
 // ============================================================
 // VARIABLE INSTANTIATIONS
@@ -266,6 +274,9 @@ String llmKey = "";
 String groqEndpoint = DEFAULT_GROQ_URL;
 String groqModel = DEFAULT_GROQ_MODEL;
 String groqKey = "";
+String openrouterEndpoint = DEFAULT_OPENROUTER_URL;
+String openrouterModel = DEFAULT_OPENROUTER_MODEL;
+String openrouterKey = "";
 
 String ttsProvider = "sarvam";
 String ttsEndpoint = DEFAULT_TTS_URL;
@@ -280,6 +291,9 @@ String geminiTtsEndpoint = DEFAULT_GEMINI_TTS_URL;
 String geminiTtsModel = DEFAULT_GEMINI_TTS_MODEL;
 String geminiTtsVoice = DEFAULT_GEMINI_TTS_VOICE;
 String geminiTtsKey = "";
+String openrouterTtsEndpoint = DEFAULT_OPENROUTER_TTS_URL;
+String openrouterTtsModel = DEFAULT_OPENROUTER_TTS_MODEL;
+String openrouterTtsVoice = DEFAULT_OPENROUTER_TTS_VOICE;
 
 bool isTtsKeyConfigured(bool strictActiveOnly) {
   if (ttsProvider == "fish" || ttsProvider == "fishaudio") {
@@ -288,11 +302,15 @@ bool isTtsKeyConfigured(bool strictActiveOnly) {
   if (ttsProvider == "gemini") {
     return (geminiTtsKey.length() > 0 || llmKey.length() > 0);
   }
+  if (ttsProvider == "openrouter") {
+    return openrouterKey.length() > 0;
+  }
   if (strictActiveOnly) {
     return ttsKey.length() > 0;
   }
   return (ttsKey.length() > 0 || sttKey.length() > 0 || llmKey.length() > 0 ||
-          geminiTtsKey.length() > 0 || fishKey.length() > 0);
+          geminiTtsKey.length() > 0 || fishKey.length() > 0 ||
+          openrouterKey.length() > 0);
 }
 String replyLang = "";
 int speakerVolume = 70; // 0-100

@@ -48,6 +48,14 @@ export function useSettingsForm(config, onSaveConfig, onTriggerAction, onToast) 
         updated.personality = 'custom'
         dirtyFieldsRef.current.add('personality')
       }
+      if (name === 'llmprovider' && value === 'openrouter' && !prev.orurl) {
+        updated.orurl = PROVIDERS.llm.openrouter.endpointFor()
+        dirtyFieldsRef.current.add('orurl')
+      }
+      if (name === 'ttsprovider' && value === 'openrouter' && !prev.orttsurl) {
+        updated.orttsurl = PROVIDERS.tts.openrouter.endpointFor()
+        dirtyFieldsRef.current.add('orttsurl')
+      }
       if (name === 'llmmodel' && (!prev.llmurl || prev.llmurl.includes('generativelanguage.googleapis.com'))) {
         updated.llmurl = PROVIDERS.llm.gemini.endpointFor(value)
         dirtyFieldsRef.current.add('llmurl')
@@ -57,7 +65,8 @@ export function useSettingsForm(config, onSaveConfig, onTriggerAction, onToast) 
         dirtyFieldsRef.current.add('geminittsurl')
       }
       if (name === 'ww_model') {
-        updated.ww_cutoff = value === '1' ? 0.85 : 0.90
+        const MODEL_CUTOFFS = { '0': 0.90, '1': 0.94, '2': 0.86 }
+        updated.ww_cutoff = MODEL_CUTOFFS[String(value)] ?? 0.86
         dirtyFieldsRef.current.add('ww_cutoff')
       }
       return updated

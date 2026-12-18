@@ -189,6 +189,11 @@ static inline float processSpeechDsp(float x) {
 }
 
 static std::atomic<bool> s_spkMusicMode{false};
+static std::atomic<bool> s_spkWhisperMode{false};
+
+void spkSetSpeechWhisperMode(bool enabled) {
+  s_spkWhisperMode.store(enabled, std::memory_order_release);
+}
 
 // Crisp speech leveler + noise gate + clean limiter tuned for MAX98357A
 // GAIN->GND (+15 dB): keeps quiet speech clear, suppresses pause hiss, and
@@ -205,8 +210,9 @@ static inline float levelAndLimitSpeechSample(float dspSample, float volGain) {
   }
 
   // Smooth downward noise gate suppresses low-level cloud TTS compression hiss
+  const bool whisperMode = s_spkWhisperMode.load(std::memory_order_relaxed);
   float noiseGateMul = 1.0f;
-  if (s_inAgcEnv < 0.012f) {
+  if (!whisperMode && s_inAgcEnv < 0.012f) {
     if (s_inAgcEnv <= 0.003f) {
       noiseGateMul = 0.15f;
     } else {
@@ -215,7 +221,7 @@ static inline float levelAndLimitSpeechSample(float dspSample, float volGain) {
   }
 
   float effectiveGain = volGain;
-  if (s_inAgcEnv > 0.015f) {
+  if (!whisperMode && s_inAgcEnv > 0.015f) {
     float volNorm = volGain / SPEAKER_MAX_GAIN;
     float desiredGain = (0.38f * volNorm) / s_inAgcEnv;
     float gate = (s_inAgcEnv - 0.015f) * 50.0f;
@@ -778,6 +784,7 @@ void spkEndSpeech() {
   s_speechFadeInIdx = 0;
   s_lastSpeechOut = 0.0f;
   s_spkMusicMode.store(false, std::memory_order_relaxed);
+  s_spkWhisperMode.store(false, std::memory_order_relaxed);
   if (spkOwner.load() == SPK_SPEECH) {
     spkOwner.store(SPK_NONE);
   }
@@ -800,6 +807,7 @@ void spkAbortSpeech() {
   s_speechFadeInIdx = 0;
   s_lastSpeechOut = 0.0f;
   s_spkMusicMode.store(false, std::memory_order_relaxed);
+  s_spkWhisperMode.store(false, std::memory_order_relaxed);
   spkOwner.store(SPK_NONE);
   if (hadSpeech) {
     wakeWordSuppressUntil(millis() + 900UL);

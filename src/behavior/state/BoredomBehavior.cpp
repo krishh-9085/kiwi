@@ -370,10 +370,6 @@ void checkAutonomousBoredom() {
     s_lastBoredomAccumAt = now;
     return;
   }
-  if (currentEmotion != EMOTION_IDLE) {
-    s_lastBoredomAccumAt = now;
-    return;
-  }
 
   if (showClockScreen || showWeatherScreen || isRobotTimerRinging()) {
     s_lastBoredomAccumAt = now;
@@ -393,12 +389,6 @@ void checkAutonomousBoredom() {
   }
 
   if (s_boredomAccum >= 65535U) {
-    bool userWasActiveBeforeThis =
-        (lastUserInteractionAt != s_lastBoredomTriggerAt);
-    if (userWasActiveBeforeThis) {
-      s_unansweredIdleCount = 0;
-    }
-
     s_boredomAccum = 0;
     s_lastBoredomTriggerAt = now;
     // Keep lastUserInteractionAt tied to real user touch/speech so 10-min sleepy droop works
@@ -453,23 +443,25 @@ void checkAutonomousBoredom() {
 
     // Offline or missing LLM/TTS keys -> instant physical desk buddy quirks
     String activeLlmKey =
-        (llmProvider == "groq" && groqKey.length() > 0) ? groqKey : llmKey;
+        (llmProvider == "openrouter")
+            ? openrouterKey
+            : ((llmProvider == "groq" && groqKey.length() > 0) ? groqKey
+                                                               : llmKey);
     if (WiFi.status() != WL_CONNECTED || activeLlmKey.length() == 0 || !ttsReady) {
       executePhysicalQuirk(true);
       return;
     }
 
     // Presence check: avoid wasting cloud LLM+TTS calls when the room is empty.
-    // Use LED/face quirks silently unless user interacted within last 20 mins.
+    // Use LED/face quirks silently unless user interacted within last 30 mins.
     uint32_t sinceUserMs = (uint32_t)(millis() - lastUserInteractionAt.load());
-    if (sinceUserMs > 20UL * 60UL * 1000UL || s_unansweredIdleCount > 2) {
+    if (sinceUserMs > 30UL * 60UL * 1000UL || s_unansweredIdleCount > 3) {
       executePhysicalQuirk(false);
       return;
     }
 
-    // Quirk mix: ~33% when active, ~50% when user stays away so Kiwi doesn't talk every time
-    int quirkChance = (s_unansweredIdleCount >= 1) ? 2 : 3;
-    if (random(0, quirkChance) == 0) {
+    // Speak reliably on first trigger; mix in ~33% quirks on unanswered follow-ups
+    if (s_unansweredIdleCount >= 1 && random(0, 3) == 0) {
       executePhysicalQuirk(true);
       return;
     }

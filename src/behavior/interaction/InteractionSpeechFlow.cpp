@@ -73,19 +73,7 @@ String getTurnStreamAccumulated() {
 }
 
 static bool isFishVocalTag(const String &tagLower) {
-  static const char *const kFishTags[] = {
-      "laugh",     "laughs",  "laughing", "chuckle",  "chuckles",   "chuckling",
-      "giggle",    "giggles", "giggling", "sob",      "sobbing",    "angry",
-      "sad",       "excited", "curious",  "shy",      "proud",      "surprised",
-      "scared",    "cute",    "whisper",  "whispers", "whispering", "sigh",
-      "sighs",     "sighing", "gasp",     "gasps",    "calm",       "nervous",
-      "confident", "worried", "soft",     "breathy",  "delighted",  "satisfied",
-      nullptr};
-  for (int i = 0; kFishTags[i] != nullptr; i++) {
-    if (tagLower == kFishTags[i])
-      return true;
-  }
-  return false;
+  return isFishDocumentedOrAliasedTag(tagLower);
 }
 
 static Emotion inferFallbackTextEmotion(const String &plainText) {
@@ -134,10 +122,11 @@ static Emotion inferFallbackTextEmotion(const String &plainText) {
 
 static int buildMergedTimelineCues(const String &mergedText,
                                    const TtsTimelineCue *rawCues, int rawCount,
-                                   TtsTimelineCue *outCues, int maxOut) {
+                                   TtsTimelineCue *outCues, int maxOut,
+                                   bool hasExplicitSubCues) {
   if (!outCues || maxOut <= 0) return 0;
   const size_t totalLen = mergedText.length();
-  if (totalLen < 24) return 0;
+  if (!hasExplicitSubCues && totalLen < 24) return 0;
 
   // Prefer explicit/segment cues recorded during merging; if only 1 segment exists,
   // also inspect sentence boundaries inside mergedText for punctuation/word shifts.
@@ -181,14 +170,20 @@ static int buildMergedTimelineCues(const String &mergedText,
   float lastFrac = -1.0f;
   Emotion lastEmo = EMOTION_SPEAKING;
   for (int i = 0; i < candCount && outCount < maxOut; i++) {
-    if (candidates[i].progress01 <= 0.04f) {
+    if (candidates[i].progress01 <= 0.02f) {
       lastEmo = candidates[i].emo;
       lastFrac = 0.0f;
       continue;
     }
-    if (candidates[i].emo != lastEmo &&
-        (candidates[i].progress01 - lastFrac) >= 0.28f &&
-        candidates[i].progress01 <= 0.88f) {
+    if (hasExplicitSubCues) {
+      if (candidates[i].emo != lastEmo) {
+        outCues[outCount++] = candidates[i];
+        lastEmo = candidates[i].emo;
+        lastFrac = candidates[i].progress01;
+      }
+    } else if (candidates[i].emo != lastEmo &&
+               (candidates[i].progress01 - lastFrac) >= 0.28f &&
+               candidates[i].progress01 <= 0.88f) {
       outCues[outCount++] = candidates[i];
       if (outCount >= 3) break;
       lastEmo = candidates[i].emo;
@@ -280,21 +275,42 @@ bool speakExpressiveSegments(const String &rawText,
     rawTag.trim();
     String lowerTag = rawTag;
     lowerTag.toLowerCase();
+    if (lowerTag == "break" || lowerTag == "long-break" ||
+        lowerTag == "pause" || lowerTag == "long pause") {
+      if (useFish && isFishVocalTag(lowerTag)) {
+        pendingFishPrefix += "[" + lowerTag + "] ";
+      }
+      pos = b2 + 1;
+      continue;
+    }
     Emotion tagEmo = detectVocalEmotion("[" + lowerTag + "]");
 
     if (tagEmo == EMOTION_SPEAKING) {
-      // Non-emotion literal bracket: keep inside current spoken segment
-      pushTextChunk(clean.substring(b1, b2 + 1));
+      // Unknown natural-language cue: keep for Fish if valid, never force SPEAKING
+      if (useFish && isFishVocalTag(lowerTag)) {
+        pendingFishPrefix += "[" + lowerTag + "] ";
+      } else {
+        pushTextChunk(clean.substring(b1, b2 + 1));
+      }
       pos = b2 + 1;
       continue;
     }
 
-    activeEmo = tagEmo;
-    activeExplicit = true;
-    pendingTagToken = "[" + lowerTag + "] ";
-    pendingFishPrefix =
-        (useFish && isFishVocalTag(lowerTag)) ? pendingTagToken : "";
-    pendingTagNeedsText = true;
+    if (pendingTagNeedsText) {
+      // Consecutive cues like [mysterious][whispering]: first cue keeps the face,
+      // both cues pass to Fish.
+      pendingTagToken += "[" + lowerTag + "] ";
+      if (useFish && isFishVocalTag(lowerTag)) {
+        pendingFishPrefix += "[" + lowerTag + "] ";
+      }
+    } else {
+      activeEmo = tagEmo;
+      activeExplicit = true;
+      pendingTagToken = "[" + lowerTag + "] ";
+      pendingFishPrefix =
+          (useFish && isFishVocalTag(lowerTag)) ? pendingTagToken : "";
+      pendingTagNeedsText = true;
+    }
     pos = b2 + 1;
   }
 
@@ -394,6 +410,10 @@ bool speakExpressiveSegments(const String &rawText,
   for (int i = 0; i < mergedCount; i++) {
     if (cancelRequest)
       break;
+    Serial.printf("[FACE] tag=%s emotion=%d explicit=%d\n",
+                  segs[i].rawTagToken.length() ? segs[i].rawTagToken.c_str()
+                                               : "(none)",
+                  (int)segs[i].emo, segs[i].explicitTag ? 1 : 0);
     if (!holdFaceEmotion) {
       if (turnStream) {
         ttsQueueTurnEmotion(segs[i].emo);
@@ -410,7 +430,8 @@ bool speakExpressiveSegments(const String &rawText,
         s_rawFrac[k] = {f, (Emotion)s_timelines[i].cues[k].emo};
       }
       int schedCount = buildMergedTimelineCues(
-          segs[i].text, s_rawFrac, s_timelines[i].count, s_schedCues, 8);
+          segs[i].text, s_rawFrac, s_timelines[i].count, s_schedCues, 8,
+          segs[i].explicitTag || (s_timelines[i].count > 1));
       ttsSetPendingTimelineCues(s_schedCues, schedCount);
     } else {
       ttsSetPendingTimelineCues(nullptr, 0);

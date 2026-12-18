@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react'
 import { Smile, Search, X } from '../Icons'
-import { OLED_FACES, ALL_42_EMOTIONS, EMOTION_CATEGORIES } from '../../data/faceData'
+import { OLED_FACES, ALL_EMOTIONS, EMOTION_CATEGORIES } from '../../data/faceData'
 import PresetTile from './PresetTile'
 
 export default function EmotionsCard({ currentEmotion, onTriggerEmotion }) {
@@ -8,8 +8,8 @@ export default function EmotionsCard({ currentEmotion, onTriggerEmotion }) {
   const [selectedCategory, setSelectedCategory] = useState('All')
 
   const categoryCounts = useMemo(() => {
-    const counts = { All: ALL_42_EMOTIONS.length }
-    for (const emo of ALL_42_EMOTIONS) {
+    const counts = { All: ALL_EMOTIONS.length }
+    for (const emo of ALL_EMOTIONS) {
       counts[emo.category] = (counts[emo.category] || 0) + 1
     }
     return counts
@@ -17,7 +17,7 @@ export default function EmotionsCard({ currentEmotion, onTriggerEmotion }) {
 
   const filteredEmotions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
-    return ALL_42_EMOTIONS.filter((emo) => {
+    return ALL_EMOTIONS.filter((emo) => {
       const catOk = selectedCategory === 'All' || emo.category === selectedCategory
       if (!catOk) return false
       if (!q) return true

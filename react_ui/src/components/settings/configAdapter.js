@@ -8,6 +8,7 @@ export const INITIAL_FORM = {
   ttskey: '',
   sttkey: '',
   groqkey: '',
+  orkey: '',
   groqsttkey: '',
   fishkey: '',
   geminittskey: '',
@@ -19,11 +20,11 @@ export const INITIAL_FORM = {
   groqsttmodel: 'whisper-large-v3-turbo',
   stt_trail_ms: 1400,
   stt_noise_k: 2.2,
-  stt_rel_k: 0.20,
+  stt_rel_k: 0.30,
   stt_max_sil: 2600,
   ww_en: '1',
   ww_model: '2',
-  ww_cutoff: 0.85,
+  ww_cutoff: 0.86,
   ww_gain: 8.0,
   ww_spike: '0',
   fup_q: '1',
@@ -35,17 +36,22 @@ export const INITIAL_FORM = {
   llmurl: PROVIDERS.llm.gemini.endpointFor('gemini-3.5-flash-lite'),
   groqmodel: 'openai/gpt-oss-120b',
   groqurl: PROVIDERS.llm.groq.endpointFor(),
+  ormodel: 'nvidia/nemotron-3.5-lightning:free',
+  orurl: PROVIDERS.llm.openrouter.endpointFor(),
   ttsprovider: 'sarvam',
   ttsurl: 'https://api.sarvam.ai/text-to-speech',
   ttsmodel: 'bulbul:v3',
   ttsvoice: 'priya',
   tts_pace: 1.0,
   fishurl: 'https://api.fish.audio/v1/tts',
-  fishmodel: 's2.1-pro-free',
+  fishmodel: 's3-pro-free',
   fishvoice: '',
   geminittsurl: PROVIDERS.tts.gemini.endpointFor('gemini-3.8-flash-lite-tts'),
   geminittsmodel: 'gemini-3.8-flash-lite-tts',
   geminittsvoice: 'Puck',
+  orttsurl: PROVIDERS.tts.openrouter.endpointFor(),
+  orttsmod: 'heygen/heygen-voice-1-turbo:free',
+  orttsvox: 'nadine',
   tch_snd: '1',
   tch_deb: 30,
   face_tween: 220,
@@ -92,6 +98,7 @@ export function mapConfigToForm(config, prev, dirty) {
     ttskey: config.tts?.key || config.ttsKey || prev.ttskey,
     sttkey: config.stt?.key || config.sttKey || prev.sttkey,
     groqkey: config.llm?.groqKey || config.groqKey || prev.groqkey,
+    orkey: config.llm?.openrouterKey || config.openrouterKey || prev.orkey,
     groqsttkey: config.stt?.groqKey || config.groqSttKey || prev.groqsttkey,
     fishkey: config.tts?.fishKey || config.fishKey || prev.fishkey,
     geminittskey: config.tts?.geminiKey || prev.geminittskey,
@@ -119,6 +126,8 @@ export function mapConfigToForm(config, prev, dirty) {
     llmurl: loadedLlmUrl,
     groqmodel: config.llm?.groqModel || config.groqModel || prev.groqmodel,
     groqurl: config.llm?.groqUrl || config.groqEndpoint || prev.groqurl,
+    ormodel: config.llm?.openrouterModel || config.openrouterModel || prev.ormodel,
+    orurl: config.llm?.openrouterUrl || config.openrouterEndpoint || prev.orurl,
     ttsprovider: config.tts?.provider || config.ttsProvider || prev.ttsprovider,
     ttsurl: config.tts?.url || config.ttsEndpoint || prev.ttsurl,
     ttsmodel: config.tts?.model || config.ttsModel || prev.ttsmodel,
@@ -130,6 +139,9 @@ export function mapConfigToForm(config, prev, dirty) {
     geminittsurl: loadedGemTtsUrl,
     geminittsmodel: loadedGemTtsModel,
     geminittsvoice: config.tts?.geminiVoice || prev.geminittsvoice,
+    orttsurl: config.tts?.openrouterUrl || prev.orttsurl,
+    orttsmod: config.tts?.openrouterModel || prev.orttsmod,
+    orttsvox: config.tts?.openrouterVoice || prev.orttsvox,
     tch_snd: config.touch?.sound != null ? (config.touch.sound ? '1' : '0') : prev.tch_snd,
     tch_deb: config.touch?.deb ?? prev.tch_deb,
     face_tween: config.faceTweenMs ?? prev.face_tween,
@@ -199,6 +211,12 @@ export function buildSavePayload({ form, dirtyFields, facts, dirtyFacts, config 
   }
   if (dirtyFields.has('mail_tok') && String(form.mail_tok || '').trim() === '') {
     payload.append('mail_tok_clear', '1')
+  }
+  const apiKeyFields = ['sttkey', 'groqsttkey', 'llmkey', 'groqkey', 'orkey', 'ttskey', 'fishkey', 'geminittskey']
+  for (const kf of apiKeyFields) {
+    if (dirtyFields.has(kf) && String(form[kf] || '').trim() === '') {
+      payload.append(`${kf}_clear`, '1')
+    }
   }
   const isClearedWifiPass = Boolean(
     dirtyFields.has('pass') && nextPass === '' && oldPass && oldPass !== ''

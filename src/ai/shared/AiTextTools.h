@@ -17,6 +17,7 @@ bool nextSpeechChunk(const String &s, size_t &offset, int maxChars,
 String stripAudioCues(const String &text);
 String stripRobotTags(const String &text);
 String normalizeFishAudioTags(const String &text);
+bool isFishDocumentedOrAliasedTag(const String &tagLower);
 bool parseUrl(const String &url, String &host, String &path);
 bool containsDevanagari(const String &s);
 String sarvamSttLangCode();

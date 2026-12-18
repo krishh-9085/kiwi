@@ -142,80 +142,133 @@ void triggerPetReaction() {
 Emotion detectVocalEmotion(const String &text) {
   struct VocalTagSpec {
     const char *tag;
-    uint8_t rank;
     Emotion emotion;
   };
   static const VocalTagSpec kVocalTags[] = {
-      // 1. Laughing / Amused
-      {"laugh", 0, EMOTION_LAUGHING},       {"laughs", 0, EMOTION_LAUGHING},
-      {"laughing", 0, EMOTION_LAUGHING},    {"chuckle", 0, EMOTION_LAUGHING},
-      {"chuckles", 0, EMOTION_LAUGHING},    {"chuckling", 0, EMOTION_LAUGHING},
-      {"giggle", 0, EMOTION_LAUGHING},      {"giggles", 0, EMOTION_LAUGHING},
-      {"giggling", 0, EMOTION_LAUGHING},
-      // 2. Crying / Sobbing
-      {"crying", 1, EMOTION_CRYING},        {"cry", 1, EMOTION_CRYING},
-      {"sob", 1, EMOTION_CRYING},           {"sobbing", 1, EMOTION_CRYING},
-      {"crying loudly", 1, EMOTION_CRYING}, {"tears", 1, EMOTION_CRYING},
-      // 3. Anger / Frustration
-      {"angry", 2, EMOTION_ANGRY},          {"furious", 2, EMOTION_ANGRY},
-      {"frustrated", 2, EMOTION_ANGRY},     {"annoyed", 2, EMOTION_ANGRY},
-      {"mad", 2, EMOTION_ANGRY},
-      // 4. Sadness
-      {"sad", 3, EMOTION_SAD},              {"melancholic", 3, EMOTION_SAD},
-      {"gloomy", 3, EMOTION_SAD},           {"heartbroken", 3, EMOTION_SAD},
-      // 5. Excited
-      {"excited", 4, EMOTION_EXCITED},      {"enthusiastic", 4, EMOTION_EXCITED},
-      {"celebration", 4, EMOTION_EXCITED},  {"energetic", 4, EMOTION_EXCITED},
-      // 6. Happy
-      {"happy", 5, EMOTION_HAPPY},          {"delighted", 5, EMOTION_HAPPY},
-      {"satisfied", 5, EMOTION_HAPPY},      {"cheerful", 5, EMOTION_HAPPY},
-      {"joyful", 5, EMOTION_HAPPY},         {"glad", 5, EMOTION_HAPPY},
-      // 7. Shocked / Surprised
-      {"shocked", 6, EMOTION_SURPRISED},
-      {"surprised", 7, EMOTION_SURPRISED},  {"amazed", 7, EMOTION_SURPRISED},
-      {"astonished", 7, EMOTION_SURPRISED}, {"gasp", 7, EMOTION_SURPRISED},
-      {"gasps", 7, EMOTION_SURPRISED},
-      // 8. Scared
-      {"scared", 8, EMOTION_SCARED},        {"fearful", 8, EMOTION_SCARED},
-      {"terrified", 8, EMOTION_SCARED},     {"worried", 8, EMOTION_SCARED},
-      {"frightened", 8, EMOTION_SCARED},
-      // 9. Nervous
-      {"nervous", 9, EMOTION_NERVOUS},      {"anxious", 9, EMOTION_NERVOUS},
-      {"embarrassed", 9, EMOTION_NERVOUS},  {"hesitant", 9, EMOTION_NERVOUS},
-      {"shy", 9, EMOTION_NERVOUS},
-      // 10. Whispering / Soft
-      {"whisper", 10, EMOTION_CUTE},        {"whispers", 10, EMOTION_CUTE},
-      {"whispering", 10, EMOTION_CUTE},     {"soft", 10, EMOTION_CUTE},
-      {"breathy", 10, EMOTION_CUTE},        {"gentle", 10, EMOTION_CUTE},
-      // 11. Relieved / Calm / Sigh -> Happy smile
-      {"calm", 11, EMOTION_HAPPY},          {"relieved", 11, EMOTION_HAPPY},
-      {"peaceful", 11, EMOTION_HAPPY},      {"relaxed", 11, EMOTION_HAPPY},
-      {"sigh", 11, EMOTION_HAPPY},          {"sighs", 11, EMOTION_HAPPY},
-      {"sighing", 11, EMOTION_HAPPY},       {"groan", 11, EMOTION_HAPPY},
-      {"groaning", 11, EMOTION_HAPPY},      {"pant", 11, EMOTION_HAPPY},
-      {"panting", 11, EMOTION_HAPPY},
-      // 12. Proud
-      {"proud", 12, EMOTION_PROUD},         {"confident", 12, EMOTION_PROUD},
-      {"assertive", 12, EMOTION_PROUD},
-      // 13. Bored / Sleepy
-      {"bored", 13, EMOTION_BORED},         {"tired", 13, EMOTION_BORED},
-      {"exhausted", 13, EMOTION_BORED},     {"sleepy", 13, EMOTION_BORED},
-      {"yawn", 13, EMOTION_BORED},
-      // 14. Confused / Curious
-      {"confused", 14, EMOTION_CONFUSED},   {"puzzled", 14, EMOTION_CONFUSED},
-      {"curious", 15, EMOTION_CURIOUS},     {"inquisitive", 15, EMOTION_CURIOUS},
-      // 15. Playful / Expressive
-      {"wink", 16, EMOTION_WINK},           {"winking", 16, EMOTION_WINK},
-      {"smug", 17, EMOTION_SMUG},           {"cool", 18, EMOTION_COOL},
-      {"evil", 19, EMOTION_EVIL},           {"dizzy", 20, EMOTION_DIZZY},
-      {"party", 21, EMOTION_PARTY},         {"hearts", 22, EMOTION_HEARTS},
-      {"lovestruck", 22, EMOTION_HEARTS},   {"love", 22, EMOTION_HEARTS},
-      {"cute", 23, EMOTION_CUTE},
+      // Documented Fish S3 Pro basic emotions (24)
+      {"happy", EMOTION_HAPPY},
+      {"sad", EMOTION_SAD},
+      {"angry", EMOTION_ANGRY},
+      {"excited", EMOTION_EXCITED},
+      {"calm", EMOTION_HAPPY},
+      {"nervous", EMOTION_NERVOUS},
+      {"confident", EMOTION_PROUD},
+      {"surprised", EMOTION_SURPRISED},
+      {"satisfied", EMOTION_HAPPY},
+      {"delighted", EMOTION_EXCITED},
+      {"scared", EMOTION_SCARED},
+      {"worried", EMOTION_NERVOUS},
+      {"upset", EMOTION_SAD},
+      {"frustrated", EMOTION_ANGRY},
+      {"depressed", EMOTION_SAD},
+      {"empathetic", EMOTION_SAD},
+      {"embarrassed", EMOTION_NERVOUS},
+      {"disgusted", EMOTION_ANGRY},
+      {"moved", EMOTION_HEARTS},
+      {"proud", EMOTION_PROUD},
+      {"relaxed", EMOTION_HAPPY},
+      {"grateful", EMOTION_HEARTS},
+      {"curious", EMOTION_CURIOUS},
+      {"sarcastic", EMOTION_SMUG},
+      // Documented Fish S3 Pro advanced emotions (25)
+      {"disdainful", EMOTION_SMUG},
+      {"unhappy", EMOTION_SAD},
+      {"anxious", EMOTION_NERVOUS},
+      {"hysterical", EMOTION_LAUGHING},
+      {"indifferent", EMOTION_BORED},
+      {"uncertain", EMOTION_CONFUSED},
+      {"doubtful", EMOTION_SUSPICIOUS},
+      {"confused", EMOTION_CONFUSED},
+      {"disappointed", EMOTION_SAD},
+      {"regretful", EMOTION_SAD},
+      {"guilty", EMOTION_NERVOUS},
+      {"ashamed", EMOTION_NERVOUS},
+      {"jealous", EMOTION_SUSPICIOUS},
+      {"envious", EMOTION_SUSPICIOUS},
+      {"hopeful", EMOTION_CURIOUS},
+      {"optimistic", EMOTION_HAPPY},
+      {"pessimistic", EMOTION_SAD},
+      {"nostalgic", EMOTION_CUTE},
+      {"lonely", EMOTION_SAD},
+      {"bored", EMOTION_BORED},
+      {"contemptuous", EMOTION_SMUG},
+      {"sympathetic", EMOTION_SAD},
+      {"compassionate", EMOTION_HEARTS},
+      {"determined", EMOTION_PROUD},
+      {"resigned", EMOTION_BORED},
+      // Documented Fish S3 Pro tone markers (6)
+      {"in a hurry tone", EMOTION_EXCITED},
+      {"shouting", EMOTION_ANGRY},
+      {"screaming", EMOTION_SCARED},
+      {"whispering", EMOTION_CUTE},
+      {"soft tone", EMOTION_CUTE},
+      {"emphasis", EMOTION_PROUD},
+      // Documented Fish S3 Pro audio effects (11)
+      {"laughing", EMOTION_LAUGHING},
+      {"chuckling", EMOTION_LAUGHING},
+      {"sobbing", EMOTION_CRYING},
+      {"crying loudly", EMOTION_CRYING},
+      {"sighing", EMOTION_BORED},
+      {"groaning", EMOTION_BORED},
+      {"panting", EMOTION_EXCITED},
+      {"gasping", EMOTION_SURPRISED},
+      {"yawning", EMOTION_BORED},
+      {"snoring", EMOTION_BORED},
+      {"clear throat", EMOTION_CONFUSED},
+      // Documented Fish S3 Pro special effects (3; break/long-break keep current)
+      {"audience laughing", EMOTION_LAUGHING},
+      {"background laughter", EMOTION_LAUGHING},
+      {"crowd laughing", EMOTION_LAUGHING},
+      // Intensity & natural-language extras
+      {"furious", EMOTION_ANGRY},
+      {"terrified", EMOTION_SCARED},
+      {"ecstatic", EMOTION_PARTY},
+      {"interested", EMOTION_CURIOUS},
+      {"mysterious", EMOTION_SUSPICIOUS},
+      // Aliases & Kiwi face-only tags
+      {"laugh", EMOTION_LAUGHING},
+      {"laughs", EMOTION_LAUGHING},
+      {"laughter", EMOTION_LAUGHING},
+      {"chuckle", EMOTION_LAUGHING},
+      {"chuckles", EMOTION_LAUGHING},
+      {"giggle", EMOTION_LAUGHING},
+      {"giggles", EMOTION_LAUGHING},
+      {"giggling", EMOTION_LAUGHING},
+      {"crying", EMOTION_CRYING},
+      {"cry", EMOTION_CRYING},
+      {"sob", EMOTION_CRYING},
+      {"whisper", EMOTION_CUTE},
+      {"whispers", EMOTION_CUTE},
+      {"soft", EMOTION_CUTE},
+      {"breathy", EMOTION_CUTE},
+      {"sigh", EMOTION_BORED},
+      {"sighs", EMOTION_BORED},
+      {"gasp", EMOTION_SURPRISED},
+      {"gasps", EMOTION_SURPRISED},
+      {"pant", EMOTION_EXCITED},
+      {"groan", EMOTION_BORED},
+      {"yawn", EMOTION_BORED},
+      {"snore", EMOTION_BORED},
+      {"hurry", EMOTION_EXCITED},
+      {"hurried", EMOTION_EXCITED},
+      {"shout", EMOTION_ANGRY},
+      {"scream", EMOTION_SCARED},
+      {"wink", EMOTION_WINK},
+      {"winking", EMOTION_WINK},
+      {"smug", EMOTION_SMUG},
+      {"cool", EMOTION_COOL},
+      {"evil", EMOTION_EVIL},
+      {"dizzy", EMOTION_DIZZY},
+      {"party", EMOTION_PARTY},
+      {"hearts", EMOTION_HEARTS},
+      {"love", EMOTION_HEARTS},
+      {"lovestruck", EMOTION_HEARTS},
+      {"cute", EMOTION_CUTE},
+      {"shy", EMOTION_NERVOUS},
+      {"sleepy", EMOTION_BORED},
   };
 
   const char *s = text.c_str();
-  uint8_t bestRank = 255;
-  Emotion bestEmotion = EMOTION_SPEAKING;
   char tok[32];
 
   for (size_t i = 0; s[i] != '\0'; i++) {
@@ -229,7 +282,6 @@ Emotion detectVocalEmotion(const String &text) {
     while (s[j] != '\0' && len < sizeof(tok) - 1) {
       char ch = s[j];
       if (ch == '[' || ch == '(') {
-        // Restart cleanly at inner bracket without skipping it
         i = j - 1;
         break;
       }
@@ -257,21 +309,20 @@ Emotion detectVocalEmotion(const String &text) {
     if (len == 0)
       continue;
     tok[len] = '\0';
+    if (strcmp(tok, "break") == 0 || strcmp(tok, "long-break") == 0 ||
+        strcmp(tok, "pause") == 0 || strcmp(tok, "long pause") == 0) {
+      i = j;
+      continue;
+    }
     for (size_t k = 0; k < sizeof(kVocalTags) / sizeof(kVocalTags[0]); k++) {
       if (strcmp(tok, kVocalTags[k].tag) == 0) {
-        if (kVocalTags[k].rank < bestRank) {
-          bestRank = kVocalTags[k].rank;
-          bestEmotion = kVocalTags[k].emotion;
-          if (bestRank == 0)
-            return bestEmotion;
-        }
-        break;
+        return kVocalTags[k].emotion;
       }
     }
     i = j;
   }
 
-  return bestEmotion;
+  return EMOTION_SPEAKING;
 }
 
 
@@ -334,9 +385,11 @@ void handleQuestion(const String &qIn) {
   lastLatTtsMs = 0;
   lastLatTotalMs = 0;
   robotStateDesc = "Thinking...";
-  addTerminalLog("[LLM] Sending to " +
-                 (llmProvider == "groq" ? groqModel : llmModel) + ": \"" + q +
-                 "\"");
+  const String &activeModel =
+      (llmProvider == "openrouter")
+          ? openrouterModel
+          : (llmProvider == "groq" ? groqModel : llmModel);
+  addTerminalLog("[LLM] Sending to " + activeModel + ": \"" + q + "\"");
 
 #if LLM_STREAM_TTS
   streamSpk.reset(questionStartedAt);

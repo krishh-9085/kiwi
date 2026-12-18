@@ -10,4 +10,5 @@ bool isMusicPaused();
 uint8_t getMusicBufferPercent();
 uint32_t getMusicPlayedSeconds();
 int getLastMusicStreamStatus();
+bool pingMusicBridge();
 bool streamMusicFromBridge(const String &songQuery);

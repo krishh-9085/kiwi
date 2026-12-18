@@ -186,6 +186,40 @@ int getLastMusicStreamStatus() {
   return s_lastHttpStatus.load(std::memory_order_acquire);
 }
 
+static String normalizedMusicBridgeBase() {
+  String base = musicBridgeUrl;
+  base.trim();
+  while (base.endsWith("/"))
+    base.remove(base.length() - 1);
+  return base;
+}
+
+bool pingMusicBridge() {
+  if (!isMusicBridgeConfigured() || WiFi.status() != WL_CONNECTED)
+    return false;
+  String url = normalizedMusicBridgeBase() + "/ping";
+  const bool isHttps = url.startsWith("https://");
+  std::unique_ptr<WiFiClientSecure> tlsClient;
+  WiFiClient plainClient;
+  WiFiClient *clientPtr = &plainClient;
+  if (isHttps) {
+    tlsClient.reset(new WiFiClientSecure());
+    if (!tlsClient)
+      return false;
+    tlsClient->setCACert(kKiwiCloudRootCas);
+    tlsClient->setHandshakeTimeout(3);
+    clientPtr = tlsClient.get();
+  }
+  HTTPClient http;
+  http.setConnectTimeout(2000);
+  http.setTimeout(2500);
+  if (!http.begin(*clientPtr, url))
+    return false;
+  int code = http.GET();
+  http.end();
+  return (code == 200);
+}
+
 static bool looksLikeTextOrHtml(const uint8_t *buf, int len) {
   if (!buf || len < 5)
     return false;

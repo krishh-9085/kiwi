@@ -679,7 +679,8 @@ static bool performTtsHttpPost(const char *tag, const String &url,
         *outHttpStatus = httpStatus;
       if (outQuotaError)
         *outQuotaError = quotaErr;
-      if (quotaErr || (httpStatus >= 400 && httpStatus < 500 && httpStatus != 429)) {
+      if (quotaErr || httpStatus == 429 ||
+          (httpStatus >= 400 && httpStatus < 500)) {
         return false;
       }
       if (attempt == 0 && !cancelRequest) {
@@ -1446,18 +1447,18 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
   bool quotaErr = false;
   bool postOk = performTtsHttpPost("TTS/FishAudio", fishEndpoint, fishKey,
                                    "Authorization: Bearer " + fishKey, body,
-                                   15000, 15000UL, 2500UL, net, host, hs,
+                                   15000, 15000UL, 4000UL, net, host, hs,
                                    serverClosed, false, (maxPlayMs == 0), 12,
                                    extraHdr, &httpStatus, &quotaErr);
-  if (quotaErr) {
+  if (quotaErr || httpStatus == 429) {
     markTtsProviderCooldown(TTS_IDX_FISH, "Fish Audio", httpStatus);
     return 0;
   }
   if (!postOk && httpStatus == 404) {
     markDeadFishModel(activeModel);
   }
-  if (!postOk && !cancelRequest && activeModel != "s3-pro-free" &&
-      !isDeadFishModel("s3-pro-free")) {
+  if (!postOk && !cancelRequest && httpStatus != 429 && httpStatus != 0 &&
+      activeModel != "s3-pro-free" && !isDeadFishModel("s3-pro-free")) {
     Serial.printf(
         "[TTS/Fish] model '%s' failed, retrying with 's3-pro-free' (ref='%s')\n",
         activeModel.c_str(), refId.length() ? refId.c_str() : "(default)");
@@ -1466,10 +1467,10 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
     serverClosed = false;
     postOk = performTtsHttpPost("TTS/FishAudio", fishEndpoint, fishKey,
                                 "Authorization: Bearer " + fishKey, body,
-                                15000, 15000UL, 2500UL, net, host, hs,
+                                15000, 15000UL, 4000UL, net, host, hs,
                                 serverClosed, false, (maxPlayMs == 0), 12,
                                 "model: s3-pro-free\r\n", &httpStatus, &quotaErr);
-    if (quotaErr) {
+    if (quotaErr || httpStatus == 429) {
       markTtsProviderCooldown(TTS_IDX_FISH, "Fish Audio", httpStatus);
       return 0;
     }

@@ -18,7 +18,7 @@ export const INITIAL_FORM = {
   sttmodel: 'saaras:v4',
   groqstturl: 'https://api.groq.com/openai/v1/audio/transcriptions',
   groqsttmodel: 'whisper-large-v3-turbo',
-  stt_trail_ms: 1400,
+  stt_trail_ms: 800,
   stt_noise_k: 2.2,
   stt_rel_k: 0.30,
   stt_max_sil: 2600,

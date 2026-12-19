@@ -187,7 +187,7 @@ static void drawBootFrame(Adafruit_SSD1306 &d, uint32_t t, bool &outSkipped) {
   const int cy = (int)lroundf(baseY);
 
   // Line-draw phase (outward: left eye R->L, right eye L->R)
-  const uint32_t lineDur = s_bootReducedMode ? 0UL : (s_bootShortMode ? 650UL : 900UL);
+  const uint32_t lineDur = s_bootReducedMode ? 0UL : (s_bootShortMode ? 500UL : 950UL);
   if (lineDur > 0 && t < lineDur) {
     const int fullLineW = (int)lroundf(baseW * 1.05f);
     float prog = easeOutCubic((float)t / (float)(lineDur - 40UL));
@@ -211,16 +211,18 @@ static void drawBootFrame(Adafruit_SSD1306 &d, uint32_t t, bool &outSkipped) {
   int gazeDx = 0;
   float blinkScale = 1.0f;
   if (!s_bootReducedMode) {
-    uint32_t postStart = s_bootShortMode ? 1250UL : 3850UL;
+    uint32_t postStart = s_bootShortMode ? 2600UL : 4150UL;
     if (t >= postStart && t < totalMs) {
       uint32_t pt = t - postStart;
-      if (pt < 140UL) {
-        float bp = (float)pt / 70.0f;
+      if (pt < 150UL) {
+        float bp = (float)pt / 75.0f;
         blinkScale = (bp <= 1.0f) ? (1.0f - 0.9f * bp) : (0.1f + 0.9f * (bp - 1.0f));
-      } else if (!s_bootShortMode) {
-        if (pt < 320UL) gazeDx = -3;
-        else if (pt < 480UL) gazeDx = 3;
-        else gazeDx = 0;
+      } else if (pt < 330UL) {
+        gazeDx = -3;
+      } else if (pt < 500UL) {
+        gazeDx = 3;
+      } else {
+        gazeDx = 0;
       }
     }
   }
@@ -236,15 +238,19 @@ static void drawBootFrame(Adafruit_SSD1306 &d, uint32_t t, bool &outSkipped) {
   int mw = 0, mh = 0;
   float mCurve = 0.0f;
   if (wakeShowMouth) {
-    if (!s_bootReducedMode && !s_bootShortMode && t >= 2450UL && t < 3250UL) {
-      float yp = (t < 2750UL)
-                     ? easeInOutCubic((float)(t - 2450UL) / 300.0f)
-                     : (1.0f - easeOutCubic((float)(t - 2750UL) / 500.0f));
+    const uint32_t yawnStart = s_bootShortMode ? 1500UL : 2600UL;
+    const uint32_t yawnEnd = s_bootShortMode ? 2100UL : 3500UL;
+    const uint32_t smileStart = s_bootReducedMode ? 200UL : (s_bootShortMode ? 2600UL : 3500UL);
+    if (!s_bootReducedMode && t >= yawnStart && t < yawnEnd) {
+      uint32_t yawnSpan = yawnEnd - yawnStart;
+      uint32_t riseSpan = yawnSpan * 40 / 100;
+      float yp = (t < yawnStart + riseSpan)
+                     ? easeInOutCubic((float)(t - yawnStart) / (float)riseSpan)
+                     : (1.0f - easeOutCubic((float)(t - (yawnStart + riseSpan)) / (float)(yawnSpan - riseSpan)));
       mw = 1 + (int)lroundf(9.0f * yp);
       mh = 1 + (int)lroundf(7.0f * yp);
-    } else if (t >= (s_bootReducedMode ? 200UL : (s_bootShortMode ? 800UL : 3250UL))) {
-      uint32_t mStart = s_bootReducedMode ? 200UL : (s_bootShortMode ? 800UL : 3250UL);
-      float mp = easeOutCubic((float)(t - mStart) / (s_bootReducedMode ? 500.0f : 600.0f));
+    } else if (t >= smileStart) {
+      float mp = easeOutCubic((float)(t - smileStart) / (s_bootReducedMode ? 500.0f : 500.0f));
       mw = 2 + (int)lroundf(18.0f * mp);
       mh = (mp < 0.25f) ? 1 : 2;
       mCurve = 0.40f * mp;

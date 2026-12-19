@@ -224,7 +224,7 @@ export const API_KEY_FIELDS = [
 ]
 
 export const VAD_FIELDS = [
-  { name: 'stt_trail_ms', label: 'Trailing Silence Cutoff', min: 100, max: 4000, step: 50, unit: 'ms', decimals: 0, hint: 'Default 1400 ms wait after speech finishes.' },
+  { name: 'stt_trail_ms', label: 'Trailing Silence Cutoff', min: 100, max: 4000, step: 50, unit: 'ms', decimals: 0, hint: 'Default 800 ms wait after speech finishes.' },
   { name: 'stt_noise_k', label: 'Noise Floor Multiplier (K_noise)', min: 1.1, max: 10.0, step: 0.1, unit: 'x', decimals: 1, hint: 'Default 2.2x. Speech gate = noiseFloor * K.' },
   { name: 'stt_rel_k', label: 'Relative Peak Multiplier (K_rel)', min: 0.05, max: 1.0, step: 0.05, unit: '', decimals: 2, hint: 'Default 0.30 silence threshold (fraction of peak above noise).' },
   { name: 'stt_max_sil', label: 'Max Silence Hard-Cap', min: 300, max: 6000, step: 100, unit: 'ms', decimals: 0, hint: 'Default 2600 ms hard cutoff.' }

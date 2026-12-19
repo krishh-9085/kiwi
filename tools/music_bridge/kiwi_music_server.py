@@ -271,6 +271,11 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
             return
 
         req_start = time.monotonic()
+        ytdlp_proc: subprocess.Popen | None = None
+        ff_proc: subprocess.Popen | None = None
+        ytdlp_err: list[str] = []
+        ff_err: list[str] = []
+        stop_ev: threading.Event | None = None
         try:
             log(f"[MUSIC] Searching: '{query}' ...")
             watch_url, title, timed_out = resolve_youtube_track(query)
@@ -280,56 +285,48 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
             if not watch_url:
                 self._send_json(404, {"ok": False, "error": "Song not found"})
                 return
-        except Exception:
-            _STREAM_LOCK.release()
-            raise
 
-        log(f"[MUSIC] Streaming (pipe): {title}")
-        ytdlp_cmd = find_ytdlp() + [
-            "--no-playlist",
-            "--no-warnings",
-            "--no-progress",
-            "--quiet",
-            "-f",
-            "bestaudio/best",
-            "-o",
-            "-",
-            watch_url,
-        ]
-        ff_cmd = [
-            ffmpeg_exe,
-            "-nostdin",
-            "-loglevel",
-            "error",
-            "-i",
-            "pipe:0",
-            "-vn",
-            "-acodec",
-            "pcm_s16le",
-            "-f",
-            "s16le",
-            "-ac",
-            "1",
-            "-ar",
-            str(SAMPLE_RATE),
-            "-af",
-            (
-                "highpass=f=180,"
-                "equalizer=f=300:t=q:w=1.0:g=3.5,"
-                "equalizer=f=1500:t=q:w=0.9:g=2.0,"
-                "equalizer=f=5200:t=q:w=1.0:g=4.5,"
-                "lowpass=f=7600,"
-                "acompressor=threshold=-16dB:ratio=3.5:attack=4:release=50:makeup=3dB,"
-                "alimiter=limit=0.92:attack=2:release=25"
-            ),
-            "pipe:1",
-        ]
+            log(f"[MUSIC] Streaming (pipe): {title}")
+            ytdlp_cmd = find_ytdlp() + [
+                "--no-playlist",
+                "--no-warnings",
+                "--no-progress",
+                "--quiet",
+                "-f",
+                "bestaudio/best",
+                "-o",
+                "-",
+                watch_url,
+            ]
+            ff_cmd = [
+                ffmpeg_exe,
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-i",
+                "pipe:0",
+                "-vn",
+                "-acodec",
+                "pcm_s16le",
+                "-f",
+                "s16le",
+                "-ac",
+                "1",
+                "-ar",
+                str(SAMPLE_RATE),
+                "-af",
+                (
+                    "highpass=f=180,"
+                    "equalizer=f=300:t=q:w=1.0:g=3.5,"
+                    "equalizer=f=1500:t=q:w=0.9:g=2.0,"
+                    "equalizer=f=5200:t=q:w=1.0:g=4.5,"
+                    "lowpass=f=7600,"
+                    "acompressor=threshold=-16dB:ratio=3.5:attack=4:release=50:makeup=3dB,"
+                    "alimiter=limit=0.92:attack=2:release=25"
+                ),
+                "pipe:1",
+            ]
 
-        ytdlp_proc: subprocess.Popen | None = None
-        ff_proc: subprocess.Popen | None = None
-        ytdlp_err: list[str] = []
-        ff_err: list[str] = []
-        try:
             ytdlp_proc = subprocess.Popen(
                 ytdlp_cmd,
                 stdout=subprocess.PIPE,
@@ -439,7 +436,7 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             log("[MUSIC] Client disconnected (stopped).")
         finally:
-            if "stop_ev" in locals():
+            if stop_ev is not None:
                 stop_ev.set()
             _stop_proc(ff_proc, "FFMPEG", ff_err)
             _stop_proc(ytdlp_proc, "YTDLP", ytdlp_err)

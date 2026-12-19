@@ -1,0 +1,88 @@
+# Kiwi CI — sirf check, koi deploy/flash nahi, koi secret nahi.
+# 1) firmware: PlatformIO se esp32s3 env compile hota hai ya nahi
+# 2) dashboard-sync: react_ui badla to dashboard_html_gz.h sync hua hai ya nahi
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    name: Firmware build (esp32s3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Cache PlatformIO platform + libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            .pio/libdeps
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            pio-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      # platformio.ini me extra_configs = platformio.local.ini hai,
+      # jo gitignored local file hai. CI me wo nahi hoti, isliye
+      # khaali file bana do taaki build wahi na atke.
+      - name: Create empty local config (CI me local file nahi hoti)
+        run: touch platformio.local.ini
+
+      - name: Build firmware
+        run: pio run -e esp32s3
+
+  dashboard-sync:
+    name: Dashboard header sync check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: react_ui/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install React UI dependencies (lockfile se exact)
+        working-directory: react_ui
+        run: npm ci
+
+      # Sync script khud 'npm run build' chalata hai, phir gzip
+      # (mtime=0, deterministic) karke header likhta hai.
+      - name: Rebuild dashboard header from react_ui
+        run: python tools/web_dev/sync_react_to_cpp.py
+
+      - name: Fail if committed header purana hai
+        run: |
+          if ! git diff --exit-code -- src/web/assets/dashboard_html_gz.h; then
+            echo "::error::react_ui badla hai lekin src/web/assets/dashboard_html_gz.h sync nahi hua."
+            echo "Local me chalao: python tools/web_dev/sync_react_to_cpp.py"
+            echo "Phir badli hui dashboard_html_gz.h commit karke push karo."
+            exit 1
+          fi
+          echo "Dashboard header sync hai."

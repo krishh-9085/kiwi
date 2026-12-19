@@ -674,6 +674,7 @@ void loadConfig() {
       prefs.begin("myrobot", true);
     }
 
+    wakeWordSeedModelIndex(wakeWordModel);
     Serial.printf(
         "[WAKEWORD] Boot config: model=%u (%s), cutoff=%.2f (source=%s)\n",
         (unsigned)wakeWordModel, wakeWordGetModelNameFor(wakeWordModel),
@@ -811,10 +812,10 @@ void loadConfig() {
   if (faceTweenMs < 0 || faceTweenMs > 1000)
     faceTweenMs = FACE_TWEEN_MS;
 
-  // STT Adaptive Endpointer Parameters (default 900ms; adaptive 800ms confident / 1200ms weak)
-  sttTrailingMs = prefs.getInt("stt_trail_ms", 900);
+  // STT Adaptive Endpointer Parameters (default 800ms; adaptive 800ms confident / 1200ms weak)
+  sttTrailingMs = prefs.getInt("stt_trail_ms", 800);
   if (sttTrailingMs < 100 || sttTrailingMs > 4000)
-    sttTrailingMs = 900;
+    sttTrailingMs = 800;
   sttNoiseK = prefs.getFloat("stt_noise_k", 2.2f);
   if (!isfinite(sttNoiseK) || sttNoiseK < 1.1f || sttNoiseK > 10.0f)
     sttNoiseK = 2.2f;
@@ -825,9 +826,12 @@ void loadConfig() {
   if (sttMaxSilenceMs < 300 || sttMaxSilenceMs > 6000)
     sttMaxSilenceMs = 2600;
 
-  if (!prefs.getBool("stt_vad_v4", false)) {
-    if (sttTrailingMs < 800 || sttTrailingMs > 4000)
-      sttTrailingMs = 900;
+  if (!prefs.getBool("stt_vad_v5", false)) {
+    if (sttTrailingMs > 1200 || sttTrailingMs < 800) {
+      Serial.printf("[CONFIG] Migrated legacy stt_trail_ms %d -> 800\n",
+                    sttTrailingMs);
+      sttTrailingMs = 800;
+    }
     if (sttMaxSilenceMs < 2000)
       sttMaxSilenceMs = 2600;
     if (sttRelK <= 0.22f)
@@ -840,6 +844,7 @@ void loadConfig() {
       prefs.putBool("stt_vad_v2", true);
       prefs.putBool("stt_vad_v3", true);
       prefs.putBool("stt_vad_v4", true);
+      prefs.putBool("stt_vad_v5", true);
       prefs.end();
     }
     prefs.begin("myrobot", true);
@@ -1086,7 +1091,7 @@ bool saveConfigImmediate() {
 
   nvsSyncU8(h, "red_mot", reducedMotionEnabled.load() ? 1 : 0, ok, wroteAny);
   nvsSyncU8(h, "ww_en", wakeWordEnabled.load() ? 1 : 0, ok, wroteAny);
-  uint8_t activeWw = wakeWordGetModel();
+  uint8_t activeWw = wakeWordIsInitialized() ? wakeWordGetModel() : wakeWordModel;
   nvsSyncU8(h, "ww_model", activeWw, ok, wroteAny);
   {
     char cutKey[12];

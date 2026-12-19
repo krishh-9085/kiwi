@@ -735,13 +735,10 @@ static bool isExpressiveOnlyAction(const String &cmd) {
 }
 
 static bool hasNegationOrQuestion(const String &qLow) {
-  if (qLow.indexOf('?') >= 0)
-    return true;
-  if (hasWord(qLow, {"dont", "don't", "not", "never", "mat", "nahi", "na",
-                     "kya", "karu", "karun", "should"})) {
+  if (hasWord(qLow, {"dont", "don't", "never", "mat", "nahi", "nahin", "naa"})) {
     return true;
   }
-  if (hasAny(qLow, {"मत", "नहीं", "क्या", "करूं", "करूँ"})) {
+  if (hasAny(qLow, {"band karo", "band kar do", "मत", "नहीं"})) {
     return true;
   }
   return false;
@@ -785,7 +782,8 @@ bool executeRobotAction(const String &actionCmd, ActionSource src,
     String pLow = param;
     pLow.toLowerCase();
     bool isGuarded =
-        (actionType == "sleep" || actionType == "volume" ||
+        (actionType == "sleep" || actionType == "night" ||
+         actionType == "volume" ||
          actionType == "vol" || actionType == "soundlevel" ||
          actionType == "light" || actionType == "led" || actionType == "rgb" ||
          actionType == "music" || actionType == "song" ||

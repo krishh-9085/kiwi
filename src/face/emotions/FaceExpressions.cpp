@@ -411,7 +411,7 @@ void showPetMood(PetMood m, uint32_t ms) {
     flourish = fl;
   }
   EmotionRequest req;
-  req.emotion = EMOTION_PETTED;
+  req.emotion = (m == PET_LOVE) ? EMOTION_CUTE : EMOTION_HAPPY;
   req.intensity = 1.0f;
   req.durationMs = ms;
   req.priority = EMO_PRIO_TOUCH;
@@ -487,7 +487,6 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
       {"scared", EMOTION_SCARED, 4000, nullptr},
       {"suspicious", EMOTION_SUSPICIOUS, 4000, nullptr},
       {"relieved", EMOTION_HAPPY, 4000, soundPetPlayful},
-      {"calm", EMOTION_HAPPY, 4000, soundPetPlayful},
       {"proud", EMOTION_PROUD, 4000, soundPetProud},
       {"dizzy", EMOTION_DIZZY, 4000, nullptr},
       {"lovestruck", EMOTION_HEARTS, 4000, soundPetLove},
@@ -595,7 +594,7 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
       flourish = fl;
     }
     EmotionRequest req;
-    req.emotion = EMOTION_PETTED;
+    req.emotion = (mood == (int)PET_LOVE) ? EMOTION_CUTE : EMOTION_HAPPY;
     req.intensity = 1.0f;
     req.durationMs = (holdMs > 0) ? holdMs : 4000;
     req.priority = EMO_PRIO_LLM;

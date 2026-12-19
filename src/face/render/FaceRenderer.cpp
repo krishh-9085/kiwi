@@ -641,12 +641,12 @@ void drawFace(float soundLevel) {
     float p = clampf((float)(now - s_whisperEnterAt) / 150.0f, 0.0f, 1.0f);
     int slide = (int)lroundf((1.0f - p) * 14.0f);
     int bob = speechActive ? (int)lroundf(swing(now, 240.0f) * 1.0f) : 0;
-    int hx = mx + 6 + slide;
-    int hy = myBase - 9 + bob;
-    // Black outline clearance so left half of mouth remains readable
-    display.fillRoundRect(hx - 1, hy - 1, 13, 19, 4, SSD1306_BLACK);
+    int hx = mx + 10 + slide;
+    int hy = myBase - 7 + bob;
+    // Narrow outline clearance touching mouth right corner so talking mouth (26px) stays >=80% visible
+    display.fillRoundRect(hx, hy - 1, 11, 17, 3, SSD1306_BLACK);
     // Palm (white vertical rounded rect) + 3 finger bumps on top
-    display.fillRoundRect(hx, hy + 2, 11, 15, 3, SSD1306_WHITE);
+    display.fillRoundRect(hx + 1, hy + 2, 10, 14, 3, SSD1306_WHITE);
     display.fillRoundRect(hx + 1, hy - 1, 3, 5, 1, SSD1306_WHITE);
     display.fillRoundRect(hx + 4, hy - 2, 3, 6, 1, SSD1306_WHITE);
     display.fillRoundRect(hx + 7, hy, 3, 4, 1, SSD1306_WHITE);

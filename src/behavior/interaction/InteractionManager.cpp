@@ -92,7 +92,7 @@ void triggerPetReaction() {
     flourishT0 = now;
     flourish = fl;
   }
-  setEmotion(EMOTION_PETTED);
+  setEmotion((pm == PET_LOVE) ? EMOTION_CUTE : EMOTION_HAPPY);
   moodOnPet(1.0f + 0.25f * (float)(s_petStreak - 1));
   emotionAutoReturnAt = millis() + 3500;
 

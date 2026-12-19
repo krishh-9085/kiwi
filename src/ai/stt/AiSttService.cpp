@@ -1119,14 +1119,26 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     float avgLogprob =
         extractVerboseMetric(response, "avg_logprob", false, hasLogprob);
     bool weakAudio = (peakSpeechEnergy < max(1200.0f, noiseFloor * 3.5f));
+    bool weakEchoAudio = (peakSpeechEnergy < max(1200.0f, noiseFloor * 3.5f) * 1.5f);
     String norm = normalizeForHalluc(text);
+    int wordCount = 0;
+    {
+      int wp = 0;
+      while (wp < (int)norm.length()) {
+        while (wp < (int)norm.length() && norm[wp] == ' ')
+          wp++;
+        if (wp >= (int)norm.length())
+          break;
+        wordCount++;
+        while (wp < (int)norm.length() && norm[wp] != ' ')
+          wp++;
+      }
+    }
     const char *dropReason = nullptr;
 
-    if (hasNoSpeech && noSpeechProb > 0.6f) {
-      dropReason = "no_speech_prob";
-    } else if (hasLogprob && avgLogprob < -1.0f) {
-      dropReason = "avg_logprob";
-    } else if (lastLlmAnswer.length() > 0 &&
+    if (hasNoSpeech && noSpeechProb > 0.6f && hasLogprob && avgLogprob < -1.0f) {
+      dropReason = "no_speech_and_low_logprob";
+    } else if (weakEchoAudio && wordCount < 3 && lastLlmAnswer.length() > 0 &&
                wordOverlapRatio(norm, normalizeForHalluc(lastLlmAnswer)) >
                    0.60f) {
       dropReason = "echo_overlap";

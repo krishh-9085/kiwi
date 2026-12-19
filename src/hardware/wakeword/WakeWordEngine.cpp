@@ -886,6 +886,14 @@ bool wakeWordSetModel(uint8_t modelIndex) {
 
 uint8_t wakeWordGetModel() { return s_activeModelIndex.load(); }
 
+bool wakeWordIsInitialized() { return s_interpreter != nullptr; }
+
+void wakeWordSeedModelIndex(uint8_t modelIndex) {
+  if (modelIndex < NUM_WAKE_WORD_MODELS && s_interpreter == nullptr) {
+    s_activeModelIndex.store(modelIndex);
+  }
+}
+
 const char *wakeWordGetModelName() {
   uint8_t idx = s_activeModelIndex.load();
   if (idx < NUM_WAKE_WORD_MODELS) {

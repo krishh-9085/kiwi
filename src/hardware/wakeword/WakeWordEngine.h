@@ -28,6 +28,8 @@ void wakeWordSetEnabled(bool en);
 bool wakeWordSetModel(uint8_t modelIndex);
 bool wakeWordParseModelIndex(const String &arg, uint8_t &outIdx);
 uint8_t wakeWordGetModel();
+bool wakeWordIsInitialized();
+void wakeWordSeedModelIndex(uint8_t modelIndex);
 const char* wakeWordGetModelName();
 const char* wakeWordGetModelNameFor(uint8_t modelIndex);
 float wakeWordGetDefaultCutoff(uint8_t modelIndex);

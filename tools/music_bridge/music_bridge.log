@@ -216,3 +216,149 @@ Error opening input files: Server returned 403 Forbidden (access denied)
 [tls @ 0000027846e165c0] IO error: Error number -10054 occurred
 [tls @ 0000027848f62e80] Error in the pull function.
 [tls @ 0000027848f62e80] IO error: Error number -10054 occurred
+[MUSIC] Searching: 'alva's' ...
+----------------------------------------
+Exception occurred during processing of request from ('192.168.1.3', 61468)
+Traceback (most recent call last):
+  File "C:\Python315\Lib\socketserver.py", line 694, in process_request_thread
+    self.finish_request(request, client_address)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python315\Lib\socketserver.py", line 359, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python315\Lib\socketserver.py", line 763, in __init__
+    self.handle()
+    ~~~~~~~~~~~^^
+  File "C:\Python315\Lib\http\server.py", line 474, in handle
+    self.handle_one_request()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Python315\Lib\http\server.py", line 462, in handle_one_request
+    method()
+    ~~~~~~^^
+  File "D:\PROJECTS\Kiwi\tools\music_bridge\kiwi_music_server.py", line 207, in do_GET
+    audio_url, title = resolve_youtube_audio(query)
+                       ~~~~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "D:\PROJECTS\Kiwi\tools\music_bridge\kiwi_music_server.py", line 147, in resolve_youtube_audio
+    res = subprocess.run(
+        cmd,
+    ...<5 lines>...
+        **_subproc_kwargs(),
+    )
+  File "C:\Python315\Lib\subprocess.py", line 671, in run
+    stdout, stderr = process.communicate(input, timeout=timeout)
+                     ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python315\Lib\subprocess.py", line 1395, in communicate
+    stdout, stderr = self._communicate(input, endtime, timeout)
+                     ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python315\Lib\subprocess.py", line 1830, in _communicate
+    raise TimeoutExpired(self.args, orig_timeout)
+subprocess.TimeoutExpired: Command '['C:\\Python315\\pythonw.exe', '-m', 'yt_dlp', '--no-playlist', '--no-warnings', '-f', 'bestaudio/best', '--get-title', '--get-url', "ytsearch1:alva's"]' timed out after 25 seconds
+----------------------------------------
+[MUSIC] Searching: 'meri ko alfaaz' ...
+[MUSIC] Streaming: Alfaaz - Mashup (Extended Version) | Ishq Sufiyana | Unki Tareef Mein Kahein Kya | Chillout Official
+[HTTP] 192.168.1.3 - "GET /stream?q=meri%20ko%20alfaaz HTTP/1.0" 200 -
+[MUSIC] Client disconnected (stopped).
+[MUSIC] Searching: 'alfa' ...
+[MUSIC] Streaming: Alfaaz (Lyrics) - Hamza Malik & Zain Zohaib
+[HTTP] 192.168.1.3 - "GET /stream?q=alfa HTTP/1.0" 200 -
+[MUSIC] Client disconnected (stopped).
+[MUSIC] Searching: 'alfaz' ...
+[MUSIC] Streaming: Alfaaz (Lyrics) - Hamza Malik & Zain Zohaib
+[HTTP] 192.168.1.3 - "GET /stream?q=alfaz HTTP/1.0" 200 -
+[FFMPEG] [in#0 @ 00000267fc62d180] Error opening input: Server returned 403 Forbidden (access denied)
+Error opening input file https://rr2---sn-xmjpuxa-qxael.googlevideo.com/videoplayback?expire=1797508093&ei=nXcja5nVENH_4-EPxY7d8Qg&ip=2401%3A9640%3A1800%3A8844%3Ae540%3A7b68%3Ab8e2%3A36a&id=o-ADiE21MEPYBBLBCnNSZ3kpY32z8MWbaXnYh5iqRDpmDq&itag=251&source=youtube&requiressl=yes&xpc=EgVo2aDSNQ%3D%3D&cps=974&met=1797486493%2C&mh=A2&mm=18%2C29&mn=sn-xmjpuxa-qxael%2Csn-u1qxac-5i&ms=aub%2Crdu&mv=m&mvi=2&pl=50&rms=aub%2Caub&pcm2=no&initcwndbps=2336875&bui=AZIlyChUQcSOYEK6ZfhUpRhCubF3ccvf0lZDvQtwe2MOyhz4f55AZKya7Ma-RPVmHzoRRplrPbWFMO5d&spc=nfZ8Zkg1Plot1O4Iv_A7co-by06C8KoI93fGb9HW39h6015TxN2L0JlDjaA6FzdM-g&vprv=1&svpuc=1&mime=audio%2Fwebm&rqh=1&gir=yes&clen=3168894&dur=183.401&lmt=1797408787322776&mt=1797486095&fvip=3&epbp=1&keepalive=yes&fexp=51565115%2C52227522&c=VISIONOS&txp=5532234&sparams=expire%2Cei%2Cip%2Cid%2Citag%2Csource%2Crequiressl%2Cxpc%2Cpcm2%2Cbui%2Cspc%2Cvprv%2Csvpuc%2Cmime%2Crqh%2Cgir%2Cclen%2Cdur%2Clmt&sig=AE0s2JYwRQIgLlJaLivG-fOWtGO_Zi4LLDxcfyyHIbwhHXZk6Dp91s0CIQCZSPuB9TWHq_0wuejkHqJoZhgrCqbjbfrkcqN435Yevw%3D%3D&lsparams=cps%2Cmet%2Cmh%2Cmm%2Cmn%2Cms%2Cmv%2Cmvi%2Cpl%2Crms%2Cinitcwndbps&lsig=APaTxxMwRQIgZR1hC1b2Ar07Nfb9ZUoRbRZktvk-uuFJAuaRoiuXcwcCIQD5cO_AZLKhNUNRVVCcVA86XKovCBx0rYsCng9GOvSxQQ%3D%3D.
+Error opening input files: Server returned 403 Forbidden (access denied)
+[MUSIC] Searching: 'alfa song play alfa' ...
+[MUSIC] Streaming: C418 - Alpha (from Minecraft Volume Beta) - Piano Tutorial
+[HTTP] 192.168.1.3 - "GET /stream?q=alfa%20song%20play%20alfa HTTP/1.0" 200 -
+[MUSIC] Client disconnected (stopped).
+[MUSIC] Searching: 'alfaaz' ...
+[MUSIC] Streaming: Alfaaz (Lyrics) - Hamza Malik & Zain Zohaib
+[HTTP] 192.168.1.3 - "GET /stream?q=alfaaz HTTP/1.0" 200 -
+[MUSIC] Client disconnected (stopped).
+[FFMPEG] [tls @ 0000026eb508b300] Error in the pull function.
+[tls @ 0000026eb508b300] IO error: Error number -10054 occurred
+[MUSIC] Searching: 'rang jo lagyo' ...
+[MUSIC] Streaming: Rang Jo Lagyo | Ramaiya Vastavaiya | Girish Kumar, Shruti Haasan |Atif Aslam, Shreya Ghoshal
+[HTTP] 192.168.1.3 - "GET /stream?q=rang%20jo%20lagyo HTTP/1.0" 200 -
+[MUSIC] Client disconnected (stopped).
+========================================================
+  Kiwi Laptop Music Relay Bridge
+  PID: 21280
+  Paste this URL in Kiwi Settings -> Music Bridge URL:
+    http://192.168.1.50:8765
+  ffmpeg: C:\Users\ASUS\AppData\Roaming\Python\Python315\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
+========================================================
+[MUSIC] Searching: 'bae khayali' ...
+[MUSIC] Streaming: Bekhayali Full Song | Kabir Singh | Shahid K,Kiara A|Sandeep Reddy Vanga | Sachet-Parampara | Irshad
+[HTTP] 192.168.1.3 - "GET /stream?q=bae%20khayali HTTP/1.0" 200 -
+[MUSIC] Client disconnected (stopped).
+[MUSIC] Searching: 'heart phase' ...
+[MUSIC] Streaming: The Cardiac Cycle, Animation
+[HTTP] 192.168.1.3 - "GET /stream?q=heart%20phase HTTP/1.0" 200 -
+[MUSIC] Client disconnected (stopped).
+[MUSIC] Searching: 'Mujhe Tum Nazar Se' ...
+[MUSIC] Streaming: Mujhe Tum Nazar Se - Cover by Lisa Mishra and Adarsh Gourav | Mehdi Hassan
+[HTTP] 192.168.1.3 - "GET /stream?q=Mujhe%20Tum%20Nazar%20Se HTTP/1.0" 200 -
+[MUSIC] Client disconnected (stopped).
+[FFMPEG] [tls @ 000002ec5f4bb880] Error in the pull function.
+[tls @ 000002ec5f4bb880] IO error: Error number -10054 occurred
+[MUSIC] Searching: 'mirch masala' ...
+[MUSIC] Streaming: EETHA - Mirch Masala (Music Video) Shraddha K, Akshara S | Shreya G, Madhura D | Ajay-Atul,Amitabh B
+[HTTP] 192.168.1.3 - "GET /stream?q=mirch%20masala HTTP/1.0" 200 -
+[MUSIC] Client disconnected (stopped).
+[MUSIC] Searching: 'arz kia hai by anuf jinn' ...
+[MUSIC] Streaming: Anuv Jain X Lost Stories - Arz Kiya Hai (Official Video) | Coke Studio Bharat
+[HTTP] 192.168.1.3 - "GET /stream?q=arz%20kia%20hai%20by%20anuf%20jinn HTTP/1.0" 200 -
+[FFMPEG] [in#0 @ 000001a4614c0700] Error opening input: Server returned 403 Forbidden (access denied)
+Error opening input file https://rr1---sn-xmjpuxa-qxae7.googlevideo.com/videoplayback?expire=1797602479&ei=T-gka5mbI5jSmNMPt8KF2Qk&ip=2401%3A9640%3A1800%3A8844%3A515a%3A77c1%3Aacc5%3A641d&id=o-ANawVoXhoxbXq4CGvqP1OFzPvNwQr3pxi81JoGBTHMoT&itag=251&source=youtube&requiressl=yes&xpc=EgVo2aDSNQ%3D%3D&cps=1056&met=1797580879%2C&mh=yM&mm=18%2C29&mn=sn-xmjpuxa-qxae7%2Csn-qxa7sn7r&ms=aub%2Crdu&mv=m&mvi=1&pl=50&rms=aub%2Caub&pcm2=no&gcr=in&initcwndbps=2378625&bui=AZIlyChiSw_k8E0ujtZuQC3VRkGABF3xpXG_jyjcS-ENY7ndJIBWw5uZ2KrXCyG5AIW0h3HCkXBvfZqT&spc=nfZ8ZiZ6rwLH79Mii6iM9pLOiAheN1TeZlNj-rXSuQ8T5NQn9vNl3vmwpPUOvXv85Q&vprv=1&svpuc=1&mime=audio%2Fwebm&rqh=1&gir=yes&clen=5498958&dur=305.141&lmt=1793479669501855&mt=1797580421&fvip=2&epbp=1&keepalive=yes&fexp=51565115%2C52227522&c=VISIONOS&txp=5532234&sparams=expire%2Cei%2Cip%2Cid%2Citag%2Csource%2Crequiressl%2Cxpc%2Cpcm2%2Cgcr%2Cbui%2Cspc%2Cvprv%2Csvpuc%2Cmime%2Crqh%2Cgir%2Cclen%2Cdur%2Clmt&sig=AE0s2JYwRAIgQWT2S9fLC7WYM34QxULHPnjSobj5ZsBcZZfq70QiC9ICID_q29Eb33TkFm_UNT6LfEDLKAqILNkDkGFVQmSfNj-I&lsparams=cps%2Cmet%2Cmh%2Cmm%2Cmn%2Cms%2Cmv%2Cmvi%2Cpl%2Crms%2Cinitcwndbps&lsig=APaTxxMwRAIgaHLCz0TuvNFOeSNDVi1XQS_JA4k_x1pg9d-QnX01Mq8CIF5kyQrHr4z1IkzvO5ThQ2DP-NLoDHRpKqcLTkg6rN0Y.
+Error opening input files: Server returned 403 Forbidden (access denied)
+[2026-12-18 13:37:27] ========================================================
+[2026-12-18 13:37:27]   Kiwi Laptop Music Relay Bridge
+[2026-12-18 13:37:27]   PID: 26100
+[2026-12-18 13:37:27]   Paste this URL in Kiwi Settings -> Music Bridge URL:
+[2026-12-18 13:37:27]     http://192.168.1.50:8765
+[2026-12-18 13:37:27]   ffmpeg: C:\Users\ASUS\AppData\Roaming\Python\Python315\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
+[2026-12-18 13:37:27] ========================================================
+[2026-12-18 13:37:28] [HTTP] 127.0.0.1 - "GET /ping HTTP/1.1" 200 -
+[2026-12-18 13:44:13] ========================================================
+[2026-12-18 13:44:13]   Kiwi Laptop Music Relay Bridge
+[2026-12-18 13:44:13]   PID: 14688
+[2026-12-18 13:44:13]   Paste this URL in Kiwi Settings -> Music Bridge URL:
+[2026-12-18 13:44:13]     http://192.168.1.50:8765
+[2026-12-18 13:44:13]   ffmpeg: C:\Users\ASUS\AppData\Roaming\Python\Python315\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
+[2026-12-18 13:44:13] ========================================================
+[2026-12-18 13:44:27] [MUSIC] Searching: 'arz kia hai by anul jain' ...
+[2026-12-18 13:44:30] [MUSIC] Streaming (pipe): Anuv Jain X Lost Stories - Arz Kiya Hai (Official Video) | Coke Studio Bharat
+[2026-12-18 13:44:33] [HTTP] 192.168.1.3 - "GET /stream?q=arz%20kia%20hai%20by%20anul%20jain HTTP/1.0" 200 -
+[2026-12-18 13:45:00] [MUSIC] Client disconnected (stopped).
+[2026-12-18 13:45:00] [YTDLP] % of    5.24MiB at    7.21MiB/s ETA 00:00[download]   2.4% of    5.24MiB at    8.82MiB/s ETA 00:00[download]   4.7% of    5.24MiB at   45.97KiB/s ETA 01:51[download]   5.9% of    5.24MiB at   57.50KiB/s ETA 01:27[download]   8.3% of    5.24MiB at   28.56KiB/s ETA 02:52[download]   9.5% of    5.24MiB at   32.65KiB/s ETA 02:28[download]  11.9% of    5.24MiB at   24.86KiB/s ETA 03:10[download]  13.1% of    5.24MiB at   27.35KiB/s ETA 02:50
+
+ERROR: unable to write data: [Errno 32] Broken pipe
+[2026-12-18 17:19:59] [MUSIC] Searching: 'let's uno' ...
+[2026-12-18 17:20:05] [MUSIC] Streaming (pipe): Let's Play - Uno: The Movie
+[2026-12-18 17:20:08] [HTTP] 192.168.1.3 - "GET /stream?q=let%27s%20uno HTTP/1.0" 200 -
+[2026-12-18 17:20:10] [MUSIC] Client disconnected (stopped).
+[2026-12-18 17:20:11] [YTDLP] at(s): 251
+[download] Destination: -
+[download]   0.0% of  146.09MiB at  Unknown B/s ETA Unknown[download]   0.0% of  146.09MiB at    2.40MiB/s ETA 01:01  [download]   0.0% of  146.09MiB at    4.40MiB/s ETA 00:33[download]   0.0% of  146.09MiB at    8.13MiB/s ETA 00:18[download]   0.0% of  146.09MiB at    5.24MiB/s ETA 00:27[download]   0.0% of  146.09MiB at    6.59MiB/s ETA 00:22[download]   0.1% of  146.09MiB at    1.85MiB/s ETA 01:18
+
+ERROR: unable to write data: [Errno 32] Broken pipe
+[2026-12-18 17:25:39] ========================================================
+[2026-12-18 17:25:39]   Kiwi Laptop Music Relay Bridge
+[2026-12-18 17:25:39]   PID: 22580
+[2026-12-18 17:25:39]   Paste this URL in Kiwi Settings -> Music Bridge URL:
+[2026-12-18 17:25:39]     http://192.168.1.50:8765
+[2026-12-18 17:25:39]   ffmpeg: C:\Users\ASUS\AppData\Roaming\Python\Python315\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
+[2026-12-18 17:25:39] ========================================================
+[2026-12-18 17:28:08] [MUSIC] Searching: 'desi kalakar' ...
+[2026-12-18 17:28:11] [MUSIC] Streaming (pipe): Desi Kalakaar(Lyrics ) - Yo Yo Honey Singh
+[2026-12-18 17:28:14] [MUSIC] Stream failed before first PCM byte for 'desi kalakar'
+[2026-12-18 17:28:14] [HTTP] 192.168.1.3 - "GET /stream?q=desi%20kalakar HTTP/1.0" 502 -
+[2026-12-18 17:28:14] [FFMPEG] [in#0 @ 0000023b15122380] Error opening input: Invalid data found when processing input | Error opening input file pipe:0. | Error opening input files: Invalid data found when processing input
+[2026-12-18 17:28:14] [YTDLP] ERROR: unable to download video data: HTTP Error 403: Forbidden
+[2026-12-18 17:28:26] [MUSIC] Searching: 'Desi Kalakar' ...
+[2026-12-18 17:28:29] [MUSIC] Streaming (pipe): LYRICAL: Desi Kalakaar Full Song with LYRICS | Yo Yo Honey Singh | Sonakshi Sinha
+[2026-12-18 17:28:32] [HTTP] 192.168.1.3 - "GET /stream?q=Desi%20Kalakar HTTP/1.0" 200 -
+[2026-12-18 17:28:40] [MUSIC] Client disconnected (stopped).
+[2026-12-18 17:28:40] [YTDLP] ERROR: unable to write data: [Errno 32] Broken pipe

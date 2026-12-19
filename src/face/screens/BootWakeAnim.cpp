@@ -30,24 +30,27 @@ struct WakeKeyframe {
   WakeEase ease;
 };
 
-// Full first-boot choreography (~4.45s): slow outward line draw -> open -> squint -> yawn -> awake -> blink + gaze
+// Full first-boot choreography (~4.8s): slow outward line draw -> open -> squint -> yawn -> awake -> blink + gaze
 static const WakeKeyframe kFullWakeKeys[] = {
     {0, 0.00f, EASE_LINEAR},
-    {900, 0.00f, EASE_IN_OUT},   // 0..900ms: outward line draw
-    {2050, 0.45f, EASE_IN_OUT},  // opening
-    {2450, 0.22f, EASE_IN_OUT},  // squint
-    {2750, 0.06f, EASE_OUT},     // yawn peak
-    {3250, 0.38f, EASE_OUT},     // yawn out
-    {3850, 1.00f, EASE_LINEAR},  // fully awake
-    {4450, 1.00f, EASE_LINEAR},  // blink + left/right gaze + settle
+    {950, 0.00f, EASE_IN_OUT},   // 0..950ms: outward line draw
+    {2150, 0.45f, EASE_IN_OUT},  // opening
+    {2600, 0.22f, EASE_IN_OUT},  // squint
+    {2950, 0.06f, EASE_OUT},     // yawn peak
+    {3500, 0.38f, EASE_OUT},     // yawn out
+    {4150, 1.00f, EASE_LINEAR},  // fully awake
+    {4800, 1.00f, EASE_LINEAR},  // blink + left/right gaze + settle
 };
 
-// Subsequent-boot crisp version (~1.65s): outward line draw -> open -> quick blink
+// Subsequent-boot lively version (~3.2s): line draw -> slit -> squint -> yawn -> full open -> blink+gaze
 static const WakeKeyframe kShortWakeKeys[] = {
     {0, 0.00f, EASE_LINEAR},
-    {650, 0.00f, EASE_OUT},      // 0..650ms: outward line draw
-    {1250, 1.00f, EASE_LINEAR},  // smooth open
-    {1650, 1.00f, EASE_LINEAR},  // quick wake blink + settle
+    {500, 0.00f, EASE_IN_OUT},   // 0..500ms: outward line draw
+    {1100, 0.35f, EASE_IN_OUT},  // slit open
+    {1500, 0.18f, EASE_IN_OUT},  // squint + slow blink
+    {2100, 0.10f, EASE_OUT},     // yawn (mouth open, LED warm amber)
+    {2600, 1.00f, EASE_OUT},     // full open ease-out
+    {3200, 1.00f, EASE_LINEAR},  // blink-blink, gaze L->R->C, settle
 };
 
 // Reduced-motion mode (~0.80s): direct smooth open, no yawn/gaze
@@ -128,6 +131,10 @@ void bootWakeStart() {
 
   bootStartMs = millis();
   bootState = BootWakeState::Running;
+  Serial.printf("[BOOT] Wake animation started: mode=%s total=%lums\n",
+                s_bootReducedMode ? "reduced"
+                                  : (s_bootShortMode ? "repeat" : "first"),
+                (unsigned long)getBootTotalMs());
 }
 
 bool bootWakeTick() {
@@ -148,7 +155,10 @@ static void drawBootFrame(Adafruit_SSD1306 &d, uint32_t t, bool &outSkipped) {
 
   // Sync RGB LED gently with wake progression (warm amber during yawn)
   if (rgbLedIsEnabled()) {
-    bool inYawn = (!s_bootReducedMode && !s_bootShortMode && t >= 2450UL && t < 3250UL);
+    bool inYawn = s_bootReducedMode
+                      ? false
+                      : (s_bootShortMode ? (t >= 1500UL && t < 2100UL)
+                                         : (t >= 2600UL && t < 3500UL));
     float bri = s_bootReducedMode ? 0.6f : (0.12f + 0.75f * o);
     if (inYawn) {
       rgbLedShow((uint8_t)(220 * bri), (uint8_t)(130 * bri), (uint8_t)(40 * bri));

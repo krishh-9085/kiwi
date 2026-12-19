@@ -200,6 +200,7 @@ void setup() {
         (unsigned)(ESP.getFreePsram() / 1024));
     initMbedTlsPsram();
     initTtsBuffers();
+  initTtsTlsMutex();
   initLlmService();
   } else {
     Serial.println("[PSRAM] Not initialized or not enabled.");
@@ -646,10 +647,11 @@ void loop() {
             preWakeReset();
             audioDrainRxDmaOnly();
             uint32_t settleAt = millis();
-            while ((uint32_t)(millis() - settleAt) < 120UL && !cancelRequest) {
+            while ((uint32_t)(millis() - settleAt) < 400UL && !cancelRequest) {
               pumpUI();
               delay(10);
             }
+            audioDrainRxDmaOnly();
             if (cancelRequest) {
               break;
             }

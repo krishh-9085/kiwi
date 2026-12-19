@@ -253,6 +253,71 @@ static bool isSentenceComplete(const String &s) {
   return false;
 }
 
+static bool isInsideUnclosedTag(const String &s) {
+  int lastOpen = s.lastIndexOf('[');
+  int lastClose = s.lastIndexOf(']');
+  if (lastOpen >= 0 && lastOpen > lastClose)
+    return true;
+  int lastLt = s.lastIndexOf('<');
+  int lastGt = s.lastIndexOf('>');
+  if (lastLt >= 0 && lastLt > lastGt)
+    return true;
+
+  static const char *const kScoped[7] = {
+      "whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful"};
+  int depth = 0;
+  for (int i = 0; i < (int)s.length(); i++) {
+    if (s[i] != '<')
+      continue;
+    int gt = s.indexOf('>', i + 1);
+    if (gt <= i || (gt - i) > 24)
+      continue;
+    String tag = s.substring(i + 1, gt);
+    tag.trim();
+    bool isClose = tag.startsWith("/");
+    if (isClose) {
+      tag.remove(0, 1);
+      tag.trim();
+    }
+    tag.toLowerCase();
+    for (int k = 0; k < 7; k++) {
+      if (tag == kScoped[k]) {
+        if (!isClose)
+          depth++;
+        else if (depth > 0)
+          depth--;
+        break;
+      }
+    }
+    i = gt;
+  }
+  return depth > 0;
+}
+
+static const char *sentenceFlushReason(const String &s, uint32_t chunkAgeMs) {
+  if (s.length() < 16)
+    return nullptr;
+  if (isInsideUnclosedTag(s))
+    return nullptr;
+  if (isSentenceComplete(s))
+    return "sentence";
+  const size_t len = s.length();
+  char last = s[len - 1];
+  char prev = (len >= 2) ? s[len - 2] : '\0';
+  if (len >= 48 &&
+      ((last == ',' || last == ';' || last == ':') ||
+       (last == ' ' && (prev == ',' || prev == ';' || prev == ':')))) {
+    return "clause";
+  }
+  if (last == ' ' && len >= 90) {
+    return "len";
+  }
+  if (last == ' ' && len >= 20 && chunkAgeMs >= 1200UL) {
+    return "time";
+  }
+  return nullptr;
+}
+
 static String cleanSentenceForSpeech(const String &s) {
 
   String out = stripRobotTags(s);
@@ -394,6 +459,7 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
   bool sawFinishReason = false;
   uint32_t sawDoneAt = 0;
   uint32_t tStart = millis();
+  uint32_t chunkFirstTokenAt = 0;
   const uint32_t totalDeadlineStart = tStart;
 
   auto emitDeltaText = [&](const String &txt) -> bool {
@@ -405,21 +471,33 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
     if (onSentence) {
       for (size_t i = 0; i < slice.length(); i++) {
         char ch = slice[i];
+        if (currentSentence.length() == 0) {
+          chunkFirstTokenAt = millis();
+        }
         currentSentence += ch;
-        if ((ch == ' ' || ch == '\n' || ch == '.' || ch == '!' ||
-             ch == '?' || ((uint8_t)ch == 0xA4 && currentSentence.length() >= 3)) &&
-            isSentenceComplete(currentSentence)) {
-          if (cancelRequest)
-            return false;
-          String toSpeak = cleanSentenceForSpeech(currentSentence);
-          if (toSpeak.length() > 0) {
-            anySpokenToStream = true;
-            onSentence(toSpeak, false);
-            tStart = millis(); // Exclude synchronous TTS speech time from idle timeout
+        if (ch == ' ' || ch == '\n' || ch == '.' || ch == '!' ||
+            ch == '?' || ch == ',' || ch == ';' || ch == ':' ||
+            ((uint8_t)ch == 0xA4 && currentSentence.length() >= 3)) {
+          uint32_t ageMs = (chunkFirstTokenAt != 0)
+                               ? (uint32_t)(millis() - chunkFirstTokenAt)
+                               : 0;
+          const char *reason = sentenceFlushReason(currentSentence, ageMs);
+          if (reason != nullptr) {
             if (cancelRequest)
               return false;
+            String toSpeak = cleanSentenceForSpeech(currentSentence);
+            if (toSpeak.length() > 0) {
+              Serial.printf("[STREAM] flush reason=%s len=%u\n", reason,
+                            (unsigned)toSpeak.length());
+              anySpokenToStream = true;
+              onSentence(toSpeak, false);
+              tStart = millis(); // Exclude synchronous TTS speech time from idle timeout
+              if (cancelRequest)
+                return false;
+            }
+            currentSentence = "";
+            chunkFirstTokenAt = 0;
           }
-          currentSentence = "";
         }
       }
     }
@@ -933,6 +1011,54 @@ static float getPersonalityTemperature() {
   return 0.7f; // friendly, custom, or default
 }
 
+static constexpr uint32_t kDeadLlmModelTtlMs = 10UL * 60UL * 1000UL;
+struct DeadLlmEntry {
+  String key;
+  uint32_t markedAt = 0;
+};
+static DeadLlmEntry s_deadLlmModels[12];
+static int s_deadLlmCount = 0;
+
+static bool isDeadLlmModel(const char *prov, const String &model) {
+  if (!prov || model.length() == 0)
+    return false;
+  String key = String(prov) + ":" + model;
+  uint32_t now = millis();
+  for (int i = 0; i < s_deadLlmCount; i++) {
+    if (s_deadLlmModels[i].key == key) {
+      if ((uint32_t)(now - s_deadLlmModels[i].markedAt) < kDeadLlmModelTtlMs) {
+        return true;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+static void markDeadLlmModel(const char *prov, const String &model) {
+  if (!prov || model.length() == 0)
+    return;
+  String key = String(prov) + ":" + model;
+  uint32_t now = millis();
+  for (int i = 0; i < s_deadLlmCount; i++) {
+    if (s_deadLlmModels[i].key == key) {
+      s_deadLlmModels[i].markedAt = now;
+      return;
+    }
+  }
+  if (s_deadLlmCount < 12) {
+    s_deadLlmModels[s_deadLlmCount++] = {key, now};
+    Serial.printf("[LLM] Marked dead model (TTL 10m, 404): %s\n", key.c_str());
+  }
+}
+
+void clearDeadLlmModels() {
+  if (s_deadLlmCount > 0) {
+    s_deadLlmCount = 0;
+    Serial.println("[LLM] Cleared dead-model cache");
+  }
+}
+
 static String askGeminiInternal(const String &question, SentenceCallback onSentence,
                                 bool includeHistory, bool *outTruncated,
                                 bool singleAttempt = false) {
@@ -1003,23 +1129,11 @@ static String askGeminiInternal(const String &question, SentenceCallback onSente
     outPlainBody = prefix + "}}";
   };
 
-  static String s_deadGeminiModels[6];
-  static int s_deadGeminiCount = 0;
   auto isDeadGeminiModel = [&](const String &m) -> bool {
-    for (int i = 0; i < s_deadGeminiCount; i++) {
-      if (s_deadGeminiModels[i] == m)
-        return true;
-    }
-    return false;
+    return isDeadLlmModel("GEMINI", m);
   };
   auto markDeadGeminiModel = [&](const String &m) {
-    if (m.length() == 0 || isDeadGeminiModel(m))
-      return;
-    if (s_deadGeminiCount < 6) {
-      s_deadGeminiModels[s_deadGeminiCount++] = m;
-      Serial.printf("[GEMINI] Marked dead model for this boot (404): %s\n",
-                    m.c_str());
-    }
+    markDeadLlmModel("GEMINI", m);
   };
 
   auto runGeminiModel = [&](const String &m, int &outStatus) -> String {
@@ -1086,31 +1200,6 @@ static String askGeminiInternal(const String &question, SentenceCallback onSente
     }
   }
   return out;
-}
-
-static String s_deadLlmModels[10];
-static int s_deadLlmCount = 0;
-
-static bool isDeadLlmModel(const char *prov, const String &model) {
-  if (!prov || model.length() == 0)
-    return false;
-  String key = String(prov) + ":" + model;
-  for (int i = 0; i < s_deadLlmCount; i++) {
-    if (s_deadLlmModels[i] == key)
-      return true;
-  }
-  return false;
-}
-
-static void markDeadLlmModel(const char *prov, const String &model) {
-  if (!prov || model.length() == 0 || isDeadLlmModel(prov, model))
-    return;
-  if (s_deadLlmCount < 10) {
-    String key = String(prov) + ":" + model;
-    s_deadLlmModels[s_deadLlmCount++] = key;
-    Serial.printf("[LLM] Marked dead model for this boot (404): %s\n",
-                  key.c_str());
-  }
 }
 
 static String askOpenAiCompatInternal(const char *tag, const String &endpoint,

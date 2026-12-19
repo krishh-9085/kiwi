@@ -4,6 +4,8 @@
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
 #include "ai/llm/AiChatHistory.h"
+#include "ai/llm/AiLlmService.h"
+#include "ai/tts/AiTtsService.h"
 #include "face/core/FaceDisplay.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/peripherals/RgbLed.h"
@@ -637,14 +639,26 @@ void handleSave() {
     wakeWordEnabled = parsePortalBool(in.arg("ww_en"));
     wakeWordSetEnabled(wakeWordEnabled);
   }
-  // P3: Apply ww_model BEFORE ww_cutoff
+  // P3: Apply ww_model BEFORE ww_cutoff; never preset global before switch succeeds
   bool wwModelChanged = false;
   if (in.has("ww_model")) {
-    uint8_t mIdx = wakeWordModel;
+    uint8_t prevModel = wakeWordGetModel();
+    uint8_t mIdx = prevModel;
     if (wakeWordParseModelIndex(in.arg("ww_model"), mIdx)) {
-      wwModelChanged = (mIdx != wakeWordModel);
-      wakeWordModel = mIdx;
-      wakeWordSetModel(wakeWordModel);
+      if (mIdx != prevModel) {
+        if (!wakeWordSetModel(mIdx)) {
+          wakeWordModel = wakeWordGetModel();
+          Serial.printf("[PORTAL] Wake-word model switch to %u failed; keeping %u\n",
+                        (unsigned)mIdx, (unsigned)wakeWordModel);
+          server.send(500, "application/json",
+                      "{\"ok\":false,\"error\":\"Wake-word model switch failed\"}");
+          return;
+        }
+        wwModelChanged = true;
+        wakeWordModel = mIdx;
+      } else {
+        wakeWordModel = prevModel;
+      }
     }
   }
   if (in.has("ww_cutoff")) {
@@ -654,14 +668,16 @@ void handleSave() {
                   "{\"ok\":false,\"error\":\"Invalid ww_cutoff (expected 0.10..0.99)\"}");
       return;
     }
-    if (wwModelChanged) {
+    bool explicitCutoff = (in.has("ww_cutoff_explicit") &&
+                           in.arg("ww_cutoff_explicit") == "1");
+    if (wwModelChanged && !explicitCutoff) {
       Serial.printf(
           "[PORTAL] Ignoring stale ww_cutoff=%.2f on model switch (keeping %.2f)\n",
           c, wakeWordCutoff);
     } else {
       wakeWordCutoff = c;
       wakeWordSetSensitivity(wakeWordCutoff);
-      wakeWordPersistCutoff(wakeWordModel, wakeWordCutoff);
+      wakeWordPersistCutoff(wakeWordGetModel(), wakeWordCutoff);
     }
   }
   if (in.has("ww_gain")) {
@@ -1021,6 +1037,8 @@ void handleSave() {
     return;
   }
 
+  clearDeadLlmModels();
+  clearDeadTtsModels();
   if (wifiChanged || hostChanged) {
     server.send(
         200, "application/json",

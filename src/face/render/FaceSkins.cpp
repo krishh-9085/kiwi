@@ -195,7 +195,7 @@ static void drawKiwiStyleEye(Emotion emotion, int cx, int cy, int x0, int x1, in
   if (rBottom * 2 > h)
     rBottom = h / 2;
 
-  // Outer sclera: flat top edge, rounded lower edge
+  // Outer sclera: flat top edge, rounded lower edge (byte-identical Classic)
   display.fillRect(x0, top, w, h - rBottom, SSD1306_WHITE);
   display.fillRoundRect(x0, bot - rBottom * 2, w, rBottom * 2, rBottom,
                         SSD1306_WHITE);
@@ -270,37 +270,24 @@ void drawEyeWithSkin(EyeSkin skin, Emotion emotion, PetMood pm, int cx, int cy,
   int top = cy - h / 2;
   int bot = top + h;
 
-  bool isHeartMood =
-      (h > 3) && (emotion == EMOTION_HEARTS ||
-                  (emotion == EMOTION_PETTED && pm == PET_LOVE));
-
-  // Crisp happy/wink closure only once the cheek has nearly closed the eye
-  // opening, avoiding a sudden 1-frame jump to a flat rectangular bar.
-  if (!isHeartMood && h > 3 &&
+  // Hard design rule: no heart-shaped eyes or ^ ^ arches in sustained emotions.
+  // Cheek closure renders a crisp rectangular slit bar across both skins.
+  if (h > 3 &&
       ((h - cheek <= 6 && cheek >= 9) || (cheek >= (h * 45) / 100 && h <= 14))) {
-    if (skin == SKIN_KIWI) {
-      int barH = (h <= 16) ? 4 : 5;
-      display.fillRoundRect(x0, cy - barH / 2 - 1, w, barH, 1, SSD1306_WHITE);
-      return;
-    }
-    drawHappyWinkArch(cx, cy, w, h, false);
+    int barH = (h <= 16) ? 4 : 5;
+    int barR = (skin == SKIN_EMO) ? (barH / 2) : 1;
+    display.fillRoundRect(x0, cy - barH / 2 - 1, w, barH, barR, SSD1306_WHITE);
     return;
   }
 
-  if (isHeartMood) {
-    drawSkinHeartEye(cx, cy, w, h, false);
-    return;
-  }
-
-  // 1. KIWI EYES (Desk Buddy)
+  // 1. KIWI EYES (Classic Desk Buddy — flat-top rect)
   if (skin == SKIN_KIWI) {
     drawKiwiStyleEye(emotion, cx, cy, x0, x1, top, bot, w, h, r, lidIn, lidOut,
                      cheek, isLeft, glint);
     return;
   }
 
-  // 2. EMO-STYLE: Large solid rounded-rectangular eyes, no pupils, with
-  // prominent corner radius
+  // 2. EMO-STYLE: Large solid rounded-rectangular eyes, no pupils
   if (skin == SKIN_EMO) {
     drawEmoEyeForState(emotion, pm, cx, cy, w, h, r, lidIn, lidOut, cheek,
                        isLeft, glint);

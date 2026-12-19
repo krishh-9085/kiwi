@@ -497,6 +497,20 @@ bool isFishDocumentedOrAliasedTag(const String &tagLower) {
   return mapSupportedFishTag(tagLower) != nullptr;
 }
 
+String getFishDocumentedCuesPromptList() {
+  String out;
+  out.reserve(960);
+  const size_t n = sizeof(FISH_DOCUMENTED_TAGS) / sizeof(FISH_DOCUMENTED_TAGS[0]);
+  for (size_t i = 0; i < n; i++) {
+    if (i > 0)
+      out += ' ';
+    out += '[';
+    out += FISH_DOCUMENTED_TAGS[i];
+    out += ']';
+  }
+  return out;
+}
+
 String normalizeFishAudioTags(const String &text) {
   if (text.indexOf('[') < 0 && text.indexOf('(') < 0)
     return text;
@@ -911,6 +925,10 @@ bool nextSpeechChunk(const String &s, size_t &offset, int maxChars,
   size_t lastSpace = (size_t)-1;
   int lastOpenBr = -1;
   int lastCloseBr = -1;
+  int lastOpenAng = -1;
+  int lastCloseAng = -1;
+  int scopedDepth = 0;
+  int openScopedStart = -1;
 
   while (i < len && n < maxChars) {
     unsigned char c = (unsigned char)s[i];
@@ -923,6 +941,32 @@ bool nextSpeechChunk(const String &s, size_t &offset, int maxChars,
       lastOpenBr = (int)i;
     else if (c == ']')
       lastCloseBr = (int)i;
+    else if (c == '<') {
+      lastOpenAng = (int)i;
+      int gt = s.indexOf('>', (int)i + 1);
+      if (gt > (int)i && (gt - (int)i) <= 24) {
+        String tag = s.substring((int)i + 1, gt);
+        tag.trim();
+        bool isClose = tag.startsWith("/");
+        if (isClose) {
+          tag.remove(0, 1);
+          tag.trim();
+        }
+        tag.toLowerCase();
+        if (findFishScopedTagId(tag) >= 0) {
+          if (!isClose) {
+            if (scopedDepth == 0)
+              openScopedStart = (int)i;
+            scopedDepth++;
+          } else if (scopedDepth > 0) {
+            scopedDepth--;
+            if (scopedDepth == 0)
+              openScopedStart = -1;
+          }
+        }
+      }
+    } else if (c == '>')
+      lastCloseAng = (int)i;
 
     if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
       lastSpace = i;
@@ -955,6 +999,14 @@ bool nextSpeechChunk(const String &s, size_t &offset, int maxChars,
     }
     if (lastOpenBr > lastCloseBr && (size_t)lastOpenBr > start) {
       cut = (size_t)lastOpenBr;
+    }
+    if (lastOpenAng > lastCloseAng && (size_t)lastOpenAng > start &&
+        (size_t)lastOpenAng < cut) {
+      cut = (size_t)lastOpenAng;
+    }
+    if (scopedDepth > 0 && openScopedStart > (int)start &&
+        (size_t)openScopedStart < cut) {
+      cut = (size_t)openScopedStart;
     }
   }
 
@@ -1243,5 +1295,81 @@ String cleanTranscribedQuestion(const String &rawQ) {
   }
 
   q.trim();
+
+  // Safety-net dedupe: if the exact same >=3-word sentence is repeated twice
+  // (split on . ? ! or Devanagari ।, with or without space), keep one copy.
+  if (q.length() >= 12) {
+    auto normRepeatHalf = [](const String &in) -> String {
+      String s = in;
+      s.trim();
+      s.toLowerCase();
+      String out;
+      out.reserve(s.length());
+      bool lastSp = true;
+      for (size_t i = 0; i < s.length(); i++) {
+        char c = s[i];
+        if (c == '.' || c == '?' || c == '!' || c == ',' || c == ';' ||
+            c == ':' || c == '"' || c == '\'')
+          continue;
+        if (i + 2 < s.length() && (uint8_t)s[i] == 0xE0 &&
+            (uint8_t)s[i + 1] == 0xA5 && (uint8_t)s[i + 2] == 0xA4) {
+          i += 2;
+          continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+          if (!lastSp) {
+            out += ' ';
+            lastSp = true;
+          }
+        } else {
+          out += c;
+          lastSp = false;
+        }
+      }
+      out.trim();
+      return out;
+    };
+    auto countWords = [](const String &s) -> int {
+      int w = 0;
+      bool inW = false;
+      for (size_t i = 0; i < s.length(); i++) {
+        bool sp = (s[i] == ' ');
+        if (!sp && !inW) {
+          w++;
+          inW = true;
+        } else if (sp) {
+          inW = false;
+        }
+      }
+      return w;
+    };
+    for (size_t i = 0; i < q.length(); i++) {
+      char c = q[i];
+      size_t endPos = 0;
+      if (c == '.' || c == '?' || c == '!') {
+        endPos = i + 1;
+      } else if (i + 2 < q.length() && (uint8_t)q[i] == 0xE0 &&
+                 (uint8_t)q[i + 1] == 0xA5 && (uint8_t)q[i + 2] == 0xA4) {
+        endPos = i + 3;
+        i += 2;
+      }
+      if (endPos == 0 || endPos >= q.length())
+        continue;
+      String leftRaw = q.substring(0, endPos);
+      String rightRaw = q.substring(endPos);
+      leftRaw.trim();
+      rightRaw.trim();
+      if (!leftRaw.length() || !rightRaw.length())
+        continue;
+      String leftNorm = normRepeatHalf(leftRaw);
+      String rightNorm = normRepeatHalf(rightRaw);
+      if (leftNorm == rightNorm && countWords(leftNorm) >= 3) {
+        q = leftRaw;
+        Serial.println("[STT] deduped repeated transcript");
+        break;
+      }
+    }
+  }
+
   return q;
 }

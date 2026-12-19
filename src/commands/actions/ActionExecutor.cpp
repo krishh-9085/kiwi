@@ -781,6 +781,26 @@ bool executeRobotAction(const String &actionCmd, ActionSource src,
   Serial.printf("[ACTION] Dispatching (src=%d): type='%s' param='%s'\n",
                 (int)src, actionType.c_str(), param.c_str());
 
+  if (src == ACT_SRC_USER_VOICE && hasNegationOrQuestion(qLow)) {
+    String pLow = param;
+    pLow.toLowerCase();
+    bool isGuarded =
+        (actionType == "sleep" || actionType == "volume" ||
+         actionType == "vol" || actionType == "soundlevel" ||
+         actionType == "light" || actionType == "led" || actionType == "rgb" ||
+         actionType == "music" || actionType == "song" ||
+         actionType == "play_music" ||
+         ((actionType == "timer" || actionType == "reminder") &&
+          !pLow.startsWith("cancel") && !pLow.startsWith("stop") &&
+          !pLow.startsWith("clear") && !pLow.startsWith("list")));
+    if (isGuarded) {
+      Serial.printf("[ACTION] blocked by negation/question: %s\n",
+                    actionType.c_str());
+      addTerminalLog("[ACTION] blocked by negation/question: " + actionType);
+      return false;
+    }
+  }
+
   // 1. VOLUME CONTROL
   if (actionType == "volume" || actionType == "vol" ||
       actionType == "soundlevel") {

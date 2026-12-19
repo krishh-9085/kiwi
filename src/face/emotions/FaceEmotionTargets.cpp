@@ -288,20 +288,25 @@ void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.pupilScale = 0.6f;
     break;
   case EMOTION_ERROR:
-    setFace(30, 26, 32, 30, 4, 0, 8);
+    // Max lid-height asymmetry + wavy mouth (rectangular eyes, no X/spiral)
+    setFace(32, 28, 32, 30, 5, 0, 10);
+    faceTgt.hR = 0.62f;
+    faceTgt.lidInR = 10.0f;
+    faceTgt.lidOutR = 2.0f;
     faceTgt.mouthW = 18;
     faceTgt.mouthH = 3;
-    faceTgt.mouthCurve = -0.4f;
+    faceTgt.mouthCurve = -0.45f;
     faceTgt.mouthStyle = MOUTH_WAVY;
-    faceTgt.pupilScale = 0.80f;
+    faceTgt.pupilScale = 0.78f;
     break;
   case EMOTION_SURPRISED:
+    // Big rect + SMALL pupil + round O mouth
     setFace(40, 42, 32, 26, 8);
     faceTgt.glint = 1;
     faceTgt.mouthW = 10;
     faceTgt.mouthH = 8;
     faceTgt.mouthCurve = 0.0f;
-    faceTgt.pupilScale = 1.28f;
+    faceTgt.pupilScale = 0.68f;
     break;
   case EMOTION_WINK:
     setFace(34, 32, 30, 29, 6);
@@ -352,15 +357,14 @@ void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.pupilScale = 0.88f;
     break;
   case EMOTION_LAUGHING:
-    // Open happy squinted eyes (cheeks pushed up, gleaming pupils visible,
-    // no crinkle lines or closed bars)
-    setFace(35, 25, 30, 28, 6, 0, 0, 8, 0.0f);
-    faceTgt.glint = 1;
+    // Squeezed thin rectangular slits + tongue + blush
+    setFace(36, 12, 30, 28, 4, 0, 0, 6, 0.55f);
+    faceTgt.glint = 0;
     faceTgt.mouthW = 28;
-    faceTgt.mouthH = 6;
-    faceTgt.mouthCurve = 0.85f;
+    faceTgt.mouthH = 7;
+    faceTgt.mouthCurve = 0.90f;
     faceTgt.mouthStyle = MOUTH_TONGUE;
-    faceTgt.pupilScale = 1.15f;
+    faceTgt.pupilScale = 1.0f;
     break;
   case EMOTION_SCARED:
     setFace(38, 42, 32, 27, 8, 1, 5);
@@ -405,29 +409,33 @@ void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.pupilScale = 0.75f;
     break;
   case EMOTION_CRYING:
-    setFace(33, 27, 29, 28, 7, 1, 8, 5, 0.45f);
+    // Closed droopy rectangular slits + crying mouth
+    setFace(34, 5, 29, 29, 2, 0, 2, 0, 0.55f);
     faceTgt.gazeLock = true;
     faceTgt.lockY = 3;
-    faceTgt.mouthW = 20;
-    faceTgt.mouthH = 5;
-    faceTgt.mouthCurve = -0.85f;
-    faceTgt.pupilScale = 1.18f;
+    faceTgt.mouthW = 22;
+    faceTgt.mouthH = 6;
+    faceTgt.mouthCurve = -0.90f;
+    faceTgt.pupilScale = 1.0f;
     break;
   case EMOTION_HEARTS:
-    setFace(32, 30, 30, 27, 7);
+    // Big rect + big pupil + blush + cat mouth (NO heart-shaped eyes)
+    setFace(38, 38, 30, 27, 8, 0, 0, 0, 0.70f);
     faceTgt.glint = 1;
-    faceTgt.blush = 0.50f;
     faceTgt.mouthW = 18;
-    faceTgt.mouthH = 2;
+    faceTgt.mouthH = 3;
     faceTgt.mouthCurve = 0.65f;
-    faceTgt.pupilScale = 1.25f;
+    faceTgt.mouthStyle = MOUTH_CAT;
+    faceTgt.pupilScale = 1.32f;
     break;
   case EMOTION_DEAD:
-    setFace(34, 30, 31, 27, 6);
-    faceTgt.headTilt = 1.5f;
-    faceTgt.mouthW = 22;
-    faceTgt.mouthH = 3;
+    // Closed rectangular slits + tilt (no sustained X eyes)
+    setFace(34, 3, 31, 31, 1);
+    faceTgt.headTilt = 2.0f;
+    faceTgt.mouthW = 20;
+    faceTgt.mouthH = 4;
     faceTgt.mouthCurve = 0.0f;
+    faceTgt.mouthStyle = MOUTH_TONGUE;
     faceTgt.mouthY = 1;
     break;
   case EMOTION_COOL:
@@ -448,7 +456,10 @@ void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.pupilScale = 1.15f;
     break;
   case EMOTION_PARTY:
-    setFace(38, 36, 31, 27, 7, 0, 0, 12, 0.7f);
+    // Asymmetry: left slit, right wide-open + tongue + blush
+    setFace(36, 14, 31, 27, 6, 0, 0, 4, 0.70f);
+    faceTgt.hR = 2.4f;
+    faceTgt.cheekR = 0;
     faceTgt.glint = 1;
     faceTgt.mouthW = 28;
     faceTgt.mouthH = 6;
@@ -474,6 +485,63 @@ void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.mouthCurve = 0.5f;
     faceTgt.mouthStyle = MOUTH_CAT;
     faceTgt.pupilScale = 1.35f;
+    break;
+  case EMOTION_WHISPER:
+    // Side-glance, one eye squint, small O mouth, lean-in
+    setFace(34, 24, 31, 30, 7, 1, 2);
+    faceTgt.gazeLock = true;
+    faceTgt.lockX = 5;
+    faceTgt.lockY = 1;
+    faceTgt.headTilt = 2.0f;
+    faceTgt.mouthW = 8;
+    faceTgt.mouthH = 6;
+    faceTgt.mouthCurve = 0.0f;
+    faceTgt.mouthStyle = MOUTH_NORMAL;
+    faceTgt.pupilScale = 1.12f;
+    break;
+  case EMOTION_CALM:
+    // Half-closed eyes, soft smile, serene posture
+    setFace(34, 18, 32, 32, 8);
+    faceTgt.blush = 0.25f;
+    faceTgt.mouthW = 18;
+    faceTgt.mouthH = 2;
+    faceTgt.mouthCurve = 0.45f;
+    faceTgt.mouthStyle = MOUTH_NORMAL;
+    faceTgt.pupilScale = 1.0f;
+    break;
+  case EMOTION_TIRED:
+    // Asymmetric lids, yawn mouth, sleepy droop
+    setFace(34, 13, 33, 31, 7, 0, 2);
+    faceTgt.headTilt = -2.2f;
+    faceTgt.mouthW = 14;
+    faceTgt.mouthH = 8;
+    faceTgt.mouthCurve = -0.15f;
+    faceTgt.mouthStyle = MOUTH_NORMAL;
+    faceTgt.pupilScale = 0.85f;
+    break;
+  case EMOTION_SHY:
+    // Promoted from PET_SHY: blush hatch, gaze avert + tilt
+    setFace(32, 26, 30, 32, 6, 0, 5, 0, 1.0f);
+    faceTgt.gazeLock = true;
+    faceTgt.lockX = -5;
+    faceTgt.lockY = 4;
+    faceTgt.headTilt = -2.0f;
+    faceTgt.mouthW = 14;
+    faceTgt.mouthH = 2;
+    faceTgt.mouthCurve = 0.4f;
+    faceTgt.mouthStyle = MOUTH_CAT;
+    faceTgt.pupilScale = 1.20f;
+    break;
+  case EMOTION_CARING:
+    // Soft inner brows, large pupils, light blush, gentle smile
+    setFace(38, 36, 31, 29, 8, 2, 0, 0, 0.55f);
+    faceTgt.glint = 1;
+    faceTgt.headTilt = 1.6f;
+    faceTgt.mouthW = 20;
+    faceTgt.mouthH = 3;
+    faceTgt.mouthCurve = 0.65f;
+    faceTgt.mouthStyle = MOUTH_NORMAL;
+    faceTgt.pupilScale = 1.32f;
     break;
   case EMOTION_PETTED:
     switch (pm) {

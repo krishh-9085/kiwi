@@ -10,3 +10,4 @@ String askLLM(const String &prompt, SentenceCallback onSentence = nullptr,
               bool allowFailover = true);
 String getLastLlmError();
 void prewarmGeminiTlsAsync();
+void clearDeadLlmModels();

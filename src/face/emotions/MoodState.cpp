@@ -88,6 +88,21 @@ Mood moodForEmotion(Emotion e, float intensity) {
   case EMOTION_CUTE:
     base = {0.75f, 0.48f};
     break;
+  case EMOTION_WHISPER:
+    base = {0.25f, 0.22f};
+    break;
+  case EMOTION_CALM:
+    base = {0.52f, 0.12f};
+    break;
+  case EMOTION_TIRED:
+    base = {-0.28f, 0.08f};
+    break;
+  case EMOTION_SHY:
+    base = {0.42f, 0.36f};
+    break;
+  case EMOTION_CARING:
+    base = {0.80f, 0.35f};
+    break;
   case EMOTION_HEARTS:
   case EMOTION_PETTED:
     base = {0.88f, 0.62f};

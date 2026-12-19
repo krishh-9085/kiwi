@@ -33,6 +33,7 @@ const char* wakeWordGetModelNameFor(uint8_t modelIndex);
 float wakeWordGetDefaultCutoff(uint8_t modelIndex);
 void wakeWordPersistCutoff(uint8_t modelIndex, float cutoff);
 float wakeWordLoadCutoffForModel(uint8_t modelIndex, const char **outSource = nullptr);
+float wakeWordGetCachedCutoffForModel(uint8_t modelIndex);
 
 // Check if currently actively listening on mic
 bool wakeWordIsListening();

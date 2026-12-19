@@ -93,6 +93,7 @@ TtsProsody ttsComputeProsodyForMood(Emotion e, float valence, float arousal) {
   case EMOTION_HAPPY:
   case EMOTION_CUTE:
   case EMOTION_HEARTS:
+  case EMOTION_CARING:
     rate = fmaxf(rate, 1.03f);
     pitch = fmaxf(pitch, 0.8f);
     break;
@@ -100,6 +101,8 @@ TtsProsody ttsComputeProsodyForMood(Emotion e, float valence, float arousal) {
   case EMOTION_CRYING:
   case EMOTION_BORED:
   case EMOTION_SLEEPING:
+  case EMOTION_TIRED:
+  case EMOTION_CALM:
     rate = fminf(rate, 0.93f);
     pitch = fminf(pitch, -1.2f);
     break;

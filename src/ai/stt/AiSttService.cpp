@@ -1,5 +1,6 @@
 #include "ai/stt/AiSttUpload.h"
 #include "ai/stt/AiSttService.h"
+#include "ai/tts/AiTtsService.h"
 #include "ai/shared/AiTextTools.h"
 #include "ai/shared/AiTransport.h"
 #include "behavior/interaction/InteractionManager.h"
@@ -124,15 +125,42 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
 
   bool apWasUp = suspendLocalNet();
   serviceUi(); // Keep face alive after network suspend
-  // Fresh TLS per STT turn connects BEFORE/DURING speech (0ms post-speech cost)
-  // and avoids 9.5s hangs on half-closed keep-alive sockets across idle turns.
-  bool useKeepAlive = false;
-  s_sttTls.reset();
+  // Reuse STT TLS socket when warm (<=120s), same host, connected, no stale
+  // bytes, and heap above safe floor; otherwise fresh-connect before speech.
+  uint32_t freeHeapStt = ESP.getFreeHeap();
+  uint32_t maxBlkStt = ESP.getMaxAllocHeap();
+  uint32_t freePsramStt = psramFound() ? ESP.getFreePsram() : 0;
+  bool sttHeapOk = psramFound() ? (freePsramStt >= 80000 && freeHeapStt >= 32000)
+                                : (freeHeapStt >= 48000 && maxBlkStt >= 22000);
+  uint32_t sttIdleMs = (s_sttTls.lastUsedAt != 0)
+                           ? (uint32_t)(millis() - s_sttTls.lastUsedAt)
+                           : 0;
+  bool canReuseStt = false;
+  if (s_sttTls.lastUsedAt != 0 || s_sttTls.client.connected()) {
+    const char *resetReason = nullptr;
+    if (s_sttTls.host != host)
+      resetReason = "host";
+    else if (sttIdleMs > 120000UL)
+      resetReason = "idle";
+    else if (!sttHeapOk)
+      resetReason = "heap";
+    else if (!s_sttTls.client.connected() || s_sttTls.client.available() != 0)
+      resetReason = "error";
+    if (resetReason) {
+      Serial.printf("[STT] tls reset reason=%s\n", resetReason);
+      s_sttTls.reset();
+    } else {
+      canReuseStt = true;
+    }
+  }
+  bool useKeepAlive = psramFound() && sttHeapOk;
   WiFiClientSecure &client = s_sttTls.client;
-  client.setCACert(kiwiRootCasForHost(host.c_str()));
-  client.setTimeout(8000);
-  client.setHandshakeTimeout(8);
-  client.setNoDelay(true);
+  if (!canReuseStt) {
+    client.setCACert(kiwiRootCasForHost(host.c_str()));
+    client.setHandshakeTimeout(8);
+    client.setNoDelay(true);
+  }
+  client.setTimeout(canReuseStt ? 4000 : 8000);
 
   auto bail = [&](const char *why) -> String {
     Serial.printf("[STT] FAIL: %s\n", why);
@@ -156,15 +184,21 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   }
   serviceUi();
   bool reusedPrimary = false;
+  uint32_t sttConnectMs = 0;
   bool connectedOk = ensureDns(host);
   if (connectedOk) {
     pumpUI();
-    if (client.connected()) {
+    if (canReuseStt && client.connected()) {
       reusedPrimary = true;
     } else {
+      uint32_t tc0 = millis();
       connectedOk = tlsConnect(client, host, "STT");
+      sttConnectMs = millis() - tc0;
     }
   }
+  Serial.printf("[STT] tls reused=%d connect=%lums idle=%lums\n",
+                reusedPrimary ? 1 : 0, (unsigned long)sttConnectMs,
+                (unsigned long)sttIdleMs);
   if (!connectedOk && altAvailable) {
     Serial.printf("[STT] Primary %s unreachable -> falling back to %s\n",
                   cfg.sarvam ? "sarvam" : "groq",
@@ -523,14 +557,25 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
       // ENDPOINTING CUTOFF ONLY APPLIES TO LIVE MIC AUDIO, NEVER TO PRE-WAKE
       // DRAIN!
       if (!inPreWake && speechSamples >= MIN_SPEECH_SAMPLES) {
-        if (silenceSamples >= TRAILING_SILENCE_SAMPLES) {
+        bool confidentSpeech =
+            (peakSpeechEnergy >= max(650.0f, noiseFloor * 3.8f));
+        uint32_t effTrailMs = confidentSpeech ? 800UL : 1200UL;
+        uint32_t effTrailSamples =
+            (uint32_t)((uint64_t)SAMPLE_RATE * effTrailMs / 1000UL);
+        if (silenceSamples >= effTrailSamples) {
           captureStopped = true;
+          ttsMarkEndOfSpeech(millis());
+          Serial.printf("[STT] trailing_sil=%lums confident=%d\n",
+                        (unsigned long)effTrailMs, confidentSpeech ? 1 : 0);
           Serial.printf("[STT] Endpoint at %.2fs (trailing_sil %lums, noise %.0f, peak %.0f)\n",
                         (float)sent / SAMPLE_RATE,
                         (unsigned long)(silenceSamples * 1000UL / SAMPLE_RATE),
                         noiseFloor, peakSpeechEnergy);
         } else if (sinceBestSamples >= MAX_SILENCE_SAMPLES) {
           captureStopped = true;
+          ttsMarkEndOfSpeech(millis());
+          Serial.printf("[STT] trailing_sil=%lums confident=%d (hard-cap)\n",
+                        (unsigned long)effTrailMs, confidentSpeech ? 1 : 0);
           Serial.printf("[STT] Endpoint (hard-cap) at %.2fs (since-best %lums, noise %.0f, peak %.0f)\n",
                         (float)sent / SAMPLE_RATE,
                         (unsigned long)(sinceBestSamples * 1000UL / SAMPLE_RATE),
@@ -642,6 +687,21 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
         }
       }
       heap_caps_free(drainBuf);
+
+      // Non-blocking flush of stale I2S DMA frames already queued during TLS
+      // connect / bridge stop so they are not uploaded a second time after
+      // preWakeDrain(). Timeout=0 never waits for or drops new live speech.
+      uint32_t flushedSamples = 0;
+      const uint32_t maxFlushSamples = SAMPLE_RATE * 2UL;
+      while (flushedSamples < maxFlushSamples) {
+        size_t fBytes = 0;
+        esp_err_t fe = i2s_channel_read(rxHandle, raw, RAW_BYTES, &fBytes, 0);
+        if (fe != ESP_OK || fBytes == 0)
+          break;
+        flushedSamples += (uint32_t)(fBytes / (2 * sizeof(int32_t)));
+      }
+      Serial.printf("[STT] flushed stale DMA samples=%lu\n",
+                    (unsigned long)flushedSamples);
 
       if (silenceSamples >= BLK * 2 && speechSamples < MIN_SPEECH_SAMPLES) {
         speechStarted = false;
@@ -956,12 +1016,152 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     restoreWebAndAP(apWasUp);
     return "";
   }
+  auto extractVerboseMetric = [](const String &json, const char *key,
+                                 bool takeMax, bool &found) -> float {
+    found = false;
+    float best = takeMax ? -1e9f : 1e9f;
+    String needle = String("\"") + key + "\":";
+    int pos = 0;
+    while (true) {
+      int idx = json.indexOf(needle, pos);
+      if (idx < 0)
+        break;
+      int vStart = idx + needle.length();
+      while (vStart < (int)json.length() &&
+             (json[vStart] == ' ' || json[vStart] == '\t'))
+        vStart++;
+      int vEnd = vStart;
+      while (vEnd < (int)json.length()) {
+        char c = json[vEnd];
+        if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' ||
+            c == 'e' || c == 'E')
+          vEnd++;
+        else
+          break;
+      }
+      if (vEnd > vStart) {
+        float val = json.substring(vStart, vEnd).toFloat();
+        if (isfinite(val)) {
+          if (!found || (takeMax ? (val > best) : (val < best))) {
+            best = val;
+            found = true;
+          }
+        }
+      }
+      pos = vEnd;
+    }
+    return found ? best : 0.0f;
+  };
+
+  auto normalizeForHalluc = [](const String &in) -> String {
+    String s = in;
+    s.trim();
+    s.toLowerCase();
+    String out;
+    out.reserve(s.length());
+    bool lastSpace = true;
+    for (size_t i = 0; i < s.length(); i++) {
+      char c = s[i];
+      if (c == '.' || c == ',' || c == '!' || c == '?' || c == ';' ||
+          c == ':' || c == '"' || c == '\'')
+        continue;
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        if (!lastSpace) {
+          out += ' ';
+          lastSpace = true;
+        }
+      } else {
+        out += c;
+        lastSpace = false;
+      }
+    }
+    out.trim();
+    return out;
+  };
+
+  auto wordOverlapRatio = [](const String &aNorm, const String &bNorm) -> float {
+    if (!aNorm.length() || !bNorm.length())
+      return 0.0f;
+    int total = 0;
+    int matched = 0;
+    int pos = 0;
+    while (pos < (int)aNorm.length()) {
+      int sp = aNorm.indexOf(' ', pos);
+      int end = (sp < 0) ? (int)aNorm.length() : sp;
+      String w = aNorm.substring(pos, end);
+      if (w.length() >= 2) {
+        total++;
+        String paddedB = " " + bNorm + " ";
+        if (paddedB.indexOf(" " + w + " ") >= 0) {
+          matched++;
+        }
+      }
+      if (sp < 0)
+        break;
+      pos = sp + 1;
+    }
+    return (total > 0) ? ((float)matched / (float)total) : 0.0f;
+  };
+
   String text = jsonTextField(response, "transcript");
   if (!text.length())
     text = jsonTextField(response, "text");
   text.trim();
   Serial.print("[STT] Text: ");
   Serial.println(text);
+
+  // Follow-up hallucination guard (silentEntry == true only on follow-up turns)
+  if (silentEntry && text.length() > 0) {
+    bool hasNoSpeech = false;
+    bool hasLogprob = false;
+    float noSpeechProb =
+        extractVerboseMetric(response, "no_speech_prob", true, hasNoSpeech);
+    float avgLogprob =
+        extractVerboseMetric(response, "avg_logprob", false, hasLogprob);
+    bool weakAudio = (peakSpeechEnergy < max(1200.0f, noiseFloor * 3.5f));
+    String norm = normalizeForHalluc(text);
+    const char *dropReason = nullptr;
+
+    if (hasNoSpeech && noSpeechProb > 0.6f) {
+      dropReason = "no_speech_prob";
+    } else if (hasLogprob && avgLogprob < -1.0f) {
+      dropReason = "avg_logprob";
+    } else if (lastLlmAnswer.length() > 0 &&
+               wordOverlapRatio(norm, normalizeForHalluc(lastLlmAnswer)) >
+                   0.60f) {
+      dropReason = "echo_overlap";
+    } else if (weakAudio || (hasNoSpeech && noSpeechProb > 0.35f)) {
+      static const char *const kHallucList[] = {
+          "thank you for watching",
+          "thanks for watching",
+          "please subscribe",
+          "subscribe to my channel",
+          "subtitles by",
+          "देखने के लिए धन्यवाद",
+          "सब्सक्राइब करें",
+          "धन्यवाद दोस्तों"};
+      if (norm == "you") {
+        dropReason = "blocklist_you";
+      } else {
+        for (const char *h : kHallucList) {
+          if (norm.indexOf(h) >= 0) {
+            dropReason = "blocklist";
+            break;
+          }
+        }
+      }
+    }
+
+    if (dropReason) {
+      Serial.printf(
+          "[STT] Dropped likely hallucination: %s (nsp=%.2f lp=%.2f peak=%.0f)\n",
+          dropReason, hasNoSpeech ? noSpeechProb : -1.0f,
+          hasLogprob ? avgLogprob : 0.0f, peakSpeechEnergy);
+      sttFail = "quiet";
+      restoreWebAndAP(apWasUp);
+      return "";
+    }
+  }
   if (!text.length()) {
     const uint32_t MIN_UNCLEAR_SPEECH_SAMPLES = (SAMPLE_RATE * 450UL) / 1000UL;
     if (liveSpeechSamples >= MIN_UNCLEAR_SPEECH_SAMPLES &&

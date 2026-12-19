@@ -115,7 +115,7 @@ void sttBuildMultipartParts(const SttCfg &cfg, const String &boundary,
             boundary +
             "\r\n"
             "Content-Disposition: form-data; "
-            "name=\"response_format\"\r\n\r\njson\r\n";
+            "name=\"response_format\"\r\n\r\nverbose_json\r\n";
     if (wl.length()) {
       part2 += "--" + boundary +
                "\r\n"

@@ -15,7 +15,8 @@ export default function FacesStudioView({
   onToast,
 }) {
   const currentEmotion = status?.emotion || 'idle'
-  const currentSkin = status?.skin || 'kiwi'
+  const rawSkin = (status?.skin || 'kiwi').toLowerCase()
+  const currentSkin = ALL_SKINS.some((s) => s.id === rawSkin) ? rawSkin : 'kiwi'
   const showMouth = status?.mouth ?? true
   const reducedMotion = status?.reducedMotion ?? false
 

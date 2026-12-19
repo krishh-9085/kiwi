@@ -126,13 +126,58 @@ static int buildMergedTimelineCues(const String &mergedText,
                                    bool hasExplicitSubCues) {
   if (!outCues || maxOut <= 0) return 0;
   const size_t totalLen = mergedText.length();
-  if (!hasExplicitSubCues && totalLen < 24) return 0;
+  if (!hasExplicitSubCues && totalLen < 24 && mergedText.indexOf('<') < 0) return 0;
+
+  // Scoped-tag micro-face cues (<whisper>, <soft>, <emphasis>, <forceful>):
+  // apply micro-face for the span only, then return to sentence emotion.
+  TtsTimelineCue candidates[8];
+  int candCount = 0;
+  if (mergedText.indexOf('<') >= 0) {
+    struct ScopedMap {
+      const char *openTag;
+      const char *closeTag;
+      Emotion emo;
+    };
+    static const ScopedMap kScopedMaps[] = {
+        {"<whisper>", "</whisper>", EMOTION_WHISPER},
+        {"<soft>", "</soft>", EMOTION_CALM},
+        {"<emphasis>", "</emphasis>", EMOTION_PROUD},
+        {"<forceful>", "</forceful>", EMOTION_PROUD},
+    };
+    Emotion baseEmo = (rawCues && rawCount > 0) ? rawCues[0].emo : EMOTION_SPEAKING;
+    for (const auto &sm : kScopedMaps) {
+      int op = mergedText.indexOf(sm.openTag);
+      if (op < 0)
+        continue;
+      int cl = mergedText.indexOf(sm.closeTag, op);
+      if (cl <= op)
+        continue;
+      size_t clEnd = (size_t)(cl + (int)strlen(sm.closeTag));
+      if (candCount + 2 <= 8 && totalLen > 0) {
+        candidates[candCount++] = {(float)op / (float)totalLen, sm.emo};
+        candidates[candCount++] = {(float)clEnd / (float)totalLen, baseEmo};
+        hasExplicitSubCues = true;
+        Serial.printf("[FACE] scoped %s -> micro-face queued (%.2f..%.2f)\n",
+                      sm.openTag, (float)op / (float)totalLen,
+                      (float)clEnd / (float)totalLen);
+      }
+    }
+  }
 
   // Prefer explicit/segment cues recorded during merging; if only 1 segment exists,
   // also inspect sentence boundaries inside mergedText for punctuation/word shifts.
-  TtsTimelineCue candidates[8];
-  int candCount = 0;
-  if (rawCues && rawCount > 1) {
+  if (candCount > 0) {
+    // Scoped micro-face cues already populated (sort by progress01)
+    for (int i = 0; i < candCount - 1; i++) {
+      for (int j = i + 1; j < candCount; j++) {
+        if (candidates[j].progress01 < candidates[i].progress01) {
+          TtsTimelineCue tmp = candidates[i];
+          candidates[i] = candidates[j];
+          candidates[j] = tmp;
+        }
+      }
+    }
+  } else if (rawCues && rawCount > 1) {
     for (int i = 0; i < rawCount && candCount < 8; i++) {
       candidates[candCount++] = rawCues[i];
     }

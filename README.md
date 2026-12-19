@@ -35,16 +35,16 @@ Defined in [HardwareConfig.h](src/config/HardwareConfig.h):
     - `1` — **Hey Kiwi** (`57,984 B`, default cutoff `0.94`)
     - `2` — **Kiwi** *(default)* (`57,600 B`, default cutoff `0.86`)
     - `3` — **Hey Kiwi 2.0** (`57,984 B`, default cutoff `0.94`)
-  - Includes post-TTS echo guard, interpreter reset, per-model cutoff NVS storage (`ww_cut_0`..`ww_cut_3`), and live switching via Web UI or Serial CLI (`ww model <0|1|2|3>`, `ww cutoff <val>`).
+  - Includes post-TTS echo guard, tiered low-energy gate, interpreter reset, per-model cutoff NVS storage (`ww_cut_0`..`ww_cut_3`), and live switching via Web UI or Serial CLI (`ww model <0|1|2|3>`, `ww cutoff <val>`).
 - **Expressive OLED Vector Face:**
-  - **31 Emotions & 10 Pet Moods** driven by a 2D `(valence, arousal)` mood vector (`MoodState`), spring-damper physics (`SpringValue`), and 1D Perlin drift (`Noise1D`).
-  - **2 Eye Skins:** `Kiwi` (default, 3D parallax pupil + catchlight) and `EMO-style` (solid rounded eyes).
+  - **36 Emotions & 10 Pet Moods** (including `whisper` with cupped-hand prop, `calm`, `tired`, `shy`, and `caring`) driven by a 2D `(valence, arousal)` mood vector (`MoodState`), spring-damper physics (`SpringValue`), and 1D Perlin drift (`Noise1D`), plus extended boot wake animation.
+  - **2 Eye Skins:** `Kiwi` (default, flat-top rectangular eye + 3D parallax pupil & catchlight) and `EMO-style` (solid rounded eyes). All sustained emotions stay within the rectangular eye language.
   - **Idle Life:** Weighted idle mood rotation, realistic 4-phase day/night yawns, desk sighs, and **8 idle cameos** (`chai`, `cookie`, `sneeze`, `bubble`, `book`, `lofi`, `stretch`, `whistle`).
   - **Overlay Screens:** 12h Clock, Live Weather (Open-Meteo), Gmail Alert, Ringing Reminder/Timer, and Marquee Banner.
 - **Cloud AI & Integrations:**
-  - **STT:** Sarvam `saaras:v4` / Groq `whisper-large-v3-turbo` & `whisper-large-v3` with PSRAM capture & failover.
-  - **LLM:** Google Gemini (`gemini-3.5-flash-lite` default, `gemini-3.8-flash`, `gemini-3.1-flash-lite`, `gemini-4-hydrogen`; persistent `HTTPClient` keep-alive TLS, per-boot 404 skip & live fallback) / Groq / OpenRouter with live time, weather, and active reminder context, shared `BASE_PROMPT` + 5 personality deltas (`friendly`, `funny`, `serious`, `savage`, `cute`) + `custom` layered on base, and 16-turn PSRAM history + 16-fact NVS diary.
-  - **TTS:** Sarvam `bulbul:v3` / `bulbul:v4-flash` (per-model voices), Gemini TTS (`gemini-3.8-flash-lite-tts` / `gemini-3.8-flash-tts`), OpenRouter (`heygen/heygen-voice-1-turbo:free` / `fish-audio/s3-pro:free`), and Fish Audio (`s3-pro-free` / `s3-pro` with S3 Pro bracket + scoped emotion tags & face sync) with PSRAM async PCM ring & 0 ms last-reply replay.
+  - **STT:** Sarvam `saaras:v4` / Groq `whisper-large-v3-turbo` & `whisper-large-v3` with PSRAM capture, persistent TLS keep-alive reuse, transcript deduplication, follow-up hallucination guard (`verbose_json`), and failover.
+  - **LLM:** Google Gemini (`gemini-3.5-flash-lite` default, `gemini-3.8-flash`, `gemini-3.1-flash-lite`, `gemini-4-hydrogen`; persistent `HTTPClient` keep-alive TLS, clause/time-based streaming flush, per-boot 404 skip & live fallback) / Groq / OpenRouter with live time, weather, and active reminder context, shared `BASE_PROMPT` + 5 personality deltas (`friendly`, `funny`, `serious`, `savage`, `cute`) + `custom` layered on base, and 16-turn PSRAM history + 16-fact NVS diary.
+  - **TTS:** Sarvam `bulbul:v3` / `bulbul:v4-flash` (per-model voices), Gemini TTS (`gemini-3.8-flash-lite-tts` / `gemini-3.8-flash-tts`), OpenRouter (`heygen/heygen-voice-1-turbo:free` / `fish-audio/s3-pro:free`), and Fish Audio (`s3-pro-free` / `s3-pro` with TLS pre-warm, keep-alive reuse, S3 Pro bracket + scoped emotion tags & scoped-tag face sync) with PSRAM async PCM ring & 0 ms last-reply replay.
   - **Integrations:** Persistent NVS reminders (`MAX_REMINDERS = 6`), Tamagotchi meal/petting system, Gmail bridge (`EmailService`), Laptop Music Relay (`MusicStreamService` + `yt-dlp`→`ffmpeg` pipe bridge with stderr drain, `/ping` check, stall watchdog & 502/504 handling), and USB HID PC control (`KiwiUsbHid`).
 
 ---

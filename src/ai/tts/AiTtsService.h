@@ -9,6 +9,10 @@ enum TtsPlayResult : int {
 };
 
 void initTtsBuffers();
+void initTtsTlsMutex();
+void prewarmFishTlsAsync();
+void ttsMarkEndOfSpeech(uint32_t ms);
+void clearDeadTtsModels();
 bool speakText(const String &text, bool alreadyCleaned = false);
 bool speakFishAudio(const String &text, uint32_t maxPlayMs = 0,
                     Emotion playEmotion = EMOTION_SPEAKING);

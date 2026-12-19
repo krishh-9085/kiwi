@@ -630,31 +630,27 @@ void loadConfig() {
       wakeWordCutoff = wakeWordGetDefaultCutoff(wakeWordModel);
     }
 
-    if (!prefs.getBool("ww_cut_fix1", false)) {
-      float legacyCut = prefs.getFloat("ww_cutoff", 0.90f);
-      bool legacyValid = isfinite(legacyCut) && legacyCut >= 0.10f &&
-                         legacyCut <= 0.99f &&
-                         fabsf(legacyCut - 0.55f) >= 0.001f;
+    if (!prefs.getBool("ww_cut_fix2", false)) {
       prefs.end();
       if (prefs.begin("myrobot", false)) {
         for (uint8_t idx = 0; idx <= WAKE_WORD_HEY_KIWI_2; idx++) {
           char k[12];
           snprintf(k, sizeof(k), "ww_cut_%u", (unsigned)idx);
           float defC = wakeWordGetDefaultCutoff(idx);
+          // Per-model repair target: Hey Kiwi (idx 1) repairs to user's 0.90;
+          // Alexa (0), Kiwi (2), Hey Kiwi 2.0 (3) repair to manifest default.
+          float repairTarget =
+              (idx == WAKE_WORD_HEY_KIWI) ? 0.90f : defC;
           if (prefs.isKey(k)) {
             float v = prefs.getFloat(k, defC);
-            if (fabsf(v - 0.55f) < 0.001f && fabsf(defC - 0.55f) > 0.01f) {
-              float repaired =
-                  (idx == WAKE_WORD_HEY_KIWI)
-                      ? (legacyValid ? legacyCut : 0.90f)
-                      : defC;
-              prefs.putFloat(k, repaired);
+            if (fabsf(v - 0.55f) < 0.001f && fabsf(repairTarget - 0.55f) > 0.01f) {
+              prefs.putFloat(k, repairTarget);
               Serial.printf(
                   "[WAKEWORD] Repaired poisoned cutoff ww_cut_%u: 0.55 -> %.2f\n",
-                  (unsigned)idx, repaired);
+                  (unsigned)idx, repairTarget);
               if (idx == wakeWordModel) {
-                wakeWordCutoff = repaired;
-                prefs.putFloat("ww_cutoff", repaired);
+                wakeWordCutoff = repairTarget;
+                prefs.putFloat("ww_cutoff", repairTarget);
                 bootCutSource = "repaired";
               }
             }
@@ -662,19 +658,17 @@ void loadConfig() {
         }
         if (fabsf(wakeWordCutoff - 0.55f) < 0.001f) {
           float defC = wakeWordGetDefaultCutoff(wakeWordModel);
-          float repaired =
-              (wakeWordModel == WAKE_WORD_HEY_KIWI)
-                  ? (legacyValid ? legacyCut : 0.90f)
-                  : defC;
-          wakeWordCutoff = repaired;
-          prefs.putFloat("ww_cutoff", repaired);
-          prefs.putFloat(cutKey, repaired);
+          float repairTarget =
+              (wakeWordModel == WAKE_WORD_HEY_KIWI) ? 0.90f : defC;
+          wakeWordCutoff = repairTarget;
+          prefs.putFloat("ww_cutoff", repairTarget);
+          prefs.putFloat(cutKey, repairTarget);
           bootCutSource = "repaired";
           Serial.printf(
               "[WAKEWORD] Repaired poisoned active cutoff: 0.55 -> %.2f\n",
-              repaired);
+              repairTarget);
         }
-        prefs.putBool("ww_cut_fix1", true);
+        prefs.putBool("ww_cut_fix2", true);
         prefs.end();
       }
       prefs.begin("myrobot", true);
@@ -716,6 +710,9 @@ void loadConfig() {
   if (savedSkin == 4) {
     Serial.println("[CONFIG] Migrated legacy eyeskin 4 -> SKIN_EMO (1)");
     savedSkin = (int)SKIN_EMO; // Migrate legacy SKIN_EMO index 4 -> 1
+  } else if (savedSkin == 2) {
+    Serial.println("[FACE] skin migrated round->kiwi");
+    savedSkin = (int)SKIN_KIWI;
   } else if (savedSkin < 0 || savedSkin >= SKIN_COUNT) {
     Serial.printf("[CONFIG] Legacy/invalid eyeskin %d -> SKIN_KIWI (0)\n",
                   savedSkin);
@@ -814,10 +811,10 @@ void loadConfig() {
   if (faceTweenMs < 0 || faceTweenMs > 1000)
     faceTweenMs = FACE_TWEEN_MS;
 
-  // STT Adaptive Endpointer Parameters
-  sttTrailingMs = prefs.getInt("stt_trail_ms", 1400);
+  // STT Adaptive Endpointer Parameters (default 900ms; adaptive 800ms confident / 1200ms weak)
+  sttTrailingMs = prefs.getInt("stt_trail_ms", 900);
   if (sttTrailingMs < 100 || sttTrailingMs > 4000)
-    sttTrailingMs = 1400;
+    sttTrailingMs = 900;
   sttNoiseK = prefs.getFloat("stt_noise_k", 2.2f);
   if (!isfinite(sttNoiseK) || sttNoiseK < 1.1f || sttNoiseK > 10.0f)
     sttNoiseK = 2.2f;
@@ -828,9 +825,9 @@ void loadConfig() {
   if (sttMaxSilenceMs < 300 || sttMaxSilenceMs > 6000)
     sttMaxSilenceMs = 2600;
 
-  if (!prefs.getBool("stt_vad_v3", false)) {
-    if (sttTrailingMs < 1000)
-      sttTrailingMs = 1400;
+  if (!prefs.getBool("stt_vad_v4", false)) {
+    if (sttTrailingMs < 800 || sttTrailingMs > 4000)
+      sttTrailingMs = 900;
     if (sttMaxSilenceMs < 2000)
       sttMaxSilenceMs = 2600;
     if (sttRelK <= 0.22f)
@@ -842,6 +839,7 @@ void loadConfig() {
       prefs.putFloat("stt_rel_k", sttRelK);
       prefs.putBool("stt_vad_v2", true);
       prefs.putBool("stt_vad_v3", true);
+      prefs.putBool("stt_vad_v4", true);
       prefs.end();
     }
     prefs.begin("myrobot", true);
@@ -1088,10 +1086,11 @@ bool saveConfigImmediate() {
 
   nvsSyncU8(h, "red_mot", reducedMotionEnabled.load() ? 1 : 0, ok, wroteAny);
   nvsSyncU8(h, "ww_en", wakeWordEnabled.load() ? 1 : 0, ok, wroteAny);
-  nvsSyncU8(h, "ww_model", wakeWordModel, ok, wroteAny);
+  uint8_t activeWw = wakeWordGetModel();
+  nvsSyncU8(h, "ww_model", activeWw, ok, wroteAny);
   {
     char cutKey[12];
-    snprintf(cutKey, sizeof(cutKey), "ww_cut_%u", (unsigned)wakeWordModel);
+    snprintf(cutKey, sizeof(cutKey), "ww_cut_%u", (unsigned)activeWw);
     nvsSyncFloat(h, cutKey, wakeWordCutoff, ok, wroteAny);
   }
   nvsSyncU8(h, "rgb_en", rgbLedEnabled.load() ? 1 : 0, ok, wroteAny);

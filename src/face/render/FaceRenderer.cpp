@@ -605,14 +605,9 @@ void drawFace(float soundLevel) {
                     hR + 2, shockR, 0, 0, 0, false, true);
   } else if (rs.emotion == EMOTION_COOL) {
     drawCoolSunglasses(cxL, cyL, cxR, cyR, wL, wR, hL, hR, now);
-  } else if (rs.emotion == EMOTION_DIZZY) {
-    int maxR = maxI(6, minI(wL, hL) / 2);
-    drawDizzySpiral(cxL, cyL, maxR, now, false);
-    drawDizzySpiral(cxR, cyR, maxR, now, true);
-  } else if (rs.emotion == EMOTION_DEAD) {
-    drawDeadKoEye(cxL, cyL, wL, hL);
-    drawDeadKoEye(cxR, cyR, wR, hR);
   } else {
+    // Hard design rule: ALL sustained emotions use rectangular eye language.
+    // DIZZY uses circling gaze inside rect eyes; DEAD uses closed rect slits.
     if (cameo.active && (cameo.closeAmtL >= 0.82f || (cameo.closeAmtL > 0.35f && hL <= 6))) {
       drawClosedRectBar(cxL, cyL, wL, hL);
     } else {
@@ -637,6 +632,30 @@ void drawFace(float soundLevel) {
       50 + iround(clampf(offY * 0.45f + headLagY * 0.20f, -2.0f, 2.0f));
   renderMouthBlock(rs, cameo, isSingingMood, speechActive, mx, myBase,
                    s_mouthMorphGain, now, dt);
+
+  // WHISPER cupped-hand prop on viewer's right side of mouth (slide-in 150ms, speech bob)
+  static uint32_t s_whisperEnterAt = 0;
+  if (rs.emotion == EMOTION_WHISPER) {
+    if (s_whisperEnterAt == 0)
+      s_whisperEnterAt = now;
+    float p = clampf((float)(now - s_whisperEnterAt) / 150.0f, 0.0f, 1.0f);
+    int slide = (int)lroundf((1.0f - p) * 14.0f);
+    int bob = speechActive ? (int)lroundf(swing(now, 240.0f) * 1.0f) : 0;
+    int hx = mx + 6 + slide;
+    int hy = myBase - 9 + bob;
+    // Black outline clearance so left half of mouth remains readable
+    display.fillRoundRect(hx - 1, hy - 1, 13, 19, 4, SSD1306_BLACK);
+    // Palm (white vertical rounded rect) + 3 finger bumps on top
+    display.fillRoundRect(hx, hy + 2, 11, 15, 3, SSD1306_WHITE);
+    display.fillRoundRect(hx + 1, hy - 1, 3, 5, 1, SSD1306_WHITE);
+    display.fillRoundRect(hx + 4, hy - 2, 3, 6, 1, SSD1306_WHITE);
+    display.fillRoundRect(hx + 7, hy, 3, 4, 1, SSD1306_WHITE);
+    // Dark finger separator lines
+    display.drawFastVLine(hx + 4, hy, 5, SSD1306_BLACK);
+    display.drawFastVLine(hx + 7, hy + 1, 4, SSD1306_BLACK);
+  } else {
+    s_whisperEnterAt = 0;
+  }
 
   const int eyeLeftOuter = cxL - wL / 2;
   const int eyeRightOuter = cxR + wR / 2;

@@ -125,16 +125,12 @@ static String getSmartActionInstruction() {
 
 static String getVoiceExpressionInstruction() {
   if (ttsProvider == "fish" || ttsProvider == "fishaudio") {
-    return " VOCAL (Fish Audio S3 Pro): Use '[ACTION: sound laugh]' or '[ACTION: dance]' ONLY when "
-           "the user explicitly asks you to laugh or dance — NEVER replace greetings or normal replies with them. "
-           "You may start each sentence with one primary bracket cue (or max 2 combined like [mysterious][whispering] or [angry][shouting]) "
-           "chosen for your active personality and the moment. "
-           "Documented cues: [happy] [sad] [angry] [excited] [calm] [nervous] [confident] [surprised] [satisfied] [delighted] "
-           "[scared] [worried] [upset] [frustrated] [depressed] [empathetic] [embarrassed] [disgusted] [moved] [proud] [relaxed] "
-           "[grateful] [curious] [sarcastic] [anxious] [confused] [disappointed] [hopeful] [optimistic] [bored] [determined] "
-           "[in a hurry tone] [shouting] [screaming] [whispering] [soft tone] [emphasis] "
-           "[laughing] [chuckling] [sobbing] [sighing] [gasping] [yawning] [break] [long-break], "
-           "Rules: for whisper/quiet/secret delivery, ALWAYS start the sentence with [whispering] (or [soft tone] for gentle). "
+    return String(" VOCAL (Fish Audio S3 Pro): Use '[ACTION: sound laugh]' or '[ACTION: dance]' ONLY when ") +
+           "the user explicitly asks you to laugh or dance — NEVER replace greetings or normal replies with them. " +
+           "You may start each sentence with one primary bracket cue (or max 2 combined like [mysterious][whispering] or [angry][shouting]) " +
+           "chosen for your active personality and the moment. " +
+           "Documented cues: " + getFishDocumentedCuesPromptList() + ". " +
+           "Rules: for whisper/quiet/secret delivery, ALWAYS start the sentence with [whispering] (or [soft tone] for gentle). " +
            "Use scoped <whisper>...</whisper> ONLY when 1-2 words inside an otherwise normal sentence must be quieter — NEVER wrap a whole or half sentence in <whisper>. "
            "Same rule for delivery cues: put [shouting], [screaming], [in a hurry tone], [soft tone] at sentence start; use scoped <emphasis>/<stress>/<fast>/<slow>/<forceful> only for a few words. "
            "Use [sarcastic] for teasing/roasting; [laughing] or [chuckling] with actual laugh text after it; [break] for a short pause. "
@@ -173,6 +169,7 @@ String buildLlmSystemPrompt() {
   }
   sys += getSmartActionInstruction();
   sys += getVoiceExpressionInstruction();
+  sys += " Keep your FIRST sentence to 6-8 words so speech starts fast.";
   return sys;
 }
 

@@ -549,11 +549,14 @@ bool handleMusicStreamCommand(const String &qIn) {
 
   Serial.printf("[CMD] Streaming song on Kiwi speaker: '%s' (%s)\n",
                 song.c_str(), musicBridgeUrl.c_str());
+  uint32_t musicStartAt = millis();
   bool ok = streamMusicFromBridge(song);
+  uint32_t musicElapsedMs = millis() - musicStartAt;
   int st = getLastMusicStreamStatus();
   bool shouldRetry =
       (!ok && !cancelRequest && !startRecording &&
-       (st == 502 || st == 504 || st == 200 || st == -2 || st == -11));
+       (st == 502 || st == 504 || st == 200 || st == -2 ||
+        (st == -11 && musicElapsedMs < 10000UL)));
   if (shouldRetry) {
     Serial.printf("[MUSIC] q=%s status=%d played=0 ping=skip (retrying once)\n",
                   song.c_str(), st);

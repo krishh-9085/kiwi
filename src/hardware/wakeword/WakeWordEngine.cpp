@@ -1,4 +1,6 @@
 #include "hardware/wakeword/WakeWordEngine.h"
+#include "ai/llm/AiLlmService.h"
+#include "ai/tts/AiTtsService.h"
 #include "hardware/wakeword/WakeWordPreRollInternal.h"
 #include "config/BehaviorConfig.h"
 #include "config/HardwareConfig.h"
@@ -758,6 +760,9 @@ bool wakeWordParseModelIndex(const String &arg, uint8_t &outIdx) {
   return false;
 }
 
+static float s_cachedCutoffs[NUM_WAKE_WORD_MODELS] = {0.90f, 0.94f, 0.86f, 0.94f};
+static bool s_cachedCutoffLoaded[NUM_WAKE_WORD_MODELS] = {false, false, false, false};
+
 static void formatWakeWordCutKey(uint8_t modelIndex, char *buf, size_t len) {
   snprintf(buf, len, "ww_cut_%u", (unsigned)modelIndex);
 }
@@ -767,12 +772,14 @@ void wakeWordPersistCutoff(uint8_t modelIndex, float cutoff) {
     return;
   float clamped = constrain(cutoff, WAKE_WORD_MODELS[modelIndex].minCutoff,
                             WAKE_WORD_MODELS[modelIndex].maxCutoff);
+  s_cachedCutoffs[modelIndex] = clamped;
+  s_cachedCutoffLoaded[modelIndex] = true;
   char key[12];
   formatWakeWordCutKey(modelIndex, key, sizeof(key));
   Preferences p;
   if (p.begin("myrobot", false)) {
     p.putFloat(key, clamped);
-    if (modelIndex == wakeWordModel) {
+    if (modelIndex == wakeWordGetModel()) {
       p.putFloat("ww_cutoff", clamped);
     }
     p.end();
@@ -789,6 +796,15 @@ const char *wakeWordGetModelNameFor(uint8_t modelIndex) {
   if (modelIndex < NUM_WAKE_WORD_MODELS)
     return WAKE_WORD_MODELS[modelIndex].name;
   return "Unknown";
+}
+
+float wakeWordGetCachedCutoffForModel(uint8_t modelIndex) {
+  if (modelIndex >= NUM_WAKE_WORD_MODELS)
+    return 0.86f;
+  if (!s_cachedCutoffLoaded[modelIndex]) {
+    return wakeWordLoadCutoffForModel(modelIndex, nullptr);
+  }
+  return s_cachedCutoffs[modelIndex];
 }
 
 float wakeWordLoadCutoffForModel(uint8_t modelIndex, const char **outSource) {
@@ -815,6 +831,8 @@ float wakeWordLoadCutoffForModel(uint8_t modelIndex, const char **outSource) {
     }
     p.end();
   }
+  s_cachedCutoffs[modelIndex] = val;
+  s_cachedCutoffLoaded[modelIndex] = true;
   if (outSource)
     *outSource = src;
   return val;
@@ -1353,15 +1371,17 @@ static void wakeWordTask(void *params) {
     float frameMeanAbs = (frames > 0) ? (frameSumAbs / (float)frames) : 0.0f;
     // Track short-term voice energy across the ~150-400ms wake window without
     // letting brief clicks linger for seconds.
+    static float s_lastProbRaw = 0.0f;
+    static uint32_t s_lastAboveCutoffAt = 0;
     s_voicePeakEnv = fmaxf(s_voicePeakEnv * 0.965f, frameMaxAbs);
-    s_voiceMeanEnv = fmaxf(s_voiceMeanEnv * 0.960f, frameMeanAbs);
+    s_voiceMeanEnv = fmaxf(s_voiceMeanEnv * 0.980f, frameMeanAbs);
     if (frameMeanAbs > s_noiseMeanEnv * 1.1f + 4.0f && frameSumAbs > 1.0f) {
       float hfRatio = frameDiffSum / frameSumAbs;
       s_voiceHfPeakEnv = fmaxf(s_voiceHfPeakEnv * 0.975f, hfRatio);
     } else {
       s_voiceHfPeakEnv *= 0.975f;
     }
-    if (frameMeanAbs < s_noiseMeanEnv * 1.6f + 12.0f) {
+    if (s_lastProbRaw <= 0.3f && frameMeanAbs < s_noiseMeanEnv * 1.6f + 12.0f) {
       s_noiseMeanEnv = s_noiseMeanEnv * 0.990f + frameMeanAbs * 0.010f;
     }
 
@@ -1504,30 +1524,52 @@ static void wakeWordTask(void *params) {
                               (prob_raw >= fmaxf(0.55f, cutoffNow - 0.28f));
                 }
 
+                s_lastProbRaw = prob_raw;
+                if (avg_prob >= cutoffNow) {
+                  s_lastAboveCutoffAt = millis();
+                }
+
                 if (triggered) {
-                  // Reject silent-room hiss/PCAN spikes & steady hum (compare
-                  // mean-to-mean against adaptive noise floor) while allowing
-                  // speech at 1.5-2.5m.
+                  // Tiered low-energy gate: high-confidence sharp speech skips mean check;
+                  // spike-only triggers keep the strict old 2.1x hum-protection gate.
+                  bool spikeOnly = wakeWordSpikeTrigger && (avg_prob < cutoffNow);
+                  bool highConfSkip =
+                      !spikeOnly && (avg_prob >= 0.95f) &&
+                      (s_voiceHfPeakEnv >= 0.12f) &&
+                      (s_voicePeakEnv >= fmaxf(300.0f, s_noiseMeanEnv * 3.0f));
+                  const float meanFactor = spikeOnly ? 2.1f : 1.6f;
                   const float minMeanForSpeech =
-                      fmaxf(32.0f, s_noiseMeanEnv * 2.1f + 10.0f);
-                  if (s_voicePeakEnv < 165.0f ||
-                      s_voiceMeanEnv < minMeanForSpeech ||
-                      s_voiceHfPeakEnv < 0.08f) {
+                      fmaxf(32.0f, s_noiseMeanEnv * meanFactor + 10.0f);
+                  bool reject = false;
+                  if (highConfSkip) {
+                    Serial.printf(
+                        "[WAKEWORD] gate pass tiered (avg=%.3f peak=%.0f hf=%.2f noise=%.0f)\n",
+                        avg_prob, s_voicePeakEnv, s_voiceHfPeakEnv,
+                        s_noiseMeanEnv);
+                  } else if (s_voicePeakEnv < 165.0f ||
+                             s_voiceMeanEnv < minMeanForSpeech ||
+                             s_voiceHfPeakEnv < 0.08f) {
+                    reject = true;
+                  }
+                  if (reject) {
                     static uint32_t lastLowEWarnAt = 0;
                     uint32_t nowMs = millis();
                     if (nowMs - lastLowEWarnAt >= 2000UL) {
                       lastLowEWarnAt = nowMs;
-                      Serial.printf("[WAKEWORD] Ignored low-energy/hum trigger "
-                                    "(avg=%.3f, peak=%.0f, mean=%.0f, "
-                                    "noise=%.0f, hf=%.2f)\n",
-                                    avg_prob, s_voicePeakEnv, s_voiceMeanEnv,
-                                    s_noiseMeanEnv, s_voiceHfPeakEnv);
+                      Serial.printf("[WAKEWORD] gate reject mean=%.0f thr=%.0f "
+                                    "peak=%.0f noise=%.0f hf=%.2f avg=%.3f\n",
+                                    s_voiceMeanEnv, minMeanForSpeech,
+                                    s_voicePeakEnv, s_noiseMeanEnv,
+                                    s_voiceHfPeakEnv, avg_prob);
                     }
-                    // Clear only probability window on low-energy reject; keep frontend primed
-                    for (size_t k = 0; k < MAX_SLIDING_WINDOW_SIZE; k++) {
-                      s_sliding_window[k] = 0;
+                    // Keep probability window intact unless below cutoff for >= 300ms
+                    if (avg_prob < cutoffNow &&
+                        (uint32_t)(nowMs - s_lastAboveCutoffAt) >= 300UL) {
+                      for (size_t k = 0; k < MAX_SLIDING_WINDOW_SIZE; k++) {
+                        s_sliding_window[k] = 0;
+                      }
+                      s_sliding_index = 0;
                     }
-                    s_sliding_index = 0;
                     break;
                   }
                   // Re-check suppression/busy state after inference in case TTS/sleep started
@@ -1551,6 +1593,9 @@ static void wakeWordTask(void *params) {
                   wakeWordResetLocked();
                   s_isListening.store(false);
                   preWakeArmBridgeOnWake();
+                  // Overlap Gemini & Fish TLS handshakes with user speech
+                  prewarmGeminiTlsAsync();
+                  prewarmFishTlsAsync();
 
                   // Trigger speech recording cleanly across cores
                   showClockScreen.store(false);

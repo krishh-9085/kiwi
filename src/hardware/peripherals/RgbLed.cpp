@@ -367,11 +367,28 @@ void rgbLedUpdate() {
       case EMOTION_PETTED:
       case EMOTION_HEARTS:
       case EMOTION_CUTE:
+      case EMOTION_SHY:
+      case EMOTION_CARING:
         // Sweet Rose Pink
         targetR = 255.0f;
         targetG = 30.0f;
         targetB = 140.0f;
         breathScale = 0.70f + 0.30f * periodicSin(now, 1396UL);
+        break;
+      case EMOTION_WHISPER:
+      case EMOTION_CALM:
+        // Soft Warm Cyan-Lavender
+        targetR = 40.0f;
+        targetG = 140.0f;
+        targetB = 220.0f;
+        breathScale = 0.40f + 0.25f * periodicSin(now, 2400UL);
+        break;
+      case EMOTION_TIRED:
+        // Dim Warm Amber
+        targetR = 120.0f;
+        targetG = 55.0f;
+        targetB = 10.0f;
+        breathScale = 0.35f + 0.20f * periodicSin(now, 2800UL);
         break;
 
       case EMOTION_ANGRY:

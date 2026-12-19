@@ -153,9 +153,8 @@ export function useSettingsForm(config, onSaveConfig, onTriggerAction, onToast) 
       config
     })
     try {
-      dirtyFieldsRef.current.delete('ww_model')
-      dirtyFieldsRef.current.delete('ww_cutoff')
       await onSaveConfig(payload, expectsReboot)
+      // Only clear dirty state AFTER save succeeds so failed saves retain retry state
       dirtyFieldsRef.current.clear()
       dirtyFactsRef.current = false
       setDirtyCount(0)

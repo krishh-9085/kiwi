@@ -18,6 +18,7 @@ String stripAudioCues(const String &text);
 String stripRobotTags(const String &text);
 String normalizeFishAudioTags(const String &text);
 String stripFishScopedTags(const String &text);
+String getFishDocumentedCuesPromptList();
 bool isFishDocumentedOrAliasedTag(const String &tagLower);
 bool parseUrl(const String &url, String &host, String &path);
 bool containsDevanagari(const String &s);

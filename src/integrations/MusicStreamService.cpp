@@ -419,8 +419,9 @@ bool streamMusicFromBridge(const String &songQuery) {
         s_ringHead.store(head, std::memory_order_release);
       }
     } else {
-      if (millis() - lastDataAt > 12000UL) {
-        Serial.println("[MUSIC] Stream timeout");
+      // 16s no-data timeout (aligned above bridge's 10s stall watchdog)
+      if (millis() - lastDataAt > 16000UL) {
+        Serial.println("[MUSIC] Stream timeout (no PCM for 16s)");
         streamTimedOut = true;
         break;
       }
@@ -448,7 +449,11 @@ bool streamMusicFromBridge(const String &songQuery) {
   audioDrainRxDmaOnly();
   wakeWordSuppressUntil(millis() + 1200UL);
   bool playedAudio = (s_samplesPlayed.load(std::memory_order_relaxed) > 0);
-  (void)streamTimedOut;
+  if (streamTimedOut) {
+    Serial.printf("[MUSIC] Truncated song (stalled after %lus played)\n",
+                  (unsigned long)(s_samplesPlayed.load(std::memory_order_relaxed) /
+                                  (uint32_t)SAMPLE_RATE));
+  }
   s_musicActive.store(false, std::memory_order_release);
   return playedAudio;
 }

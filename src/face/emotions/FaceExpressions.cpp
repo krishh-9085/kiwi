@@ -511,6 +511,11 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
       {"nervous", EMOTION_NERVOUS, 4000, nullptr},
       {"cute", EMOTION_CUTE, 4000, soundPetKiss},
       {"puppy", EMOTION_CUTE, 4000, soundPetKiss},
+      {"whisper", EMOTION_WHISPER, 4000, nullptr},
+      {"calm", EMOTION_CALM, 4000, nullptr},
+      {"tired", EMOTION_TIRED, 4000, soundPetSleepy},
+      {"shy", EMOTION_SHY, 4000, soundPetKiss},
+      {"caring", EMOTION_CARING, 4000, soundPetLove},
   };
   for (const auto &m : emotes) {
     if (e == m.n) {

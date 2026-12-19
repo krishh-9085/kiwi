@@ -189,9 +189,13 @@ export function buildSavePayload({ form, dirtyFields, facts, dirtyFacts, config 
   const keysToSend = dirtyFields.size > 0 ? Array.from(dirtyFields) : Object.keys(form)
   const wwModelChanged = dirtyFields.has('ww_model') &&
     String(form.ww_model) !== String(config?.wakeWord?.model ?? '')
+  const wwCutoffExplicit = wwModelChanged && dirtyFields.has('ww_cutoff')
 
   keysToSend.forEach((k) => {
-    if (k === 'ww_cutoff' && (wwModelChanged || form.ww_cutoff == null || form.ww_cutoff === '')) {
+    if (k === 'ww_cutoff' && (form.ww_cutoff == null || form.ww_cutoff === '')) {
+      return
+    }
+    if (k === 'ww_cutoff' && wwModelChanged && !wwCutoffExplicit) {
       return
     }
     if (k === 'mic_mode') {
@@ -208,6 +212,9 @@ export function buildSavePayload({ form, dirtyFields, facts, dirtyFacts, config 
       payload.append(k, String(form[k]))
     }
   })
+  if (wwCutoffExplicit && form.ww_cutoff != null && form.ww_cutoff !== '') {
+    payload.append('ww_cutoff_explicit', '1')
+  }
 
   if (dirtyFacts) {
     payload.append('facts_present', '1')

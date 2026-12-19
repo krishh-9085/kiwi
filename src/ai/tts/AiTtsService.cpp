@@ -34,6 +34,27 @@ struct TtsTlsSession {
   }
 };
 static TtsTlsSession s_ttsTls;
+static SemaphoreHandle_t s_ttsTlsMux = nullptr;
+static std::atomic<bool> s_fishPrewarmInFlight{false};
+static std::atomic<int> s_ttsActiveUse{0};
+
+static volatile uint32_t s_endOfSpeechAt = 0;
+static uint32_t s_lastFishTlsMs = 0;
+static uint32_t s_lastFishReqSentAt = 0;
+static uint32_t s_lastFishTtfbMs = 0;
+static bool s_lastFishReused = false;
+static bool s_fishLatencyLoggedThisCall = false;
+
+void initTtsTlsMutex() {
+  if (!s_ttsTlsMux) {
+    s_ttsTlsMux = xSemaphoreCreateMutex();
+  }
+}
+
+void ttsMarkEndOfSpeech(uint32_t ms) {
+  s_endOfSpeechAt = ms;
+  s_fishLatencyLoggedThisCall = false;
+}
 
 static bool isFishProvider() {
   return (ttsProvider == "fish" || ttsProvider == "fishaudio");
@@ -131,6 +152,48 @@ static bool chunkContainsWhisperCue(const String &chunk) {
   String low = chunk;
   low.toLowerCase();
   return low.indexOf("[whispering]") >= 0 || low.indexOf("<whisper>") >= 0;
+}
+
+static constexpr uint32_t kDeadTtsModelTtlMs = 10UL * 60UL * 1000UL;
+struct DeadTtsEntry {
+  String model;
+  uint32_t markedAt = 0;
+};
+static DeadTtsEntry s_deadFishModels[6];
+static int s_deadFishCount = 0;
+
+static bool isDeadFishModel(const String &m) {
+  uint32_t now = millis();
+  for (int i = 0; i < s_deadFishCount; i++) {
+    if (s_deadFishModels[i].model == m) {
+      return (uint32_t)(now - s_deadFishModels[i].markedAt) < kDeadTtsModelTtlMs;
+    }
+  }
+  return false;
+}
+
+static void markDeadFishModel(const String &m) {
+  if (m.length() == 0)
+    return;
+  uint32_t now = millis();
+  for (int i = 0; i < s_deadFishCount; i++) {
+    if (s_deadFishModels[i].model == m) {
+      s_deadFishModels[i].markedAt = now;
+      return;
+    }
+  }
+  if (s_deadFishCount < 6) {
+    s_deadFishModels[s_deadFishCount++] = {m, now};
+    Serial.printf("[TTS/Fish] Marked dead model (TTL 10m, 404): %s\n",
+                  m.c_str());
+  }
+}
+
+void clearDeadTtsModels() {
+  if (s_deadFishCount > 0) {
+    s_deadFishCount = 0;
+    Serial.println("[TTS] Cleared dead-model cache");
+  }
 }
 
 static int speakTtsChunk(const String &chunk, const String &provider,
@@ -433,11 +496,11 @@ static bool prepareTtsConnection(const char *tag, const String &url,
     return false;
   }
 
-  // Reuse TTS TLS within a turn or quick follow-up (<= 25s) so a fresh
-  // turn avoids an extra ~300-800ms TLS handshake when the socket is still warm.
+  // Reuse TTS TLS within a turn or quick follow-up (<= 120s) so a fresh
+  // turn avoids an extra ~300-1300ms TLS handshake when the socket is still warm.
   bool canReuse = psramFound() && s_ttsTls.host == host &&
                   s_ttsTls.lastUsedAt != 0 &&
-                  (uint32_t)(millis() - s_ttsTls.lastUsedAt) <= 25000UL &&
+                  (uint32_t)(millis() - s_ttsTls.lastUsedAt) <= 120000UL &&
                   s_ttsTls.client.connected() &&
                   s_ttsTls.client.available() == 0;
   if (!canReuse) {
@@ -446,13 +509,22 @@ static bool prepareTtsConnection(const char *tag, const String &url,
     s_ttsTls.client.setTimeout(timeoutMs);
     s_ttsTls.client.setHandshakeTimeout(handshakeSec);
     s_ttsTls.client.setNoDelay(true);
+    uint32_t tlsT0 = millis();
     if (!tlsConnect(s_ttsTls.client, host, tag)) {
       s_ttsTls.reset();
       return false;
     }
+    if (strcmp(tag, "TTS/FishAudio") == 0) {
+      s_lastFishTlsMs = millis() - tlsT0;
+      s_lastFishReused = false;
+    }
     s_ttsTls.host = host;
   } else {
     s_ttsTls.client.setTimeout(timeoutMs);
+    if (strcmp(tag, "TTS/FishAudio") == 0) {
+      s_lastFishTlsMs = 0;
+      s_lastFishReused = true;
+    }
     if (outReused)
       *outReused = true;
   }
@@ -580,6 +652,10 @@ static bool performTtsHttpPost(const char *tag, const String &url,
     reqHdr += "Connection: " +
               String((psramFound() && useKeepAlive) ? "keep-alive" : "close") +
               "\r\n\r\n";
+    if (strcmp(tag, "TTS/FishAudio") == 0) {
+      s_lastFishReqSentAt = millis();
+      s_lastFishTtfbMs = 0;
+    }
     if (!clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) ||
         !clientWriteAll(client, (const uint8_t *)body.c_str(), body.length())) {
       s_ttsTls.reset();
@@ -916,6 +992,25 @@ int ttsSarvam(const String &text) {
   body += "\"loudness\":1.0,";
   body += "\"speech_sample_rate\":16000,\"enable_preprocessing\":false}";
 
+  s_ttsActiveUse.fetch_add(1, std::memory_order_acq_rel);
+  struct TtsUseGuard {
+    ~TtsUseGuard() { s_ttsActiveUse.fetch_sub(1, std::memory_order_acq_rel); }
+  } ttsUseGuard;
+  SemaphoreHandle_t tlsMux = s_ttsTlsMux;
+  bool tlsLocked = (tlsMux && xSemaphoreTake(tlsMux, pdMS_TO_TICKS(10000)) == pdTRUE);
+  if (tlsMux && !tlsLocked) {
+    Serial.println("[TTS/Fish] TLS mutex busy.");
+    return 0;
+  }
+  struct TtsMuxGuard {
+    SemaphoreHandle_t m;
+    bool locked;
+    ~TtsMuxGuard() {
+      if (locked && m)
+        xSemaphoreGive(m);
+    }
+  } tlsMuxGuard{tlsMux, tlsLocked};
+
   HttpStream hs;
   bool serverClosed = false;
   int httpStatus = 0;
@@ -1067,6 +1162,25 @@ int ttsGemini(const String &text) {
 
   String host;
   TtsNetGuard net;
+  s_ttsActiveUse.fetch_add(1, std::memory_order_acq_rel);
+  struct TtsUseGuard {
+    ~TtsUseGuard() { s_ttsActiveUse.fetch_sub(1, std::memory_order_acq_rel); }
+  } ttsUseGuard;
+  SemaphoreHandle_t tlsMux = s_ttsTlsMux;
+  bool tlsLocked = (tlsMux && xSemaphoreTake(tlsMux, pdMS_TO_TICKS(10000)) == pdTRUE);
+  if (tlsMux && !tlsLocked) {
+    Serial.println("[TTS/Fish] TLS mutex busy.");
+    return 0;
+  }
+  struct TtsMuxGuard {
+    SemaphoreHandle_t m;
+    bool locked;
+    ~TtsMuxGuard() {
+      if (locked && m)
+        xSemaphoreGive(m);
+    }
+  } tlsMuxGuard{tlsMux, tlsLocked};
+
   HttpStream hs;
   bool serverClosed = false;
   int httpStatus = 0;
@@ -1298,24 +1412,24 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
     Serial.printf("[TTS/Fish] payload=\"%s\"\n", preview.c_str());
   }
 
-  static String s_deadFishModels[6];
-  static int s_deadFishCount = 0;
-  auto isDeadFishModel = [&](const String &m) -> bool {
-    for (int i = 0; i < s_deadFishCount; i++) {
-      if (s_deadFishModels[i] == m)
-        return true;
+  s_ttsActiveUse.fetch_add(1, std::memory_order_acq_rel);
+  struct TtsUseGuard {
+    ~TtsUseGuard() { s_ttsActiveUse.fetch_sub(1, std::memory_order_acq_rel); }
+  } ttsUseGuard;
+  SemaphoreHandle_t tlsMux = s_ttsTlsMux;
+  bool tlsLocked = (tlsMux && xSemaphoreTake(tlsMux, pdMS_TO_TICKS(10000)) == pdTRUE);
+  if (tlsMux && !tlsLocked) {
+    Serial.println("[TTS/Fish] TLS mutex busy.");
+    return 0;
+  }
+  struct TtsMuxGuard {
+    SemaphoreHandle_t m;
+    bool locked;
+    ~TtsMuxGuard() {
+      if (locked && m)
+        xSemaphoreGive(m);
     }
-    return false;
-  };
-  auto markDeadFishModel = [&](const String &m) {
-    if (m.length() == 0 || isDeadFishModel(m))
-      return;
-    if (s_deadFishCount < 6) {
-      s_deadFishModels[s_deadFishCount++] = m;
-      Serial.printf("[TTS/Fish] Marked dead model for this boot (404): %s\n",
-                    m.c_str());
-    }
-  };
+  } tlsMuxGuard{tlsMux, tlsLocked};
 
   HttpStream hs;
   bool serverClosed = false;
@@ -1409,6 +1523,20 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
         if (!playing) {
           playing = true;
           playStartedAt = readStart;
+          if (!s_fishLatencyLoggedThisCall) {
+            s_fishLatencyLoggedThisCall = true;
+            uint32_t ttfb = (s_lastFishReqSentAt != 0)
+                                ? (uint32_t)(readStart - s_lastFishReqSentAt)
+                                : 0;
+            uint32_t eosMs = (s_endOfSpeechAt != 0)
+                                 ? (uint32_t)(readStart - s_endOfSpeechAt)
+                                 : 0;
+            Serial.printf(
+                "[LATENCY] end_of_speech->first_audio=%lums fish_ttfb=%lums "
+                "fish_tls=%lums reused=%d\n",
+                (unsigned long)eosMs, (unsigned long)ttfb,
+                (unsigned long)s_lastFishTlsMs, s_lastFishReused ? 1 : 0);
+          }
           if (!(maxPlayMs == 0 && ttsIsTurnStreamOpen()) &&
               (playEmotion != EMOTION_SPEAKING ||
                currentEmotion == EMOTION_IDLE ||
@@ -1478,6 +1606,25 @@ int ttsOpenRouter(const String &text) {
 
   String host;
   TtsNetGuard net;
+  s_ttsActiveUse.fetch_add(1, std::memory_order_acq_rel);
+  struct TtsUseGuard {
+    ~TtsUseGuard() { s_ttsActiveUse.fetch_sub(1, std::memory_order_acq_rel); }
+  } ttsUseGuard;
+  SemaphoreHandle_t tlsMux = s_ttsTlsMux;
+  bool tlsLocked = (tlsMux && xSemaphoreTake(tlsMux, pdMS_TO_TICKS(10000)) == pdTRUE);
+  if (tlsMux && !tlsLocked) {
+    Serial.println("[TTS/Fish] TLS mutex busy.");
+    return 0;
+  }
+  struct TtsMuxGuard {
+    SemaphoreHandle_t m;
+    bool locked;
+    ~TtsMuxGuard() {
+      if (locked && m)
+        xSemaphoreGive(m);
+    }
+  } tlsMuxGuard{tlsMux, tlsLocked};
+
   HttpStream hs;
   bool serverClosed = false;
   int httpStatus = 0;
@@ -1604,6 +1751,78 @@ int ttsOpenRouter(const String &text) {
   }
   net.leave();
   return res;
+}
+
+static void prewarmFishTlsTask(void *arg) {
+  (void)arg;
+  if (WiFi.status() == WL_CONNECTED && isFishProvider() &&
+      fishKey.length() > 0 && s_ttsActiveUse.load(std::memory_order_acquire) == 0) {
+    uint32_t freeHeap = ESP.getFreeHeap();
+    uint32_t maxBlk = ESP.getMaxAllocHeap();
+    uint32_t freePsram = psramFound() ? ESP.getFreePsram() : 0;
+    // Safe floors (above runtime floors 38KB/18KB non-PSRAM, 64KB PSRAM / 24KB heap)
+    bool lowMem = psramFound() ? (freePsram < 80000 || freeHeap < 32000)
+                               : (freeHeap < 48000 || maxBlk < 22000);
+    if (lowMem) {
+      Serial.printf("[TTS/Fish] Pre-warm skipped (low mem: heap=%u maxblk=%u psram=%u)\n",
+                    (unsigned)freeHeap, (unsigned)maxBlk, (unsigned)freePsram);
+    } else {
+      String host, path;
+      if (parseUrl(fishEndpoint, host, path) && host.length() > 0) {
+        if (!s_ttsTlsMux)
+          initTtsTlsMutex();
+        if (s_ttsTlsMux && xSemaphoreTake(s_ttsTlsMux, 0) == pdTRUE) {
+          if (s_ttsActiveUse.load(std::memory_order_acquire) == 0 &&
+              !(s_ttsTls.host == host && s_ttsTls.client.connected() &&
+                s_ttsTls.client.available() == 0)) {
+            uint32_t hb = ESP.getFreeHeap();
+            uint32_t mb = ESP.getMaxAllocHeap();
+            ensureDns(host);
+            s_ttsTls.reset();
+            s_ttsTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
+            s_ttsTls.client.setTimeout(15000);
+            s_ttsTls.client.setHandshakeTimeout(8);
+            s_ttsTls.client.setNoDelay(true);
+            uint32_t t0 = millis();
+            if (s_ttsTls.client.connect(host.c_str(), 443)) {
+              uint32_t ms = millis() - t0;
+              s_ttsTls.host = host;
+              s_ttsTls.lastUsedAt = millis();
+              Serial.printf(
+                  "[TTS/Fish] Pre-warm TLS ok in %lums (heap %u->%u maxblk %u->%u)\n",
+                  (unsigned long)ms, (unsigned)hb, (unsigned)ESP.getFreeHeap(),
+                  (unsigned)mb, (unsigned)ESP.getMaxAllocHeap());
+            } else {
+              s_ttsTls.reset();
+              Serial.println("[TTS/Fish] Pre-warm TLS failed (non-fatal)");
+            }
+          }
+          xSemaphoreGive(s_ttsTlsMux);
+        }
+      }
+    }
+  }
+  s_fishPrewarmInFlight.store(false, std::memory_order_release);
+  vTaskDelete(nullptr);
+}
+
+void prewarmFishTlsAsync() {
+  if (!isFishProvider() || fishKey.length() == 0)
+    return;
+  if (WiFi.status() != WL_CONNECTED)
+    return;
+  if (s_ttsActiveUse.load(std::memory_order_acquire) > 0)
+    return;
+  if (s_ttsTls.client.connected() && s_ttsTls.client.available() == 0)
+    return;
+  bool expected = false;
+  if (!s_fishPrewarmInFlight.compare_exchange_strong(expected, true,
+                                                     std::memory_order_acq_rel))
+    return;
+  if (xTaskCreatePinnedToCore(prewarmFishTlsTask, "fish_prewarm", 6144,
+                              nullptr, 1, nullptr, 0) != pdPASS) {
+    s_fishPrewarmInFlight.store(false, std::memory_order_release);
+  }
 }
 
 bool speakFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {

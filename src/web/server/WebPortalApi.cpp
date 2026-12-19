@@ -139,7 +139,9 @@ bool tryParseEyeSkinArg(const String &raw, EyeSkin &outSkin) {
   s.toLowerCase();
   if (s == "kiwi" || s == "deskbuddy" || s == "buddy" || s == "cute" ||
       s == "relaxed" || s == "bored" || s == "vector" || s == "anki" ||
-      s == "squircle_solid" || s == "squircle_bold" || s == "squircle") {
+      s == "squircle_solid" || s == "squircle_bold" || s == "squircle" ||
+      s == "kiwi_round" || s == "kiwi-round" || s == "kiwi round" ||
+      s == "kiwiround" || s == "round" || s == "2") {
     outSkin = SKIN_KIWI;
     return true;
   }
@@ -177,7 +179,7 @@ void handleStatus() {
       "surprised", "wink",       "smug",     "curious",  "bored",   "laughing",
       "scared",    "suspicious", "proud",    "dizzy",    "evil",    "crying",
       "hearts",    "dead",       "cool",     "singing",  "party",   "nervous",
-      "cute"};
+      "cute",      "whisper",    "calm",     "tired",    "shy",     "caring"};
   constexpr int kEmotionCount = (int)(sizeof(names) / sizeof(names[0]));
   int idx = startRecording ? (int)EMOTION_LISTENING : (int)currentEmotion;
   if (idx < 0 || idx >= kEmotionCount)
@@ -235,11 +237,13 @@ void handleStatus() {
   // Contract: wakeWord.cutoff is the active model's mirror;
   // wakeWord.cutoffs[0..3] holds per-model cutoffs [Alexa, Hey Kiwi, Kiwi, Hey Kiwi 2.0].
   auto buildWakeWordCutoffsJson = []() -> String {
+    uint8_t activeModel = wakeWordGetModel();
     String arr = "[";
     for (uint8_t i = 0; i <= WAKE_WORD_HEY_KIWI_2; i++) {
       if (i > 0)
         arr += ",";
-      float c = (i == wakeWordModel) ? wakeWordCutoff : wakeWordLoadCutoffForModel(i);
+      float c = (i == activeModel) ? wakeWordCutoff
+                                   : wakeWordGetCachedCutoffForModel(i);
       arr += String(c, 2);
     }
     arr += "]";
@@ -247,7 +251,7 @@ void handleStatus() {
   };
   j += ",\"wakeWord\":{\"enabled\":" +
        String(wakeWordEnabled ? "true" : "false") +
-       ",\"model\":" + String(wakeWordModel) + ",\"name\":\"" +
+       ",\"model\":" + String(wakeWordGetModel()) + ",\"name\":\"" +
        String(wakeWordGetModelName()) + "\"" +
        ",\"cutoff\":" + String(wakeWordCutoff, 2) +
        ",\"cutoffs\":" + buildWakeWordCutoffsJson() +
@@ -506,17 +510,19 @@ void handleConfigApi() {
        "},";
   // Contract: wakeWord.cutoff is the active model's mirror;
   // wakeWord.cutoffs[0..3] holds per-model cutoffs [Alexa, Hey Kiwi, Kiwi, Hey Kiwi 2.0].
+  uint8_t activeWwModel = wakeWordGetModel();
   String wwCutoffs = "[";
   for (uint8_t i = 0; i <= WAKE_WORD_HEY_KIWI_2; i++) {
     if (i > 0)
       wwCutoffs += ",";
-    float c = (i == wakeWordModel) ? wakeWordCutoff : wakeWordLoadCutoffForModel(i);
+    float c = (i == activeWwModel) ? wakeWordCutoff
+                                   : wakeWordGetCachedCutoffForModel(i);
     wwCutoffs += String(c, 2);
   }
   wwCutoffs += "]";
   j += "\"wakeWord\":{\"enabled\":" +
        String(wakeWordEnabled ? "true" : "false") +
-       ",\"model\":" + String(wakeWordModel) + ",\"name\":\"" +
+       ",\"model\":" + String(activeWwModel) + ",\"name\":\"" +
        String(wakeWordGetModelName()) + "\"" +
        ",\"cutoff\":" + String(wakeWordCutoff, 2) +
        ",\"cutoffs\":" + wwCutoffs +

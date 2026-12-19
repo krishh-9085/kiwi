@@ -45,6 +45,7 @@ if sys.stdout is None or sys.stderr is None:
 PORT = int(os.environ.get("KIWI_MUSIC_PORT", "8765"))
 SAMPLE_RATE = 16000
 _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+_STREAM_LOCK = threading.Lock()
 
 
 def log(msg: str) -> None:
@@ -155,7 +156,7 @@ def resolve_youtube_track(query: str) -> tuple[str | None, str, bool]:
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=9,
+                timeout=6,
                 encoding="utf-8",
                 errors="replace",
                 **_subproc_kwargs(),
@@ -264,14 +265,24 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": "ffmpeg not found"})
             return
 
-        log(f"[MUSIC] Searching: '{query}' ...")
-        watch_url, title, timed_out = resolve_youtube_track(query)
-        if timed_out:
-            self._send_json(504, {"ok": False, "error": "search_timeout"})
+        if not _STREAM_LOCK.acquire(blocking=False):
+            log(f"[MUSIC] Rejecting concurrent stream for '{query}' (busy)")
+            self._send_json(429, {"ok": False, "error": "stream_busy"})
             return
-        if not watch_url:
-            self._send_json(404, {"ok": False, "error": "Song not found"})
-            return
+
+        req_start = time.monotonic()
+        try:
+            log(f"[MUSIC] Searching: '{query}' ...")
+            watch_url, title, timed_out = resolve_youtube_track(query)
+            if timed_out:
+                self._send_json(504, {"ok": False, "error": "search_timeout"})
+                return
+            if not watch_url:
+                self._send_json(404, {"ok": False, "error": "Song not found"})
+                return
+        except Exception:
+            _STREAM_LOCK.release()
+            raise
 
         log(f"[MUSIC] Streaming (pipe): {title}")
         ytdlp_cmd = find_ytdlp() + [
@@ -341,25 +352,37 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
 
             assert ff_proc.stdout is not None
             pcm_q: queue.Queue[bytes | None] = queue.Queue(maxsize=16)
+            stop_ev = threading.Event()
 
             def _pump_stdout() -> None:
                 try:
-                    while True:
+                    while not stop_ev.is_set():
                         data = ff_proc.stdout.read(4096)  # type: ignore[union-attr]
                         if not data:
                             break
-                        pcm_q.put(data)
+                        while not stop_ev.is_set():
+                            try:
+                                pcm_q.put(data, timeout=0.5)
+                                break
+                            except queue.Full:
+                                continue
                 except Exception:
                     pass
                 finally:
-                    pcm_q.put(None)
+                    try:
+                        pcm_q.put(None, timeout=0.5)
+                    except queue.Full:
+                        pass
 
             threading.Thread(target=_pump_stdout, daemon=True).start()
 
+            # Shared deadline: search (<=12s) + first PCM (<=10s), headers always < 25s
+            remaining = max(1.0, 24.0 - (time.monotonic() - req_start))
+            first_wait = min(10.0, remaining)
             try:
-                first_chunk = pcm_q.get(timeout=15.0)
+                first_chunk = pcm_q.get(timeout=first_wait)
             except queue.Empty:
-                log(f"[MUSIC] First PCM chunk timeout (15s) for '{query}'")
+                log(f"[MUSIC] First PCM chunk timeout ({first_wait:.1f}s) for '{query}'")
                 self._send_json(502, {"ok": False, "error": "stream_failed"})
                 return
 
@@ -394,11 +417,12 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
             self.wfile.write(first_chunk)
             self.wfile.flush()
 
+            # Stall watchdog: 10s (strictly below firmware 16s no-data timeout)
             while True:
                 try:
-                    chunk = pcm_q.get(timeout=15.0)
+                    chunk = pcm_q.get(timeout=10.0)
                 except queue.Empty:
-                    log(f"[MUSIC] Stream stall watchdog (15s no PCM) for '{query}'")
+                    log(f"[MUSIC] Stream stall watchdog (10s no PCM) for '{query}'")
                     break
                 if chunk is None:
                     break
@@ -415,8 +439,11 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             log("[MUSIC] Client disconnected (stopped).")
         finally:
+            if "stop_ev" in locals():
+                stop_ev.set()
             _stop_proc(ff_proc, "FFMPEG", ff_err)
             _stop_proc(ytdlp_proc, "YTDLP", ytdlp_err)
+            _STREAM_LOCK.release()
 
 
 class ExclusiveThreadingHTTPServer(ThreadingHTTPServer):

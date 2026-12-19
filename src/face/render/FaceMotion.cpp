@@ -620,6 +620,23 @@ void computeEmotionBodyOffset(const FaceRenderState &rs, uint32_t now,
   case EMOTION_CUTE:
     sc = 1.0f + 0.03f * swing(now, 300.0f);
     break;
+  case EMOTION_WHISPER:
+    offX = 1.5f;
+    sc = 1.06f; // subtle lean-in
+    break;
+  case EMOTION_CALM:
+    offX = swing(now, 900.0f) * 0.9f;
+    offY = swing(now, 1200.0f) * 0.7f;
+    break;
+  case EMOTION_TIRED:
+    offY = fmaxf(0.0f, swing(now, 1000.0f)) * 2.4f; // slow nod-dip
+    break;
+  case EMOTION_SHY:
+    offX = -1.2f + swing(now, 700.0f) * 1.4f; // avert then peek
+    break;
+  case EMOTION_CARING:
+    sc = 1.0f + 0.025f * swing(now, 650.0f);
+    break;
   default:
     break;
   }

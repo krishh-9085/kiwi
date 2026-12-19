@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -153,7 +155,7 @@ def resolve_youtube_track(query: str) -> tuple[str | None, str, bool]:
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=25,
+                timeout=9,
                 encoding="utf-8",
                 errors="replace",
                 **_subproc_kwargs(),
@@ -183,10 +185,32 @@ def resolve_youtube_track(query: str) -> tuple[str | None, str, bool]:
     return None, "", False
 
 
-def _stop_proc(proc: subprocess.Popen | None, label: str) -> str:
-    """Terminate a child process cleanly without raising TimeoutExpired; return stderr tail."""
+def _start_stderr_drain(proc: subprocess.Popen, label: str) -> list[str]:
+    """Drain proc.stderr on a daemon thread so the pipe never fills and deadlocks."""
+    tail: list[str] = []
+
+    def _reader() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for raw_line in iter(proc.stderr.readline, b""):
+                line = raw_line.decode("utf-8", "replace").rstrip()
+                if line:
+                    tail.append(line)
+                    if len(tail) > 12:
+                        del tail[:-12]
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    return tail
+
+
+def _stop_proc(proc: subprocess.Popen | None, label: str, err_lines: list[str] | None = None) -> None:
+    """Terminate a child process cleanly without raising TimeoutExpired."""
     if proc is None:
-        return ""
+        return
     if proc.poll() is None:
         try:
             proc.terminate()
@@ -199,17 +223,8 @@ def _stop_proc(proc: subprocess.Popen | None, label: str) -> str:
                 pass
         except Exception:
             pass
-    err_tail = ""
-    if proc.stderr is not None:
-        try:
-            err_raw = proc.stderr.read().decode("utf-8", "replace").strip()
-            if err_raw:
-                err_tail = err_raw[-500:]
-        except Exception:
-            pass
-    if err_tail:
-        log(f"[{label}] {err_tail}")
-    return err_tail
+    if err_lines:
+        log(f"[{label}] " + " | ".join(err_lines[-6:]))
 
 
 class MusicBridgeHandler(BaseHTTPRequestHandler):
@@ -262,6 +277,8 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
         ytdlp_cmd = find_ytdlp() + [
             "--no-playlist",
             "--no-warnings",
+            "--no-progress",
+            "--quiet",
             "-f",
             "bestaudio/best",
             "-o",
@@ -299,6 +316,8 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
 
         ytdlp_proc: subprocess.Popen | None = None
         ff_proc: subprocess.Popen | None = None
+        ytdlp_err: list[str] = []
+        ff_err: list[str] = []
         try:
             ytdlp_proc = subprocess.Popen(
                 ytdlp_cmd,
@@ -306,6 +325,7 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
                 stderr=subprocess.PIPE,
                 **_subproc_kwargs(),
             )
+            ytdlp_err = _start_stderr_drain(ytdlp_proc, "YTDLP")
             ff_proc = subprocess.Popen(
                 ff_cmd,
                 stdin=ytdlp_proc.stdout,
@@ -314,18 +334,50 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
                 bufsize=8192,
                 **_subproc_kwargs(with_stdin=False),
             )
+            ff_err = _start_stderr_drain(ff_proc, "FFMPEG")
             # Close parent's copy of ytdlp stdout so ytdlp receives broken-pipe if ffmpeg exits
             if ytdlp_proc.stdout is not None:
                 ytdlp_proc.stdout.close()
 
             assert ff_proc.stdout is not None
-            first_chunk = ff_proc.stdout.read(4096)
+            pcm_q: queue.Queue[bytes | None] = queue.Queue(maxsize=16)
+
+            def _pump_stdout() -> None:
+                try:
+                    while True:
+                        data = ff_proc.stdout.read(4096)  # type: ignore[union-attr]
+                        if not data:
+                            break
+                        pcm_q.put(data)
+                except Exception:
+                    pass
+                finally:
+                    pcm_q.put(None)
+
+            threading.Thread(target=_pump_stdout, daemon=True).start()
+
+            try:
+                first_chunk = pcm_q.get(timeout=15.0)
+            except queue.Empty:
+                log(f"[MUSIC] First PCM chunk timeout (15s) for '{query}'")
+                self._send_json(502, {"ok": False, "error": "stream_failed"})
+                return
+
+            if not first_chunk:
+                log(f"[MUSIC] Stream failed before first PCM byte for '{query}'")
+                self._send_json(502, {"ok": False, "error": "stream_failed"})
+                return
+
             if len(first_chunk) == 1:
-                more = ff_proc.stdout.read(1)
-                first_chunk += more
+                try:
+                    more = pcm_q.get(timeout=2.0)
+                    if more:
+                        first_chunk += more
+                except queue.Empty:
+                    pass
 
             if len(first_chunk) < 2:
-                log(f"[MUSIC] Stream failed before first PCM byte for '{query}'")
+                log(f"[MUSIC] Stream failed (insufficient PCM) for '{query}'")
                 self._send_json(502, {"ok": False, "error": "stream_failed"})
                 return
 
@@ -343,8 +395,12 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
             while True:
-                chunk = ff_proc.stdout.read(4096)
-                if not chunk:
+                try:
+                    chunk = pcm_q.get(timeout=15.0)
+                except queue.Empty:
+                    log(f"[MUSIC] Stream stall watchdog (15s no PCM) for '{query}'")
+                    break
+                if chunk is None:
                     break
                 if carry:
                     chunk = carry + chunk
@@ -359,8 +415,8 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             log("[MUSIC] Client disconnected (stopped).")
         finally:
-            _stop_proc(ff_proc, "FFMPEG")
-            _stop_proc(ytdlp_proc, "YTDLP")
+            _stop_proc(ff_proc, "FFMPEG", ff_err)
+            _stop_proc(ytdlp_proc, "YTDLP", ytdlp_err)
 
 
 class ExclusiveThreadingHTTPServer(ThreadingHTTPServer):

@@ -53,7 +53,7 @@ export const ALL_EMOTIONS = [
   },
   {
     "id": "petted",
-    "key": "cute",
+    "key": "petted",
     "title": "Petted",
     "desc": "Affectionate blush",
     "category": "Pet",

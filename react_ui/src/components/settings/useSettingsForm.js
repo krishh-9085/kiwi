@@ -40,9 +40,23 @@ export function useSettingsForm(config, onSaveConfig, onTriggerAction, onToast) 
   }
 
   const setField = (name, value) => {
+    if (name === 'ww_model') {
+      dirtyFieldsRef.current.delete('ww_cutoff')
+    }
     dirtyFieldsRef.current.add(name)
     setForm((prev) => {
       const updated = { ...prev, [name]: value }
+      if (name === 'ww_model') {
+        const idx = Number(value)
+        const cutoffs = Array.isArray(config?.wakeWord?.cutoffs) ? config.wakeWord.cutoffs : null
+        if (cutoffs && cutoffs[idx] != null && Number.isFinite(Number(cutoffs[idx]))) {
+          updated.ww_cutoff = Number(cutoffs[idx])
+        } else if (Number(config?.wakeWord?.model) === idx && config?.wakeWord?.cutoff != null && Number.isFinite(Number(config.wakeWord.cutoff))) {
+          updated.ww_cutoff = Number(config.wakeWord.cutoff)
+        } else {
+          updated.ww_cutoff = null
+        }
+      }
       if (name === 'prompt') {
         customPromptDraftRef.current = value
         updated.personality = 'custom'
@@ -63,11 +77,6 @@ export function useSettingsForm(config, onSaveConfig, onTriggerAction, onToast) 
       if (name === 'geminittsmodel' && (!prev.geminittsurl || prev.geminittsurl.includes('generativelanguage.googleapis.com'))) {
         updated.geminittsurl = PROVIDERS.tts.gemini.endpointFor(value)
         dirtyFieldsRef.current.add('geminittsurl')
-      }
-      if (name === 'ww_model') {
-        const MODEL_CUTOFFS = { '0': 0.90, '1': 0.94, '2': 0.86 }
-        updated.ww_cutoff = MODEL_CUTOFFS[String(value)] ?? 0.86
-        dirtyFieldsRef.current.add('ww_cutoff')
       }
       return updated
     })
@@ -144,6 +153,8 @@ export function useSettingsForm(config, onSaveConfig, onTriggerAction, onToast) 
       config
     })
     try {
+      dirtyFieldsRef.current.delete('ww_model')
+      dirtyFieldsRef.current.delete('ww_cutoff')
       await onSaveConfig(payload, expectsReboot)
       dirtyFieldsRef.current.clear()
       dirtyFactsRef.current = false

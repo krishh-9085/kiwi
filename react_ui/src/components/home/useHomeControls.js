@@ -126,9 +126,10 @@ export function useHomeControls(status, config, connected, isListeningProp, onMi
   const wwEnabled = localWwEnabled ?? status?.wakeWord?.enabled ?? config?.wakeWord?.enabled ?? true
   const serverWwModel = status?.wakeWord?.model ?? config?.wakeWord?.model ?? 1
   const wwModel = localWwModel !== null ? Number(localWwModel) : Number(serverWwModel)
+  const wakeWordNameFor = (m) => (m === 3 ? 'Hey Kiwi 2.0' : m === 2 ? 'Kiwi' : m === 1 ? 'Hey Kiwi' : 'Alexa')
   const currentWakeWordName = localWwModel !== null
-    ? (wwModel === 1 ? 'Kiwi' : 'Alexa')
-    : (status?.wakeWord?.name || config?.wakeWord?.name || (wwModel === 1 ? 'Kiwi' : 'Alexa'))
+    ? wakeWordNameFor(wwModel)
+    : (status?.wakeWord?.name || config?.wakeWord?.name || wakeWordNameFor(wwModel))
 
   const boredomEnabled = localBoredomEnabled ?? status?.boredom ?? config?.boredom?.enabled ?? false
   const boredomMins = String(localBoredomMins ?? status?.boredom_mins ?? config?.boredom?.minutes ?? 2)
@@ -236,9 +237,10 @@ export function useHomeControls(status, config, connected, isListeningProp, onMi
     }
     setLocalWwModel(res.ww_model != null ? Number(res.ww_model) : numModel)
     setTimeout(() => setLocalWwModel(null), 500)
-    const label = res.name || (numModel === 2 ? 'Kiwi' : numModel === 1 ? 'Hey Kiwi' : 'Alexa')
+    const label = res.name || wakeWordNameFor(numModel)
     const co = res.cutoff != null ? ` (cutoff ${Number(res.cutoff).toFixed(2)})` : ''
     onToast(`Wake Word switched to "${label}"${co}`)
+    onRefresh?.()
   }
 
   const handleBoredomToggle = (checked) =>

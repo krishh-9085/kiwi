@@ -300,6 +300,7 @@ bool handleWebSystemAndSettingsAction() {
     }
     wakeWordCutoff = c;
     wakeWordSetSensitivity(wakeWordCutoff);
+    wakeWordPersistCutoff(wakeWordModel, wakeWordCutoff);
     saveConfig();
     invalidateStatusCache();
     Serial.printf("[PORTAL] Wake-word cutoff set to: %.2f\n", wakeWordCutoff);

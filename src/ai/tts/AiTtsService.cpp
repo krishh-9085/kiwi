@@ -149,7 +149,9 @@ static int speakTtsChunk(const String &chunk, const String &provider,
   if (!allowFallback || res != TTS_NONE || cancelRequest)
     return res;
 
-  String fallbackTxt = (strcmp(prim, "fish") == 0) ? stripAudioCues(chunk) : chunk;
+  String fallbackTxt = (strcmp(prim, "fish") == 0)
+                           ? stripAudioCues(stripFishScopedTags(chunk))
+                           : chunk;
   fallbackTxt.trim();
   if (fallbackTxt.length() == 0)
     return res;
@@ -892,16 +894,8 @@ int ttsSarvam(const String &text) {
 
   bool isV4 = (ttsModel.indexOf("v4") >= 0);
   String voiceParam = ttsVoice;
-  if (isV4) {
-    if (voiceParam.indexOf('_') < 0) {
-      if (voiceParam.equalsIgnoreCase("amit")) voiceParam = "amit_hi_conversational";
-      else if (voiceParam.equalsIgnoreCase("priya")) voiceParam = "ishita_hi_conversational";
-      else if (voiceParam.equalsIgnoreCase("aditya")) voiceParam = "aditya_hi_conversational";
-      else if (voiceParam.equalsIgnoreCase("ritu")) voiceParam = "ritu_hi_conversational";
-      else if (voiceParam.equalsIgnoreCase("shubh")) voiceParam = "shubh_enhi_ads";
-      else if (voiceParam.length() == 0) voiceParam = "amit_hi_conversational";
-      else voiceParam = voiceParam + "_hi_conversational";
-    }
+  if (isV4 && voiceParam.indexOf('_') < 0) {
+    voiceParam = "shubh_enhi_ads";
   }
 
   TtsProsody prosody = ttsGetCurrentProsody();
@@ -1304,9 +1298,34 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
     Serial.printf("[TTS/Fish] payload=\"%s\"\n", preview.c_str());
   }
 
+  static String s_deadFishModels[6];
+  static int s_deadFishCount = 0;
+  auto isDeadFishModel = [&](const String &m) -> bool {
+    for (int i = 0; i < s_deadFishCount; i++) {
+      if (s_deadFishModels[i] == m)
+        return true;
+    }
+    return false;
+  };
+  auto markDeadFishModel = [&](const String &m) {
+    if (m.length() == 0 || isDeadFishModel(m))
+      return;
+    if (s_deadFishCount < 6) {
+      s_deadFishModels[s_deadFishCount++] = m;
+      Serial.printf("[TTS/Fish] Marked dead model for this boot (404): %s\n",
+                    m.c_str());
+    }
+  };
+
   HttpStream hs;
   bool serverClosed = false;
   String activeModel = fishModel;
+  if (isDeadFishModel(activeModel)) {
+    if (activeModel == "s3-pro-free" || isDeadFishModel("s3-pro-free")) {
+      return 0;
+    }
+    activeModel = "s3-pro-free";
+  }
   String extraHdr =
       (activeModel.length() > 0) ? ("model: " + activeModel + "\r\n") : String("");
   int httpStatus = 0;
@@ -1320,7 +1339,11 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
     markTtsProviderCooldown(TTS_IDX_FISH, "Fish Audio", httpStatus);
     return 0;
   }
-  if (!postOk && !cancelRequest && activeModel != "s3-pro-free") {
+  if (!postOk && httpStatus == 404) {
+    markDeadFishModel(activeModel);
+  }
+  if (!postOk && !cancelRequest && activeModel != "s3-pro-free" &&
+      !isDeadFishModel("s3-pro-free")) {
     Serial.printf(
         "[TTS/Fish] model '%s' failed, retrying with 's3-pro-free' (ref='%s')\n",
         activeModel.c_str(), refId.length() ? refId.c_str() : "(default)");
@@ -1335,6 +1358,9 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
     if (quotaErr) {
       markTtsProviderCooldown(TTS_IDX_FISH, "Fish Audio", httpStatus);
       return 0;
+    }
+    if (!postOk && httpStatus == 404) {
+      markDeadFishModel("s3-pro-free");
     }
   }
   if (!postOk)

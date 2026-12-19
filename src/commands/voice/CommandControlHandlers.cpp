@@ -553,7 +553,7 @@ bool handleMusicStreamCommand(const String &qIn) {
   int st = getLastMusicStreamStatus();
   bool shouldRetry =
       (!ok && !cancelRequest && !startRecording &&
-       (st == 502 || st == 504 || st == 200 || st == -2));
+       (st == 502 || st == 504 || st == 200 || st == -2 || st == -11));
   if (shouldRetry) {
     Serial.printf("[MUSIC] q=%s status=%d played=0 ping=skip (retrying once)\n",
                   song.c_str(), st);

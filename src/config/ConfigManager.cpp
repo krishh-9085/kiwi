@@ -4,6 +4,7 @@
 #include "core/NvsHelpers.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/peripherals/RgbLed.h"
+#include "hardware/wakeword/WakeWordEngine.h"
 #include "web/server/WebPortal.h"
 #include <Preferences.h>
 #include <WiFi.h>
@@ -337,7 +338,9 @@ void loadConfig() {
 
   sttModel = sanitizeField(prefs.getString("sttmodel", DEFAULT_STT_MODEL),
                            DEFAULT_STT_MODEL);
-  if (sttModel == "saaras:v3") {
+  if (sttModel.length() == 0) {
+    sttModel = DEFAULT_STT_MODEL;
+  } else if (sttModel == "saaras:v3") {
     Serial.printf("[MODEL] migrated %s -> %s\n", sttModel.c_str(),
                   DEFAULT_STT_MODEL);
     sttModel = DEFAULT_STT_MODEL;
@@ -352,7 +355,9 @@ void loadConfig() {
   groqSttModel =
       sanitizeField(prefs.getString("groqsttmodel", DEFAULT_GROQ_STT_MODEL),
                     DEFAULT_GROQ_STT_MODEL);
-  if (groqSttModel == "distil-whisper-large-v3-en") {
+  if (groqSttModel.length() == 0) {
+    groqSttModel = DEFAULT_GROQ_STT_MODEL;
+  } else if (groqSttModel == "distil-whisper-large-v3-en") {
     Serial.printf("[MODEL] migrated %s -> %s\n", groqSttModel.c_str(),
                   DEFAULT_GROQ_STT_MODEL);
     groqSttModel = DEFAULT_GROQ_STT_MODEL;
@@ -390,11 +395,11 @@ void loadConfig() {
     llmModel = sanitizeGeminiModel(rawModel, DEFAULT_LLM_MODEL);
     // If the saved model was invalid, rewrite NVS so the bad value is gone
     if (llmModel != rawModel && rawModel.length() > 0) {
-      prefs.end();
-      prefs.begin("myrobot", false);
-      prefs.putString("llmmodel", llmModel);
-      prefs.end();
-      prefs.begin("myrobot", true);
+      persistMigratedNvsField("llmmodel", llmModel);
+      if (llmEndpoint.indexOf(rawModel) >= 0) {
+        llmEndpoint.replace(rawModel, llmModel);
+        persistMigratedNvsField("llmurl", llmEndpoint);
+      }
     }
   }
 
@@ -447,6 +452,9 @@ void loadConfig() {
 
   ttsModel = sanitizeField(prefs.getString("ttsmodel", DEFAULT_TTS_MODEL),
                            DEFAULT_TTS_MODEL);
+  if (ttsModel.length() == 0) {
+    ttsModel = DEFAULT_TTS_MODEL;
+  }
 
   ttsVoice = sanitizeField(prefs.getString("ttsvoice", DEFAULT_TTS_VOICE),
                            DEFAULT_TTS_VOICE);
@@ -454,6 +462,11 @@ void loadConfig() {
     Serial.printf("[MODEL] migrated %s voice %s -> shubh_enhi_ads\n",
                   ttsModel.c_str(), ttsVoice.c_str());
     ttsVoice = "shubh_enhi_ads";
+    persistMigratedNvsField("ttsvoice", ttsVoice);
+  } else if (ttsModel == "bulbul:v3" && ttsVoice.indexOf('_') >= 0) {
+    Serial.printf("[MODEL] migrated %s voice %s -> priya\n",
+                  ttsModel.c_str(), ttsVoice.c_str());
+    ttsVoice = "priya";
     persistMigratedNvsField("ttsvoice", ttsVoice);
   }
 
@@ -470,7 +483,9 @@ void loadConfig() {
   fishModel =
       sanitizeField(prefs.getString("fishmodel", DEFAULT_FISH_TTS_MODEL),
                     DEFAULT_FISH_TTS_MODEL);
-  if (fishModel == "s2.1-pro-free" || fishModel == "s1" ||
+  if (fishModel.length() == 0) {
+    fishModel = DEFAULT_FISH_TTS_MODEL;
+  } else if (fishModel == "s2.1-pro-free" || fishModel == "s1" ||
       fishModel == "speech-1.5") {
     Serial.printf("[MODEL] migrated %s -> %s\n", fishModel.c_str(),
                   DEFAULT_FISH_TTS_MODEL);
@@ -504,6 +519,11 @@ void loadConfig() {
       DEFAULT_OPENROUTER_TTS_MODEL);
   if (openrouterTtsModel.length() == 0) {
     openrouterTtsModel = DEFAULT_OPENROUTER_TTS_MODEL;
+  } else if (openrouterTtsModel == "fish-audio/s2.1-pro-free:free") {
+    Serial.printf("[MODEL] migrated %s -> fish-audio/s3-pro:free\n",
+                  openrouterTtsModel.c_str());
+    openrouterTtsModel = "fish-audio/s3-pro:free";
+    persistMigratedNvsField("orttsmod", openrouterTtsModel);
   }
   openrouterTtsVoice = sanitizeField(
       prefs.getString("orttsvox", DEFAULT_OPENROUTER_TTS_VOICE),
@@ -564,7 +584,7 @@ void loadConfig() {
   wakeWordEnabled = prefs.getBool("ww_en", true);
   followUpOnQuestion = prefs.getBool("fup_q", true);
   wakeWordModel = prefs.getUChar("ww_model", WAKE_WORD_KIWI);
-  if (wakeWordModel > WAKE_WORD_KIWI)
+  if (wakeWordModel > WAKE_WORD_HEY_KIWI_2)
     wakeWordModel = WAKE_WORD_KIWI;
 
   wakeWordCutoff = prefs.getFloat("ww_cutoff", 0.86f);
@@ -585,6 +605,85 @@ void loadConfig() {
       prefs.end();
     }
     prefs.begin("myrobot", true);
+  }
+  {
+    const char *bootCutSource = "manifest-default";
+    char cutKey[12];
+    snprintf(cutKey, sizeof(cutKey), "ww_cut_%u", (unsigned)wakeWordModel);
+    if (prefs.isKey(cutKey)) {
+      float c = prefs.getFloat(cutKey, wakeWordCutoff);
+      if (isfinite(c) && c >= 0.10f && c <= 0.99f) {
+        wakeWordCutoff = c;
+        bootCutSource = "per-model";
+      } else {
+        wakeWordCutoff = wakeWordGetDefaultCutoff(wakeWordModel);
+      }
+    } else if (prefs.isKey("ww_cutoff")) {
+      bootCutSource = "legacy-seed";
+      prefs.end();
+      if (prefs.begin("myrobot", false)) {
+        prefs.putFloat(cutKey, wakeWordCutoff);
+        prefs.end();
+      }
+      prefs.begin("myrobot", true);
+    } else {
+      wakeWordCutoff = wakeWordGetDefaultCutoff(wakeWordModel);
+    }
+
+    if (!prefs.getBool("ww_cut_fix1", false)) {
+      float legacyCut = prefs.getFloat("ww_cutoff", 0.90f);
+      bool legacyValid = isfinite(legacyCut) && legacyCut >= 0.10f &&
+                         legacyCut <= 0.99f &&
+                         fabsf(legacyCut - 0.55f) >= 0.001f;
+      prefs.end();
+      if (prefs.begin("myrobot", false)) {
+        for (uint8_t idx = 0; idx <= WAKE_WORD_HEY_KIWI_2; idx++) {
+          char k[12];
+          snprintf(k, sizeof(k), "ww_cut_%u", (unsigned)idx);
+          float defC = wakeWordGetDefaultCutoff(idx);
+          if (prefs.isKey(k)) {
+            float v = prefs.getFloat(k, defC);
+            if (fabsf(v - 0.55f) < 0.001f && fabsf(defC - 0.55f) > 0.01f) {
+              float repaired =
+                  (idx == WAKE_WORD_HEY_KIWI)
+                      ? (legacyValid ? legacyCut : 0.90f)
+                      : defC;
+              prefs.putFloat(k, repaired);
+              Serial.printf(
+                  "[WAKEWORD] Repaired poisoned cutoff ww_cut_%u: 0.55 -> %.2f\n",
+                  (unsigned)idx, repaired);
+              if (idx == wakeWordModel) {
+                wakeWordCutoff = repaired;
+                prefs.putFloat("ww_cutoff", repaired);
+                bootCutSource = "repaired";
+              }
+            }
+          }
+        }
+        if (fabsf(wakeWordCutoff - 0.55f) < 0.001f) {
+          float defC = wakeWordGetDefaultCutoff(wakeWordModel);
+          float repaired =
+              (wakeWordModel == WAKE_WORD_HEY_KIWI)
+                  ? (legacyValid ? legacyCut : 0.90f)
+                  : defC;
+          wakeWordCutoff = repaired;
+          prefs.putFloat("ww_cutoff", repaired);
+          prefs.putFloat(cutKey, repaired);
+          bootCutSource = "repaired";
+          Serial.printf(
+              "[WAKEWORD] Repaired poisoned active cutoff: 0.55 -> %.2f\n",
+              repaired);
+        }
+        prefs.putBool("ww_cut_fix1", true);
+        prefs.end();
+      }
+      prefs.begin("myrobot", true);
+    }
+
+    Serial.printf(
+        "[WAKEWORD] Boot config: model=%u (%s), cutoff=%.2f (source=%s)\n",
+        (unsigned)wakeWordModel, wakeWordGetModelNameFor(wakeWordModel),
+        wakeWordCutoff, bootCutSource);
   }
 
   rgbLedEnabled = prefs.getBool("rgb_en", true);
@@ -990,6 +1089,11 @@ bool saveConfigImmediate() {
   nvsSyncU8(h, "red_mot", reducedMotionEnabled.load() ? 1 : 0, ok, wroteAny);
   nvsSyncU8(h, "ww_en", wakeWordEnabled.load() ? 1 : 0, ok, wroteAny);
   nvsSyncU8(h, "ww_model", wakeWordModel, ok, wroteAny);
+  {
+    char cutKey[12];
+    snprintf(cutKey, sizeof(cutKey), "ww_cut_%u", (unsigned)wakeWordModel);
+    nvsSyncFloat(h, cutKey, wakeWordCutoff, ok, wroteAny);
+  }
   nvsSyncU8(h, "rgb_en", rgbLedEnabled.load() ? 1 : 0, ok, wroteAny);
   nvsSyncU8(h, "rgb_bright", rgbLedBrightness.load(), ok, wroteAny);
   nvsSyncU8(h, "showmouth", showMouth.load() ? 1 : 0, ok, wroteAny);

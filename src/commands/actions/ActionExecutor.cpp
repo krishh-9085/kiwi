@@ -684,12 +684,9 @@ bool applyPersonalityMode(const String &modeIn, bool resetHistory, bool save,
                           bool withFeedback) {
   String norm = normalizePersonalityMode(modeIn);
   bool changed = (personalityMode != norm);
-  if (!changed) {
-    return true;
-  }
   personalityMode = norm;
 
-  if (resetHistory) {
+  if (resetHistory && changed) {
     clearConversationHistory();
   }
 
@@ -709,7 +706,8 @@ bool applyPersonalityMode(const String &modeIn, bool resetHistory, bool save,
   if (save && changed) {
     savePersonalityNvsOnly();
   }
-  Serial.printf("[ACTION] Personality switched to: %s\n", norm.c_str());
+  Serial.printf("[ACTION] Personality %s: %s\n",
+                changed ? "switched to" : "kept", norm.c_str());
   addTerminalLog("[ACTION] Personality: " + String(getPersonalityLabel(norm)));
   return true;
 }

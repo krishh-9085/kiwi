@@ -232,11 +232,25 @@ void handleStatus() {
   }
   j += ",\"greetings\":{\"enabled\":" +
        String(greetingsEnabled ? "true" : "false") + "}";
+  // Contract: wakeWord.cutoff is the active model's mirror;
+  // wakeWord.cutoffs[0..3] holds per-model cutoffs [Alexa, Hey Kiwi, Kiwi, Hey Kiwi 2.0].
+  auto buildWakeWordCutoffsJson = []() -> String {
+    String arr = "[";
+    for (uint8_t i = 0; i <= WAKE_WORD_HEY_KIWI_2; i++) {
+      if (i > 0)
+        arr += ",";
+      float c = (i == wakeWordModel) ? wakeWordCutoff : wakeWordLoadCutoffForModel(i);
+      arr += String(c, 2);
+    }
+    arr += "]";
+    return arr;
+  };
   j += ",\"wakeWord\":{\"enabled\":" +
        String(wakeWordEnabled ? "true" : "false") +
        ",\"model\":" + String(wakeWordModel) + ",\"name\":\"" +
        String(wakeWordGetModelName()) + "\"" +
        ",\"cutoff\":" + String(wakeWordCutoff, 2) +
+       ",\"cutoffs\":" + buildWakeWordCutoffsJson() +
        ",\"gain\":" + String(wakeWordGain, 1) +
        ",\"spike\":" + String(wakeWordSpikeTrigger ? "true" : "false") +
        ",\"listening\":" + String(wakeWordIsListening() ? "true" : "false") +
@@ -490,11 +504,22 @@ void handleConfigApi() {
        String(greetingsEnabled ? "true" : "false") + "},";
   j += "\"hunger\":{\"enabled\":" + String(hungerEnabled ? "true" : "false") +
        "},";
+  // Contract: wakeWord.cutoff is the active model's mirror;
+  // wakeWord.cutoffs[0..3] holds per-model cutoffs [Alexa, Hey Kiwi, Kiwi, Hey Kiwi 2.0].
+  String wwCutoffs = "[";
+  for (uint8_t i = 0; i <= WAKE_WORD_HEY_KIWI_2; i++) {
+    if (i > 0)
+      wwCutoffs += ",";
+    float c = (i == wakeWordModel) ? wakeWordCutoff : wakeWordLoadCutoffForModel(i);
+    wwCutoffs += String(c, 2);
+  }
+  wwCutoffs += "]";
   j += "\"wakeWord\":{\"enabled\":" +
        String(wakeWordEnabled ? "true" : "false") +
        ",\"model\":" + String(wakeWordModel) + ",\"name\":\"" +
        String(wakeWordGetModelName()) + "\"" +
        ",\"cutoff\":" + String(wakeWordCutoff, 2) +
+       ",\"cutoffs\":" + wwCutoffs +
        ",\"gain\":" + String(wakeWordGain, 1) +
        ",\"spike\":" + String(wakeWordSpikeTrigger ? "true" : "false") +
        ",\"listenOnQ\":" + String(followUpOnQuestion ? "true" : "false") + "},";

@@ -24,7 +24,7 @@ export const INITIAL_FORM = {
   stt_max_sil: 2600,
   ww_en: '1',
   ww_model: '2',
-  ww_cutoff: 0.86,
+  ww_cutoff: null,
   ww_gain: 8.0,
   ww_spike: '0',
   fup_q: '1',
@@ -91,6 +91,14 @@ export function mapConfigToForm(config, prev, dirty) {
     loadedGemTtsUrl = PROVIDERS.tts.gemini.endpointFor(loadedGemTtsModel)
   }
 
+  // Contract: wakeWord.cutoff is the active model's mirror;
+  // wakeWord.cutoffs[0..3] holds per-model cutoffs [Alexa, Hey Kiwi, Kiwi, Hey Kiwi 2.0].
+  const loadedWwModel = config.wakeWord?.model != null ? String(config.wakeWord.model) : prev.ww_model
+  const wwCutoffs = Array.isArray(config.wakeWord?.cutoffs) ? config.wakeWord.cutoffs : null
+  const loadedWwCutoff = (wwCutoffs && wwCutoffs[Number(loadedWwModel)] != null)
+    ? Number(wwCutoffs[Number(loadedWwModel)])
+    : (config.wakeWord?.cutoff != null ? Number(config.wakeWord.cutoff) : null)
+
   const incoming = {
     ssid: config.wifi?.ssid || config.wifiSSID || config.ssid || prev.ssid,
     pass: config.wifi?.password || config.wifiPassword || config.pass || prev.pass,
@@ -113,8 +121,8 @@ export function mapConfigToForm(config, prev, dirty) {
     stt_rel_k: config.sttVad?.relK ?? prev.stt_rel_k,
     stt_max_sil: config.sttVad?.maxSilenceMs ?? prev.stt_max_sil,
     ww_en: config.wakeWord?.enabled != null ? (config.wakeWord.enabled ? '1' : '0') : prev.ww_en,
-    ww_model: config.wakeWord?.model != null ? String(config.wakeWord.model) : prev.ww_model,
-    ww_cutoff: config.wakeWord?.cutoff ?? prev.ww_cutoff,
+    ww_model: loadedWwModel,
+    ww_cutoff: loadedWwCutoff,
     ww_gain: config.wakeWord?.gain ?? prev.ww_gain,
     ww_spike: config.wakeWord?.spike != null ? (config.wakeWord.spike ? '1' : '0') : prev.ww_spike,
     fup_q: config.wakeWord?.listenOnQ != null ? (config.wakeWord.listenOnQ ? '1' : '0') : prev.fup_q,
@@ -179,8 +187,13 @@ export function mapConfigToForm(config, prev, dirty) {
 export function buildSavePayload({ form, dirtyFields, facts, dirtyFacts, config }) {
   const payload = new URLSearchParams()
   const keysToSend = dirtyFields.size > 0 ? Array.from(dirtyFields) : Object.keys(form)
+  const wwModelChanged = dirtyFields.has('ww_model') &&
+    String(form.ww_model) !== String(config?.wakeWord?.model ?? '')
 
   keysToSend.forEach((k) => {
+    if (k === 'ww_cutoff' && (wwModelChanged || form.ww_cutoff == null || form.ww_cutoff === '')) {
+      return
+    }
     if (k === 'mic_mode') {
       if (form.mic_mode === 'auto') {
         payload.append('micslot', '-1')

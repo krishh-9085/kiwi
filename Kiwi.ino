@@ -200,6 +200,7 @@ void setup() {
         (unsigned)(ESP.getFreePsram() / 1024));
     initMbedTlsPsram();
     initTtsBuffers();
+  initLlmService();
   } else {
     Serial.println("[PSRAM] Not initialized or not enabled.");
   }

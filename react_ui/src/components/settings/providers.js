@@ -8,7 +8,8 @@ export const PROVIDERS = {
       models: [
         { val: 'gemini-3.5-flash-lite', lbl: 'gemini-3.5-flash-lite (Fastest)' },
         { val: 'gemini-3.8-flash', lbl: 'gemini-3.8-flash' },
-        { val: 'gemini-3.1-flash-lite', lbl: 'gemini-3.1-flash-lite' }
+        { val: 'gemini-3.1-flash-lite', lbl: 'gemini-3.1-flash-lite' },
+        { val: 'gemini-4-hydrogen', lbl: 'gemini-4-hydrogen' }
       ],
       endpointFor: (m) =>
         `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`
@@ -191,7 +192,8 @@ export const PROVIDERS = {
       voiceField: 'orttsvox',
       urlField: 'orttsurl',
       models: [
-        { val: 'heygen/heygen-voice-1-turbo:free', lbl: 'heygen/heygen-voice-1-turbo:free' }
+        { val: 'heygen/heygen-voice-1-turbo:free', lbl: 'heygen/heygen-voice-1-turbo:free' },
+        { val: 'fish-audio/s3-pro:free', lbl: 'fish-audio/s3-pro:free' }
       ],
       voices: [
         { val: 'nadine', lbl: 'Nadine (Default)' },
@@ -237,6 +239,7 @@ export const MIC_MODE_OPTIONS = [
 export const WAKE_WORD_MODEL_OPTIONS = [
   { val: '2', lbl: 'Kiwi (Custom · 0.86)' },
   { val: '1', lbl: 'Hey Kiwi (0.94)' },
+  { val: '3', lbl: 'Hey Kiwi 2.0 (0.94)' },
   { val: '0', lbl: 'Alexa (0.90)' }
 ]
 

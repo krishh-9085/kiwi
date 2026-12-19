@@ -8,6 +8,7 @@
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/wakeword/SoundLevel.h"
 #include "hardware/wakeword/models/alexa_model_z.h"
+#include "hardware/wakeword/models/hey_kiwi_2_model_z.h"
 #include "hardware/wakeword/models/hey_kiwi_model_z.h"
 #include "hardware/wakeword/models/kiwi_model_z.h"
 #include "power/PowerManager.h"
@@ -74,7 +75,9 @@ static const WakeWordModelEntry WAKE_WORD_MODELS[] = {
     {"hey_kiwi", "Hey Kiwi", hey_kiwi_model_z, HEY_KIWI_MODEL_Z_LEN,
      HEY_KIWI_MODEL_RAW_LEN, 0.94f, 0.10f, 0.99f, 5, true},
     {"kiwi", "Kiwi", kiwi_model_z, KIWI_MODEL_Z_LEN, KIWI_MODEL_RAW_LEN, 0.86f,
-     0.10f, 0.99f, 7, true}};
+     0.10f, 0.99f, 7, true},
+    {"hey_kiwi_2", "Hey Kiwi 2.0", hey_kiwi_2_model_z, HEY_KIWI_2_MODEL_Z_LEN,
+     HEY_KIWI_2_MODEL_RAW_LEN, 0.94f, 0.10f, 0.99f, 5, true}};
 static const size_t NUM_WAKE_WORD_MODELS =
     sizeof(WAKE_WORD_MODELS) / sizeof(WAKE_WORD_MODELS[0]);
 
@@ -747,7 +750,74 @@ bool wakeWordParseModelIndex(const String &arg, uint8_t &outIdx) {
     outIdx = WAKE_WORD_KIWI;
     return true;
   }
+  if (s == "3" || s == "hey_kiwi_2" || s == "hey kiwi 2" ||
+      s == "hey kiwi 2.0" || s == "heykiwi2") {
+    outIdx = WAKE_WORD_HEY_KIWI_2;
+    return true;
+  }
   return false;
+}
+
+static void formatWakeWordCutKey(uint8_t modelIndex, char *buf, size_t len) {
+  snprintf(buf, len, "ww_cut_%u", (unsigned)modelIndex);
+}
+
+void wakeWordPersistCutoff(uint8_t modelIndex, float cutoff) {
+  if (modelIndex >= NUM_WAKE_WORD_MODELS || !isfinite(cutoff))
+    return;
+  float clamped = constrain(cutoff, WAKE_WORD_MODELS[modelIndex].minCutoff,
+                            WAKE_WORD_MODELS[modelIndex].maxCutoff);
+  char key[12];
+  formatWakeWordCutKey(modelIndex, key, sizeof(key));
+  Preferences p;
+  if (p.begin("myrobot", false)) {
+    p.putFloat(key, clamped);
+    if (modelIndex == wakeWordModel) {
+      p.putFloat("ww_cutoff", clamped);
+    }
+    p.end();
+  }
+}
+
+float wakeWordGetDefaultCutoff(uint8_t modelIndex) {
+  if (modelIndex >= NUM_WAKE_WORD_MODELS)
+    return 0.86f;
+  return WAKE_WORD_MODELS[modelIndex].defaultCutoff;
+}
+
+const char *wakeWordGetModelNameFor(uint8_t modelIndex) {
+  if (modelIndex < NUM_WAKE_WORD_MODELS)
+    return WAKE_WORD_MODELS[modelIndex].name;
+  return "Unknown";
+}
+
+float wakeWordLoadCutoffForModel(uint8_t modelIndex, const char **outSource) {
+  if (modelIndex >= NUM_WAKE_WORD_MODELS) {
+    if (outSource)
+      *outSource = "manifest-default";
+    return 0.86f;
+  }
+  float defVal = WAKE_WORD_MODELS[modelIndex].defaultCutoff;
+  char key[12];
+  formatWakeWordCutKey(modelIndex, key, sizeof(key));
+  Preferences p;
+  float val = defVal;
+  const char *src = "manifest-default";
+  if (p.begin("myrobot", true)) {
+    if (p.isKey(key)) {
+      float stored = p.getFloat(key, defVal);
+      if (isfinite(stored) &&
+          stored >= WAKE_WORD_MODELS[modelIndex].minCutoff &&
+          stored <= WAKE_WORD_MODELS[modelIndex].maxCutoff) {
+        val = stored;
+        src = "per-model";
+      }
+    }
+    p.end();
+  }
+  if (outSource)
+    *outSource = src;
+  return val;
 }
 
 bool wakeWordSetModel(uint8_t modelIndex) {
@@ -755,21 +825,37 @@ bool wakeWordSetModel(uint8_t modelIndex) {
     return false;
   if (modelIndex == s_activeModelIndex.load() && s_interpreter != nullptr) {
     wakeWordModel = modelIndex;
+    Preferences p;
+    if (p.begin("myrobot", false)) {
+      p.putUChar("ww_model", wakeWordModel);
+      p.end();
+    }
+    wakeWordPersistCutoff(modelIndex, wakeWordCutoff);
+    Serial.printf("[WAKEWORD] Model kept -> %s | cutoff=%.2f (source=per-model)\n",
+                  WAKE_WORD_MODELS[modelIndex].name, wakeWordCutoff);
     return true; // Already loaded
   }
 
   if (s_wwMutex)
     xSemaphoreTake(s_wwMutex, portMAX_DELAY);
 
+  uint8_t prevIdx = s_activeModelIndex.load();
+  if (prevIdx < NUM_WAKE_WORD_MODELS) {
+    wakeWordPersistCutoff(prevIdx, wakeWordCutoff);
+  }
+
   bool wasRunning = s_wakeWordRunning.load();
   s_wakeWordRunning.store(false);
   s_isListening.store(false);
 
-  // Apply the target model's calibrated manifest cutoff when switching models
-  float targetDefault = WAKE_WORD_MODELS[modelIndex].defaultCutoff;
-  bool ok = loadModelInternal(modelIndex, targetDefault, true);
+  const char *cutSource = "manifest-default";
+  float targetCutoff = wakeWordLoadCutoffForModel(modelIndex, &cutSource);
+  bool ok = loadModelInternal(modelIndex, targetCutoff, true);
   if (ok) {
     wakeWordModel = modelIndex;
+    wakeWordPersistCutoff(modelIndex, wakeWordCutoff);
+    Serial.printf("[WAKEWORD] Model switch -> %s | cutoff=%.2f (source=%s)\n",
+                  WAKE_WORD_MODELS[modelIndex].name, wakeWordCutoff, cutSource);
   }
 
   s_wakeWordRunning.store(wasRunning && wakeWordEnabled.load());
@@ -917,10 +1003,7 @@ void wakeWordProcessSerialCommand(const String &cmd) {
       return;
     }
     wakeWordSetSensitivity(co);
-    Preferences p;
-    p.begin("myrobot", false);
-    p.putFloat("ww_cutoff", wakeWordCutoff);
-    p.end();
+    wakeWordPersistCutoff(wakeWordModel, wakeWordCutoff);
     return;
   }
 
@@ -928,15 +1011,15 @@ void wakeWordProcessSerialCommand(const String &cmd) {
     uint8_t mIdx = WAKE_WORD_ALEXA;
     if (!wakeWordParseModelIndex(c.substring(c.indexOf(' ', 3) + 1), mIdx)) {
       Serial.println(
-          "[WAKEWORD] Invalid model! Available: 0 (Alexa), 1 (Hey Kiwi), 2 (Kiwi).");
+          "[WAKEWORD] Invalid model! Available: 0 (Alexa), 1 (Hey Kiwi), 2 (Kiwi), 3 (Hey Kiwi 2.0).");
       return;
     }
     if (wakeWordSetModel(mIdx)) {
       Preferences p;
       p.begin("myrobot", false);
       p.putUChar("ww_model", wakeWordModel);
-      p.putFloat("ww_cutoff", wakeWordCutoff);
       p.end();
+      wakeWordPersistCutoff(wakeWordModel, wakeWordCutoff);
       Serial.printf("[WAKEWORD] Model changed via serial to %s (cutoff=%.2f)\n",
                     wakeWordGetModelName(), wakeWordCutoff);
     } else {

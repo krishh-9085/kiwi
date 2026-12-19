@@ -320,10 +320,12 @@ static size_t trailingTagPrefixLen(const String &buf, const char *tag) {
 
 struct LlmTlsSession {
   WiFiClientSecure client;
+  HTTPClient http;
   String host;
   uint32_t lastUsedAt = 0;
 
   void reset() {
+    http.end();
     client.stop();
     host = "";
     lastUsedAt = 0;
@@ -333,10 +335,17 @@ struct LlmTlsSession {
 static LlmTlsSession s_geminiTls;
 static SemaphoreHandle_t s_geminiTlsMux = nullptr;
 static bool s_geminiHeapLoggedOnce = false;
+static std::atomic<bool> s_prewarmInFlight{false};
+
+void initLlmService() {
+  if (!s_geminiTlsMux) {
+    s_geminiTlsMux = xSemaphoreCreateMutex();
+  }
+}
 
 static SemaphoreHandle_t getGeminiTlsMutex() {
   if (!s_geminiTlsMux) {
-    s_geminiTlsMux = xSemaphoreCreateMutex();
+    initLlmService();
   }
   return s_geminiTlsMux;
 }
@@ -694,7 +703,8 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
                                       SentenceCallback onSentence, bool preferTextKey,
                                       int errRespMaxLen, bool logBadUrl,
                                       bool logRateLimit, bool *outTruncated,
-                                      int *outStatusCode = nullptr) {
+                                      int *outStatusCode = nullptr,
+                                      bool singleAttempt = false) {
   if (outTruncated)
     *outTruncated = false;
   if (outStatusCode)
@@ -713,33 +723,39 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
   }
 
   WiFiClientSecure localClient;
+  HTTPClient localHttp;
   WiFiClientSecure *activeClient =
       isGeminiPersist ? &s_geminiTls.client : &localClient;
+  HTTPClient &http = isGeminiPersist ? s_geminiTls.http : localHttp;
 
   String fullAns;
   String resp;
   int code = -1;
   uint32_t t0 = millis();
+  const int maxAttempts = singleAttempt ? 1 : 2;
 
-  for (int attempt = 0; attempt < 2 && !cancelRequest; attempt++) {
+  for (int attempt = 0; attempt < maxAttempts && !cancelRequest; attempt++) {
     bool canReuse = false;
     uint32_t connectMs = 0;
     if (isGeminiPersist) {
       canReuse = (attempt == 0) && (s_geminiTls.host == host) &&
-                 (s_geminiTls.lastUsedAt != 0) && s_geminiTls.client.connected();
+                 (s_geminiTls.lastUsedAt != 0) &&
+                 s_geminiTls.client.connected() &&
+                 (s_geminiTls.client.available() == 0);
       if (!canReuse) {
         s_geminiTls.reset();
         s_geminiTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
       }
     } else {
+      localHttp.end();
       localClient.stop();
       localClient.setCACert(kiwiRootCasForHost(host.c_str()));
     }
 
-    uint16_t readTimeoutMs = canReuse ? 6000 : 10000;
-    int32_t connTimeoutMs = 5000;
+    uint16_t readTimeoutMs = singleAttempt ? 5000 : (canReuse ? 6000 : 10000);
+    int32_t connTimeoutMs = singleAttempt ? 3500 : 5000;
     activeClient->setTimeout(readTimeoutMs);
-    activeClient->setHandshakeTimeout(8);
+    activeClient->setHandshakeTimeout(singleAttempt ? 5 : 8);
     activeClient->setNoDelay(true);
 
     if (isGeminiPersist && !canReuse) {
@@ -751,7 +767,7 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
         s_geminiTls.reset();
         Serial.printf("[GEMINI] Connect failed in %lums (try %d)\n",
                       (unsigned long)connectMs, attempt + 1);
-        if (attempt == 0 && !cancelRequest) {
+        if (attempt + 1 < maxAttempts && !cancelRequest) {
           ensureDns(host);
           waitMs(200, []() -> bool { return (bool)cancelRequest; });
           continue;
@@ -769,7 +785,6 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
       s_geminiTls.lastUsedAt = millis();
     }
 
-    HTTPClient http;
     http.setReuse(isGeminiPersist);
     http.setTimeout(readTimeoutMs);
     http.setConnectTimeout(connTimeoutMs);
@@ -807,7 +822,9 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
       uint32_t totalMs = millis() - reqSentAt;
       http.end();
       if (isGeminiPersist) {
-        if (cleanKeepAlive && fullAns.length() > 0 && !cancelRequest) {
+        if (cleanKeepAlive && fullAns.length() > 0 && !cancelRequest &&
+            s_geminiTls.client.connected() &&
+            s_geminiTls.client.available() == 0) {
           s_geminiTls.host = host;
           s_geminiTls.lastUsedAt = millis();
         } else {
@@ -917,7 +934,8 @@ static float getPersonalityTemperature() {
 }
 
 static String askGeminiInternal(const String &question, SentenceCallback onSentence,
-                                bool includeHistory, bool *outTruncated) {
+                                bool includeHistory, bool *outTruncated,
+                                bool singleAttempt = false) {
   if (outTruncated)
     *outTruncated = false;
 
@@ -1024,16 +1042,18 @@ static String askGeminiInternal(const String &question, SentenceCallback onSente
     outStatus = -1;
     String ans = executeLlmStreamingPost(
         "GEMINI", targetEp, host, "x-goog-api-key", key, bodyWithThink,
-        onSentence, true, 200, false, false, outTruncated, &outStatus);
+        onSentence, true, 200, false, false, outTruncated, &outStatus,
+        singleAttempt);
     if (outStatus == 404) {
       markDeadGeminiModel(m);
       return "";
     }
-    if (outStatus == 400 && bodyWithThink.length() != plainBody.length() &&
-        !cancelRequest) {
+    if (!singleAttempt && outStatus == 400 &&
+        bodyWithThink.length() != plainBody.length() && !cancelRequest) {
       ans = executeLlmStreamingPost(
           "GEMINI", targetEp, host, "x-goog-api-key", key, plainBody,
-          onSentence, true, 200, false, false, outTruncated, &outStatus);
+          onSentence, true, 200, false, false, outTruncated, &outStatus,
+          false);
       if (outStatus == 404) {
         markDeadGeminiModel(m);
         return "";
@@ -1049,7 +1069,8 @@ static String askGeminiInternal(const String &question, SentenceCallback onSente
 
   int statusCode = -1;
   String out = runGeminiModel(model, statusCode);
-  if ((statusCode == 404 || statusCode == 400) && !cancelRequest &&
+  if (!singleAttempt && (statusCode == 404 || statusCode == 400) &&
+      !cancelRequest &&
       llmEndpoint.indexOf("generativelanguage.googleapis.com") >= 0) {
     static const char *const kGeminiFallbacks[] = {"gemini-3.5-flash-lite",
                                                    "gemini-3.1-flash-lite",
@@ -1067,15 +1088,48 @@ static String askGeminiInternal(const String &question, SentenceCallback onSente
   return out;
 }
 
+static String s_deadLlmModels[10];
+static int s_deadLlmCount = 0;
+
+static bool isDeadLlmModel(const char *prov, const String &model) {
+  if (!prov || model.length() == 0)
+    return false;
+  String key = String(prov) + ":" + model;
+  for (int i = 0; i < s_deadLlmCount; i++) {
+    if (s_deadLlmModels[i] == key)
+      return true;
+  }
+  return false;
+}
+
+static void markDeadLlmModel(const char *prov, const String &model) {
+  if (!prov || model.length() == 0 || isDeadLlmModel(prov, model))
+    return;
+  if (s_deadLlmCount < 10) {
+    String key = String(prov) + ":" + model;
+    s_deadLlmModels[s_deadLlmCount++] = key;
+    Serial.printf("[LLM] Marked dead model for this boot (404): %s\n",
+                  key.c_str());
+  }
+}
+
 static String askOpenAiCompatInternal(const char *tag, const String &endpoint,
                                       const char *defaultHost, const String &key,
                                       const String &model,
                                       const String &extraJsonFields,
                                       const String &question,
                                       SentenceCallback onSentence,
-                                      bool includeHistory, bool *outTruncated) {
+                                      bool includeHistory, bool *outTruncated,
+                                      int *outStatusCode = nullptr) {
   if (outTruncated)
     *outTruncated = false;
+  if (outStatusCode)
+    *outStatusCode = -1;
+  if (isDeadLlmModel(tag, model)) {
+    if (outStatusCode)
+      *outStatusCode = 404;
+    return "";
+  }
 
   if (!key.length()) {
     Serial.printf("[%s] No API key.\n", tag);
@@ -1125,9 +1179,17 @@ static String askOpenAiCompatInternal(const char *tag, const String &endpoint,
 
   String host = extractUrlHost(endpoint, defaultHost);
   String body = buildOpenAiBody(true);
+  int statusCode = -1;
   String ans = executeLlmStreamingPost(tag, endpoint, host, "Authorization",
                                        "Bearer " + key, body, onSentence, false,
-                                       300, true, true, outTruncated);
+                                       300, true, true, outTruncated,
+                                       &statusCode);
+  if (statusCode == 404) {
+    markDeadLlmModel(tag, model);
+    if (outStatusCode)
+      *outStatusCode = 404;
+    return "";
+  }
   if (ans.length() == 0 && !cancelRequest &&
       s_lastLlmError.startsWith("HTTP 400")) {
     String errLow = s_lastLlmError;
@@ -1136,9 +1198,15 @@ static String askOpenAiCompatInternal(const char *tag, const String &endpoint,
       String noTempBody = buildOpenAiBody(false);
       ans = executeLlmStreamingPost(tag, endpoint, host, "Authorization",
                                     "Bearer " + key, noTempBody, onSentence,
-                                    false, 300, true, true, outTruncated);
+                                    false, 300, true, true, outTruncated,
+                                    &statusCode);
+      if (statusCode == 404) {
+        markDeadLlmModel(tag, model);
+      }
     }
   }
+  if (outStatusCode)
+    *outStatusCode = statusCode;
   return ans;
 }
 
@@ -1159,17 +1227,22 @@ static String askOpenRouterInternal(const String &question,
   String model = openrouterModel.length() ? openrouterModel
                                           : String(DEFAULT_OPENROUTER_MODEL);
   String extraLow = ",\"reasoning\":{\"effort\":\"low\",\"exclude\":true}";
+  int statusCode = -1;
   String ans = askOpenAiCompatInternal("OPENROUTER", openrouterEndpoint,
                                        "openrouter.ai", openrouterKey, model,
                                        extraLow, question, onSentence,
-                                       includeHistory, outTruncated);
+                                       includeHistory, outTruncated,
+                                       &statusCode);
+  if (statusCode == 404) {
+    return "";
+  }
   if (ans.length() == 0 && !cancelRequest &&
       s_lastLlmError.startsWith("HTTP 400")) {
     String extraMin = ",\"reasoning\":{\"effort\":\"minimal\",\"exclude\":true}";
     ans = askOpenAiCompatInternal("OPENROUTER", openrouterEndpoint,
                                   "openrouter.ai", openrouterKey, model,
                                   extraMin, question, onSentence,
-                                  includeHistory, outTruncated);
+                                  includeHistory, outTruncated, &statusCode);
   }
   return ans;
 }
@@ -1263,13 +1336,14 @@ static bool hasLlmKeyFor(const String &prov) {
 
 static String callLlmFor(const String &prov, const String &question,
                          SentenceCallback onSentence, bool includeHistory,
-                         bool *outTruncated) {
+                         bool *outTruncated, bool singleAttempt = false) {
   if (prov == "openrouter")
     return askOpenRouterInternal(question, onSentence, includeHistory,
                                  outTruncated);
   if (prov == "groq")
     return askGroqInternal(question, onSentence, includeHistory, outTruncated);
-  return askGeminiInternal(question, onSentence, includeHistory, outTruncated);
+  return askGeminiInternal(question, onSentence, includeHistory, outTruncated,
+                           singleAttempt);
 }
 
 static const char *llmDisplayLabel(const String &prov) {
@@ -1306,17 +1380,23 @@ String askLLM(const String &question, SentenceCallback onSentence,
                 saveChatHistory ? "yes" : "no");
 
   ans = callLlmFor(activeProv, question, onSentence, saveChatHistory,
-                   &ansTruncated);
+                   &ansTruncated, !allowFailover);
 
   // Runtime failover: if primary provider failed (429 / timeout / 5xx / empty)
   // and a secondary provider has an API key, fail over once cleanly.
   if (allowFailover && ans.length() == 0 && !cancelRequest) {
     String altProv = "";
     for (const char *cand : fallbackOrder) {
-      if (activeProv != cand && hasLlmKeyFor(cand)) {
-        altProv = cand;
-        break;
-      }
+      if (activeProv == cand || !hasLlmKeyFor(cand))
+        continue;
+      if (strcmp(cand, "groq") == 0 &&
+          isDeadLlmModel("GROQ", groqModel.length() ? groqModel : String(DEFAULT_GROQ_MODEL)))
+        continue;
+      if (strcmp(cand, "openrouter") == 0 &&
+          isDeadLlmModel("OPENROUTER", openrouterModel.length() ? openrouterModel : String(DEFAULT_OPENROUTER_MODEL)))
+        continue;
+      altProv = cand;
+      break;
     }
     if (altProv.length() > 0) {
       Serial.printf("[LLM] %s failed -> failing over to %s\n",
@@ -1437,6 +1517,7 @@ static void prewarmGeminiTlsTask(void *arg) {
       }
     }
   }
+  s_prewarmInFlight.store(false, std::memory_order_release);
   vTaskDelete(nullptr);
 }
 
@@ -1445,12 +1526,14 @@ void prewarmGeminiTlsAsync() {
     return;
   if (WiFi.status() != WL_CONNECTED)
     return;
-  static bool s_prewarmStarted = false;
-  if (s_prewarmStarted)
+  if (s_geminiTls.client.connected())
     return;
-  s_prewarmStarted = true;
+  bool expected = false;
+  if (!s_prewarmInFlight.compare_exchange_strong(expected, true,
+                                                 std::memory_order_acq_rel))
+    return;
   if (xTaskCreatePinnedToCore(prewarmGeminiTlsTask, "gemini_prewarm", 6144,
                               nullptr, 1, nullptr, 0) != pdPASS) {
-    s_prewarmStarted = false;
+    s_prewarmInFlight.store(false, std::memory_order_release);
   }
 }

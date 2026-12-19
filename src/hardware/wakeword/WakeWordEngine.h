@@ -24,11 +24,15 @@ float wakeWordGetSensitivity();
 bool wakeWordIsEnabled();
 void wakeWordSetEnabled(bool en);
 
-// Set / switch wake word model (0=Alexa, 1=Hey Kiwi, 2=Kiwi)
+// Set / switch wake word model (0=Alexa, 1=Hey Kiwi, 2=Kiwi, 3=Hey Kiwi 2.0)
 bool wakeWordSetModel(uint8_t modelIndex);
 bool wakeWordParseModelIndex(const String &arg, uint8_t &outIdx);
 uint8_t wakeWordGetModel();
 const char* wakeWordGetModelName();
+const char* wakeWordGetModelNameFor(uint8_t modelIndex);
+float wakeWordGetDefaultCutoff(uint8_t modelIndex);
+void wakeWordPersistCutoff(uint8_t modelIndex, float cutoff);
+float wakeWordLoadCutoffForModel(uint8_t modelIndex, const char **outSource = nullptr);
 
 // Check if currently actively listening on mic
 bool wakeWordIsListening();

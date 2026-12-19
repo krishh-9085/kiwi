@@ -30,11 +30,12 @@ Defined in [HardwareConfig.h](src/config/HardwareConfig.h):
   - **Core 0:** OLED face rendering (`FaceEngine`), mood/spring physics, RGB LED updates, and continuous TFLite Micro wake-word inference.
   - **Core 1:** Wi-Fi STA/SoftAP, Web Portal REST APIs & OTA, STT/LLM/TTS pipelines, timers/reminders, USB HID, and touch gestures.
 - **Offline Wake Word (MicroWakeWord v2):**
-  - 3 zlib-compressed TFLite models (single active model decompressed at runtime):
+  - 4 zlib-compressed TFLite models (single active model decompressed at runtime):
     - `0` — **Alexa** (`55,856 B`, default cutoff `0.90`)
     - `1` — **Hey Kiwi** (`57,984 B`, default cutoff `0.94`)
     - `2` — **Kiwi** *(default)* (`57,600 B`, default cutoff `0.86`)
-  - Includes post-TTS echo guard, interpreter reset, and live switching via Web UI or Serial CLI (`ww model <0|1|2>`, `ww cutoff <val>`).
+    - `3` — **Hey Kiwi 2.0** (`57,984 B`, default cutoff `0.94`)
+  - Includes post-TTS echo guard, interpreter reset, per-model cutoff NVS storage (`ww_cut_0`..`ww_cut_3`), and live switching via Web UI or Serial CLI (`ww model <0|1|2|3>`, `ww cutoff <val>`).
 - **Expressive OLED Vector Face:**
   - **31 Emotions & 10 Pet Moods** driven by a 2D `(valence, arousal)` mood vector (`MoodState`), spring-damper physics (`SpringValue`), and 1D Perlin drift (`Noise1D`).
   - **2 Eye Skins:** `Kiwi` (default, 3D parallax pupil + catchlight) and `EMO-style` (solid rounded eyes).
@@ -42,9 +43,9 @@ Defined in [HardwareConfig.h](src/config/HardwareConfig.h):
   - **Overlay Screens:** 12h Clock, Live Weather (Open-Meteo), Gmail Alert, Ringing Reminder/Timer, and Marquee Banner.
 - **Cloud AI & Integrations:**
   - **STT:** Sarvam `saaras:v4` / Groq `whisper-large-v3-turbo` & `whisper-large-v3` with PSRAM capture & failover.
-  - **LLM:** Google Gemini (`gemini-3.5-flash-lite` default, keep-alive TLS, per-boot 404 skip & live fallback) / Groq / OpenRouter with live time, weather, and active reminder context, shared `BASE_PROMPT` + 5 personality deltas (`friendly`, `funny`, `serious`, `savage`, `cute`) + `custom` layered on base, and 16-turn PSRAM history + 16-fact NVS diary.
-  - **TTS:** Sarvam `bulbul:v3` / `bulbul:v4-flash` (per-model voices), Gemini TTS (`gemini-3.8-flash-lite-tts` / `gemini-3.8-flash-tts`), OpenRouter (HeyGen Voice Turbo), and Fish Audio (`s3-pro-free` / `s3-pro` with S3 Pro emotion tags & face sync) with PSRAM async PCM ring & 0 ms last-reply replay.
-  - **Integrations:** Persistent NVS reminders (`MAX_REMINDERS = 6`), Tamagotchi meal/petting system, Gmail bridge (`EmailService`), Laptop Music Relay (`MusicStreamService` + `yt-dlp`→`ffmpeg` pipe bridge with `/ping` check & 502/504 handling), and USB HID PC control (`KiwiUsbHid`).
+  - **LLM:** Google Gemini (`gemini-3.5-flash-lite` default, `gemini-3.8-flash`, `gemini-3.1-flash-lite`, `gemini-4-hydrogen`; persistent `HTTPClient` keep-alive TLS, per-boot 404 skip & live fallback) / Groq / OpenRouter with live time, weather, and active reminder context, shared `BASE_PROMPT` + 5 personality deltas (`friendly`, `funny`, `serious`, `savage`, `cute`) + `custom` layered on base, and 16-turn PSRAM history + 16-fact NVS diary.
+  - **TTS:** Sarvam `bulbul:v3` / `bulbul:v4-flash` (per-model voices), Gemini TTS (`gemini-3.8-flash-lite-tts` / `gemini-3.8-flash-tts`), OpenRouter (`heygen/heygen-voice-1-turbo:free` / `fish-audio/s3-pro:free`), and Fish Audio (`s3-pro-free` / `s3-pro` with S3 Pro bracket + scoped emotion tags & face sync) with PSRAM async PCM ring & 0 ms last-reply replay.
+  - **Integrations:** Persistent NVS reminders (`MAX_REMINDERS = 6`), Tamagotchi meal/petting system, Gmail bridge (`EmailService`), Laptop Music Relay (`MusicStreamService` + `yt-dlp`→`ffmpeg` pipe bridge with stderr drain, `/ping` check, stall watchdog & 502/504 handling), and USB HID PC control (`KiwiUsbHid`).
 
 ---
 

@@ -216,7 +216,7 @@ export default function DesktopHome({
               <div className="u0 u1 u7 u12">
                 <span className="u18 u13 u2 u16">Model:</span>
                 <div className="u14 u8">
-                  {[{ id: 2, label: 'Kiwi' }, { id: 1, label: 'Hey Kiwi' }, { id: 0, label: 'Alexa' }].map((m) => {
+                  {[{ id: 2, label: 'Kiwi' }, { id: 1, label: 'Hey Kiwi' }, { id: 3, label: 'Hey Kiwi 2.0' }, { id: 0, label: 'Alexa' }].map((m) => {
                     const active = controls.wwModel === m.id
                     return (
                       <button

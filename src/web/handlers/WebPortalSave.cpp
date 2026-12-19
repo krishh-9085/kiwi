@@ -261,9 +261,9 @@ void handleSave() {
   }
   if (in.has("ww_cutoff")) {
     float c = 0.0f;
-    if (!parseStrictFloat(in.arg("ww_cutoff"), c) || c < 0.10f || c > 0.98f) {
+    if (!parseStrictFloat(in.arg("ww_cutoff"), c) || c < 0.10f || c > 0.99f) {
       server.send(400, "application/json",
-                  "{\"ok\":false,\"error\":\"Invalid ww_cutoff (expected 0.10..0.98)\"}");
+                  "{\"ok\":false,\"error\":\"Invalid ww_cutoff (expected 0.10..0.99)\"}");
       return;
     }
   }
@@ -466,6 +466,10 @@ void handleSave() {
     Serial.printf("[MODEL] migrated %s voice %s -> shubh_enhi_ads\n",
                   ttsModel.c_str(), ttsVoice.c_str());
     ttsVoice = "shubh_enhi_ads";
+  } else if (ttsModel == "bulbul:v3" && ttsVoice.indexOf('_') >= 0) {
+    Serial.printf("[MODEL] migrated %s voice %s -> priya\n",
+                  ttsModel.c_str(), ttsVoice.c_str());
+    ttsVoice = "priya";
   }
   if (in.has("tts_pace")) {
     float sp = in.arg("tts_pace").toFloat();
@@ -522,9 +526,15 @@ void handleSave() {
   if (in.has("orttsurl"))
     openrouterTtsEndpoint =
         sanitizeUrl(in.arg("orttsurl"), DEFAULT_OPENROUTER_TTS_URL);
-  if (in.has("orttsmod"))
+  if (in.has("orttsmod")) {
     openrouterTtsModel =
         sanitizeField(in.arg("orttsmod"), DEFAULT_OPENROUTER_TTS_MODEL);
+    if (openrouterTtsModel == "fish-audio/s2.1-pro-free:free") {
+      Serial.printf("[MODEL] migrated %s -> fish-audio/s3-pro:free\n",
+                    openrouterTtsModel.c_str());
+      openrouterTtsModel = "fish-audio/s3-pro:free";
+    }
+  }
   if (in.has("orttsvox"))
     openrouterTtsVoice =
         sanitizeField(in.arg("orttsvox"), DEFAULT_OPENROUTER_TTS_VOICE);
@@ -628,9 +638,11 @@ void handleSave() {
     wakeWordSetEnabled(wakeWordEnabled);
   }
   // P3: Apply ww_model BEFORE ww_cutoff
+  bool wwModelChanged = false;
   if (in.has("ww_model")) {
     uint8_t mIdx = wakeWordModel;
     if (wakeWordParseModelIndex(in.arg("ww_model"), mIdx)) {
+      wwModelChanged = (mIdx != wakeWordModel);
       wakeWordModel = mIdx;
       wakeWordSetModel(wakeWordModel);
     }
@@ -642,8 +654,15 @@ void handleSave() {
                   "{\"ok\":false,\"error\":\"Invalid ww_cutoff (expected 0.10..0.99)\"}");
       return;
     }
-    wakeWordCutoff = c;
-    wakeWordSetSensitivity(wakeWordCutoff);
+    if (wwModelChanged) {
+      Serial.printf(
+          "[PORTAL] Ignoring stale ww_cutoff=%.2f on model switch (keeping %.2f)\n",
+          c, wakeWordCutoff);
+    } else {
+      wakeWordCutoff = c;
+      wakeWordSetSensitivity(wakeWordCutoff);
+      wakeWordPersistCutoff(wakeWordModel, wakeWordCutoff);
+    }
   }
   if (in.has("ww_gain")) {
     float g = 0.0f;

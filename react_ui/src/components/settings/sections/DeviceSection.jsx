@@ -29,7 +29,7 @@ export default function DeviceSection({ form, setField, handleChange }) {
 
         <div className="u43">
           <span style={{ ...fieldLabelStyle, display: 'block', marginBottom: '6px', fontWeight: 600 }}>Wake Word Phrase (ww_model)</span>
-          <div className="u63 u7" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
+          <div className="u63 u7" style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}>
             {WAKE_WORD_MODEL_OPTIONS.map((opt) => {
               const active = String(form.ww_model) === opt.val
               return (
@@ -51,7 +51,7 @@ export default function DeviceSection({ form, setField, handleChange }) {
                     transition: 'all 0.14s ease'
                   }}
                 >
-                  {opt.val === '2' ? 'Kiwi' : opt.val === '1' ? 'Hey Kiwi' : 'Alexa'}
+                  {opt.val === '3' ? 'Hey Kiwi 2.0' : opt.val === '2' ? 'Kiwi' : opt.val === '1' ? 'Hey Kiwi' : 'Alexa'}
                 </button>
               )
             })}
@@ -82,25 +82,34 @@ export default function DeviceSection({ form, setField, handleChange }) {
           </div>
 
           <div>
-            <div className="u0 u5 u23 u40">
-              <span className="u13 u2">Wake Threshold (ww_cutoff)</span>
-              <strong className="u4 u51">{Number(form.ww_cutoff).toFixed(2)}</strong>
-            </div>
-            <WakeSlider
-              value={Number(form.ww_cutoff)}
-              min={0.5}
-              max={0.99}
-              step={0.01}
-              bars={32}
-              height={44}
-              restHeight={10}
-              gap={3}
-              fillColor="var(--slider-fill)"
-              trackColor="var(--slider-track)"
-              crestColor="var(--accent-lime)"
-              onChange={(v) => setField('ww_cutoff', Number(v.toFixed(2)))}
-              ariaLabel="Wake Word Cutoff"
-            />
+            {(() => {
+              const hasCutoff = form.ww_cutoff != null && form.ww_cutoff !== '' && Number.isFinite(Number(form.ww_cutoff))
+              const cutoffNum = hasCutoff ? Number(form.ww_cutoff) : 0.86
+              return (
+                <>
+                  <div className="u0 u5 u23 u40">
+                    <span className="u13 u2">Wake Threshold (ww_cutoff)</span>
+                    <strong className="u4 u51">{hasCutoff ? cutoffNum.toFixed(2) : '--'}</strong>
+                  </div>
+                  <WakeSlider
+                    value={cutoffNum}
+                    min={0.5}
+                    max={0.99}
+                    step={0.01}
+                    bars={32}
+                    height={44}
+                    restHeight={10}
+                    gap={3}
+                    disabled={!hasCutoff}
+                    fillColor="var(--slider-fill)"
+                    trackColor="var(--slider-track)"
+                    crestColor="var(--accent-lime)"
+                    onChange={(v) => setField('ww_cutoff', Number(v.toFixed(2)))}
+                    ariaLabel="Wake Word Cutoff"
+                  />
+                </>
+              )
+            })()}
           </div>
         </div>
 

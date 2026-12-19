@@ -434,7 +434,16 @@ static const char *mapFishAlias(const String &rawLower) {
       {"yawn", "yawning"},           {"snore", "snoring"},
       {"hurry", "in a hurry tone"},  {"hurried", "in a hurry tone"},
       {"shout", "shouting"},         {"scream", "screaming"},
-      {"pause", "break"},            {"long pause", "long-break"}};
+      {"pause", "break"},            {"long pause", "long-break"},
+      {"joyful", "happy"},           {"cheerful", "happy"},
+      {"glad", "happy"},             {"melancholic", "sad"},
+      {"heartbroken", "sad"},        {"enthusiastic", "excited"},
+      {"energetic", "excited"},      {"amazed", "surprised"},
+      {"astonished", "surprised"},   {"fearful", "scared"},
+      {"hesitant", "nervous"},       {"gentle", "soft tone"},
+      {"peaceful", "calm"},          {"relieved", "relaxed"},
+      {"assertive", "confident"},    {"exhausted", "sighing"},
+      {"puzzled", "confused"},       {"inquisitive", "curious"}};
   for (size_t i = 0; i < sizeof(kAliases) / sizeof(kAliases[0]); i++) {
     if (rawLower == kAliases[i].alias)
       return kAliases[i].target;
@@ -524,14 +533,36 @@ String normalizeFishAudioTags(const String &text) {
           continue;
         }
       } else if (ch == '[') {
-        // Drop dangling unclosed '[' cue fragments safely
-        break;
+        // No closing ']' within 36 chars: emit '[' literally instead of truncating
+        out += ch;
+        continue;
       }
     }
     out += ch;
   }
   out.trim();
   return out;
+}
+
+static bool isTagNameShape(const String &raw) {
+  String t = raw;
+  t.trim();
+  if (t.startsWith("/")) {
+    t.remove(0, 1);
+    t.trim();
+  }
+  if (t.length() == 0 || t.length() > 20)
+    return false;
+  bool hasAlpha = false;
+  for (size_t i = 0; i < t.length(); i++) {
+    char c = t[i];
+    if (isAlpha((unsigned char)c)) {
+      hasAlpha = true;
+    } else if (!isDigit((unsigned char)c) && c != '_' && c != '-') {
+      return false;
+    }
+  }
+  return hasAlpha;
 }
 
 static int findFishScopedTagId(const String &tagLower) {
@@ -558,7 +589,8 @@ static String processFishScopedTags(const String &s, bool keepForFish) {
     for (int i = 0; i < n; i++) {
       if (s[i] == '<') {
         int closePos = s.indexOf('>', i + 1);
-        if (closePos > i && (closePos - i) <= 24) {
+        if (closePos > i && (closePos - i) <= 24 &&
+            isTagNameShape(s.substring(i + 1, closePos))) {
           i = closePos;
           continue;
         }
@@ -599,6 +631,9 @@ static String processFishScopedTags(const String &s, bool keepForFish) {
     raw.toLowerCase();
     int id = findFishScopedTagId(raw);
     if (id < 0) {
+      if (!isTagNameShape(raw)) {
+        continue;
+      }
       // Unknown HTML-like tag: strip it
       spans[spanCount++] = {i, closePos, -1, isClose, false};
       i = closePos;
@@ -732,6 +767,10 @@ static String convertLongWhisperSpans(const String &s) {
   return out;
 }
 
+String stripFishScopedTags(const String &text) {
+  return processFishScopedTags(text, false);
+}
+
 String cleanForSpeechForProvider(const String &in, bool keepAudioCues,
                                  bool forFishAudio, int maxChars) {
   String s = in;
@@ -750,8 +789,8 @@ String cleanForSpeechForProvider(const String &in, bool keepAudioCues,
 
   // Always strip internal robot control tags ([ACTION:], [MEM:], [FOLLOWUP:])
   s = stripRobotTags(s);
-  s = processFishScopedTags(s, !keepAudioCues && forFishAudio);
-  if (!keepAudioCues && forFishAudio) {
+  s = processFishScopedTags(s, forFishAudio);
+  if (forFishAudio) {
     s = convertLongWhisperSpans(s);
   }
 

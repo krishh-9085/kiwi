@@ -4,6 +4,7 @@
 
 typedef std::function<void(const String &sentence, bool isFinal)> SentenceCallback;
 
+void initLlmService();
 String askLLM(const String &prompt, SentenceCallback onSentence = nullptr,
               bool saveChatHistory = true, bool executeActions = true,
               bool allowFailover = true);

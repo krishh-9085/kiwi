@@ -527,18 +527,27 @@ export default function App() {
         const cfgWwCutoff = data.ww_cutoff ?? data.cutoff
         if (data.ww_en != null || data.ww_model != null || cfgWwCutoff != null ||
           data.ww_gain != null || data.ww_spike != null) {
-          setConfig((cPrev) => (cPrev ? {
-            ...cPrev,
-            wakeWord: {
-              ...(cPrev.wakeWord || {}),
-              ...(data.ww_en != null ? { enabled: data.ww_en } : {}),
-              ...(data.ww_model != null ? { model: data.ww_model } : {}),
-              ...(data.name != null ? { name: data.name } : {}),
-              ...(cfgWwCutoff != null ? { cutoff: cfgWwCutoff } : {}),
-              ...(data.ww_gain != null ? { gain: data.ww_gain } : {}),
-              ...(data.ww_spike != null ? { spike: data.ww_spike } : {})
+          setConfig((cPrev) => {
+            if (!cPrev) return cPrev
+            const nextModel = data.ww_model != null ? Number(data.ww_model) : Number(cPrev.wakeWord?.model)
+            let nextCutoffs = Array.isArray(cPrev.wakeWord?.cutoffs) ? [...cPrev.wakeWord.cutoffs] : undefined
+            if (nextCutoffs && cfgWwCutoff != null && Number.isFinite(nextModel) && nextModel >= 0 && nextModel < nextCutoffs.length) {
+              nextCutoffs[nextModel] = Number(cfgWwCutoff)
             }
-          } : cPrev))
+            return {
+              ...cPrev,
+              wakeWord: {
+                ...(cPrev.wakeWord || {}),
+                ...(data.ww_en != null ? { enabled: data.ww_en } : {}),
+                ...(data.ww_model != null ? { model: data.ww_model } : {}),
+                ...(data.name != null ? { name: data.name } : {}),
+                ...(cfgWwCutoff != null ? { cutoff: cfgWwCutoff } : {}),
+                ...(nextCutoffs ? { cutoffs: nextCutoffs } : {}),
+                ...(data.ww_gain != null ? { gain: data.ww_gain } : {}),
+                ...(data.ww_spike != null ? { spike: data.ww_spike } : {})
+              }
+            }
+          })
         }
         if (params.get('banner') != null || params.get('skin') != null) {
           setActiveOledScreen(null)
@@ -639,7 +648,7 @@ export default function App() {
         setRebootMessage(data.message || 'Settings saved. Kiwi is restarting...')
         setRebooting(true)
       } else {
-        fetchConfig()
+        await fetchConfig()
       }
     } catch (err) {
       const isDisconnect =

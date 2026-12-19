@@ -24,10 +24,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # cache: pip mat lagao — repo me requirements.txt/pyproject.toml
+      # nahi hai, setup-python wahi fail ho jata hai (pehla CI run).
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
 
       - name: Cache PlatformIO platform + libraries
         uses: actions/cache@v4
@@ -72,17 +73,34 @@ jobs:
         working-directory: react_ui
         run: npm ci
 
+      # Committed header ki copy pehle bacha lo, rebuild use overwrite
+      # kar dega.
+      - name: Save committed header copy
+        run: cp src/web/assets/dashboard_html_gz.h /tmp/committed_dashboard.h
+
       # Sync script khud 'npm run build' chalata hai, phir gzip
-      # (mtime=0, deterministic) karke header likhta hai.
+      # (mtime=0) karke header likhta hai.
       - name: Rebuild dashboard header from react_ui
         run: python tools/web_dev/sync_react_to_cpp.py
 
+      # Header BYTES compare mat karo: gzip stream Windows (local sync)
+      # aur Linux (CI) par alag banta hai, HTML same hone par bhi byte
+      # diff aata hai (pehla CI run isi par fail hua tha). Dono ko
+      # decompress karke asal HTML compare karo.
       - name: Fail if committed header purana hai
         run: |
-          if ! git diff --exit-code -- src/web/assets/dashboard_html_gz.h; then
-            echo "::error::react_ui badla hai lekin src/web/assets/dashboard_html_gz.h sync nahi hua."
-            echo "Local me chalao: python tools/web_dev/sync_react_to_cpp.py"
-            echo "Phir badli hui dashboard_html_gz.h commit karke push karo."
-            exit 1
-          fi
-          echo "Dashboard header sync hai."
+          python - <<'PY'
+          import re, gzip, sys
+          def html(path):
+              gz = bytes(int(x, 16) for x in
+                         re.findall(r'0x([0-9a-fA-F]{2})', open(path).read()))
+              return gzip.decompress(gz)
+          committed = html('/tmp/committed_dashboard.h')
+          rebuilt = html('src/web/assets/dashboard_html_gz.h')
+          if committed != rebuilt:
+              print('::error::react_ui badla hai lekin src/web/assets/dashboard_html_gz.h sync nahi hua.')
+              print('Local me chalao: python tools/web_dev/sync_react_to_cpp.py')
+              print('Phir badli hui dashboard_html_gz.h commit karke push karo.')
+              sys.exit(1)
+          print('Dashboard header sync hai (HTML match, gzip bytes platform par alag ho sakte hain).')
+          PY

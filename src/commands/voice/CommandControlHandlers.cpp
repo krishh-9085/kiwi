@@ -8,12 +8,10 @@
 #include "face/FaceEngine.h"
 #include "face/idle/FaceIdle.h"
 #include "hardware/audio/AudioEngine.h"
-#include "hardware/peripherals/KiwiUsbHid.h"
 #include "hardware/touch/TouchController.h"
 #include "hardware/wakeword/WakeWordEngine.h"
 #include "ai/shared/AiService.h"
 #include "ai/shared/AiTextTools.h"
-#include "integrations/EmailService.h"
 #include "integrations/MusicStreamService.h"
 #include "integrations/WeatherService.h"
 #include "net/WifiManager.h"
@@ -67,38 +65,49 @@ bool handleVolumeCommand(const String &qIn) {
   bool isUp = false;
   bool isDown = false;
 
+  // F72: check explicit numeric target BEFORE up/down/kam/badhao so
+  // "volume 20 kam karo" / "volume 20 kar do" sets 20 instead of doing -20.
+  int explicitNum = -1;
+  bool isRelativeDelta =
+      hasAny(q, {"se kam", "aur kam", "se badha", "aur badha", "se zyada",
+                 "aur zyada", "by "});
+  for (int i = 0; i < (int)q.length(); i++) {
+    if (isdigit(q[i])) {
+      int val = 0;
+      while (i < (int)q.length() && isdigit(q[i])) {
+        val = val * 10 + (q[i] - '0');
+        i++;
+      }
+      if (val >= 0 && val <= 100) {
+        explicitNum = val;
+        break;
+      }
+    }
+  }
+
   if (hasWord(q, {"mute", "silent"}) ||
       hasAny(q, {"chup", "shant", "म्यूट", "शांत", "aawaz band", "sound off"})) {
     targetVol = 0;
+  } else if (explicitNum >= 0 && !isRelativeDelta) {
+    targetVol = explicitNum;
+    isUp = (targetVol > speakerVolume);
+    isDown = (targetVol < speakerVolume);
   } else if (hasWord(q, {"up", "high", "increase", "louder"}) ||
              hasAny(q, {"badhao", "badha", "badha do", "tez", "zor se", "unche",
                         "बढ़ाओ", "तेज़", "ज्यादा"})) {
-    targetVol = min(100, speakerVolume + 20);
+    int delta = (explicitNum > 0 && isRelativeDelta) ? explicitNum : 20;
+    targetVol = min(100, speakerVolume + delta);
     isUp = true;
   } else if (hasWord(q, {"down", "low", "decrease", "softer"}) ||
              hasAny(q, {"kam", "ghatao", "dheere", "dheemi", "dheema", "कम",
                         "घटाओ", "धीमे"})) {
-    targetVol = max(10, speakerVolume - 20);
+    int delta = (explicitNum > 0 && isRelativeDelta) ? explicitNum : 20;
+    targetVol = max(10, speakerVolume - delta);
     isDown = true;
   } else if (hasWord(q, {"max", "full", "maximum"}) ||
              hasAny(q, {"pura", "poora", "100%", "100 percent", "पूरा", "फुल"})) {
     targetVol = 100;
     isUp = true;
-  } else {
-    // Scan for direct number in string (e.g. 80, 50, 75)
-    for (int i = 0; i < (int)q.length(); i++) {
-      if (isdigit(q[i])) {
-        int val = 0;
-        while (i < (int)q.length() && isdigit(q[i])) {
-          val = val * 10 + (q[i] - '0');
-          i++;
-        }
-        if (val >= 0 && val <= 100) {
-          targetVol = val;
-          break;
-        }
-      }
-    }
   }
 
   if (targetVol >= 0) {
@@ -155,18 +164,24 @@ bool handleSleepCommand(const String &qIn) {
     return false;
   }
 
+  // F71: exclude user self-reports ("neend aa rahi hai", "I am sleepy") from putting Kiwi to sleep
+  if (hasAny(q, {"neend aa rahi", "नींद आ रही", "i am sleepy", "feeling sleepy",
+                 "mujhe neend", "good night", "goodnight", "gud night",
+                 "gudnight", "shubh ratri", "shubhratri", "शुभ रात्रि",
+                 "गुड नाईट", "गुड नाइट"})) {
+    return false;
+  }
+
   bool isSleep = hasAny(
       q, {// Hindi Devanagari
           "सोने जाओ", "सोने जा", "सोने चलो", "सोने चल", "सो जाओ", "सो जा",
           "सो जाना", "अब सो जाओ", "अब सो जा", "तुम सो जाओ", "चलो सो जाओ",
-          "नींद आ रही", "शुभ रात्रि", "गुड नाईट", "गुड नाइट", "जाके सो जाओ",
-          "जाओ सो जाओ", "सो जाओ ना",
+          "जाके सो जाओ", "जाओ सो जाओ", "सो जाओ ना",
           // Roman / Hinglish
           "so jao", "so ja", "sone jao", "sone ja", "sone chalo", "sone chal",
           "soja", "so jaao", "so jana", "so jane", "ab so jao", "ab so ja",
-          "tum so jao", "chalo so jao", "kuch der so", "neend aa rahi",
-          "shubh ratri", "shubhratri", "good night", "goodnight", "gud night",
-          "gudnight", "sleep mode", "go to sleep", "go to bed", "sleep now",
+          "tum so jao", "chalo so jao", "kuch der so",
+          "sleep mode", "go to sleep", "go to bed", "sleep now",
           "time to sleep", "fall asleep", "take a nap", "night mode"});
 
   if (!isSleep && q.length() <= 25) {
@@ -183,7 +198,6 @@ bool handleSleepCommand(const String &qIn) {
   }
 
   Serial.println("[CMD] Fast-path: sleep mode requested");
-  soundPetSleepy();
   String reply = (sttLang == "hi" || containsDevanagari(qIn) ||
                   hasAny(q, {"so ja", "jao", "sone", "ratri"}))
                      ? "Theek hai, shubh ratri! Main sone ja raha hoon."
@@ -233,12 +247,17 @@ bool handleHungerCommand(const String &qIn) {
                   "kahan", "kaun", "konsa", "btao", "batao", "bataiye",
                   "banate", "banau", "samjhao", "suggest", "recommend"}) ||
       hasAny(q, {"फायदे", "क्या", "कैसे", "बताओ", "रेसिपी"});
-  if (!isFoodQuestion && !hasNegationIntent(q) &&
+  // F71: do not mark meal on statements like "khana khaya maine" / "khana achha tha"
+  bool isFoodStatement =
+      hasAny(q, {"khaya maine", "khaya tha", "khana achha", "khana acha",
+                 "khana banaya", "khana kha raha", "khana kha rahi",
+                 "khane me", "मैंने खाया", "अच्छा था", "बनाया"});
+  if (!isFoodQuestion && !isFoodStatement && !hasNegationIntent(q) &&
       (hasAny(q,
               {"khana khao", "khana kha lo", "kuch khao", "feed kiwi",
-               "khana khila", "pet bhar lo", "kuch khale", "खाना खाओ",
-               "खाना खिला", "कुछ खा लो"}) ||
-       hasWord(q, {"khana", "feed", "खाना", "खिलाओ"}))) {
+               "khana khila", "pet bhar lo", "kuch khale", "khana de do",
+               "khana kha liya", "खाना खाओ", "खाना खिला", "कुछ खा लो"}) ||
+       hasWord(q, {"feed", "खिलाओ"}))) {
     if (isKiwiHungry()) {
       feedKiwi(false);
       return true;
@@ -248,7 +267,7 @@ bool handleHungerCommand(const String &qIn) {
     } else {
       markCurrentMealFed();
       lastLlmAnswer = "*munching a tasty cookie!*";
-      wakeWordSuppressUntil(millis() + 1800UL);
+      wakeWordSuppressUntil(millis() + 400UL);
       triggerIdleCameo(CAMEO_COOKIE, true);
       return true;
     }
@@ -378,13 +397,26 @@ bool handleNewTopicCommand(const String &qIn) {
     return false;
   }
 
+  // F70/F63: block negated or question forms ("bhool jao mat", "new topic kya hai")
+  if (hasNegationIntent(q) || isQuestionFormQuery(qIn, q)) {
+    return false;
+  }
+
+  bool askedMemory = hasAny(q, {"clear memory", "memory clear"});
   clearConversationHistory();
   setEmotion(EMOTION_CONFUSED);
   bool preferEn = (replyLang == "en") ||
                   (sttLang == "en" && !containsDevanagari(qIn) &&
                    !hasAny(q, {"naya", "bhool", "jao"}));
-  speakText(preferEn ? "Alright, I cleared our recent chat! Ask me anything new."
-                     : "Theek hai, purani chat saaf kar di! Naya sawal poocho.");
+  if (askedMemory) {
+    // Never delete saved memory/diary without explicit confirmation; clarify what cleared
+    speakText(preferEn
+                  ? "I cleared only our recent chat history. Saved memories are safe."
+                  : "Maine sirf abhi ki chat saaf ki hai. Saved memories surakshit hain.");
+  } else {
+    speakText(preferEn ? "Alright, I cleared our recent chat! Ask me anything new."
+                       : "Theek hai, purani chat saaf kar di! Naya sawal poocho.");
+  }
   setEmotion(EMOTION_CONFUSED);
   returnIdleAt = millis() + 2000UL;
   emotionAutoReturnAt = 0;
@@ -392,35 +424,7 @@ bool handleNewTopicCommand(const String &qIn) {
 }
 
 // ============================================================
-// COMMAND: 0MS REPEAT LAST REPLY FROM PSRAM
-// ============================================================
-bool handleRepeatCommand(const String &qIn) {
-  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
-
-  if (!hasAny(q, {"repeat", "repeat that", "say that again", "say again",
-                  "firse bolo", "phirse bolo", "fir se bolo", "phir se bolo",
-                  "dobara bolo", "ek baar aur", "kya bola", "kya kaha",
-                  "फिर से बोलो", "दोबारा बोलो", "रिपीट"})) {
-    return false;
-  }
-
-  if (hasNegationIntent(q)) {
-    return false;
-  }
-
-  if (playLastTtsReplay()) {
-    return true;
-  }
-  bool preferEn = (replyLang == "en") ||
-                  (sttLang == "en" && !containsDevanagari(qIn) &&
-                   !hasAny(q, {"firse", "phirse", "dobara", "bolo", "kya"}));
-  speakText(preferEn ? "Nothing recent to repeat yet."
-                     : "Abhi repeat karne ke liye koi pichhla jawab nahi hai.");
-  return true;
-}
-
-// ============================================================
-// COMMAND: HOST PC / LAPTOP CONTROL OVER USB HID
+// COMMAND: MUSIC STREAMING
 // ============================================================
 static String extractSongQuery(String s) {
   s.toLowerCase();
@@ -530,14 +534,11 @@ bool handleMusicStreamCommand(const String &qIn) {
 
   if (!hasPlayVerb)
     return false;
-  // Require either a song/music word OR a specific song title after stripping verbs
+  // F72: bare "play" without a song title must fall through to play/pause toggle,
+  // never start a random "trending hindi lofi" search.
   String song = extractSongQuery(qIn);
-  if (!hasSongWord && song.length() < 2)
-    return false;
   if (song.length() < 2) {
-    if (!isMusicBridgeConfigured())
-      return false; // Let USB HID toggle play/pause if no song title & no bridge
-    song = "trending hindi lofi";
+    return false;
   }
 
   if (!isMusicBridgeConfigured()) {
@@ -584,124 +585,5 @@ bool handleMusicStreamCommand(const String &qIn) {
   }
   setEmotion(EMOTION_IDLE);
   returnIdleAt = 0;
-  return true;
-}
-
-bool handlePcControlCommand(const String &qIn) {
-  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
-
-  if (hasNegationIntent(q) || isQuestionFormQuery(qIn, q)) {
-    return false;
-  }
-
-  bool hasPcTarget =
-      hasWord(q, {"laptop", "laptops", "labtop", "lappy", "computer", "pc",
-                  "desktop", "windows"}) ||
-      hasAny(q, {"लैपटॉप", "कंप्यूटर"});
-
-  String action = "";
-  String hiOk = "";
-  String enOk = "";
-  Emotion emo = EMOTION_COOL;
-
-  if (hasPcTarget) {
-    if (hasWord(q, {"sleep", "standby", "sula", "sulado"}) ||
-        hasAny(q, {"sleep mode", "sula do", "so jaye", "सो जा", "स्लीप"})) {
-      action = "sleep";
-      hiOk = "Laptop ko sleep mode me daal diya!";
-      enOk = "Putting your laptop to sleep!";
-      emo = EMOTION_COOL; // Keep Kiwi awake; never show Kiwi's sleeping face
-    } else if (hasWord(q, {"wake", "wakeup", "on", "open", "start", "chalu",
-                           "jaga", "jagado"}) ||
-               hasAny(q, {"wake up", "jaga do", "on kar", "on kr", "wapis on",
-                          "wapas on", "ऑन कर", "जगा"})) {
-      action = "wake";
-      hiOk = "Laptop wapas on kar diya!";
-      enOk = "Waking up your laptop!";
-      emo = EMOTION_EXCITED;
-    } else if (hasWord(q, {"lock"}) || hasAny(q, {"लॉक"})) {
-      action = "lock";
-      hiOk = "Laptop screen lock kar di!";
-      enOk = "Locked your laptop screen!";
-      emo = EMOTION_COOL;
-    } else if (hasWord(q, {"mute", "unmute"}) || hasAny(q, {"म्यूट"})) {
-      action = "mute";
-      hiOk = "Laptop audio mute toggle kar diya!";
-      enOk = "Toggled laptop mute!";
-      emo = EMOTION_WINK;
-    } else if (hasWord(q, {"volume", "awaz", "aawaz", "sound"}) ||
-               hasAny(q, {"आवाज", "वॉल्यूम"})) {
-      if (hasWord(q, {"down", "kam", "low", "decrease", "slow", "dheeme",
-                      "ghata"}) ||
-          hasAny(q, {"कम", "धीम"})) {
-        action = "vol_dn";
-        hiOk = "Laptop ki volume kam kar di!";
-        enOk = "Lowered laptop volume!";
-      } else if (hasWord(q, {"up", "badha", "badhao", "high", "increase", "tez",
-                             "zyada", "jyada"}) ||
-                 hasAny(q, {"बढ़ा", "तेज", "ज्यादा"})) {
-        action = "vol_up";
-        hiOk = "Laptop ki volume badha di!";
-        enOk = "Turned up laptop volume!";
-      }
-    }
-  }
-
-  if (action.length() == 0) {
-    if (hasAny(q, {"pause song", "pause music", "play song", "play music",
-                   "resume music", "gaana roko", "gaana chalao", "gana roko",
-                   "gana chalao", "गाना रोको", "गाना चलाओ"})) {
-      action = "play";
-      hiOk = "Music play pause toggle kar diya!";
-      enOk = "Toggled media playback!";
-      emo = EMOTION_HAPPY;
-    } else if (hasAny(q, {"next song", "next track", "agla gaana", "agla gana",
-                          "अगला गाना"})) {
-      action = "next";
-      hiOk = "Next song laga diya!";
-      enOk = "Skipped to next track!";
-      emo = EMOTION_EXCITED;
-    } else if (hasAny(q, {"previous song", "prev song", "pichla gaana",
-                          "pichhla gaana", "पिछला गाना"})) {
-      action = "prev";
-      hiOk = "Pichhla song laga diya!";
-      enOk = "Went back to previous track!";
-      emo = EMOTION_HAPPY;
-    } else if (hasAny(q, {"screen lock", "lock screen", "स्क्रीन लॉक"})) {
-      action = "lock";
-      hiOk = "Laptop screen lock kar di!";
-      enOk = "Locked your laptop screen!";
-      emo = EMOTION_COOL;
-    }
-  }
-
-  if (action.length() == 0)
-    return false;
-
-  bool preferEn = (replyLang == "en") ||
-                  (sttLang == "en" && !containsDevanagari(qIn) &&
-                   !hasAny(q, {"karo", "kardo", "kar", "kr", "dalo", "daal",
-                               "chalu", "jaga", "kam", "badha", "wapis",
-                               "wapas", "sula", "gaana", "gana"}));
-
-  if (!isUsbHidReady()) {
-    setEmotion(EMOTION_CONFUSED);
-    speakText(preferEn ? "USB host is not connected right now."
-                       : "Laptop USB se connected nahi lag raha hai!");
-    setEmotion(EMOTION_CONFUSED);
-    returnIdleAt = millis() + 2000UL;
-    emotionAutoReturnAt = 0;
-    return true;
-  }
-
-  bool ok = executeUsbPcAction(action);
-  Emotion postEmo = ok ? emo : EMOTION_CONFUSED;
-  setEmotion(postEmo);
-  speakText(ok ? (preferEn ? enOk : hiOk)
-               : (preferEn ? "Could not send that USB command to your laptop."
-                           : "Laptop ko USB command bhejne me dikkat aayi."));
-  setEmotion(postEmo);
-  returnIdleAt = millis() + 2200UL;
-  emotionAutoReturnAt = 0;
   return true;
 }

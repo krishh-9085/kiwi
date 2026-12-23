@@ -150,24 +150,23 @@ struct IdleMoodEntry {
 };
 
 static const IdleMoodEntry IDLE_MOOD_POOL[] = {
-    {EMOTION_CURIOUS, "curious", 18},
-    {EMOTION_HAPPY, "happy", 18},
-    {EMOTION_CUTE, "cute", 16},
-    {EMOTION_PROUD, "proud", 13},
-    {EMOTION_SMUG, "smug", 12},
-    {EMOTION_EXCITED, "excited", 12},
-    {EMOTION_WINK, "wink", 12},
-    {EMOTION_COOL, "cool", 10},
-    {EMOTION_SUSPICIOUS, "suspicious", 10},
-    {EMOTION_BORED, "bored", 10},
-    {EMOTION_SURPRISED, "surprised", 9},
-    {EMOTION_CONFUSED, "confused", 9},
-    {EMOTION_LAUGHING, "laughing", 9},
-    {EMOTION_SAD, "sad", 7},
-    {EMOTION_NERVOUS, "nervous", 7},
-    {EMOTION_SCARED, "scared", 6},
-    {EMOTION_EVIL, "evil", 6},
-    {EMOTION_ANGRY, "angry", 6},
+    // H37: negative moods (angry, evil, scared, sad) are intentionally excluded
+    // from autonomous idle rotation; they remain available for explicit voice
+    // commands, LLM emotion tags, and the mood/state system.
+    {EMOTION_CURIOUS, "curious", 10},
+    {EMOTION_HAPPY, "happy", 10},
+    {EMOTION_CUTE, "cute", 17},
+    {EMOTION_PROUD, "proud", 15},
+    {EMOTION_SMUG, "smug", 14},
+    {EMOTION_EXCITED, "excited", 14},
+    {EMOTION_WINK, "wink", 13},
+    {EMOTION_COOL, "cool", 12},
+    {EMOTION_SUSPICIOUS, "suspicious", 12},
+    {EMOTION_BORED, "bored", 11},
+    {EMOTION_SURPRISED, "surprised", 11},
+    {EMOTION_CONFUSED, "confused", 10},
+    {EMOTION_LAUGHING, "laughing", 10},
+    {EMOTION_NERVOUS, "nervous", 8},
 };
 static const int IDLE_MOOD_POOL_COUNT =
     (int)(sizeof(IDLE_MOOD_POOL) / sizeof(IDLE_MOOD_POOL[0]));
@@ -211,7 +210,7 @@ static int pickWeightedIdleMood() {
     }
     uint32_t w = IDLE_MOOD_POOL[i].baseWeight;
     if (isDay) {
-      if (em == EMOTION_CURIOUS || em == EMOTION_PROUD || em == EMOTION_HAPPY)
+      if (em == EMOTION_PROUD)
         w = (w * 3U) / 2U;
       else if (em == EMOTION_BORED)
         w = w / 2U;
@@ -220,9 +219,7 @@ static int pickWeightedIdleMood() {
         w = (w * 8U) / 5U;
       else if (em == EMOTION_PROUD)
         w = w / 2U;
-      else if (em == EMOTION_EXCITED || em == EMOTION_LAUGHING ||
-               em == EMOTION_ANGRY || em == EMOTION_EVIL ||
-               em == EMOTION_SCARED)
+      else if (em == EMOTION_EXCITED || em == EMOTION_LAUGHING)
         w = w / 3U;
     }
     if (em == EMOTION_BORED && boredom > 0.35f) {
@@ -256,12 +253,20 @@ bool triggerIdleCameo(IdleCameoType type, bool withSound) {
     return false;
   if (manualSleep || inCircadianSleep || isKiwiAngry())
     return false;
+  // H38: only trigger idle cameos when truly idle (never during speech/busy/screens/games)
+  Emotion curEmo = currentEmotion.load(std::memory_order_relaxed);
+  if (busyProcessing || startRecording || isSpeechPlaying() || bannerActive ||
+      showClockScreen || showWeatherScreen ||
+      curEmo == EMOTION_LISTENING ||
+      curEmo == EMOTION_THINKING || curEmo == EMOTION_SPEAKING) {
+    Serial.println("[IDLE] Cameo skipped: busy or non-idle state");
+    return false;
+  }
   uint32_t now = millis();
   if (now == 0)
     now = 1;
   showClockScreen = false;
   showWeatherScreen = false;
-  showEmailScreen = false;
   idleSqueezeEnd = 0;
   deskSighStartAt = 0;
   idleYawnStartAt = 0;
@@ -293,31 +298,46 @@ bool triggerIdleCameo(IdleCameoType type, bool withSound) {
   s_idleEffectWeight = fmaxf(s_idleEffectWeight, 0.65f);
   idleCameoWeight = fmaxf(idleCameoWeight, 0.65f);
   nextIdleCameoAt = now + sampleExpMs(65000UL, 50000UL, 160000UL);
+  cancelScheduledSounds();
   if (withSound) {
     switch (type) {
     case CAMEO_CHAI:
-      soundChaiSip();
+      scheduleSoundAt(now + 1200UL, soundChaiClink, "chai_clink", 2);
+      scheduleSoundAt(now + 1631UL, soundChaiSlurp, "chai_sip1", 2);
+      scheduleSoundAt(now + 4481UL, soundChaiSlurp, "chai_sip2", 2);
+      scheduleSoundAt(now + 5650UL, soundChaiMmm, "chai_mmm", 2);
       break;
     case CAMEO_COOKIE:
-      soundCookieMunch();
+      scheduleSoundAt(now + 1602UL, soundCookieCrunch1, "cookie_c1", 2);
+      scheduleSoundAt(now + 3330UL, soundCookieCrunch2, "cookie_c2", 2);
+      scheduleSoundAt(now + 4986UL, soundCookieCrunch3, "cookie_c3", 2);
+      scheduleSoundAt(now + 5500UL, soundCookieNom, "cookie_nom", 2);
       break;
     case CAMEO_SNEEZE:
-      soundSneeze();
+      scheduleSoundAt(now + 250UL, soundSneezeInhale1, "sneeze_in1", 2);
+      scheduleSoundAt(now + 800UL, soundSneezeInhale2, "sneeze_in2", 2);
+      scheduleSoundAt(now + 1450UL, soundSneezeBurst, "sneeze_burst", 2);
+      scheduleSoundAt(now + 2000UL, soundSneezeSniff, "sneeze_sniff", 2);
       break;
     case CAMEO_BUBBLE:
-      soundBubblePop();
+      scheduleSoundAt(now + 3050UL, soundBubbleInflate, "bubble_inf", 2);
+      scheduleSoundAt(now + 3949UL, soundBubblePopOnly, "bubble_pop", 2);
+      scheduleSoundAt(now + 4500UL, soundBubbleWink, "bubble_wink", 2);
       break;
     case CAMEO_BOOK:
-      soundBookPage();
+      scheduleSoundAt(now + 3760UL, soundBookSwish, "book_swish", 2);
       break;
     case CAMEO_LOFI:
-      soundLofiVibe();
+      scheduleSoundAt(now, soundLofiVibe, "lofi_1", 2);
+      scheduleSoundAt(now + 2400UL, soundLofiVibe, "lofi_2", 2);
       break;
     case CAMEO_STRETCH:
-      soundStretch();
+      scheduleSoundAt(now, soundStretchSweep, "stretch_up", 2);
+      scheduleSoundAt(now + 1890UL, soundStretchSigh, "stretch_sigh", 2);
       break;
     case CAMEO_WHISTLE:
-      soundWhistle();
+      scheduleSoundAt(now, soundWhistle, "whistle_1", 2);
+      scheduleSoundAt(now + 2400UL, soundWhistle, "whistle_2", 2);
       break;
     default:
       break;
@@ -385,7 +405,7 @@ void updateIdleVariety() {
   bool allowIdle = (currentEmotion == EMOTION_IDLE) &&
                    (!busyProcessing || cameoDuringBusy) &&
                    !manualSleep && !inCircadianSleep && !showWeatherScreen &&
-                   !showClockScreen && !showEmailScreen &&
+                   !showClockScreen &&
                    !showReminderScreen && !isSpeechPlaying() &&
                    toneOkDuringCameo && !bootBlocking;
 
@@ -402,6 +422,9 @@ void updateIdleVariety() {
       s_nightYawnSoundPlayed = false;
       s_nightYawnBlinkTriggered = false;
 #endif
+      if (idleCameoStartAt.load() != 0) {
+        cancelScheduledSounds();
+      }
       idleCameoStartAt.store(0);
       idleCameoType.store(CAMEO_NONE);
       rawSighY = rawSighLid = 0.0f;
@@ -658,6 +681,9 @@ void updateIdleVariety() {
       idleYawnStartAt = now ? now : 1;
       s_idleYawnTiltDir = (random(0, 2) == 0) ? -1.0f : 1.0f;
       s_idleYawnBlinkTriggered = false;
+      if (yawnSound && !isSpeechPlaying() && !busyProcessing) {
+        scheduleSoundAt(now + 350UL, soundYawn, "idle_yawn", 1);
+      }
       nextIdleYawnAt = now + sampleExpMs(36000UL, 25000UL, 80000UL);
       if (nextIdleYawnAt == 0)
         nextIdleYawnAt = 1;
@@ -810,9 +836,17 @@ void updateIdleVariety() {
 
   // 6. Living-Pet Idle Cameo Rotation (Chai, Cookie, Sneeze, Bubble, Book, Lo-Fi, Stretch)
   if (redMot || isKiwiAngry() || isKiwiHungry() || isRobotTimerActive()) {
-    idleCameoStartAt.store(0);
-    idleCameoType.store(CAMEO_NONE);
-    s_rawCameoWeight = 0.0f;
+    if (idleCameoStartAt.load() != 0) {
+      cancelScheduledSounds();
+    }
+    if (s_rawCameoWeight > 0.0f) {
+      s_rawCameoWeight = fmaxf(0.0f, s_rawCameoWeight - dt / 0.150f);
+    }
+    if (s_rawCameoWeight <= 0.01f) {
+      s_rawCameoWeight = 0.0f;
+      idleCameoStartAt.store(0);
+      idleCameoType.store(CAMEO_NONE);
+    }
   } else {
     if (nextIdleCameoAt == 0) {
       nextIdleCameoAt = now + sampleExpMs(38000UL, 32000UL, 90000UL);
@@ -821,7 +855,11 @@ void updateIdleVariety() {
     }
     uint32_t cameoT0 = idleCameoStartAt.load();
     if (cameoT0 != 0 && touchT.state) {
-      // Caught mid-cameo by touch -> surprised "pakda gaya" reaction!
+      // Caught mid-cameo by touch -> cancel pending cameo cues + surprised reaction
+      cancelScheduledSounds();
+      if (idleCameoStartAt.load() != 0) {
+        cancelScheduledSounds();
+      }
       idleCameoStartAt.store(0);
       idleCameoType.store(CAMEO_NONE);
       s_rawCameoWeight = 0.0f;
@@ -858,8 +896,8 @@ void updateIdleVariety() {
                            ((int)CAMEO_COUNT - 1)));
       }
       s_lastAutonomousCameo = nextT;
-      idleCameoType.store(nextT);
-      idleCameoStartAt.store(now ? now : 1);
+      bool allowSnd = !(inCircadianSleep || manualSleep || isSpeechPlaying() || busyProcessing);
+      triggerIdleCameo((IdleCameoType)nextT, allowSnd);
       nextIdleCameoAt = now + sampleExpMs(55000UL, 45000UL, 140000UL);
       if (nextIdleCameoAt == 0)
         nextIdleCameoAt = 1;
@@ -882,6 +920,9 @@ void updateIdleVariety() {
         }
       }
     } else {
+      if (idleCameoStartAt.load() != 0) {
+        cancelScheduledSounds();
+      }
       idleCameoStartAt.store(0);
       idleCameoType.store(CAMEO_NONE);
       s_rawCameoWeight = 0.0f;

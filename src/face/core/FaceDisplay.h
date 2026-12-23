@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <atomic>
+#include <atomic>
 
 class Adafruit_SSD1306;
 
@@ -26,6 +27,18 @@ bool displayLock(uint32_t waitMs = 50);
 void displayUnlock();
 void flushPendingDisplayControlsLocked();
 uint32_t getDisplayI2cClockHz();
+extern std::atomic<uint32_t> gPerfMaxTickFaceMs;
+extern std::atomic<uint32_t> gPerfMaxRenderMs;
+extern std::atomic<uint32_t> gPerfMaxPushMs;
+extern std::atomic<uint32_t> gPerfMaxFrameGapMs;
+extern std::atomic<uint32_t> gPerfLastRenderMs;
+extern std::atomic<uint32_t> gPerfLastPushMs;
+extern std::atomic<uint8_t> s_lastDirtyPages;
+extern std::atomic<uint32_t> gPerfI2cErrTotal;
+extern std::atomic<uint32_t> gPerfDisplayLockFails;
+extern std::atomic<uint32_t> gPerfWakeConnectMaxGapMs;
+extern std::atomic<uint32_t> gPerfWakeConnectMaxTickMs;
+void oledServiceDeferredRecovery();
 bool copyOledMirrorFrame(uint8_t *dst, size_t maxLen, uint32_t *outGen = nullptr,
                          uint32_t clientGen = 0, bool *outUnchanged = nullptr);
 void beginScreenTransition(int8_t dir = 1);

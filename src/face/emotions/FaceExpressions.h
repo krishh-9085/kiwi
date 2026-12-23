@@ -98,6 +98,10 @@ void holdFaceBlocking(uint32_t ms);
 void checkHoldFaceExpiry(uint32_t now);
 void showEmotionFor(Emotion e, uint32_t ms = 4000);
 void showPetMood(PetMood m, uint32_t ms = 4000);
+using EmotionSoundFn = void (*)();
+EmotionSoundFn emotionSoundFn(Emotion e);
 bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
                           bool withSound);
 size_t getEmotionHistory(EmotionHistoryEntry *out, size_t maxEntries);
+const char *thinkMoodName(ThinkMood m);
+void maybeMorphThinkMood(uint32_t now);

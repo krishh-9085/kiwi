@@ -5,9 +5,18 @@
 typedef std::function<void(const String &sentence, bool isFinal)> SentenceCallback;
 
 void initLlmService();
+bool isLlmLongMode();
+bool isLlmStoredMode();
 String askLLM(const String &prompt, SentenceCallback onSentence = nullptr,
               bool saveChatHistory = true, bool executeActions = true,
               bool allowFailover = true);
 String getLastLlmError();
 void prewarmGeminiTlsAsync();
+void prewarmVoiceTlsSequentialAsync();
+bool closeIdleGeminiTls();
+void resetGeminiTlsCloseLatch();
+bool isLlmStreamActive();
+bool isGeminiTlsWarm();
+bool isGeminiPrewarmInFlight();
 void clearDeadLlmModels();
+void invalidateLlmPromptCache();

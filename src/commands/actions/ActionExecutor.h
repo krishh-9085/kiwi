@@ -1,6 +1,7 @@
 #pragma once
 #include "core/CoreTypes.h"
 #include <Arduino.h>
+#include <atomic>
 
 // ============================================================
 // LLM TOOL / SMART ACTION EXECUTOR
@@ -10,11 +11,12 @@ enum ActionSource : uint8_t {
   ACT_SRC_USER_VOICE = 0,
   ACT_SRC_WEB = 1,
   ACT_SRC_BOREDOM = 2,
-  ACT_SRC_EMAIL = 3,
+  // slot 3 removed (was email)
 };
 
 extern int lastActionsExecuted;
 extern bool pendingSleepAction;
+extern std::atomic<bool> timerAlarmCancel;
 void queuePendingSleepAction();
 void clearPendingSleepAction();
 void triggerPendingSleepAction(bool requirePending = true);

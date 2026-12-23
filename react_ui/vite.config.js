@@ -39,21 +39,18 @@ export default defineConfig(async ({ command }) => {
 
   return {
     plugins: isBuild ? [react(), viteSingleFile()] : [react()],
-    resolve: isBuild
-      ? {
-          alias: [
-            { find: '@', replacement: path.resolve(import.meta.dirname, './src') },
-            { find: /^react-dom\/client$/, replacement: 'preact/compat/client' },
-            { find: /^react-dom\/test-utils$/, replacement: 'preact/test-utils' },
-            { find: /^react-dom$/, replacement: 'preact/compat' },
-            { find: /^react\/jsx-runtime$/, replacement: 'preact/compat/jsx-runtime' },
-            { find: /^react\/jsx-dev-runtime$/, replacement: 'preact/compat/jsx-dev-runtime' },
-            { find: /^react$/, replacement: 'preact/compat' },
-          ],
-        }
-      : {
-          alias: [{ find: '@', replacement: path.resolve(import.meta.dirname, './src') }],
-        },
+    // S10: use preact/compat in both dev and build so dev matches device runtime
+    resolve: {
+      alias: [
+        { find: '@', replacement: path.resolve(import.meta.dirname, './src') },
+        { find: /^react-dom\/client$/, replacement: 'preact/compat/client' },
+        { find: /^react-dom\/test-utils$/, replacement: 'preact/test-utils' },
+        { find: /^react-dom$/, replacement: 'preact/compat' },
+        { find: /^react\/jsx-runtime$/, replacement: 'preact/compat/jsx-runtime' },
+        { find: /^react\/jsx-dev-runtime$/, replacement: 'preact/compat/jsx-dev-runtime' },
+        { find: /^react$/, replacement: 'preact/compat' },
+      ],
+    },
     server: {
       host: true,
       port: 5173,

@@ -1,11 +1,11 @@
 #include "web/server/WebPortal.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
-#include "face/core/FaceDisplay.h"
 #include "net/WifiManager.h"
 #include "power/PowerManager.h"
 #include "web/assets/dashboard_html_gz.h"
 #include "web/assets/icon.h"
+#include <Preferences.h>
 #include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -18,7 +18,8 @@ volatile bool otaInProgress = false;
 volatile uint32_t lastWebRequestAt = 0;
 static bool webRoutesSet = false;
 static bool s_webServerStarted = false;
-static String s_csrfToken = "";
+static String s_portalCsrfToken = "";
+static bool s_legacyAuthCleared = false;
 static String s_manualOtaError = "";
 static int s_manualOtaHttpCode = 500;
 static bool s_manualOtaHeaderVerified = false;
@@ -27,6 +28,94 @@ static size_t s_manualOtaMaxBytes = 0x1F0000UL;
 static uint8_t s_manualOtaHdrBuf[16] = {};
 static size_t s_manualOtaHdrLen = 0;
 static size_t s_manualOtaYieldChunks = 0;
+
+static void generateRandomHex32(char out[33]) {
+  for (int i = 0; i < 4; i++) {
+    uint32_t r = esp_random();
+    snprintf(out + i * 8, 9, "%08lx", (unsigned long)r);
+  }
+  out[32] = '\0';
+}
+
+static bool constantTimeStrEq(const char *a, const char *b, size_t len) {
+  uint8_t diff = 0;
+  for (size_t i = 0; i < len; i++) {
+    diff |= (uint8_t)(a[i] ^ b[i]);
+  }
+  return diff == 0;
+}
+
+static void clearLegacyAuthNvsOnce() {
+  if (s_legacyAuthCleared)
+    return;
+  s_legacyAuthCleared = true;
+  Preferences mig;
+  if (!mig.begin("kiwi_mig", false))
+    return;
+  if (mig.getBool("auth_clr", false)) {
+    mig.end();
+    return;
+  }
+  Preferences oldAuth;
+  if (oldAuth.begin("kiwiauth", false)) {
+    oldAuth.clear();
+    oldAuth.end();
+  }
+  mig.putBool("auth_clr", true);
+  mig.end();
+  Serial.println("[PORTAL] Cleared legacy PIN auth NVS namespace once");
+}
+
+static void ensureCsrfTokenReady() {
+  if (s_portalCsrfToken.length() == 32)
+    return;
+  char csrfBuf[33];
+  generateRandomHex32(csrfBuf);
+  s_portalCsrfToken = String(csrfBuf);
+}
+
+// ============================================================
+// PER-ENDPOINT RATE LIMITER (250ms default window per client IP)
+// ============================================================
+struct PortalRateSlot {
+  uint32_t ip = 0;
+  uint32_t lastAt = 0;
+};
+
+static constexpr size_t kRateBuckets = 5;
+static constexpr size_t kRateSlotsPerBucket = 4;
+static PortalRateSlot s_rateTable[kRateBuckets][kRateSlotsPerBucket];
+
+bool checkPortalRateLimit(uint32_t bucketId, uint32_t minGapMs) {
+  if (bucketId >= kRateBuckets)
+    return false;
+  PortalRateSlot *slots = s_rateTable[bucketId];
+  uint32_t now = millis();
+  uint32_t ip = (uint32_t)server.client().remoteIP();
+  size_t oldestIdx = 0;
+  uint32_t oldestAge = 0;
+  for (size_t i = 0; i < kRateSlotsPerBucket; i++) {
+    if (slots[i].ip == ip && ip != 0) {
+      if ((uint32_t)(now - slots[i].lastAt) < minGapMs) {
+        server.sendHeader("Connection", "close");
+        server.sendHeader("Retry-After", "1");
+        server.send(429, "application/json",
+                    "{\"ok\":false,\"error\":\"Rate limit exceeded\"}");
+        return true;
+      }
+      slots[i].lastAt = now;
+      return false;
+    }
+    uint32_t age = (uint32_t)(now - slots[i].lastAt);
+    if (slots[i].ip == 0 || age >= oldestAge) {
+      oldestIdx = i;
+      oldestAge = age;
+    }
+  }
+  slots[oldestIdx].ip = ip;
+  slots[oldestIdx].lastAt = now;
+  return false;
+}
 
 static const char *manualOtaHttpReason(int code) {
   switch (code) {
@@ -76,21 +165,9 @@ void pumpWeb() {
   server.handleClient();
 }
 
-static void ensureCsrfToken() {
-  if (s_csrfToken.length() == 32)
-    return;
-  char buf[33];
-  for (int i = 0; i < 4; i++) {
-    uint32_t r = esp_random();
-    snprintf(buf + i * 8, 9, "%08lx", (unsigned long)r);
-  }
-  buf[32] = '\0';
-  s_csrfToken = String(buf);
-}
-
 const String &getPortalCsrfToken() {
-  ensureCsrfToken();
-  return s_csrfToken;
+  ensureCsrfTokenReady();
+  return s_portalCsrfToken;
 }
 
 static String extractHostNoPort(String raw) {
@@ -103,7 +180,7 @@ static String extractHostNoPort(String raw) {
     raw = raw.substring(7);
   } else if (lower.startsWith("https://")) {
     raw = raw.substring(8);
-  } else if (lower.indexOf("://") >= 0) {
+  } else if (raw.indexOf("://") >= 0) {
     return "";
   }
   int slash = raw.indexOf('/');
@@ -143,18 +220,17 @@ bool verifyPortalSameOrigin() {
 }
 
 bool verifyPortalCsrfToken() {
-  ensureCsrfToken();
-  String tok = server.hasHeader("X-CSRF-Token")
-                   ? server.header("X-CSRF-Token")
-                   : (server.hasArg("_csrf") ? server.arg("_csrf") : "");
-  tok.trim();
-  if (tok.length() != s_csrfToken.length())
+  ensureCsrfTokenReady();
+  if (s_portalCsrfToken.length() != 32)
     return false;
-  uint8_t diff = 0;
-  for (size_t i = 0; i < tok.length(); i++) {
-    diff |= (uint8_t)(tok[i] ^ s_csrfToken[i]);
-  }
-  return diff == 0;
+  if (!server.hasHeader("X-CSRF-Token"))
+    return false;
+  String tok = server.header("X-CSRF-Token");
+  tok.trim();
+  if (tok.length() != s_portalCsrfToken.length())
+    return false;
+  return constantTimeStrEq(tok.c_str(), s_portalCsrfToken.c_str(),
+                           s_portalCsrfToken.length());
 }
 
 void sendPortalRejectOrigin() {
@@ -186,9 +262,7 @@ bool verifyPortalWriteRequest() {
 String maskSecret(const String &s) {
   if (s.length() == 0)
     return "";
-  if (s.length() <= 4)
-    return "****";
-  return "****" + s.substring(s.length() - 4);
+  return "****";
 }
 
 bool isMaskedSecret(const String &s) {
@@ -211,9 +285,7 @@ void handleRoot() {
 
   server.sendHeader("Vary", "Accept-Encoding");
   server.sendHeader("X-CSRF-Token", getPortalCsrfToken());
-  server.sendHeader("Cache-Control",
-                    forceFresh ? "no-cache, no-store, must-revalidate"
-                               : "public, max-age=3600, must-revalidate");
+  server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   server.sendHeader("ETag", etag);
 
   if (!forceFresh && server.hasHeader("If-None-Match")) {
@@ -236,7 +308,8 @@ void handleRoot() {
 bool isWebServerStarted() { return s_webServerStarted; }
 
 void startWeb() {
-  ensureCsrfToken();
+  clearLegacyAuthNvsOnce();
+  ensureCsrfTokenReady();
   if (!webRoutesSet) {
     const char *headers[] = {"Content-Length", "If-None-Match", "Host",
                              "Origin",         "Referer",       "X-CSRF-Token"};
@@ -292,7 +365,6 @@ void startWeb() {
 
     server.on("/save", HTTP_POST, handleSave);
 
-    server.on("/do", HTTP_GET, handleDoAction);
     server.on("/do", HTTP_POST, handleDoAction);
 
     server.on("/status", HTTP_GET, handleStatus);
@@ -347,8 +419,12 @@ void startWeb() {
             s_manualOtaBegan = false;
             s_manualOtaHdrLen = 0;
             s_manualOtaYieldChunks = 0;
-            if (!verifyPortalSameOrigin() || !verifyPortalCsrfToken()) {
-              abortManualOtaEarly(403, "CSRF or cross-origin check failed");
+            if (!verifyPortalSameOrigin()) {
+              abortManualOtaEarly(403, "Cross-origin check failed");
+              return;
+            }
+            if (!verifyPortalCsrfToken()) {
+              abortManualOtaEarly(403, "CSRF check failed");
               return;
             }
             if (busyProcessing || otaInProgress) {

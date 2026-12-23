@@ -4,7 +4,7 @@ set(CMAKE_CXX_STANDARD 14)
 
 add_executable(touch_gesture_sim
     touch_gesture_sim.cpp
-    ../../src/hardware/TouchGestureLogic.cpp
+    ../../src/hardware/touch/TouchGestureLogic.cpp
 )
 
 target_include_directories(touch_gesture_sim PRIVATE

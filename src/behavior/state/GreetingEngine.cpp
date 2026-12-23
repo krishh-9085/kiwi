@@ -1,4 +1,6 @@
 #include "behavior/state/GreetingEngine.h"
+#include "core/KiwiLog.h"
+#include "games/GamesMenu.h"
 #include "behavior/state/CircadianEngine.h"
 #include "face/emotions/MoodState.h"
 #include "behavior/state/HungerEngine.h"
@@ -15,11 +17,80 @@
 #include "ai/llm/AiLlmService.h"
 #include "ai/shared/AiTextTools.h"
 #include "integrations/WeatherService.h"
+#include "integrations/AqiService.h"
 #include "memory/MemoryService.h"
 #include "face/core/FaceDisplay.h"
 #include "web/server/WebPortal.h"
 #include <WiFi.h>
+#include <esp_system.h>
 #include <time.h>
+
+enum GreetingRtcStage : uint32_t {
+  GREET_STAGE_IDLE = 0,
+  GREET_STAGE_LLM = 1,
+  GREET_STAGE_TTS = 2,
+  GREET_STAGE_DONE = 3,
+};
+
+static constexpr uint32_t kGreetingRtcMagic = 0x4B574731UL; // "KWG1"
+RTC_NOINIT_ATTR static uint32_t s_rtcGreetingMagic;
+RTC_NOINIT_ATTR static uint32_t s_rtcGreetingStage;
+
+static const char *s_prevGreetStageName = "none";
+static bool s_prevGreetInFlight = false;
+
+static void setGreetingRtcStage(GreetingRtcStage st) {
+  s_rtcGreetingMagic = kGreetingRtcMagic;
+  s_rtcGreetingStage = (uint32_t)st;
+}
+
+static void logGreetingStage(const char *stage) {
+  uint32_t stackFreeBytes =
+      (uint32_t)uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t);
+  Serial.printf("[BOOT] Greeting stage=%s heap=%lu maxblk=%lu stack_free=%lu\n",
+                stage, (unsigned long)ESP.getFreeHeap(),
+                (unsigned long)ESP.getMaxAllocHeap(),
+                (unsigned long)stackFreeBytes);
+}
+
+void greetingCaptureBootRtcStage() {
+  if (s_rtcGreetingMagic != kGreetingRtcMagic ||
+      s_rtcGreetingStage > GREET_STAGE_DONE) {
+    s_prevGreetStageName = "none";
+    s_prevGreetInFlight = false;
+  } else {
+    switch (s_rtcGreetingStage) {
+    case GREET_STAGE_IDLE:
+      s_prevGreetStageName = "idle";
+      break;
+    case GREET_STAGE_LLM:
+      s_prevGreetStageName = "llm";
+      break;
+    case GREET_STAGE_TTS:
+      s_prevGreetStageName = "tts";
+      break;
+    case GREET_STAGE_DONE:
+      s_prevGreetStageName = "done";
+      break;
+    default:
+      s_prevGreetStageName = "none";
+      break;
+    }
+    s_prevGreetInFlight = (s_rtcGreetingStage == GREET_STAGE_LLM ||
+                           s_rtcGreetingStage == GREET_STAGE_TTS);
+  }
+  setGreetingRtcStage(GREET_STAGE_IDLE);
+}
+
+const char *greetingGetPreviousRtcStageName() { return s_prevGreetStageName; }
+
+static bool greetingShouldSkipLlmAfterCrash() {
+  esp_reset_reason_t r = esp_reset_reason();
+  bool crashOrBrownout = (r == ESP_RST_PANIC || r == ESP_RST_INT_WDT ||
+                          r == ESP_RST_TASK_WDT || r == ESP_RST_WDT ||
+                          r == ESP_RST_BROWNOUT);
+  return crashOrBrownout && s_prevGreetInFlight;
+}
 
 static const char *const PERIOD_NAMES[] = {"morning", "afternoon", "evening",
                                            "night"};
@@ -280,9 +351,9 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
               "- Length: STRICTLY 1 single COMPLETE sentence (8-14 words max). Keep it short, punchy, and quick to speak!\n"
               "- Output ONLY the spoken words. No quotes, no asterisks, no emojis, no explanations.");
 
-  Serial.println("[GREETING] Requesting dynamic LLM greeting...");
+  KLOG_DEBUG("[GREETING] Requesting dynamic LLM greeting..." "\n");
   String res = askLLM(prompt, nullptr, false, false, false); // single attempt, no history/actions/failover
-  parseAndExecuteActions(res, true, ACT_SRC_BOREDOM);
+  // F59: strip robot/action tags without executing unexpected sound/cameo during greeting
   res = stripRobotTags(res);
   res.replace("\"", "");
   res.replace("*", "");
@@ -296,30 +367,69 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
     return "";
   }
 
-  if (res.length() > 0) {
-    s_recentGreetings[s_recentGreetWrite] = res;
-    s_recentGreetWrite = (s_recentGreetWrite + 1) % MAX_RECENT_GREETINGS;
-    if (s_recentGreetCount < MAX_RECENT_GREETINGS) {
-      s_recentGreetCount++;
-    }
-  }
-  Serial.printf("[GREETING] Dynamic LLM greeting generated: \"%s\"\n", res.c_str());
+  KLOG_DEBUG("[GREETING] Dynamic LLM greeting generated: \"%s\"\n", res.c_str());
   return res;
+}
+
+static void recordSpokenGreeting(const String &res) {
+  if (res.length() == 0)
+    return;
+  s_recentGreetings[s_recentGreetWrite] = res;
+  s_recentGreetWrite = (s_recentGreetWrite + 1) % MAX_RECENT_GREETINGS;
+  if (s_recentGreetCount < MAX_RECENT_GREETINGS) {
+    s_recentGreetCount++;
+  }
 }
 
 bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
                      const String &fallbackText, const char *logTag) {
+  static constexpr uint32_t kGreetingDeadlineMs = 25000UL;
   bool wifiOk = (WiFi.status() == WL_CONNECTED);
   bool canSpeak = wifiOk && (speakerVolume > 0) && hasActiveTtsKey();
   bool canLlm = canSpeak && hasActiveLlmKey();
 
+  bool skipLlmForCrash = false;
+  if (logTag && strcmp(logTag, "[BOOT]") == 0 &&
+      greetingShouldSkipLlmAfterCrash()) {
+    skipLlmForCrash = true;
+    Serial.printf("[BOOT] WARN: previous crash/brownout during greeting stage=%s; skipping LLM greeting\n",
+                  s_prevGreetStageName);
+  }
+
+  uint32_t freeHeapG = ESP.getFreeHeap();
+  uint32_t maxBlkG = ESP.getMaxAllocHeap();
+  bool allowLlm = canLlm && !skipLlmForCrash;
+  bool allowTts = canSpeak;
+  if (allowTts &&
+      (maxBlkG < KIWI_VOICE_MIN_MAXBLK || freeHeapG < KIWI_KEEP_WARM_MIN_FREE)) {
+    allowTts = false;
+    allowLlm = false;
+    Serial.printf("[BOOT] Greeting speech skipped (maxblk=%lu < %lu or free=%lu < %lu)\n",
+                  (unsigned long)maxBlkG, (unsigned long)KIWI_VOICE_MIN_MAXBLK,
+                  (unsigned long)freeHeapG, (unsigned long)KIWI_KEEP_WARM_MIN_FREE);
+  } else if (allowLlm && !isGeminiTlsWarm() &&
+             (maxBlkG < KIWI_VOICE_MIN_MAXBLK || freeHeapG < 28000UL)) {
+    allowLlm = false;
+  }
+  const char *greetMode = allowLlm ? "llm" : (allowTts ? "template" : "banner");
+  Serial.printf("[BOOT] Greeting heap guard: free=%lu maxblk=%lu mode=%s\n",
+                (unsigned long)freeHeapG, (unsigned long)maxBlkG, greetMode);
+
   String greeting = "";
   bool spoken = false;
   bool cancelled = false;
+  bool deadlineHit = false;
 
-  if (canSpeak) {
-    busyProcessing = true;
-    lastProgressAt = millis();
+  if (allowTts) {
+    // F59: atomically claim busyProcessing — never clear another turn's busy flag
+    bool expectedBusy = false;
+    if (!busyProcessing.compare_exchange_strong(expectedBusy, true,
+                                                std::memory_order_acq_rel)) {
+      Serial.printf("%s Skipped greeting: another turn is active\n", logTag);
+      return false;
+    }
+    uint32_t greetStartAt = millis();
+    lastProgressAt = greetStartAt;
     cancelRequest = false;
     robotStateDesc = "Greeting...";
     // Stay in EMOTION_IDLE while LLM + TTS prepare; AiTtsService flips
@@ -328,18 +438,31 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
       setEmotion(EMOTION_IDLE);
     }
 
-    if (canLlm) {
+    if (allowLlm) {
+      setGreetingRtcStage(GREET_STAGE_LLM);
+      logGreetingStage("llm");
+      feedLoopWDT();
       greeting = generateLlmGreeting(hour, minute, wday, ownerName);
+      feedLoopWDT();
       lastProgressAt = millis();
+      if ((uint32_t)(millis() - greetStartAt) >= kGreetingDeadlineMs) {
+        Serial.printf("[BOOT] WARN: greeting deadline exceeded (%lums) after llm -> banner fallback\n",
+                      (unsigned long)(millis() - greetStartAt));
+        deadlineHit = true;
+      }
     }
 
     cancelled = cancelRequest || startRecording || inCircadianSleep || manualSleep;
-    if (!cancelled) {
+    if (!cancelled && !deadlineHit) {
       if (greeting.length() == 0) {
         greeting = fallbackText;
       }
+      setGreetingRtcStage(GREET_STAGE_TTS);
+      logGreetingStage("tts");
+      feedLoopWDT();
       Serial.printf("%s Firing spoken greeting: %s\n", logTag, greeting.c_str());
       spoken = speakText(greeting);
+      feedLoopWDT();
       cancelled = cancelRequest || startRecording;
     }
 
@@ -356,23 +479,37 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
         robotStateDesc = "Ready";
         returnIdleAt = 0;
       }
-      busyProcessing = false;
+      setGreetingRtcStage(GREET_STAGE_IDLE);
+      busyProcessing.store(false, std::memory_order_release);
       return false;
     }
 
-    busyProcessing = false;
+    busyProcessing.store(false, std::memory_order_release);
     robotStateDesc = "Ready";
-    if (spoken) {
+    if (!deadlineHit && spoken) {
+      setGreetingRtcStage(GREET_STAGE_DONE);
+      logGreetingStage("done");
+      setGreetingRtcStage(GREET_STAGE_IDLE);
+      // F59: record in anti-repeat ring ONLY after TTS actually succeeded
+      recordSpokenGreeting(greeting);
+      maybeSpeakMorningAqiLine(hour);
       setEmotion(EMOTION_HAPPY);
       setFlourish(FL_STAR);
       returnIdleAt = millis() + 1200;
       emotionAutoReturnAt = returnIdleAt.load();
       return true;
     }
-    Serial.printf("%s TTS failed -> falling back to OLED banner\n", logTag);
+    setGreetingRtcStage(GREET_STAGE_IDLE);
+    if (!deadlineHit) {
+      Serial.printf("%s TTS failed -> falling back to OLED banner\n", logTag);
+    }
   }
 
   // Offline / Muted / Missing TTS key / TTS failure -> clean ASCII banner + sparkle fallback
+  if (bannerActive) {
+    // F59: do not overwrite an already-active banner
+    return false;
+  }
   String visualText = fallbackText;
   visualText.trim();
   if (visualText.length() == 0) {
@@ -397,13 +534,13 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
     emotionAutoReturnAt = returnIdleAt.load();
   }
   if (speakerVolume > 0) {
-    soundPetSparkle();
+    soundGreeting();
   }
   return true;
 }
 
 void checkGreetings() {
-  if (!timeSynced)
+  if (!timeSynced || gamesIsActive())
     return;
 
   struct tm timeinfo;
@@ -418,7 +555,7 @@ void checkGreetings() {
   if (lastGreetPeriod == -1) {
     lastGreetPeriod = curPeriod;
     lastGreetLogicalDay = curLogicalDay;
-    Serial.printf("[GREETINGS] Initialized at boot: period=%d (%s), day=%d. No "
+    KLOG_DEBUG("[GREETINGS] Initialized at boot: period=%d (%s), day=%d. No "
                   "boot greeting.\n",
                   curPeriod, PERIOD_NAMES[curPeriod], curLogicalDay);
     return;
@@ -474,7 +611,7 @@ void checkGreetings() {
   owner.trim();
   String fallback = buildPeriodicGreeting(curPeriod, owner);
 
-  Serial.printf("[GREETINGS] Triggering %s greeting (hour=%02d:%02d, day=%d)\n",
+  KLOG_DEBUG("[GREETINGS] Triggering %s greeting (hour=%02d:%02d, day=%d)\n",
                 PERIOD_NAMES[curPeriod], curHour, timeinfo.tm_min, curLogicalDay);
   deliverGreeting(curHour, timeinfo.tm_min, timeinfo.tm_wday, owner, fallback, "[GREETINGS]");
 }

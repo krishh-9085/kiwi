@@ -5,10 +5,14 @@
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/peripherals/RgbLed.h"
 #include "hardware/wakeword/WakeWordEngine.h"
+#include "integrations/AqiService.h"
+#include "integrations/WeatherService.h"
 #include "web/server/WebPortal.h"
 #include <Preferences.h>
 #include <WiFi.h>
 #include <esp_rom_crc.h>
+#include <esp_system.h>
+#include <mbedtls/sha256.h>
 
 static Preferences prefs;
 static bool configDirty = false;
@@ -48,6 +52,8 @@ static uint32_t calcConfigCrc() {
   crc = crcFeedStr(crc, fishModel);
   crc = crcFeedStr(crc, fishVoice);
   crc = crcFeedStr(crc, fishKey);
+  crc = crcFeedStr(crc, gnaniApiKey);
+  crc = crcFeedStr(crc, gnaniVoice);
   crc = crcFeedStr(crc, geminiTtsEndpoint);
   crc = crcFeedStr(crc, geminiTtsModel);
   crc = crcFeedStr(crc, geminiTtsVoice);
@@ -61,8 +67,6 @@ static uint32_t calcConfigCrc() {
   crc = crcFeedStr(crc, weatherLon);
   crc = crcFeedStr(crc, mdnsHostname);
   crc = crcFeedStr(crc, String(apPasswordBuf));
-  crc = crcFeedStr(crc, emailBridgeUrl);
-  crc = crcFeedStr(crc, emailBridgeToken);
   crc = crcFeedStr(crc, musicBridgeUrl);
   for (int i = 1; i < MAX_SAVED_WIFIS; i++) {
     crc = crcFeedStr(crc, wifiSsidList[i]);
@@ -79,7 +83,6 @@ static uint32_t calcConfigCrc() {
       circadianSleepEnd,
       circadianSleepEndMin,
       boredomMinutes,
-      emailPollMinutes,
       micSlot,
       (int32_t)currentEyeSkin.load(),
       touchDebounceMs,
@@ -97,6 +100,7 @@ static uint32_t calcConfigCrc() {
                      (uint8_t)idleDimEnabled,
                      (uint8_t)ecoSleepEnabled,
                      (uint8_t)greetingsEnabled,
+                     (uint8_t)aqiAlertsEnabled,
                      (uint8_t)hungerEnabled,
                      (uint8_t)wakeWordEnabled.load(),
                      (uint8_t)followUpOnQuestion,
@@ -109,8 +113,6 @@ static uint32_t calcConfigCrc() {
                      (uint8_t)touchFeedbackSound,
                      (uint8_t)yawnSound,
                      (uint8_t)reducedMotionEnabled.load(),
-                     (uint8_t)emailAlertsEnabled,
-                     (uint8_t)emailReadAloud,
                      (uint8_t)micSlotLocked};
   crc = esp_rom_crc32_le(crc, flags, sizeof(flags));
   float flts[] = {ttsPace, wakeWordCutoff, wakeWordGain, sttNoiseK, sttRelK};
@@ -184,8 +186,8 @@ String normalizeTtsProvider(const String &v) {
 
   s.toLowerCase();
 
-  if (s == "sarvam" || s == "fish" || s == "fishaudio" || s == "gemini" ||
-      s == "google" || s == "openrouter" || s == "or") {
+  if (s == "sarvam" || s == "gnani" || s == "fish" || s == "fishaudio" ||
+      s == "gemini" || s == "google" || s == "openrouter" || s == "or") {
     if (s == "fishaudio")
       return "fish";
     if (s == "google")
@@ -195,7 +197,12 @@ String normalizeTtsProvider(const String &v) {
     return s;
   }
 
-  return "sarvam";
+  return "gnani";
+}
+
+bool isValidGnaniVoice(const String &v) {
+  return (v == "Shivani" || v == "Avinash" || v == "Lakshmi" ||
+          v == "Shubham" || v == "Prakash" || v == "Riyaa");
 }
 
 String normalizeLlmProvider(const String &v) {
@@ -208,25 +215,159 @@ String normalizeLlmProvider(const String &v) {
     return "openrouter";
   if (s == "groq")
     return "groq";
-  return "groq";
+  return "gemini";
+}
+
+static bool isPrivateOrLocalHost(const String &hostLower) {
+  if (hostLower == "localhost" || hostLower.endsWith(".local"))
+    return true;
+  int a = -1, b = -1, c = -1, d = -1;
+  char extra = 0;
+  if (sscanf(hostLower.c_str(), "%d.%d.%d.%d%c", &a, &b, &c, &d, &extra) == 4) {
+    if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 ||
+        d > 255) {
+      return false;
+    }
+    if (a == 127)
+      return true;
+    if (a == 10)
+      return true;
+    if (a == 192 && b == 168)
+      return true;
+    if (a == 172 && b >= 16 && b <= 31)
+      return true;
+  }
+  return false;
+}
+
+bool isValidEndpointUrl(const String &val, bool requireHttps,
+                        bool allowLocalHttp) {
+  String s = val;
+  s.trim();
+  if (s.length() < 10 || s.length() > 512)
+    return false;
+  if (s.startsWith("%"))
+    return false;
+  for (size_t i = 0; i < s.length(); i++) {
+    unsigned char ch = (unsigned char)s[i];
+    if (ch <= 0x20 || ch >= 0x7F)
+      return false;
+  }
+  String low = s;
+  low.toLowerCase();
+  size_t prefixLen = 0;
+  bool isHttp = false;
+  if (low.startsWith("https://")) {
+    prefixLen = 8;
+  } else if (low.startsWith("http://")) {
+    if (requireHttps && !allowLocalHttp)
+      return false;
+    prefixLen = 7;
+    isHttp = true;
+  } else {
+    return false;
+  }
+
+  size_t authEnd = s.length();
+  for (size_t i = prefixLen; i < s.length(); i++) {
+    char ch = s[i];
+    if (ch == '/' || ch == '?' || ch == '#') {
+      authEnd = i;
+      break;
+    }
+  }
+  if (authEnd <= prefixLen)
+    return false;
+  String authority = s.substring(prefixLen, authEnd);
+  if (authority.indexOf('@') >= 0 || authority.indexOf('\\') >= 0 ||
+      authority.indexOf(' ') >= 0) {
+    return false;
+  }
+  String host = authority;
+  if (host.startsWith("[")) {
+    return false;
+  }
+  int colon = authority.indexOf(':');
+  if (colon >= 0) {
+    String portStr = authority.substring(colon + 1);
+    if (portStr.length() == 0 || portStr.length() > 5)
+      return false;
+    for (size_t i = 0; i < portStr.length(); i++) {
+      if (!isdigit((unsigned char)portStr[i]))
+        return false;
+    }
+    long port = portStr.toInt();
+    if (port < 1 || port > 65535)
+      return false;
+    host = authority.substring(0, colon);
+  }
+  host.toLowerCase();
+  if (host.length() == 0 || host.endsWith("."))
+    return false;
+  if (isHttp && allowLocalHttp && !isPrivateOrLocalHost(host)) {
+    return false;
+  }
+  return true;
 }
 
 String sanitizeUrl(const String &val, const char *defaultUrl,
-                   bool requireHttps) {
-
+                   bool requireHttps, bool allowLocalHttp,
+                   const char *fieldName) {
   String s = val;
-
   s.trim();
-
-  bool validScheme =
-      requireHttps ? s.startsWith("https://")
-                   : (s.startsWith("http://") || s.startsWith("https://"));
-  if (s.length() == 0 || s.startsWith("%") || !validScheme) {
-
-    return String(defaultUrl);
+  if (!isValidEndpointUrl(s, requireHttps, allowLocalHttp)) {
+    if (s.length() > 0 && fieldName) {
+      Serial.printf("[CONFIG] WARN: invalid URL for '%s' (len=%u); resetting to default\n",
+                    fieldName, (unsigned)s.length());
+    }
+    return String(defaultUrl ? defaultUrl : "");
   }
-
   return s;
+}
+
+static bool isLegacyDefaultApPassword(const String &pw) {
+  static const uint8_t kLegacyDefaultApPassHash[32] = {
+      0x1c, 0x9f, 0x6c, 0xbc, 0x51, 0xd2, 0x33, 0x40,
+      0x5f, 0x1c, 0x04, 0x49, 0x99, 0x85, 0x54, 0x61,
+      0x0e, 0x71, 0xef, 0xa9, 0x64, 0x4b, 0x32, 0x64,
+      0xf6, 0x15, 0x1e, 0xfd, 0xd3, 0x9d, 0xd5, 0x93};
+  uint8_t digest[32];
+  mbedtls_sha256_context ctx;
+  mbedtls_sha256_init(&ctx);
+  mbedtls_sha256_starts(&ctx, 0);
+  mbedtls_sha256_update(&ctx, (const unsigned char *)pw.c_str(), pw.length());
+  mbedtls_sha256_finish(&ctx, digest);
+  mbedtls_sha256_free(&ctx);
+  uint8_t diff = 0;
+  for (size_t i = 0; i < 32; i++) {
+    diff |= (uint8_t)(digest[i] ^ kLegacyDefaultApPassHash[i]);
+  }
+  return diff == 0;
+}
+
+static bool isValidApPassword(const String &pw) {
+  if (pw.length() < 8 || pw.length() > 31)
+    return false;
+  for (size_t i = 0; i < pw.length(); i++) {
+    unsigned char ch = (unsigned char)pw[i];
+    if (ch < 0x20 || ch > 0x7E)
+      return false;
+  }
+  return true;
+}
+
+static void generateRandomApPassword(char out[32], size_t len) {
+  static const char kAlphabet[] =
+      "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  constexpr size_t kAlphaLen = sizeof(kAlphabet) - 1;
+  if (len < 10)
+    len = 12;
+  if (len > 31)
+    len = 31;
+  for (size_t i = 0; i < len; i++) {
+    out[i] = kAlphabet[esp_random() % kAlphaLen];
+  }
+  out[len] = '\0';
 }
 
 // Gemini model sanitizer � rejects clearly hallucinated/empty model names
@@ -286,7 +427,10 @@ static String sanitizeKeepSpaces(const String &val, const char *defaultVal = "")
 
 void loadConfig() {
 
-  prefs.begin("myrobot", true);
+  if (!prefs.begin("myrobot", true)) {
+    Serial.println("[CONFIG] ERROR: failed to open NVS namespace 'myrobot'; using defaults");
+    return;
+  }
 
   wifiSSID = sanitizeKeepSpaces(prefs.getString("ssid", ""));
 
@@ -307,8 +451,8 @@ void loadConfig() {
     char kS[10], kP[10];
     snprintf(kS, sizeof(kS), "ssid_%d", slot);
     snprintf(kP, sizeof(kP), "pass_%d", slot);
-    String s = sanitizeField(prefs.getString(kS, ""));
-    String p = sanitizeField(prefs.getString(kP, ""));
+    String s = sanitizeKeepSpaces(prefs.getString(kS, ""));
+    String p = sanitizeKeepSpaces(prefs.getString(kP, ""));
     if (s.length() > 0) {
       bool dup = false;
       for (int j = 0; j < wifiSavedCount; j++) {
@@ -329,10 +473,10 @@ void loadConfig() {
       sanitizeField(prefs.getString("sttprov", "sarvam"), "sarvam"));
 
   sttLang =
-      normalizeSttLang(sanitizeField(prefs.getString("sttlang", "hi"), "auto"));
+      normalizeSttLang(sanitizeField(prefs.getString("sttlang", "auto"), "auto"));
 
   sttEndpoint = sanitizeUrl(prefs.getString("stturl", DEFAULT_STT_URL),
-                            DEFAULT_STT_URL, true);
+                            DEFAULT_STT_URL, true, false, "stturl");
 
   sttKey = sanitizeField(prefs.getString("sttkey", ""));
 
@@ -348,7 +492,8 @@ void loadConfig() {
   }
 
   groqSttEndpoint = sanitizeUrl(
-      prefs.getString("groqstturl", DEFAULT_GROQ_STT_URL), DEFAULT_GROQ_STT_URL, true);
+      prefs.getString("groqstturl", DEFAULT_GROQ_STT_URL), DEFAULT_GROQ_STT_URL,
+      true, false, "groqstturl");
 
   groqSttKey = sanitizeField(prefs.getString("groqsttkey", ""));
 
@@ -385,10 +530,10 @@ void loadConfig() {
   }
 
   llmProvider = normalizeLlmProvider(
-      sanitizeField(prefs.getString("llmprov", "groq"), "groq"));
+      sanitizeField(prefs.getString("llmprov", "gemini"), "gemini"));
 
   llmEndpoint = sanitizeUrl(prefs.getString("llmurl", DEFAULT_LLM_URL),
-                            DEFAULT_LLM_URL, true);
+                            DEFAULT_LLM_URL, true, false, "llmurl");
 
   {
     String rawModel = prefs.getString("llmmodel", DEFAULT_LLM_MODEL);
@@ -416,7 +561,7 @@ void loadConfig() {
   llmKey = sanitizeField(prefs.getString("llmkey", ""));
 
   groqEndpoint = sanitizeUrl(prefs.getString("groqurl", DEFAULT_GROQ_URL),
-                             DEFAULT_GROQ_URL, true);
+                             DEFAULT_GROQ_URL, true, false, "groqurl");
 
   groqModel = sanitizeField(prefs.getString("groqmodel", DEFAULT_GROQ_MODEL),
                             DEFAULT_GROQ_MODEL);
@@ -430,7 +575,7 @@ void loadConfig() {
 
   openrouterEndpoint =
       sanitizeUrl(prefs.getString("orurl", DEFAULT_OPENROUTER_URL),
-                  DEFAULT_OPENROUTER_URL, true);
+                  DEFAULT_OPENROUTER_URL, true, false, "orurl");
   openrouterModel =
       sanitizeField(prefs.getString("ormodel", DEFAULT_OPENROUTER_MODEL),
                     DEFAULT_OPENROUTER_MODEL);
@@ -445,10 +590,10 @@ void loadConfig() {
   openrouterKey = sanitizeField(prefs.getString("orkey", ""));
 
   ttsProvider = normalizeTtsProvider(
-      sanitizeField(prefs.getString("ttsprov", "sarvam"), "sarvam"));
+      sanitizeField(prefs.getString("ttsprov", "gnani"), "gnani"));
 
   ttsEndpoint = sanitizeUrl(prefs.getString("ttsurl", DEFAULT_TTS_URL),
-                            DEFAULT_TTS_URL, true);
+                            DEFAULT_TTS_URL, true, false, "ttsurl");
 
   ttsModel = sanitizeField(prefs.getString("ttsmodel", DEFAULT_TTS_MODEL),
                            DEFAULT_TTS_MODEL);
@@ -478,7 +623,7 @@ void loadConfig() {
   ttsKey = sanitizeField(prefs.getString("ttskey", ""));
 
   fishEndpoint = sanitizeUrl(prefs.getString("fishurl", DEFAULT_FISH_TTS_URL),
-                             DEFAULT_FISH_TTS_URL, true);
+                             DEFAULT_FISH_TTS_URL, true, false, "fishurl");
 
   fishModel =
       sanitizeField(prefs.getString("fishmodel", DEFAULT_FISH_TTS_MODEL),
@@ -496,10 +641,15 @@ void loadConfig() {
   fishVoice = sanitizeField(prefs.getString("fishvoice", ""));
 
   fishKey = sanitizeField(prefs.getString("fishkey", fishKey));
+  gnaniApiKey = sanitizeField(prefs.getString("gnanikey", gnaniApiKey));
+  gnaniVoice = sanitizeField(prefs.getString("gnanivoice", "Shivani"));
+  if (gnaniVoice.length() == 0 || !isValidGnaniVoice(gnaniVoice)) {
+    gnaniVoice = "Shivani";
+  }
 
   geminiTtsEndpoint = sanitizeUrl(
       prefs.getString("gemttsurl", DEFAULT_GEMINI_TTS_URL),
-      DEFAULT_GEMINI_TTS_URL, true);
+      DEFAULT_GEMINI_TTS_URL, true, false, "gemttsurl");
 
   geminiTtsModel = sanitizeField(
       prefs.getString("gemttsmodel", DEFAULT_GEMINI_TTS_MODEL),
@@ -513,7 +663,7 @@ void loadConfig() {
 
   openrouterTtsEndpoint = sanitizeUrl(
       prefs.getString("orttsurl", DEFAULT_OPENROUTER_TTS_URL),
-      DEFAULT_OPENROUTER_TTS_URL, true);
+      DEFAULT_OPENROUTER_TTS_URL, true, false, "orttsurl");
   openrouterTtsModel = sanitizeField(
       prefs.getString("orttsmod", DEFAULT_OPENROUTER_TTS_MODEL),
       DEFAULT_OPENROUTER_TTS_MODEL);
@@ -579,6 +729,7 @@ void loadConfig() {
   if (tzOffsetMin < -720 || tzOffsetMin > 840)
     tzOffsetMin = 330;
   greetingsEnabled = prefs.getBool("greet_en", false);
+  aqiAlertsEnabled = prefs.getBool("aqi_en", true);
   hungerEnabled = prefs.getBool("hunger_en", true);
   reducedMotionEnabled = prefs.getBool("red_mot", false);
   wakeWordEnabled = prefs.getBool("ww_en", true);
@@ -730,12 +881,8 @@ void loadConfig() {
 
   weatherLon = sanitizeField(prefs.getString("wthr_lon", "77.2090"), "77.2090");
 
-  emailBridgeUrl = sanitizeField(prefs.getString("mail_url", ""));
-  emailBridgeToken = sanitizeField(prefs.getString("mail_tok", ""));
-  emailAlertsEnabled = prefs.getBool("mail_alrt", true);
-  emailReadAloud = prefs.getBool("mail_spk", true);
-  emailPollMinutes = constrain(prefs.getInt("mail_mins", 2), 1, 30);
-  musicBridgeUrl = sanitizeField(prefs.getString("music_url", ""));
+  musicBridgeUrl =
+      sanitizeUrl(prefs.getString("music_url", ""), "", true, true, "music_url");
 
   touchDebounceMs = prefs.getInt("tch_deb", (int)TOUCH_TOP_MIN_DEBOUNCE_MS);
   if (touchDebounceMs < (int)TOUCH_TOP_MIN_DEBOUNCE_MS)
@@ -754,22 +901,22 @@ void loadConfig() {
   yawnSound = prefs.getBool("yawn_snd", true);
 
   touchActTopTap = (TouchAction)prefs.getInt("act_top_tap", (int)TOUCH_ACT_PET);
-  if ((int)touchActTopTap < 0 || (int)touchActTopTap > (int)TOUCH_ACT_CAMEO) {
+  if ((int)touchActTopTap < 0 || (int)touchActTopTap >= TOUCH_ACTION_COUNT) {
     touchActTopTap = TOUCH_ACT_PET;
   }
   touchActTopDbl =
       (TouchAction)prefs.getInt("act_top_dbl", (int)TOUCH_ACT_CLOCK);
-  if ((int)touchActTopDbl < 0 || (int)touchActTopDbl > (int)TOUCH_ACT_CAMEO) {
+  if ((int)touchActTopDbl < 0 || (int)touchActTopDbl >= TOUCH_ACTION_COUNT) {
     touchActTopDbl = TOUCH_ACT_CLOCK;
   }
   touchActTopTpl =
       (TouchAction)prefs.getInt("act_top_tpl", (int)TOUCH_ACT_CYCLE_SKIN);
-  if ((int)touchActTopTpl < 0 || (int)touchActTopTpl > (int)TOUCH_ACT_CAMEO) {
+  if ((int)touchActTopTpl < 0 || (int)touchActTopTpl >= TOUCH_ACTION_COUNT) {
     touchActTopTpl = TOUCH_ACT_CYCLE_SKIN;
   }
   touchActTopHold =
       (TouchAction)prefs.getInt("act_top_hld", (int)TOUCH_ACT_LISTEN);
-  if ((int)touchActTopHold < 0 || (int)touchActTopHold > (int)TOUCH_ACT_CAMEO) {
+  if ((int)touchActTopHold < 0 || (int)touchActTopHold >= TOUCH_ACTION_COUNT) {
     touchActTopHold = TOUCH_ACT_LISTEN;
   }
 
@@ -787,20 +934,26 @@ void loadConfig() {
     setMicSlotLocked(false);
   }
 
-  // AP password (default: 25691128)
-  String savedApPass = prefs.getString("ap_pass", "25691128");
-  if (savedApPass.length() < 8 || savedApPass.startsWith("kiwi-")) {
-    savedApPass = "25691128";
+  // AP password: per-device random password when unset, invalid, >31 chars, or legacy default
+  String savedApPass = prefs.getString("ap_pass", "");
+  if (savedApPass.length() > 31) {
+    Serial.printf("[AP] WARN: saved AP password length %u exceeds 31; regenerating\n",
+                  (unsigned)savedApPass.length());
+  }
+  if (!isValidApPassword(savedApPass) || isLegacyDefaultApPassword(savedApPass)) {
+    generateRandomApPassword(apPasswordBuf, 12);
     prefs.end();
     if (prefs.begin("myrobot", false)) {
-      prefs.putString("ap_pass", savedApPass);
+      prefs.putString("ap_pass", apPasswordBuf);
       prefs.end();
     }
     prefs.begin("myrobot", true);
+    Serial.println("[AP] AP password regenerated");
+  } else {
+    strncpy(apPasswordBuf, savedApPass.c_str(), sizeof(apPasswordBuf) - 1);
+    apPasswordBuf[sizeof(apPasswordBuf) - 1] = 0;
+    Serial.println("[AP] AP password loaded from NVS");
   }
-  strncpy(apPasswordBuf, savedApPass.c_str(), sizeof(apPasswordBuf) - 1);
-  apPasswordBuf[sizeof(apPasswordBuf) - 1] = 0;
-  Serial.println("[AP] AP Password loaded from NVS");
 
   mdnsHostname = sanitizeHostname(prefs.getString("hostname", "kiwi"));
   int defaultHist = psramFound() ? 8 : 4;
@@ -822,9 +975,9 @@ void loadConfig() {
   sttRelK = prefs.getFloat("stt_rel_k", 0.30f);
   if (!isfinite(sttRelK) || sttRelK < 0.0f || sttRelK > 1.0f)
     sttRelK = 0.30f;
-  sttMaxSilenceMs = prefs.getInt("stt_max_sil", 2600);
+  sttMaxSilenceMs = prefs.getInt("stt_max_sil", 1800);
   if (sttMaxSilenceMs < 300 || sttMaxSilenceMs > 6000)
-    sttMaxSilenceMs = 2600;
+    sttMaxSilenceMs = 1800;
 
   if (!prefs.getBool("stt_vad_v5", false)) {
     if (sttTrailingMs > 1200 || sttTrailingMs < 800) {
@@ -845,6 +998,19 @@ void loadConfig() {
       prefs.putBool("stt_vad_v3", true);
       prefs.putBool("stt_vad_v4", true);
       prefs.putBool("stt_vad_v5", true);
+      prefs.end();
+    }
+    prefs.begin("myrobot", true);
+  }
+
+  if (!prefs.getBool("stt_vad_v6", false)) {
+    sttMaxSilenceMs = 1800;
+    sttTrailingMs = 800;
+    prefs.end();
+    if (prefs.begin("myrobot", false)) {
+      prefs.putInt("stt_max_sil", sttMaxSilenceMs);
+      prefs.putInt("stt_trail_ms", sttTrailingMs);
+      prefs.putBool("stt_vad_v6", true);
       prefs.end();
     }
     prefs.begin("myrobot", true);
@@ -875,10 +1041,37 @@ void loadConfig() {
     uint32_t storedCrc = prefs.getUInt("cfg_crc", 0);
     uint32_t actualCrc = calcConfigCrc();
     if (storedCrc != actualCrc) {
+      // W33: keep all valid user settings/keys; validate & reset only corrupt fields,
+      // and do NOT silently overwrite cfg_crc here so mismatch stays visible across boots.
+      int repaired = 0;
+      if (speakerVolume < 0 || speakerVolume > 100) {
+        speakerVolume = 70;
+        repaired++;
+        Serial.println("[CONFIG] WARN: corrupt field 'volume' reset to default");
+      }
+      if (displayBrightness < 0 || displayBrightness > 100) {
+        displayBrightness = 40;
+        repaired++;
+        Serial.println("[CONFIG] WARN: corrupt field 'disp_bright' reset to default");
+      }
+      if (nightBrightness < 0 || nightBrightness > 100) {
+        nightBrightness = 10;
+        repaired++;
+        Serial.println("[CONFIG] WARN: corrupt field 'night_bright' reset to default");
+      }
+      if (nightMode < 0 || nightMode > 2) {
+        nightMode = 1;
+        repaired++;
+        Serial.println("[CONFIG] WARN: corrupt field 'night_mode' reset to default");
+      }
+      if (tzOffsetMin < -720 || tzOffsetMin > 840) {
+        tzOffsetMin = 330;
+        repaired++;
+        Serial.println("[CONFIG] WARN: corrupt field 'tz_min' reset to default");
+      }
       Serial.printf(
-          "[CONFIG] Warning: NVS CRC mismatch (stored=0x%08lX actual=0x%08lX); re-syncing CRC\n",
-          (unsigned long)storedCrc, (unsigned long)actualCrc);
-      saveConfig();
+          "[CONFIG] WARN: NVS CRC mismatch (stored=0x%08lX actual=0x%08lX repaired=%d); keeping valid fields\n",
+          (unsigned long)storedCrc, (unsigned long)actualCrc, repaired);
     }
   }
 
@@ -886,8 +1079,11 @@ void loadConfig() {
 }
 
 bool isConfigDirty() { return configDirty; }
+uint32_t getCurrentConfigCrc() { return calcConfigCrc(); }
 
+#include "ai/llm/AiLlmService.h"
 void saveConfig() {
+  invalidateLlmPromptCache();
   configDirty = true;
   configDirtyAt = millis();
 }
@@ -985,6 +1181,8 @@ bool saveConfigImmediate() {
       {"fishmodel", &fishModel},
       {"fishvoice", &fishVoice},
       {"fishkey", &fishKey},
+      {"gnanikey", &gnaniApiKey},
+      {"gnanivoice", &gnaniVoice},
       {"gemttsurl", &geminiTtsEndpoint},
       {"gemttsmodel", &geminiTtsModel},
       {"gemttsvoice", &geminiTtsVoice},
@@ -993,8 +1191,6 @@ bool saveConfigImmediate() {
       {"orttsmod", &openrouterTtsModel},
       {"orttsvox", &openrouterTtsVoice},
       {"replang", &replyLang},
-      {"mail_url", &emailBridgeUrl},
-      {"mail_tok", &emailBridgeToken},
       {"music_url", &musicBridgeUrl},
       {"wthr_city", &weatherCity},
       {"wthr_lat", &weatherLat},
@@ -1020,7 +1216,6 @@ bool saveConfigImmediate() {
       {"circ_end", &circadianSleepEnd},
       {"circ_emin", &circadianSleepEndMin},
       {"boredom_mins", &boredomMinutes},
-      {"mail_mins", &emailPollMinutes},
       {"tch_deb", &touchDebounceMs},
       {"tap_win", &touchDoubleTapWindowMs},
       {"chat_hist", &maxChatHistory},
@@ -1041,12 +1236,11 @@ bool saveConfigImmediate() {
       {"circ_en", &circadianSleepEnabled},
       {"eco_slp", &ecoSleepEnabled},
       {"greet_en", &greetingsEnabled},
+      {"aqi_en", &aqiAlertsEnabled},
       {"hunger_en", &hungerEnabled},
       {"fup_q", &followUpOnQuestion},
       {"ww_spike", &wakeWordSpikeTrigger},
       {"boredom", &boredomEnabled},
-      {"mail_alrt", &emailAlertsEnabled},
-      {"mail_spk", &emailReadAloud},
       {"tch_snd", &touchFeedbackSound},
       {"yawn_snd", &yawnSound},
   };
@@ -1159,6 +1353,9 @@ void serviceConfigManager() {
   saveConfigImmediate();
 }
 
+// Full factory reset of the "myrobot" NVS namespace.
+// Resets ALL matching RAM globals to defaults (never leaves stale secrets/endpoints/prompt)
+// and regenerates a per-device random AP password (never a known default).
 void clearConfig() {
   prefs.begin("myrobot", false);
   prefs.clear();
@@ -1166,7 +1363,7 @@ void clearConfig() {
   configDirty = false;
   configDirtyAt = 0;
 
-  // Reset RAM globals & secrets so subsequent saveConfig() never writes stale data back
+  // Wi-Fi & AP
   wifiSSID = "";
   wifiPassword = "";
   wifiSavedCount = 0;
@@ -1174,17 +1371,62 @@ void clearConfig() {
     wifiSsidList[i] = "";
     wifiPassList[i] = "";
   }
-  llmKey = "";
-  groqKey = "";
-  openrouterKey = "";
-  ttsKey = "";
+  generateRandomApPassword(apPasswordBuf, 12);
+  mdnsHostname = "kiwi";
+
+  // Providers, endpoints, models, voices & keys
+  sttProvider = "sarvam";
+  sttLang = "auto";
+  sttEndpoint = DEFAULT_STT_URL;
+  sttModel = DEFAULT_STT_MODEL;
   sttKey = "";
+  groqSttEndpoint = DEFAULT_GROQ_STT_URL;
+  groqSttModel = DEFAULT_GROQ_STT_MODEL;
   groqSttKey = "";
+
+  llmProvider = "gemini";
+  llmEndpoint = DEFAULT_LLM_URL;
+  llmModel = DEFAULT_LLM_MODEL;
+  llmKey = "";
+  groqEndpoint = DEFAULT_GROQ_URL;
+  groqModel = DEFAULT_GROQ_MODEL;
+  groqKey = "";
+  openrouterEndpoint = DEFAULT_OPENROUTER_URL;
+  openrouterModel = DEFAULT_OPENROUTER_MODEL;
+  openrouterKey = "";
+
+  ttsProvider = "gnani";
+  ttsEndpoint = DEFAULT_TTS_URL;
+  ttsModel = DEFAULT_TTS_MODEL;
+  ttsVoice = DEFAULT_TTS_VOICE;
+  ttsPace = 1.0f;
+  ttsKey = "";
+  fishEndpoint = DEFAULT_FISH_TTS_URL;
+  fishModel = DEFAULT_FISH_TTS_MODEL;
+  fishVoice = "";
   fishKey = "";
+  gnaniApiKey = "";
+  gnaniVoice = "Shivani";
+  geminiTtsEndpoint = DEFAULT_GEMINI_TTS_URL;
+  geminiTtsModel = DEFAULT_GEMINI_TTS_MODEL;
+  geminiTtsVoice = DEFAULT_GEMINI_TTS_VOICE;
   geminiTtsKey = "";
-  emailBridgeUrl = "";
-  emailBridgeToken = "";
+  openrouterTtsEndpoint = DEFAULT_OPENROUTER_TTS_URL;
+  openrouterTtsModel = DEFAULT_OPENROUTER_TTS_MODEL;
+  openrouterTtsVoice = DEFAULT_OPENROUTER_TTS_VOICE;
+
+  // Persona, prompt, weather & bridges
+  personalityMode = "friendly";
+  systemPrompt = DEFAULT_PROMPT;
+  replyLang = "";
+  weatherCity = "New Delhi";
+  weatherLat = "28.6139";
+  weatherLon = "77.2090";
   musicBridgeUrl = "";
+
+  invalidateWeatherCache();
+  invalidateAqiCache();
+  invalidateLlmPromptCache();
 }
 
 void addOrUpdateSavedWifi(const String &ssidIn, const String &passIn) {
@@ -1202,13 +1444,13 @@ void addOrUpdateSavedWifi(const String &ssidIn, const String &passIn) {
   }
 
   if (existing >= 0) {
-    String keepPass = p.length() > 0 ? p : wifiPassList[existing];
+    // W26: honor empty password explicitly so switching to an open network clears old password
     for (int i = existing; i > 0; i--) {
       wifiSsidList[i] = wifiSsidList[i - 1];
       wifiPassList[i] = wifiPassList[i - 1];
     }
     wifiSsidList[0] = s;
-    wifiPassList[0] = keepPass;
+    wifiPassList[0] = p;
   } else {
     int limit = (wifiSavedCount < MAX_SAVED_WIFIS) ? wifiSavedCount
                                                    : (MAX_SAVED_WIFIS - 1);

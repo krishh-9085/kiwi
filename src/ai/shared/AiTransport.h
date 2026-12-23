@@ -45,9 +45,12 @@ private:
 };
 
 bool hasTlsFetchHeap(uint32_t minNoPsramHeap = 28000);
-bool httpReadLine(WiFiClient &c, String &line, uint32_t timeoutMs = 5000);
+bool httpReadLine(WiFiClient &c, String &line, uint32_t timeoutMs = 5000,
+                  bool *outTruncated = nullptr);
 int httpReadBlock(HttpStream &s, uint8_t *dst, size_t maxLen);
 bool ensureDns(const String &host);
 bool tlsConnect(WiFiClientSecure &c, const String &host, const char *tag);
 bool clientWriteAll(WiFiClient &c, const uint8_t *buf, size_t len);
 void initMbedTlsPsram();
+bool tryAcquireBgFetchSlot();
+void releaseBgFetchSlot();

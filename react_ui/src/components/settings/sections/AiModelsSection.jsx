@@ -30,7 +30,7 @@ export default function AiModelsSection({
 
   const sttProv = PROVIDERS.stt[form.sttprovider] || PROVIDERS.stt.sarvam
   const llmProv = PROVIDERS.llm[form.llmprovider] || PROVIDERS.llm.gemini
-  const ttsProv = PROVIDERS.tts[form.ttsprovider] || PROVIDERS.tts.sarvam
+  const ttsProv = PROVIDERS.tts[form.ttsprovider] || PROVIDERS.tts.gnani
   const ttsVoices = (ttsProv.voicesByModel && ttsProv.voicesByModel[form[ttsProv.modelField]]) || ttsProv.voices
   const fishVoices = PROVIDERS.tts.fish.voices
 

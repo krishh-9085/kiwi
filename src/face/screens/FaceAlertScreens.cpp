@@ -12,7 +12,6 @@
 #include "face/emotions/FaceExpressions.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/touch/TouchController.h"
-#include "integrations/EmailService.h"
 #include "integrations/WeatherService.h"
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -63,45 +62,75 @@ void drawReminderScreen() {
     display.drawLine(bx + 10, by - 6, bx + 12, by - 9, SSD1306_WHITE);
   }
 
-  // Right: Reminder label (up to 2 clean wrapped lines inside x=40..124)
-  String lbl = getRingingReminderLabel();
-  lbl.trim();
-  if (lbl.length() <= 7) {
-    display.setTextSize(2);
-    display.setCursor(40, 24);
-    display.print(lbl);
-  } else {
-    display.setTextSize(1);
-    const int maxCharsPerLine = 13;
-    String line1 = lbl;
-    String line2 = "";
-    if ((int)lbl.length() > maxCharsPerLine) {
-      int sp = lbl.lastIndexOf(' ', maxCharsPerLine);
-      int cut = (sp >= 4) ? sp : maxCharsPerLine;
-      line1 = lbl.substring(0, cut);
-      line1.trim();
-      line2 = lbl.substring(cut);
-      line2.trim();
-      if ((int)line2.length() > maxCharsPerLine) {
-        line2 = line2.substring(0, maxCharsPerLine - 2) + "..";
+  // Right: Reminder label (H41: cached fixed buffers, zero per-frame String alloc)
+  static char s_remRawCache[96] = {0};
+  static char s_remLine1[20] = {0};
+  static char s_remLine2[20] = {0};
+  static bool s_remShort = false;
+  static uint32_t s_remLastCacheAt = 0;
+  if (s_remLastCacheAt == 0 || (uint32_t)(now - s_remLastCacheAt) >= 500UL) {
+    s_remLastCacheAt = now;
+    String lbl = getRingingReminderLabel();
+    lbl.trim();
+    if (strcmp(lbl.c_str(), s_remRawCache) != 0) {
+      strncpy(s_remRawCache, lbl.c_str(), sizeof(s_remRawCache) - 1);
+      s_remRawCache[sizeof(s_remRawCache) - 1] = '\0';
+      size_t n = strlen(s_remRawCache);
+      s_remShort = (n <= 7);
+      if (s_remShort) {
+        strncpy(s_remLine1, s_remRawCache, sizeof(s_remLine1) - 1);
+        s_remLine1[sizeof(s_remLine1) - 1] = '\0';
+        s_remLine2[0] = '\0';
+      } else {
+        const int maxC = 13;
+        if ((int)n <= maxC) {
+          fitTextBuf(s_remRawCache, maxC * 6, s_remLine1, sizeof(s_remLine1));
+          s_remLine2[0] = '\0';
+        } else {
+          int cut = maxC;
+          for (int k = maxC; k >= 4; k--) {
+            if (s_remRawCache[k] == ' ') {
+              cut = k;
+              break;
+            }
+          }
+          while (cut > 0 && (((uint8_t)s_remRawCache[cut] & 0xC0) == 0x80)) {
+            cut--;
+          }
+          char tmp1[24];
+          size_t l1Len = (cut < (int)sizeof(tmp1) - 1) ? (size_t)cut : sizeof(tmp1) - 1;
+          memcpy(tmp1, s_remRawCache, l1Len);
+          tmp1[l1Len] = '\0';
+          fitTextBuf(tmp1, maxC * 6, s_remLine1, sizeof(s_remLine1));
+          const char *p2 = s_remRawCache + cut;
+          while (*p2 == ' ')
+            p2++;
+          fitTextBuf(p2, maxC * 6, s_remLine2, sizeof(s_remLine2));
+        }
       }
     }
-    if (line2.length() > 0) {
-      display.setCursor(40, 23);
-      display.print(line1);
-      display.setCursor(40, 34);
-      display.print(line2);
-    } else {
-      display.setCursor(40, 28);
-      display.print(line1);
-    }
+  }
+  if (s_remShort) {
+    display.setTextSize(2);
+    display.setCursor(40, 24);
+    display.print(s_remLine1);
+  } else if (s_remLine2[0]) {
+    display.setTextSize(1);
+    display.setCursor(40, 23);
+    display.print(s_remLine1);
+    display.setCursor(40, 34);
+    display.print(s_remLine2);
+  } else {
+    display.setTextSize(1);
+    display.setCursor(40, 28);
+    display.print(s_remLine1);
   }
 
   // Blinking bottom dismiss strip
   display.drawFastHLine(2, 51, SCREEN_WIDTH - 4, SSD1306_WHITE);
   if (((now / 450UL) & 1) == 0) {
     display.setTextSize(1);
-    printCentered("TAP SENSOR TO STOP", 54);
+    printCenteredBuf("TAP SENSOR TO STOP", 54);
   }
 
   display.setTextWrap(true);
@@ -179,17 +208,21 @@ void drawTimerRingingScreen() {
   display.setCursor(ox, 17);
   display.print(overStr);
 
-  // Label centered below overtime
-  String lbl = getRobotTimerLabel();
-  lbl.trim();
-  if (!lbl.length())
-    lbl = "Timer";
+  // Label centered below overtime (H41: cached fixed buffer)
+  static char s_timerLblFit[20] = "Timer";
+  static uint32_t s_timerLblAt = 0;
+  if (s_timerLblAt == 0 || (uint32_t)(now - s_timerLblAt) >= 500UL) {
+    s_timerLblAt = now;
+    String lbl = getRobotTimerLabel();
+    lbl.trim();
+    fitTextBuf(lbl.length() ? lbl.c_str() : "Timer", 76, s_timerLblFit,
+               sizeof(s_timerLblFit));
+  }
   display.setTextSize(1);
-  String fitLbl = fitText(lbl, 76);
-  display.getTextBounds(fitLbl, 0, 0, &x1, &y1, &tw, &th);
+  display.getTextBounds(s_timerLblFit, 0, 0, &x1, &y1, &tw, &th);
   int lx = 48 + ((78 - (int)tw) > 0 ? (78 - (int)tw) / 2 : 0);
   display.setCursor(lx, 38);
-  display.print(fitLbl);
+  display.print(s_timerLblFit);
 
   // Bottom: Pulsing interactive dismiss pill (y=51..63)
   if (beat) {
@@ -200,89 +233,8 @@ void drawTimerRingingScreen() {
     display.setTextColor(SSD1306_WHITE);
   }
   display.setTextSize(1);
-  printCentered("TAP TOP TO STOP", 53);
+  printCenteredBuf("TAP TOP TO STOP", 53);
   display.setTextColor(SSD1306_WHITE);
-  display.setTextWrap(true);
-  presentDisplay();
-}
-
-// ---------------------------------------------------------------------------
-// Gmail Alert Card (animated envelope + unread count + sender/subject)
-// ---------------------------------------------------------------------------
-void drawEmailScreen() {
-  if (!oledOK)
-    return;
-  display.clearDisplay();
-  display.setTextWrap(false);
-  display.setTextColor(SSD1306_WHITE);
-  uint32_t now = millis();
-
-  // Header bar: [GMAIL] badge + unread count
-  display.fillRoundRect(2, 1, 44, 10, 2, SSD1306_WHITE);
-  display.setTextSize(1);
-  display.setTextColor(SSD1306_BLACK);
-  display.setCursor(9, 2);
-  display.print("GMAIL");
-  display.setTextColor(SSD1306_WHITE);
-
-  String from, subj;
-  int unread = 0;
-  getEmailAlertCardData(from, subj, unread);
-  char uStr[18];
-  if (unread > 0) {
-    snprintf(uStr, sizeof(uStr), "%d UNREAD", unread > 99 ? 99 : unread);
-  } else {
-    snprintf(uStr, sizeof(uStr), "INBOX");
-  }
-  int uW = (int)strlen(uStr) * 6;
-  display.setCursor(SCREEN_WIDTH - uW - 3, 2);
-  display.print(uStr);
-  display.drawFastHLine(2, 12, SCREEN_WIDTH - 4, SSD1306_WHITE);
-
-  // Left: Gently bobbing envelope icon centered around (18, 31)
-  int bob = (int)lroundf(sinf((float)(now % 1400UL) / 1400.0f * 6.283185f) * 1.5f);
-  int ex = 6;
-  int ey = 22 + bob;
-  display.drawRoundRect(ex, ey, 24, 17, 2, SSD1306_WHITE);
-  display.drawLine(ex + 1, ey + 1, ex + 12, ey + 10, SSD1306_WHITE);
-  display.drawLine(ex + 22, ey + 1, ex + 12, ey + 10, SSD1306_WHITE);
-  if (unread > 0 && ((now / 450UL) & 1) == 0) {
-    display.fillCircle(ex + 22, ey + 2, 3, SSD1306_WHITE);
-  }
-
-  // Right column (x=36..125): Sender (bold/compact) + Subject
-  if (!from.length())
-    from = "New Email";
-  if (!subj.length())
-    subj = "(No Subject)";
-  display.setTextSize(1);
-  display.setCursor(36, 18);
-  display.print(fitText(from, 88));
-
-  const int maxChars = 14;
-  String l1 = subj;
-  String l2 = "";
-  if ((int)subj.length() > maxChars) {
-    int sp = subj.lastIndexOf(' ', maxChars);
-    int cut = (sp >= 4) ? sp : maxChars;
-    l1 = subj.substring(0, cut);
-    l1.trim();
-    l2 = subj.substring(cut);
-    l2.trim();
-    if ((int)l2.length() > maxChars) {
-      l2 = l2.substring(0, maxChars - 2) + "..";
-    }
-  }
-  display.setCursor(36, 29);
-  display.print(fitText(l1, 88));
-  if (l2.length() > 0) {
-    display.setCursor(36, 39);
-    display.print(fitText(l2, 88));
-  }
-
-  display.drawFastHLine(2, 51, SCREEN_WIDTH - 4, SSD1306_WHITE);
-  display.setTextSize(1);
-  printCentered("TAP SENSOR TO CLOSE", 54);
   display.setTextWrap(true);
   presentDisplay();
 }
@@ -388,26 +340,59 @@ void drawMessage(const char *l1, const char *l2) {
 }
 
 void showStatus(const char *l1, const char *l2, uint32_t ms) {
+  bool locked = false;
   if (displayLock(150)) {
+    locked = true;
     statusOverlayUntil = millis() + ms;
     drawMessage(l1, l2);
     displayUnlock();
   }
+  // H42: never play error sound on lock failure; keep overlay non-blocking
+  if (!locked)
+    return;
   soundError();
-  uint32_t t0 = millis();
-  uint32_t lastTick = 0;
-  while (millis() - t0 < ms) {
-    if (cancelRequest)
-      break;
-    uint32_t now = millis();
-    if (now - lastTick >= 5) {
-      lastTick = now;
-      updateTonePlayer();
-      serviceUi();
+  markDisplayDirty();
+}
+
+void showPowerHoldScreen(PowerUiMode mode, const char *subLine, uint32_t ms) {
+  if (!oledOK)
+    return;
+  if (!displayLock(150))
+    return;
+  statusOverlayUntil = millis() + ms;
+  display.clearDisplay();
+  display.setTextWrap(false);
+  display.setTextSize(1);
+
+  // Outer card frame + inverted top header bar
+  display.drawRoundRect(2, 1, 124, 62, 4, SSD1306_WHITE);
+  display.fillRoundRect(2, 1, 124, 14, 4, SSD1306_WHITE);
+  display.fillRect(2, 9, 124, 6, SSD1306_WHITE); // square off bottom of header bar
+  display.setTextColor(SSD1306_BLACK);
+  printCentered("POWER OFF", 4);
+  display.setTextColor(SSD1306_WHITE);
+
+  if (mode == POWER_UI_SLEEP_READY) {
+    printCentered("Keep holding", 26);
+    printCentered("for Power Off", 42);
+  } else if (mode == POWER_UI_POWER_OFF) {
+    // Crisp drawn power icon (open circle + top vertical stem)
+    const int cx = 64;
+    const int cy = 30;
+    display.drawCircle(cx, cy, 8, SSD1306_WHITE);
+    display.drawCircle(cx, cy, 7, SSD1306_WHITE);
+    display.fillRect(cx - 3, cy - 10, 7, 6, SSD1306_BLACK);
+    display.fillRoundRect(cx - 1, cy - 10, 3, 9, 1, SSD1306_WHITE);
+    if (subLine && subLine[0]) {
+      printCentered(String(subLine), 47);
     }
-    yield();
+  } else {
+    printCentered("Cannot turn off", 26);
+    printCentered("Try when idle", 42);
   }
-  statusOverlayUntil = 0;
+
+  presentDisplay(true);
+  displayUnlock();
   markDisplayDirty();
 }
 
@@ -466,7 +451,11 @@ void showBootInfo(uint32_t holdMs) {
     display.print("AP:  " + ap);
 
     display.setCursor(6, 27);
-    display.print("PW:  " + String(AP_PASSWORD));
+    if (apMode) {
+      display.print("PW:  " + String(AP_PASSWORD));
+    } else {
+      display.print("PW:  see portal");
+    }
 
     display.setCursor(6, 37);
     display.print("IP:  192.168.4.1");

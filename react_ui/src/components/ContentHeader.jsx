@@ -1,11 +1,12 @@
 import React, { useState, useRef, useEffect } from 'react'
-import { Globe, RefreshCw } from './Icons'
+import { Globe, Power } from './Icons'
 import { Tooltip } from './Tooltip'
 import ThemeToggle from './ThemeToggle'
 
 function formatProviderBadge(p) {
   const k = String(p || '').toLowerCase()
   if (k === 'fish' || k === 'fishaudio') return 'Fish Audio'
+  if (k === 'gnani') return 'Gnani'
   if (k === 'gemini') return 'Gemini'
   if (k === 'groq') return 'Groq'
   if (k === 'sarvam') return 'Sarvam'
@@ -18,7 +19,8 @@ export default function ContentHeader({
   connected,
   robotHost,
   onSetRobotHost,
-  onRefresh,
+  onRestart,
+  restartConfirm,
   theme,
   onToggleTheme
 }) {
@@ -145,15 +147,16 @@ export default function ContentHeader({
           />
         </Tooltip>
 
-        {/* Refresh Telemetry */}
-        <Tooltip title="Refresh">
+        {/* Restart Kiwi (two-tap confirm) */}
+        <Tooltip title={restartConfirm ? 'Tap again to restart' : 'Restart Kiwi'}>
           <button
             type="button"
-            onClick={onRefresh}
+            onClick={onRestart}
             className="flux-header-btn flux-hit-btn"
-            aria-label="Refresh Telemetry"
+            aria-label={restartConfirm ? 'Tap again to restart' : 'Restart Kiwi'}
+            style={restartConfirm ? { borderColor: '#EF4444', color: '#EF4444', background: 'rgba(239,68,68,0.12)' } : undefined}
           >
-            <RefreshCw size={13} color="var(--text-muted)" />
+            <Power size={13} color={restartConfirm ? '#EF4444' : 'var(--text-muted)'} />
           </button>
         </Tooltip>
       </div>

@@ -1,4 +1,5 @@
 #include "face/core/FaceDisplay.h"
+#include "core/KiwiLog.h"
 #include "commands/actions/ActionExecutor.h"
 #include "commands/actions/ReminderService.h"
 #include "config/BehaviorConfig.h"
@@ -98,12 +99,18 @@ static portMUX_TYPE s_displayMuxCreateLock = portMUX_INITIALIZER_UNLOCKED;
 
 static uint32_t s_activeI2cClockHz = FACE_I2C_CLK_DURING;
 static uint8_t s_i2cFailCount = 0;
+static std::atomic<bool> s_pendingI2cRecovery{false};
+static std::atomic<uint8_t> s_i2cErrStreak{0};
+static uint32_t s_lastI2cRecoveryAt = 0;
+static uint32_t s_lastI2cLogAt = 0;
+static std::atomic<uint32_t> s_i2cLoggedErrTotal{0};
 static std::atomic<int> s_pendingPower{-1};       // -1=none, 0=off, 1=on
 static std::atomic<int> s_pendingBrightness{-1};  // -1=none, 0..100
 static std::atomic<bool> s_pendingDim{false};
 static std::atomic<bool> s_pendingModeSync{false};
 static portMUX_TYPE s_oledMirrorMux = portMUX_INITIALIZER_UNLOCKED;
-static uint8_t *s_oledMirrorBuf = nullptr;
+static uint8_t *s_oledMirrorBuf[2] = {nullptr, nullptr};
+static uint8_t s_oledMirrorIdx = 0;
 static uint32_t s_oledMirrorGen = 1;
 static constexpr size_t kOledMirrorBytes =
     ((size_t)SCREEN_WIDTH * (size_t)SCREEN_HEIGHT) / 8;
@@ -183,6 +190,18 @@ static bool initSh1106Panel() {
   return sh1106WriteCmdList(&onCmd, 1);
 }
 
+std::atomic<uint32_t> gPerfMaxTickFaceMs{0};
+std::atomic<uint32_t> gPerfMaxRenderMs{0};
+std::atomic<uint32_t> gPerfMaxPushMs{0};
+std::atomic<uint32_t> gPerfMaxFrameGapMs{0};
+std::atomic<uint32_t> gPerfLastRenderMs{0};
+std::atomic<uint32_t> gPerfLastPushMs{0};
+std::atomic<uint8_t> s_lastDirtyPages{0};
+std::atomic<uint32_t> gPerfI2cErrTotal{0};
+std::atomic<uint32_t> gPerfDisplayLockFails{0};
+std::atomic<uint32_t> gPerfWakeConnectMaxGapMs{0};
+std::atomic<uint32_t> gPerfWakeConnectMaxTickMs{0};
+
 static bool pushSh1106Frame(const uint8_t *buf, bool forceFull) {
   if (!buf)
     return false;
@@ -190,15 +209,23 @@ static bool pushSh1106Frame(const uint8_t *buf, bool forceFull) {
   const uint8_t colHi = (uint8_t)(0x10 | ((SH1106_COL_OFFSET >> 4) & 0x0F));
   const uint8_t pages = (uint8_t)((SCREEN_HEIGHT + 7) / 8);
   bool anchored = false;
+  uint8_t dirtyPages = 0;
 
   for (uint8_t page = 0; page < pages; page++) {
     const size_t pageOffset = (size_t)page * SCREEN_WIDTH;
     const uint8_t *row = buf + pageOffset;
     uint8_t *shadowRow = s_sh1106ShadowBuf + pageOffset;
-    if (!forceFull && s_sh1106ShadowValid &&
-        memcmp(row, shadowRow, SCREEN_WIDTH) == 0) {
-      continue;
+    int first = 0;
+    int last = SCREEN_WIDTH - 1;
+    if (!forceFull && s_sh1106ShadowValid) {
+      while (first < SCREEN_WIDTH && row[first] == shadowRow[first])
+        first++;
+      if (first >= SCREEN_WIDTH)
+        continue;
+      while (last > first && row[last] == shadowRow[last])
+        last--;
     }
+    dirtyPages++;
     if (!anchored) {
       const uint8_t anchorCmds[3] = {0x40, 0xD3, 0x00};
       if (!sh1106WriteCmdList(anchorCmds, sizeof(anchorCmds))) {
@@ -208,15 +235,19 @@ static bool pushSh1106Frame(const uint8_t *buf, bool forceFull) {
       anchored = true;
     }
 
-    const uint8_t posCmds[3] = {(uint8_t)(0xB0 | page), colLo, colHi};
+    const uint8_t colStart = (uint8_t)(SH1106_COL_OFFSET + first);
+    const uint8_t posCmds[3] = {(uint8_t)(0xB0 | page),
+                                (uint8_t)(colStart & 0x0F),
+                                (uint8_t)(0x10 | ((colStart >> 4) & 0x0F))};
     if (!sh1106WriteCmdList(posCmds, sizeof(posCmds))) {
       s_sh1106ShadowValid = false;
       return false;
     }
 
-    size_t off = 0;
-    while (off < SCREEN_WIDTH) {
-      size_t chunk = SCREEN_WIDTH - off;
+    size_t off = (size_t)first;
+    const size_t endOff = (size_t)last + 1;
+    while (off < endOff) {
+      size_t chunk = endOff - off;
       if (chunk > 64)
         chunk = 64;
       Wire.beginTransmission(OLED_ADDR);
@@ -228,8 +259,9 @@ static bool pushSh1106Frame(const uint8_t *buf, bool forceFull) {
       }
       off += chunk;
     }
-    memcpy(shadowRow, row, SCREEN_WIDTH);
+    memcpy(shadowRow + first, row + first, endOff - (size_t)first);
   }
+  s_lastDirtyPages.store(dirtyPages, std::memory_order_relaxed);
   s_sh1106ShadowValid = true;
   return true;
 }
@@ -288,13 +320,27 @@ void markDisplayDirty() {
 #endif
 }
 
+static std::atomic<bool> s_i2cRecoveryActive{false};
+static std::atomic<uint32_t> s_i2cRecoverySkipLogAt{0};
+
 bool presentDisplay(bool force) {
   if (!oledOK)
     return false;
   if (otaInProgress && !force)
     return false;
+  // Single-owner I2C bus discipline (H28): skip frame push while deferred recovery owns the bus.
+  if (s_i2cRecoveryActive.load(std::memory_order_acquire)) {
+    uint32_t nowMs = millis();
+    uint32_t lastLog = s_i2cRecoverySkipLogAt.load(std::memory_order_relaxed);
+    if ((uint32_t)(nowMs - lastLog) >= 1000UL) {
+      s_i2cRecoverySkipLogAt.store(nowMs, std::memory_order_relaxed);
+      kiwiLogPrint(LOG_LEVEL_WARN, "!", "OLED", "\x1b[33m",
+                   "Frame skipped during I2C recovery");
+    }
+    return false;
+  }
 
-  DisplayLockGuard lock(50);
+  DisplayLockGuard lock(20);
   if (!lock.locked())
     return false;
 
@@ -377,27 +423,37 @@ bool presentDisplay(bool force) {
   // Only push full 8-page frame when forced or shadow invalid; unchanged
   // heartbeats use dirty-page comparison without re-sending all 1,024 B.
   bool fullRefresh = force || !s_sh1106ShadowValid;
+  Wire.setClock(s_activeI2cClockHz);
+  uint32_t pushStartMs = millis();
   bool i2cOk = pushSh1106Frame(buf, fullRefresh);
+  uint32_t pushDur = (uint32_t)(millis() - pushStartMs);
+  gPerfLastPushMs.store(pushDur, std::memory_order_relaxed);
+  if (pushDur > gPerfMaxPushMs.load(std::memory_order_relaxed)) {
+    gPerfMaxPushMs.store(pushDur, std::memory_order_relaxed);
+  }
+  if (pushDur > 100UL) {
+    static uint32_t s_lastSlowPushWarnAt = 0;
+    uint32_t nowW = millis();
+    if ((uint32_t)(nowW - s_lastSlowPushWarnAt) >= 1000UL) {
+      s_lastSlowPushWarnAt = nowW;
+      Serial.printf("[OLED] WARN: slow frame push=%lums (cpu=%luMHz i2c=%luHz full=%d cause=i2c_or_preempt)\n",
+                    (unsigned long)pushDur, (unsigned long)getCpuFrequencyMhz(),
+                    (unsigned long)Wire.getClock(), fullRefresh ? 1 : 0);
+    }
+  }
   if (!i2cOk) {
     s_i2cFailCount++;
+    s_i2cErrStreak.store(s_i2cFailCount, std::memory_order_relaxed);
+    gPerfI2cErrTotal.fetch_add(1, std::memory_order_relaxed);
     frameHashValid = false;
     s_sh1106ShadowValid = false;
-    Serial.printf("[OLED] SH1106 I2C frame error (streak=%u)\n",
-                  s_i2cFailCount);
     if (s_i2cFailCount >= 3) {
-      Serial.println("[OLED] Recovering I2C bus & SH1106 panel");
-      recoverI2cBus();
-      Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
-      Wire.setTimeOut(50);
-      Wire.setClock(s_activeI2cClockHz);
-      initSh1106Panel();
-      s_i2cFailCount = 0;
-      powerKnown = false;
-      brightnessKnown = false;
+      s_pendingI2cRecovery.store(true, std::memory_order_release);
     }
     return false;
   }
 #else
+  uint32_t pushStartMs = millis();
   // Keep SSD1306 vertical start line & display offset anchored at 0 so the
   // top rows can never wrap/scroll into the bottom area of the panel.
   display.ssd1306_command(SSD1306_SETSTARTLINE | 0x00);
@@ -407,26 +463,25 @@ bool presentDisplay(bool force) {
 
   Wire.beginTransmission(OLED_ADDR);
   uint8_t err = Wire.endTransmission();
+  uint32_t pushDur = (uint32_t)(millis() - pushStartMs);
+  gPerfLastPushMs.store(pushDur, std::memory_order_relaxed);
+  if (pushDur > gPerfMaxPushMs.load(std::memory_order_relaxed)) {
+    gPerfMaxPushMs.store(pushDur, std::memory_order_relaxed);
+  }
   if (err != 0) {
     s_i2cFailCount++;
+    s_i2cErrStreak.store(s_i2cFailCount, std::memory_order_relaxed);
+    gPerfI2cErrTotal.fetch_add(1, std::memory_order_relaxed);
     frameHashValid = false;
-    Serial.printf("[OLED] I2C frame error (%u, streak=%u)\n", err,
-                  s_i2cFailCount);
     if (s_i2cFailCount >= 3) {
-      Serial.println("[OLED] Recovering I2C bus after repeated frame errors");
-      recoverI2cBus();
-      Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
-      Wire.setTimeOut(50);
-      Wire.setClock(s_activeI2cClockHz);
-      s_i2cFailCount = 0;
-      powerKnown = false;
-      brightnessKnown = false;
+      s_pendingI2cRecovery.store(true, std::memory_order_release);
     }
     return false;
   }
 #endif
 
   s_i2cFailCount = 0;
+  s_i2cErrStreak.store(0, std::memory_order_relaxed);
 #if FACE_SKIP_IDENTICAL_FRAMES
   lastFrameHash = hsh;
   frameHashValid = true;
@@ -435,15 +490,18 @@ bool presentDisplay(bool force) {
   frameHashValid = false;
 #endif
   lastPresentAt = now;
-  if (s_oledMirrorBuf && n == kOledMirrorBytes) {
-    portENTER_CRITICAL(&s_oledMirrorMux);
-    if (memcmp(s_oledMirrorBuf, buf, kOledMirrorBytes) != 0) {
-      memcpy(s_oledMirrorBuf, buf, kOledMirrorBytes);
+  if (s_oledMirrorBuf[0] && s_oledMirrorBuf[1] && n == kOledMirrorBytes) {
+    uint8_t curIdx = s_oledMirrorIdx;
+    uint8_t nextIdx = curIdx ^ 1U;
+    if (memcmp(s_oledMirrorBuf[curIdx], buf, kOledMirrorBytes) != 0) {
+      memcpy(s_oledMirrorBuf[nextIdx], buf, kOledMirrorBytes);
+      portENTER_CRITICAL(&s_oledMirrorMux);
+      s_oledMirrorIdx = nextIdx;
       s_oledMirrorGen++;
       if (s_oledMirrorGen == 0)
         s_oledMirrorGen = 1;
+      portEXIT_CRITICAL(&s_oledMirrorMux);
     }
-    portEXIT_CRITICAL(&s_oledMirrorMux);
   }
   return true;
 }
@@ -455,26 +513,97 @@ bool copyOledMirrorFrame(uint8_t *dst, size_t maxLen, uint32_t *outGen,
   if (!oledOK || !dst || maxLen < kOledMirrorBytes)
     return false;
   bool displayOn = displayPowerState.load();
-  portENTER_CRITICAL(&s_oledMirrorMux);
-  uint32_t curGen = (s_oledMirrorGen << 1) | (displayOn ? 1U : 0U);
-  if (curGen == 0)
-    curGen = 1;
-  if (outGen)
-    *outGen = curGen;
-  if (clientGen != 0 && clientGen == curGen) {
+  for (int attempt = 0; attempt < 2; attempt++) {
+    portENTER_CRITICAL(&s_oledMirrorMux);
+    uint8_t idx = s_oledMirrorIdx;
+    uint32_t rawGen = s_oledMirrorGen;
     portEXIT_CRITICAL(&s_oledMirrorMux);
-    if (outUnchanged)
-      *outUnchanged = true;
-    return true;
-  }
-  if (!displayOn || !s_oledMirrorBuf) {
+
+    uint32_t curGen = (rawGen << 1) | (displayOn ? 1U : 0U);
+    if (curGen == 0)
+      curGen = 1;
+    if (outGen)
+      *outGen = curGen;
+    if (clientGen != 0 && clientGen == curGen) {
+      if (outUnchanged)
+        *outUnchanged = true;
+      return true;
+    }
+    if (!displayOn || !s_oledMirrorBuf[idx]) {
+      memset(dst, 0, kOledMirrorBytes);
+      return true;
+    }
+    memcpy(dst, s_oledMirrorBuf[idx], kOledMirrorBytes);
+
+    portENTER_CRITICAL(&s_oledMirrorMux);
+    uint32_t checkGen = s_oledMirrorGen;
     portEXIT_CRITICAL(&s_oledMirrorMux);
-    memset(dst, 0, kOledMirrorBytes);
-    return true;
+    if (checkGen == rawGen) {
+      return true;
+    }
   }
-  memcpy(dst, s_oledMirrorBuf, kOledMirrorBytes);
-  portEXIT_CRITICAL(&s_oledMirrorMux);
-  return true;
+  return false;
+}
+
+void oledServiceDeferredRecovery() {
+  uint32_t now = millis();
+  uint32_t total = gPerfI2cErrTotal.load(std::memory_order_relaxed);
+  uint32_t prevLogged = s_i2cLoggedErrTotal.load(std::memory_order_relaxed);
+  if (total != prevLogged && (uint32_t)(now - s_lastI2cLogAt) >= 1000UL) {
+    s_lastI2cLogAt = now;
+    s_i2cLoggedErrTotal.store(total, std::memory_order_relaxed);
+    uint8_t streak = s_i2cErrStreak.load(std::memory_order_relaxed);
+    kiwiLogPrint(LOG_LEVEL_WARN, "!", "OLED", "\x1b[33m",
+                 "I2C frame error streak=%u total=%lu",
+                 (unsigned)streak, (unsigned long)total);
+  }
+
+  if (!s_pendingI2cRecovery.load(std::memory_order_acquire))
+    return;
+  if (s_lastI2cRecoveryAt != 0 &&
+      (uint32_t)(now - s_lastI2cRecoveryAt) < 5000UL)
+    return;
+
+  s_pendingI2cRecovery.store(false, std::memory_order_release);
+  s_lastI2cRecoveryAt = now;
+  // Single-owner I2C bus discipline (H28): block presentDisplay() for the entire recovery sequence.
+  s_i2cRecoveryActive.store(true, std::memory_order_release);
+  kiwiLogPrint(LOG_LEVEL_WARN, "!", "OLED", "\x1b[33m",
+               "Recovering I2C bus (deferred)");
+
+  // Bit-bang SCL and clear panel GDRAM while presentDisplay() is gated by s_i2cRecoveryActive
+  recoverI2cBus();
+  Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
+  Wire.setTimeOut(12);
+  Wire.setClock(s_activeI2cClockHz);
+#if OLED_DRIVER_SH1106
+  clearSh1106Gdram();
+#endif
+
+  // Brief locked slice (<10ms) only for final panel init commands and state reset
+  if (displayLock(10)) {
+#if OLED_DRIVER_SH1106
+    const uint8_t initCmds[] = {
+        0xAE, 0xD5, (uint8_t)FACE_OLED_OSC, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
+        0xAD, 0x8B, 0x33, 0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF,
+        0xD9, (uint8_t)FACE_OLED_PRECHARGE, 0xDB, (uint8_t)FACE_OLED_VCOMH,
+        0xA4, 0xA6, 0xAF,
+    };
+    sh1106WriteCmdList(initCmds, sizeof(initCmds));
+    s_sh1106ShadowValid = false;
+#endif
+    s_i2cFailCount = 0;
+    s_i2cErrStreak.store(0, std::memory_order_relaxed);
+    powerKnown = false;
+    brightnessKnown = false;
+    frameHashValid = false;
+    // H29: immediately reapply desired power/brightness inside displayLock so night/dim mode holds
+    updateDisplayBrightnessModeLocked();
+    markDisplayDirty();
+    displayUnlock();
+    Serial.println("[OLED] I2C recovery done, brightness restored");
+  }
+  s_i2cRecoveryActive.store(false, std::memory_order_release);
 }
 
 // ---- Brightness and power --------------------------------------------------
@@ -580,7 +709,7 @@ static void setDisplayBrightnessLocked(uint8_t percent) {
 static void updateDisplayBrightnessModeLocked() {
   uint32_t now = millis();
   if (isRobotTimerRinging() || isReminderRinging() || showReminderScreen ||
-      showEmailScreen || showClockScreen || showWeatherScreen) {
+      showWeatherScreen) {
     setDisplayPowerLocked(true);
     setDisplayBrightnessLocked((uint8_t)displayBrightness);
     return;
@@ -591,6 +720,17 @@ static void updateDisplayBrightnessModeLocked() {
   bool isNight =
       (inCircadianSleep.load() || manualSleep.load()) && !isTemporarilyAwake;
 
+  if (showClockScreen) {
+    // H44: clock screen brightness handled here on open/close/mode transitions
+    setDisplayPowerLocked(true);
+    if (isNight) {
+      int clkNight = (nightBrightness > 0) ? min((int)nightBrightness, 20) : 10;
+      setDisplayBrightnessLocked((uint8_t)clkNight);
+    } else {
+      setDisplayBrightnessLocked((uint8_t)displayBrightness);
+    }
+    return;
+  }
   if (isNight) {
     if (nightMode == NIGHT_SCREEN_OFF) {
       setDisplayPowerLocked(false);
@@ -677,7 +817,7 @@ bool initDisplay() {
   ensureDisplayMutex();
   recoverI2cBus();
   Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
-  Wire.setTimeOut(50);
+  Wire.setTimeOut(12);
   uint32_t targetClock = FACE_I2C_CLK_DURING;
   s_activeI2cClockHz = targetClock;
   Wire.setClock(targetClock);
@@ -709,7 +849,7 @@ bool initDisplay() {
     s_activeI2cClockHz = 400000UL;
     recoverI2cBus();
     Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
-    Wire.setTimeOut(50);
+    Wire.setTimeOut(12);
     Wire.setClock(400000UL);
     oledOK = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR, false, false);
 #if OLED_DRIVER_SH1106
@@ -738,8 +878,11 @@ bool initDisplay() {
 #endif
 
   if (oledOK) {
-    if (!s_oledMirrorBuf) {
-      s_oledMirrorBuf = (uint8_t *)kiwiPsramCalloc(1, kOledMirrorBytes);
+    if (!s_oledMirrorBuf[0]) {
+      s_oledMirrorBuf[0] = (uint8_t *)kiwiPsramCalloc(1, kOledMirrorBytes);
+    }
+    if (!s_oledMirrorBuf[1]) {
+      s_oledMirrorBuf[1] = (uint8_t *)kiwiPsramCalloc(1, kOledMirrorBytes);
     }
     if (!s_transOldBuf) {
       s_transOldBuf = (uint8_t *)kiwiPsramCalloc(1, kOledMirrorBytes);
@@ -776,13 +919,10 @@ void beginScreenTransition(int8_t dir) {
 }
 
 bool isScreenTransitionActive() {
+  // H58: strictly side-effect-free query (no state mutation inside getter)
   if (!s_transActive)
     return false;
-  if ((uint32_t)(millis() - s_transStartAt) >= kScreenTransMs) {
-    s_transActive = false;
-    return false;
-  }
-  return true;
+  return (uint32_t)(millis() - s_transStartAt) < kScreenTransMs;
 }
 
 void setOledDim(bool dim) {

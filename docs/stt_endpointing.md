@@ -1,5 +1,7 @@
 # STT Adaptive Endpointing — Design Note
 
+> **Status:** Historical design note (November snapshot). For live parameters, calibration, and endpointing logic (including pre-wake p30 noise-floor estimation, trailing-silence clamps, and `calibDone` removal), treat `src/ai/stt/AiSttService.cpp` and `src/ai/stt/AiSttUpload.cpp` as the source of truth.
+
 ## Problem
 
 The original VAD used a fixed absolute gate for silence detection:

@@ -1,4 +1,10 @@
 #include "ai/llm/AiLlmService.h"
+#include "ai/tts/AiTtsService.h"
+#include "hardware/audio/AudioEngine.h"
+#include "ai/llm/KiwiStoredTexts.h"
+#include "core/KiwiLog.h"
+#include "core/PsramUtils.h"
+static uint32_t s_lastLlmTtftMs = 0;
 
 #include "ai/shared/AiTransport.h"
 
@@ -35,6 +41,7 @@
 
 
 String buildLlmSystemPrompt();
+const PsramString &buildLlmSystemPromptPsram();
 
 static int findJsonStringValueStart(const String &json, const char *keyName) {
   const size_t keyLen = strlen(keyName);
@@ -175,13 +182,16 @@ static bool extractJsonStringByKey(const String &json, const char *keyName,
       continue;
     }
 
-    if (c == '"')
-      break;
+    if (c == '"') {
+      return true;
+    }
 
     outVal += c;
   }
 
-  return true;
+  // F31: unterminated JSON string must not be accepted as a valid token
+  outVal = "";
+  return false;
 }
 
 static String extractSseDeltaToken(const String &json, bool preferTextKey) {
@@ -399,6 +409,8 @@ struct LlmTlsSession {
 
 static LlmTlsSession s_geminiTls;
 static SemaphoreHandle_t s_geminiTlsMux = nullptr;
+static int s_lastLlmHttpCode = 0;
+static std::atomic<bool> s_llmStreamActive{false};
 static bool s_geminiHeapLoggedOnce = false;
 static std::atomic<bool> s_prewarmInFlight{false};
 
@@ -413,6 +425,89 @@ static SemaphoreHandle_t getGeminiTlsMutex() {
     initLlmService();
   }
   return s_geminiTlsMux;
+}
+
+static bool hasCompleteSentenceEnd(const String &raw);
+
+// F30-gap: immediate deduped execution of [ACTION:...] tags during streaming
+static constexpr int kMaxStreamExecActions = 12;
+static bool s_executeStreamActions = false;
+static String s_streamActionQuestion = "";
+static String s_executedActionTags[kMaxStreamExecActions];
+static int s_executedActionCount = 0;
+
+static void dispatchNewActionTagsFromStream(const String &rawText,
+                                            const String &question) {
+  int pos = 0;
+  const int len = (int)rawText.length();
+  while (pos < len) {
+    int start = rawText.indexOf('[', pos);
+    if (start < 0)
+      break;
+    int end = rawText.indexOf(']', start + 1);
+    if (end < 0)
+      break; // Wait for closing ']'
+    pos = end + 1;
+
+    int k = start + 1;
+    while (k < end && rawText[k] == ' ')
+      k++;
+    bool isActionTag = (k + 7 <= end &&
+                        rawText.substring(k, k + 7).equalsIgnoreCase("action:"));
+    if (!isActionTag)
+      continue;
+
+    String tag = rawText.substring(start, end + 1);
+    String norm = tag;
+    norm.trim();
+    norm.toLowerCase();
+    bool alreadyDone = false;
+    for (int i = 0; i < s_executedActionCount; i++) {
+      if (s_executedActionTags[i] == norm) {
+        alreadyDone = true;
+        break;
+      }
+    }
+    if (alreadyDone)
+      continue;
+    if (s_executedActionCount < kMaxStreamExecActions) {
+      s_executedActionTags[s_executedActionCount++] = norm;
+    }
+    Serial.printf("[LLM] Executing streamed action immediately: %s\n",
+                  tag.c_str());
+    String tagCopy = tag;
+    parseAndExecuteActions(tagCopy, false, ACT_SRC_USER_VOICE, question);
+  }
+}
+
+static void stripExecutedActionTags(String &text) {
+  if (s_executedActionCount <= 0)
+    return;
+  int pos = 0;
+  while (pos < (int)text.length()) {
+    int start = text.indexOf('[', pos);
+    if (start < 0)
+      break;
+    int end = text.indexOf(']', start + 1);
+    if (end < 0)
+      break;
+    String norm = text.substring(start, end + 1);
+    norm.trim();
+    norm.toLowerCase();
+    bool matched = false;
+    for (int i = 0; i < s_executedActionCount; i++) {
+      if (s_executedActionTags[i] == norm) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) {
+      text.remove(start, (end - start) + 1);
+    } else {
+      pos = end + 1;
+    }
+  }
+  text.trim();
 }
 
 static String processSseStream(HTTPClient &http, WiFiClient *stream,
@@ -431,15 +526,14 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
   if (outTtftMs)
     *outTtftMs = 0;
 
-  static constexpr size_t kMaxLlmAnswerBytes = 8192;
-  String fullAnswer;
-  fullAnswer.reserve(2048);
+  const size_t kMaxLlmAnswerBytes =
+      (psramFound() && ESP.getFreePsram() >= 65536) ? 24576 : 8192;
+  PsramString fullAnswerPsram;
   String currentSentence;
   currentSentence.reserve(256);
   String thinkBuf;
   thinkBuf.reserve(64);
-  String line;
-  line.reserve(1024);
+  PsramString linePsram;
   String chunkLenLine;
   chunkLenLine.reserve(16);
 
@@ -463,11 +557,18 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
   const uint32_t totalDeadlineStart = tStart;
 
   auto emitDeltaText = [&](const String &txt) -> bool {
-    if (!txt.length() || fullAnswer.length() >= kMaxLlmAnswerBytes)
+    if (!txt.length() || fullAnswerPsram.length() >= kMaxLlmAnswerBytes)
       return true;
-    size_t room = kMaxLlmAnswerBytes - fullAnswer.length();
+    size_t room = kMaxLlmAnswerBytes - fullAnswerPsram.length();
     String slice = (txt.length() > room) ? txt.substring(0, room) : txt;
-    fullAnswer += slice;
+    if (!fullAnswerPsram.appendStrict(slice.c_str(), slice.length(),
+                                      "sse_full_answer", kMaxLlmAnswerBytes)) {
+      Serial.println("[LLM] WARN: PSRAM alloc failed for SSE answer; stopping stream");
+      return false;
+    }
+    if (s_executeStreamActions && slice.indexOf(']') >= 0) {
+      dispatchNewActionTagsFromStream(fullAnswerPsram.toString(), s_streamActionQuestion);
+    }
     if (onSentence) {
       for (size_t i = 0; i < slice.length(); i++) {
         char ch = slice[i];
@@ -482,12 +583,23 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
                                ? (uint32_t)(millis() - chunkFirstTokenAt)
                                : 0;
           const char *reason = sentenceFlushReason(currentSentence, ageMs);
+          bool earlyFirstChunk = false;
+          if (reason == nullptr && !anySpokenToStream &&
+              (ch == ' ' || ch == '\n') &&
+              currentSentence.length() >= (size_t)KIWI_TTS_FIRST_CHUNK_CHARS) {
+            reason = "early_first_100";
+            earlyFirstChunk = true;
+          }
           if (reason != nullptr) {
             if (cancelRequest)
               return false;
             String toSpeak = cleanSentenceForSpeech(currentSentence);
             if (toSpeak.length() > 0) {
-              Serial.printf("[STREAM] flush reason=%s len=%u\n", reason,
+              if (earlyFirstChunk) {
+                Serial.printf("[LLM] first chunk sent early (%u chars)\n",
+                              (unsigned)toSpeak.length());
+              }
+              KLOG_DEBUG("[STREAM] flush reason=%s len=%u\n", reason,
                             (unsigned)toSpeak.length());
               anySpokenToStream = true;
               onSentence(toSpeak, false);
@@ -538,6 +650,8 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
           gotFirstToken = true;
           if (outTtftMs && reqSentAt > 0) {
             *outTtftMs = millis() - reqSentAt;
+            if (s_lastLlmTtftMs == 0)
+              s_lastLlmTtftMs = *outTtftMs;
           }
         }
         thinkBuf += delta;
@@ -575,11 +689,16 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
         }
       }
     } else if (!isSSE &&
-               (fullAnswer.length() > 0 || ln.startsWith("{") ||
+               (fullAnswerPsram.length() > 0 || ln.startsWith("{") ||
                 ln.startsWith("[")) &&
-               fullAnswer.length() < kMaxLlmAnswerBytes) {
-      size_t room = kMaxLlmAnswerBytes - fullAnswer.length();
-      fullAnswer += (ln.length() > room) ? ln.substring(0, room) : ln;
+               fullAnswerPsram.length() < kMaxLlmAnswerBytes) {
+      size_t room = kMaxLlmAnswerBytes - fullAnswerPsram.length();
+      size_t take = (ln.length() > room) ? room : ln.length();
+      if (!fullAnswerPsram.appendStrict(ln.c_str(), take, "sse_raw_body",
+                                        kMaxLlmAnswerBytes)) {
+        Serial.println("[LLM] WARN: PSRAM alloc failed for SSE raw body; aborting stream");
+        return false;
+      }
     }
     return true;
   };
@@ -646,7 +765,7 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
 
         if (ch == '\n') {
           if (autoDetectPending && !sawFirstLine) {
-            String trimmedFirst = line;
+            String trimmedFirst = linePsram.toString();
             trimmedFirst.trim();
             if (trimmedFirst.length() > 0) {
               sawFirstLine = true;
@@ -654,7 +773,7 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
               if (isHexChunkSizeLine(trimmedFirst)) {
                 isChunked = true;
                 long sz = strtol(trimmedFirst.c_str(), NULL, 16);
-                line = "";
+                linePsram.clear();
                 if (sz <= 0) {
                   cleanEof = true;
                   stopLoop = true;
@@ -665,16 +784,20 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
               }
             }
           }
-          bool cont = handleSseLine(line);
-          line = "";
+          bool cont = handleSseLine(linePsram.toString());
+          linePsram.clear();
           if (!cont) {
             stopLoop = true;
             break;
           }
           tStart = millis();
         } else if (ch != '\r') {
-          if (line.length() < 4096)
-            line += ch;
+          if (linePsram.length() < 4096) {
+            if (!linePsram.appendStrict(&ch, 1, "sse_line", 4096)) {
+              stopLoop = true;
+              break;
+            }
+          }
         }
       }
     } else {
@@ -706,15 +829,16 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
   }
 
   if (!isSSE) {
-    if (line.length() > 0)
-      handleSseLine(line);
-    if (!fullAnswer.length())
+    if (linePsram.length() > 0)
+      handleSseLine(linePsram.toString());
+    if (!fullAnswerPsram.length())
       return "";
-    if (hasLengthStopReason(fullAnswer, preferTextKey))
+    String fullAnswerStr = fullAnswerPsram.toString();
+    if (hasLengthStopReason(fullAnswerStr, preferTextKey))
       hitLengthCap = true;
-    String ans = jsonTextField(fullAnswer, preferTextKey ? "text" : "content");
+    String ans = jsonTextField(fullAnswerStr, preferTextKey ? "text" : "content");
     if (!ans.length())
-      ans = jsonTextField(fullAnswer, preferTextKey ? "content" : "text");
+      ans = jsonTextField(fullAnswerStr, preferTextKey ? "content" : "text");
     if (!ans.length()) {
       Serial.println("[LLM] Non-SSE response missing text/content field; rejecting.");
       if (stream)
@@ -734,12 +858,12 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
 
   // SSE path: require proper stream completion, unless sentences were already spoken to user
   if (!sawDone && !cleanEof &&
-      !(sawFinishReason && fullAnswer.length() > 0 && !http.connected())) {
-    if (anySpokenToStream && fullAnswer.length() > 0) {
+      !(sawFinishReason && fullAnswerPsram.length() > 0 && !http.connected())) {
+    if (anySpokenToStream && fullAnswerPsram.length() > 0) {
       Serial.println("[LLM] SSE stream ended after partial speech; keeping spoken reply.");
       if (stream)
         stream->stop();
-      return fullAnswer;
+      return fullAnswerPsram.toString();
     }
     Serial.println("[LLM] SSE stream disconnected before completion; dropping partial fragment.");
     if (stream)
@@ -747,8 +871,8 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
     return "";
   }
 
-  if (line.length() > 0 && !sawDone) {
-    handleSseLine(line);
+  if (linePsram.length() > 0 && !sawDone) {
+    handleSseLine(linePsram.toString());
   }
   if (!inThink && thinkBuf.length() > 0) {
     emitDeltaText(thinkBuf);
@@ -758,7 +882,14 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
   if (currentSentence.length() > 0) {
     String toSpeak = cleanSentenceForSpeech(currentSentence);
     if (toSpeak.length() > 0 && onSentence) {
-      onSentence(toSpeak, true);
+      if (hitLengthCap) {
+        Serial.println("[LLM] WARN: withholding truncated trailing sentence for continuation");
+      } else {
+        if (!hasCompleteSentenceEnd(toSpeak)) {
+          Serial.println("[LLM] Speaking final sentence without terminal punctuation");
+        }
+        onSentence(toSpeak, true);
+      }
     }
   }
 
@@ -772,7 +903,7 @@ static String processSseStream(HTTPClient &http, WiFiClient *stream,
         cleanEof && (!stream || stream->available() == 0) && !cancelRequest;
   }
 
-  return fullAnswer;
+  return fullAnswerPsram.toString();
 }
 
 static String executeLlmStreamingPost(const char *tag, const String &endpoint,
@@ -795,7 +926,7 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
   if (tlsMux) {
     tlsLocked = (xSemaphoreTake(tlsMux, pdMS_TO_TICKS(15000)) == pdTRUE);
     if (!tlsLocked) {
-      Serial.println("[GEMINI] TLS mutex busy.");
+      KLOG_DEBUG("[GEMINI] TLS mutex busy." "\n");
       return "";
     }
   }
@@ -830,10 +961,11 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
       localClient.setCACert(kiwiRootCasForHost(host.c_str()));
     }
 
-    uint16_t readTimeoutMs = singleAttempt ? 5000 : (canReuse ? 6000 : 10000);
-    int32_t connTimeoutMs = singleAttempt ? 3500 : 5000;
+    uint16_t readTimeoutMs =
+        canReuse ? 5000 : (singleAttempt ? 10000 : 12000);
+    int32_t connTimeoutMs = singleAttempt ? 3500 : 4000;
     activeClient->setTimeout(readTimeoutMs);
-    activeClient->setHandshakeTimeout(singleAttempt ? 5 : 8);
+    activeClient->setHandshakeTimeout(singleAttempt ? 5 : 6);
     activeClient->setNoDelay(true);
 
     if (isGeminiPersist && !canReuse) {
@@ -843,7 +975,7 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
       connectMs = millis() - c0;
       if (!connOk) {
         s_geminiTls.reset();
-        Serial.printf("[GEMINI] Connect failed in %lums (try %d)\n",
+        Serial.printf("[GEMINI] Connect failed after %lums phase=connect (try %d)\n",
                       (unsigned long)connectMs, attempt + 1);
         if (attempt + 1 < maxAttempts && !cancelRequest) {
           ensureDns(host);
@@ -855,7 +987,7 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
       uint32_t heapAfter = ESP.getFreeHeap();
       if (!s_geminiHeapLoggedOnce) {
         s_geminiHeapLoggedOnce = true;
-        Serial.printf("[GEMINI] TLS heapBefore=%u heapAfter=%u cost=%d bytes\n",
+        KLOG_DEBUG("[GEMINI] TLS heapBefore=%u heapAfter=%u cost=%d bytes\n",
                       (unsigned)heapBefore, (unsigned)heapAfter,
                       (int)heapBefore - (int)heapAfter);
       }
@@ -916,9 +1048,11 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
       break;
     }
 
-    resp = http.getString();
-    if ((int)resp.length() > errRespMaxLen)
-      resp = resp.substring(0, errRespMaxLen);
+    resp = "";
+    size_t errCap = (errRespMaxLen > 0) ? (size_t)errRespMaxLen : 512U;
+    resp.reserve(errCap > 2048U ? 2048U : errCap);
+    BoundedStringStream errSink(resp, errCap); // F25: cap error body while reading
+    http.writeToStream(&errSink);
     String retryAfter = http.header("Retry-After");
     http.end();
     if (isGeminiPersist)
@@ -932,6 +1066,18 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
     }
     if (code >= 0)
       break;
+    if (code == -11) {
+      bool allowRetry = (attempt + 1 < maxAttempts) && fullAns.length() == 0;
+      if (strcmp(tag, "GEMINI") == 0 && allowRetry) {
+        Serial.println("[GEMINI] first-byte timeout; retrying once on fresh socket");
+      } else {
+        Serial.printf("[%s] read timeout (-11) after %lums phase=first_byte; %s\n",
+                      tag, (unsigned long)(millis() - reqSentAt),
+                      allowRetry ? "retrying once" : "failing over");
+      }
+      if (!allowRetry)
+        break;
+    }
     ensureDns(host);
     if (!canReuse) {
       waitMs(200, []() -> bool { return (bool)cancelRequest; });
@@ -941,6 +1087,7 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
   if (tlsLocked)
     xSemaphoreGive(tlsMux);
 
+  s_lastLlmHttpCode = code;
   if (outStatusCode)
     *outStatusCode = code;
   Serial.printf("[%s] HTTP %d in %.1fs, ansLen=%u, heap=%u\n", tag, code,
@@ -976,28 +1123,11 @@ static String executeLlmStreamingPost(const char *tag, const String &endpoint,
 
 // ============================================================
 
-static int collectRecentPromptHistory(int *outIndices, int maxTurns,
+static int collectRecentPromptHistory(ChatTurnSnapshot *outTurns, int maxTurns,
                                       size_t maxTotalChars) {
   String activePersona = normalizePersonalityMode(personalityMode);
-  int rev[MAX_CHAT_HISTORY];
-  int count = 0;
-  size_t totalChars = 0;
-  for (int i = chatHistoryCount - 1; i >= 0 && count < maxTurns; i--) {
-    if (chatHistory[i].persona.length() > 0 &&
-        chatHistory[i].persona != activePersona) {
-      continue;
-    }
-    size_t turnLen =
-        chatHistory[i].question.length() + chatHistory[i].answer.length();
-    if (count > 0 && totalChars + turnLen > maxTotalChars)
-      break;
-    rev[count++] = i;
-    totalChars += turnLen;
-  }
-  for (int k = 0; k < count; k++) {
-    outIndices[k] = rev[count - 1 - k];
-  }
-  return count;
+  return snapshotRecentChatHistory(outTurns, maxTurns, maxTotalChars,
+                                   activePersona);
 }
 
 static float getPersonalityTemperature() {
@@ -1040,16 +1170,25 @@ static void markDeadLlmModel(const char *prov, const String &model) {
     return;
   String key = String(prov) + ":" + model;
   uint32_t now = millis();
+  int evictIdx = 0;
+  uint32_t oldestAge = 0;
   for (int i = 0; i < s_deadLlmCount; i++) {
     if (s_deadLlmModels[i].key == key) {
       s_deadLlmModels[i].markedAt = now;
       return;
     }
+    uint32_t age = (uint32_t)(now - s_deadLlmModels[i].markedAt);
+    if (age >= kDeadLlmModelTtlMs || age >= oldestAge) {
+      oldestAge = age;
+      evictIdx = i;
+    }
   }
   if (s_deadLlmCount < 12) {
     s_deadLlmModels[s_deadLlmCount++] = {key, now};
-    Serial.printf("[LLM] Marked dead model (TTL 10m, 404): %s\n", key.c_str());
+  } else {
+    s_deadLlmModels[evictIdx] = {key, now};
   }
+  Serial.printf("[LLM] Marked dead model (TTL 10m, 404): %s\n", key.c_str());
 }
 
 void clearDeadLlmModels() {
@@ -1075,21 +1214,24 @@ static String askGeminiInternal(const String &question, SentenceCallback onSente
     return "";
   }
 
-  String sys = buildLlmSystemPrompt();
+  const PsramString &sys = buildLlmSystemPromptPsram();
+  if (!sys.lastAssignOk() || sys.length() == 0) {
+    Serial.println("[LLM] WARN: system prompt PSRAM unavailable; aborting Gemini call");
+    return "";
+  }
 
   String body;
   body.reserve(4096U);
   body = "{\"contents\":[";
 
   if (includeHistory) {
-    int histIdx[4];
-    int nHist = collectRecentPromptHistory(histIdx, 4, 1400U);
+    ChatTurnSnapshot histSnap[4];
+    int nHist = collectRecentPromptHistory(histSnap, 4, 1400U);
     for (int k = 0; k < nHist; k++) {
-      int i = histIdx[k];
       body += "{\"role\":\"user\",\"parts\":[{\"text\":\"" +
-              jsonEscape(chatHistory[i].question.toString()) + "\"}]},";
+              jsonEscape(histSnap[k].question) + "\"}]},";
       body += "{\"role\":\"model\",\"parts\":[{\"text\":\"" +
-              jsonEscape(chatHistory[i].answer.toString()) + "\"}]},";
+              jsonEscape(histSnap[k].answer) + "\"}]},";
     }
   }
 
@@ -1116,14 +1258,17 @@ static String askGeminiInternal(const String &question, SentenceCallback onSente
     } else if (mLow.indexOf("thinking") >= 0 || mLow.indexOf("latest") >= 0) {
       tCfg = ",\"thinkingConfig\":{\"thinkingBudget\":0}";
     }
+    uint32_t maxTok = isLlmLongMode() ? LLM_MAX_TOKENS_LONG : LLM_MAX_TOKENS;
+    KLOG_DEBUG("[GEMINI] maxOutputTokens=%lu longMode=%d\n",
+               (unsigned long)maxTok, isLlmLongMode() ? 1 : 0);
     String prefix = body + "{\"role\":\"user\",\"parts\":[{\"text\":\"" +
                     jsonEscape(question) +
                     "\"}]}],"
                     "\"systemInstruction\":{\"parts\":[{\"text\":\"" +
-                    jsonEscape(sys) +
+                    jsonEscape(sys.c_str()) +
                     "\"}]},"
                     "\"generationConfig\":{\"maxOutputTokens\":" +
-                    String(LLM_MAX_TOKENS) + ",\"temperature\":" +
+                    String(maxTok) + ",\"temperature\":" +
                     String(getPersonalityTemperature(), 1);
     outBodyWithThink = prefix + tCfg + "}}";
     outPlainBody = prefix + "}}";
@@ -1231,7 +1376,11 @@ static String askOpenAiCompatInternal(const char *tag, const String &endpoint,
     return "";
   }
 
-  String sys = buildLlmSystemPrompt();
+  const PsramString &sys = buildLlmSystemPromptPsram();
+  if (!sys.lastAssignOk() || sys.length() == 0) {
+    Serial.println("[LLM] WARN: system prompt PSRAM unavailable; aborting Gemini call");
+    return "";
+  }
 
   auto buildOpenAiBody = [&](bool includeTemp) -> String {
     String b;
@@ -1242,19 +1391,19 @@ static String askOpenAiCompatInternal(const char *tag, const String &endpoint,
         jsonEscape(sys) + "\"}";
 
     if (includeHistory) {
-      int histIdx[4];
-      int nHist = collectRecentPromptHistory(histIdx, 4, 1400U);
+      ChatTurnSnapshot histSnap[4];
+      int nHist = collectRecentPromptHistory(histSnap, 4, 1400U);
       for (int k = 0; k < nHist; k++) {
-        int i = histIdx[k];
         b += ",{\"role\":\"user\",\"content\":\"" +
-             jsonEscape(chatHistory[i].question.toString()) + "\"}";
+             jsonEscape(histSnap[k].question) + "\"}";
         b += ",{\"role\":\"assistant\",\"content\":\"" +
-             jsonEscape(chatHistory[i].answer.toString()) + "\"}";
+             jsonEscape(histSnap[k].answer) + "\"}";
       }
     }
 
     b += ",{\"role\":\"user\",\"content\":\"" + jsonEscape(question) +
-         "\"}],\"max_tokens\":" + String(LLM_MAX_TOKENS);
+         "\"}],\"max_tokens\":" +
+         String(isLlmLongMode() ? LLM_MAX_TOKENS_LONG : LLM_MAX_TOKENS);
     if (includeTemp) {
       b += ",\"temperature\":" + String(getPersonalityTemperature(), 1);
     }
@@ -1269,8 +1418,22 @@ static String askOpenAiCompatInternal(const char *tag, const String &endpoint,
   String host = extractUrlHost(endpoint, defaultHost);
   String body = buildOpenAiBody(true);
   int statusCode = -1;
+  static bool s_retryGuardEmitted = false;
+  s_retryGuardEmitted = false;
+  SentenceCallback guardedCb = nullptr;
+  static SentenceCallback s_origCb = nullptr;
+  if (onSentence) {
+    s_origCb = onSentence;
+    guardedCb = [](const String &sent, bool isFinal) {
+      s_retryGuardEmitted = true;
+      if (s_origCb) {
+        s_origCb(sent, isFinal);
+      }
+    };
+  }
   String ans = executeLlmStreamingPost(tag, endpoint, host, "Authorization",
-                                       "Bearer " + key, body, onSentence, false,
+                                       "Bearer " + key, body,
+                                       guardedCb ? guardedCb : onSentence, false,
                                        300, true, true, outTruncated,
                                        &statusCode);
   if (statusCode == 404) {
@@ -1279,11 +1442,12 @@ static String askOpenAiCompatInternal(const char *tag, const String &endpoint,
       *outStatusCode = 404;
     return "";
   }
-  if (ans.length() == 0 && !cancelRequest &&
-      s_lastLlmError.startsWith("HTTP 400")) {
+  if (!s_retryGuardEmitted && ans.length() == 0 && !cancelRequest &&
+      statusCode == 400) {
     String errLow = s_lastLlmError;
     errLow.toLowerCase();
     if (errLow.indexOf("temperature") >= 0) {
+      Serial.printf("[%s] Retrying without temperature (HTTP 400, nothing spoken yet)\n", tag);
       String noTempBody = buildOpenAiBody(false);
       ans = executeLlmStreamingPost(tag, endpoint, host, "Authorization",
                                     "Bearer " + key, noTempBody, onSentence,
@@ -1317,16 +1481,30 @@ static String askOpenRouterInternal(const String &question,
                                           : String(DEFAULT_OPENROUTER_MODEL);
   String extraLow = ",\"reasoning\":{\"effort\":\"low\",\"exclude\":true}";
   int statusCode = -1;
+  static bool s_orEmitted = false;
+  static SentenceCallback s_orOrigCb = nullptr;
+  s_orEmitted = false;
+  SentenceCallback orGuardedCb = nullptr;
+  if (onSentence) {
+    s_orOrigCb = onSentence;
+    orGuardedCb = [](const String &sent, bool isFinal) {
+      s_orEmitted = true;
+      if (s_orOrigCb) {
+        s_orOrigCb(sent, isFinal);
+      }
+    };
+  }
   String ans = askOpenAiCompatInternal("OPENROUTER", openrouterEndpoint,
                                        "openrouter.ai", openrouterKey, model,
-                                       extraLow, question, onSentence,
+                                       extraLow, question,
+                                       orGuardedCb ? orGuardedCb : onSentence,
                                        includeHistory, outTruncated,
                                        &statusCode);
   if (statusCode == 404) {
     return "";
   }
-  if (ans.length() == 0 && !cancelRequest &&
-      s_lastLlmError.startsWith("HTTP 400")) {
+  if (!s_orEmitted && ans.length() == 0 && !cancelRequest && statusCode == 400) {
+    Serial.println("[OPENROUTER] Retrying with reasoning effort minimal (HTTP 400, nothing spoken yet)");
     String extraMin = ",\"reasoning\":{\"effort\":\"minimal\",\"exclude\":true}";
     ans = askOpenAiCompatInternal("OPENROUTER", openrouterEndpoint,
                                   "openrouter.ai", openrouterKey, model,
@@ -1443,18 +1621,198 @@ static const char *llmDisplayLabel(const String &prov) {
   return "Gemini";
 }
 
+static std::atomic<bool> s_llmLongMode{false};
+static std::atomic<bool> s_llmStoredMode{false};
+static std::atomic<bool> s_geminiCloseDoneThisTurn{false};
+static std::atomic<bool> s_geminiFragWarnedThisTurn{false};
+
+bool isLlmLongMode() { return s_llmLongMode.load(std::memory_order_relaxed); }
+bool isLlmStoredMode() { return s_llmStoredMode.load(std::memory_order_relaxed); }
+
+void resetGeminiTlsCloseLatch() {
+  s_geminiCloseDoneThisTurn.store(false, std::memory_order_relaxed);
+  s_geminiFragWarnedThisTurn.store(false, std::memory_order_relaxed);
+}
+
+static int parseRequestedCount(const String &question) {
+  String q = question;
+  q.toLowerCase();
+  // Only inspect count when the user asks for points/steps/items/tips/reasons/list/ways
+  const bool asksList =
+      q.indexOf("point") >= 0 || q.indexOf("step") >= 0 ||
+      q.indexOf("item") >= 0 || q.indexOf("tip") >= 0 ||
+      q.indexOf("reason") >= 0 || q.indexOf("ways ") >= 0 ||
+      q.indexOf("rule") >= 0 || q.indexOf("benefit") >= 0 ||
+      q.indexOf("fayde") >= 0 || q.indexOf("faayde") >= 0 ||
+      q.indexOf("baatein") >= 0 || q.indexOf("cheez") >= 0 ||
+      q.indexOf("chiz") >= 0 || q.indexOf("list") >= 0 ||
+      q.indexOf("पॉइंट") >= 0 ||
+      q.indexOf("फायदे") >= 0 || q.indexOf("तरीके") >= 0 ||
+      q.indexOf("स्टेप") >= 0;
+  if (!asksList)
+    return 0;
+
+  // Digit count (1..15); ignore years/model numbers (e.g. 2026) and embedded digits
+  for (size_t i = 0; i < q.length(); i++) {
+    char c = q[i];
+    if (c >= '1' && c <= '9') {
+      if (i > 0 && isalnum((unsigned char)q[i - 1]))
+        continue;
+      int val = c - '0';
+      size_t endIdx = i + 1;
+      while (endIdx < q.length() && isdigit((unsigned char)q[endIdx])) {
+        val = val * 10 + (q[endIdx] - '0');
+        endIdx++;
+      }
+      if (endIdx < q.length() && isalnum((unsigned char)q[endIdx])) {
+        i = endIdx - 1;
+        continue;
+      }
+      if (val >= 2 && val <= 15 && (endIdx - i) <= 2) {
+        return val;
+      }
+      i = endIdx - 1;
+    }
+  }
+
+  // Word counts (English + Hinglish + Devanagari)
+  struct WordNum {
+    const char *w;
+    int n;
+  };
+  static const WordNum kWords[] = {
+      {"two", 2},    {"three", 3},   {"four", 4},   {"five", 5},
+      {"six", 6},    {"seven", 7},   {"eight", 8},  {"nine", 9},
+      {"ten", 10},   {"teen", 3},    {"char", 4},   {"chaar", 4},
+      {"paanch", 5}, {"panch", 5},   {"paach", 5},  {"pach", 5},
+      {"chhe", 6},   {"che", 6},     {"saat", 7},   {"aath", 8},
+      {"nau", 9},    {"das", 10},    {"दो", 2},     {"तीन", 3},
+      {"चार", 4},    {"पांच", 5},    {"पाँच", 5},   {"छह", 6},
+      {"सात", 7},    {"आठ", 8},      {"नौ", 9},     {"दस", 10}};
+  for (const auto &wn : kWords) {
+    int pos = q.indexOf(wn.w);
+    if (pos >= 0) {
+      bool leftOk = (pos == 0 || q[pos - 1] == ' ' || q[pos - 1] == ',');
+      size_t end = (size_t)pos + strlen(wn.w);
+      bool rightOk = (end >= q.length() || q[end] == ' ' || q[end] == ',' ||
+                      q[end] == '?' || q[end] == '.');
+      if (leftOk && rightOk)
+        return wn.n;
+    }
+  }
+  return 0;
+}
+
+static int countNumberedPoints(const String &ans) {
+  int maxNum = 0;
+  int found = 0;
+  for (size_t i = 0; i < ans.length(); i++) {
+    char c = ans[i];
+    if (c < '1' || c > '9')
+      continue;
+    bool atStart = (i == 0 || ans[i - 1] == '\n' || ans[i - 1] == ' ' ||
+                    ans[i - 1] == '\r');
+    if (!atStart)
+      continue;
+    int val = c - '0';
+    size_t j = i + 1;
+    if (j < ans.length() && ans[j] >= '0' && ans[j] <= '9') {
+      val = val * 10 + (ans[j] - '0');
+      j++;
+    }
+    if (j < ans.length() && (ans[j] == '.' || ans[j] == ')') &&
+        (j + 1 >= ans.length() || ans[j + 1] == ' ')) {
+      if (val >= 1 && val <= 20 && val > maxNum) {
+        maxNum = val;
+        found++;
+      }
+      i = j;
+    }
+  }
+  return (maxNum > found) ? maxNum : found;
+}
+
+static const char *detectLongModeKeyword(const String &question) {
+  String q = question;
+  q.toLowerCase();
+  static const char *const kLongKeywords[] = {
+      "chalisa", "chaalisa", "aarti", "mantra", "bhajan", "story", "kahani",
+      "kahaani", "poora sunao", "pura sunao", "full sunao", "recite", "poem",
+      "kavita", "lambi", "detail me batao", "explain fully",
+      "चालीसा", "आरती", "मंत्र", "भजन", "कहानी", "कविता", "पूरा सुनाओ"};
+  for (const char *kw : kLongKeywords) {
+    if (q.indexOf(kw) >= 0)
+      return kw;
+  }
+  return nullptr;
+}
+
 String askLLM(const String &question, SentenceCallback onSentence,
               bool saveChatHistory, bool executeActions, bool allowFailover) {
+  uint32_t askStartedAt = millis();
+  s_lastLlmTtftMs = 0;
   checkChatHistoryTimeout();
   s_lastLlmError = "";
+  s_llmStoredMode.store(false, std::memory_order_relaxed);
+  resetGeminiTlsCloseLatch();
+  const char *longKw = saveChatHistory ? detectLongModeKeyword(question) : nullptr;
+  s_llmLongMode.store(longKw != nullptr, std::memory_order_relaxed);
+  if (longKw) {
+    KLOG_DEBUG("[LLM] longMode=1 reason=%s\n", longKw);
+  }
+
+  // Intercept canonical fixed texts (e.g. Hanuman Chalisa) before any LLM call
+  if (saveChatHistory) {
+    if (const KiwiStoredTextEntry *stored = findStoredTextMatch(question)) {
+      s_llmLongMode.store(true, std::memory_order_relaxed);
+      s_llmStoredMode.store(true, std::memory_order_relaxed);
+      Serial.printf("[STORED] %s from flash, LLM skipped\n", stored->name);
+      String fullText(stored->text);
+      if (onSentence) {
+        size_t pos = 0;
+        const size_t total = fullText.length();
+        while (pos < total && !cancelRequest) {
+          String chunk;
+          chunk.reserve(180);
+          int linesInChunk = 0;
+          while (pos < total && linesInChunk < 2) {
+            int nl = fullText.indexOf('\n', pos);
+            size_t lineEnd = (nl < 0) ? total : (size_t)nl;
+            if (lineEnd > pos) {
+              if (chunk.length() > 0)
+                chunk += ' ';
+              chunk += fullText.substring(pos, lineEnd);
+              linesInChunk++;
+            }
+            pos = (nl < 0) ? total : (size_t)nl + 1;
+            if (chunk.length() >= 120)
+              break;
+          }
+          chunk.trim();
+          if (chunk.length() > 0) {
+            onSentence(chunk, false);
+          }
+        }
+      }
+      addChatHistory(question, String(stored->name) + " (stored canonical text)");
+      kiwiLogThinking("StoredFlash", 0, (uint32_t)(millis() - askStartedAt),
+                      fullText.length(), "stop", 0);
+      return fullText;
+    }
+  }
 
   bool apWasUp = suspendLocalNet();
+  s_llmStreamActive.store(true, std::memory_order_release);
 
   String ans;
   bool ansTruncated = false;
-  String activeProv =
-      (llmProvider == "openrouter" || llmProvider == "gemini") ? llmProvider
-                                                               : String("groq");
+  String activeProv = llmProvider;
+  if (activeProv != "openrouter" && activeProv != "gemini" &&
+      activeProv != "groq") {
+    Serial.printf("[LLM] WARN: unknown provider '%s', falling back to groq\n",
+                  activeProv.c_str());
+    activeProv = "groq";
+  }
   const char *fallbackOrder[] = {"groq", "gemini", "openrouter"};
   if (!hasLlmKeyFor(activeProv)) {
     for (const char *cand : fallbackOrder) {
@@ -1464,103 +1822,325 @@ String askLLM(const String &question, SentenceCallback onSentence,
       }
     }
   }
-  Serial.printf("[LLM] Provider = %s | Memory turns = %d (history=%s, streaming)\n",
-                llmDisplayLabel(activeProv), chatHistoryCount,
+  KLOG_DEBUG("[LLM] Provider = %s | Memory turns = %d (history=%s, streaming)\n",
+                llmDisplayLabel(activeProv), getConversationHistoryCount(),
                 saveChatHistory ? "yes" : "no");
 
-  ans = callLlmFor(activeProv, question, onSentence, saveChatHistory,
+  static bool s_failoverEmitted = false;
+  static SentenceCallback s_failoverOrigCb = nullptr;
+  s_failoverEmitted = false;
+  s_executedActionCount = 0;
+  s_executeStreamActions = executeActions;
+  s_streamActionQuestion = question;
+  SentenceCallback guardedTopCb = nullptr;
+  if (onSentence) {
+    s_failoverOrigCb = onSentence;
+    guardedTopCb = [](const String &sent, bool isFinal) {
+      s_failoverEmitted = true;
+      if (s_failoverOrigCb) {
+        s_failoverOrigCb(sent, isFinal);
+      }
+    };
+  }
+  SentenceCallback callCb = guardedTopCb ? guardedTopCb : onSentence;
+
+  ans = callLlmFor(activeProv, question, callCb, saveChatHistory,
                    &ansTruncated, !allowFailover);
 
-  // Runtime failover: if primary provider failed (429 / timeout / 5xx / empty)
-  // and a secondary provider has an API key, fail over once cleanly.
-  if (allowFailover && ans.length() == 0 && !cancelRequest) {
-    String altProv = "";
-    for (const char *cand : fallbackOrder) {
-      if (activeProv == cand || !hasLlmKeyFor(cand))
-        continue;
-      if (strcmp(cand, "groq") == 0 &&
-          isDeadLlmModel("GROQ", groqModel.length() ? groqModel : String(DEFAULT_GROQ_MODEL)))
-        continue;
-      if (strcmp(cand, "openrouter") == 0 &&
-          isDeadLlmModel("OPENROUTER", openrouterModel.length() ? openrouterModel : String(DEFAULT_OPENROUTER_MODEL)))
-        continue;
-      altProv = cand;
-      break;
+  // Empty-200 / stream-drop with nothing emitted: one fresh-socket retry on same provider
+  if (!s_failoverEmitted && ans.length() == 0 && !cancelRequest &&
+      s_lastLlmHttpCode == 200 && activeProv == "gemini") {
+    Serial.println("[GEMINI] empty HTTP 200 with nothing emitted; retrying once on fresh socket");
+    closeIdleGeminiTls();
+    ansTruncated = false;
+    s_lastLlmHttpCode = 0;
+    ans = callLlmFor(activeProv, question, callCb, saveChatHistory,
+                     &ansTruncated, !allowFailover);
+  }
+
+  // F26-gap: one bounded same-provider retry on transient HTTP 5xx (500..504),
+  // strictly guarded so retry never runs after any text was emitted/spoken.
+  if (!s_failoverEmitted && ans.length() == 0 && !cancelRequest &&
+      s_lastLlmHttpCode >= 500 && s_lastLlmHttpCode <= 504) {
+    Serial.printf("[LLM] %s returned transient HTTP %d; retrying same provider once\n",
+                  llmDisplayLabel(activeProv), s_lastLlmHttpCode);
+    waitMs(350, []() -> bool { return (bool)cancelRequest; });
+    if (!cancelRequest && !s_failoverEmitted) {
+      ansTruncated = false;
+      ans = callLlmFor(activeProv, question, callCb, saveChatHistory,
+                       &ansTruncated, !allowFailover);
     }
-    if (altProv.length() > 0) {
-      Serial.printf("[LLM] %s failed -> failing over to %s\n",
-                    llmDisplayLabel(activeProv), llmDisplayLabel(altProv));
+  }
+
+  // F26: Runtime failover across ALL remaining configured providers (2nd + 3rd),
+  // strictly guarded so failover never runs after text has already been emitted/spoken.
+  const String origProv = activeProv;
+  if (allowFailover && !s_failoverEmitted && ans.length() == 0 && !cancelRequest) {
+    const int failCode = s_lastLlmHttpCode;
+    const char *failClass =
+        (failCode == 401 || failCode == 403 || failCode == 429 ||
+         failCode == 404 || failCode == 400)
+            ? "permanent"
+            : (failCode == 200 ? "empty_200" : "transient");
+    String tried1 = activeProv;
+    String tried2 = "";
+    for (int attempt = 0; attempt < 2 && !s_failoverEmitted && ans.length() == 0 && !cancelRequest; attempt++) {
+      String altProv = "";
+      for (const char *cand : fallbackOrder) {
+        if (tried1 == cand || tried2 == cand || !hasLlmKeyFor(cand))
+          continue;
+        if (strcmp(cand, "groq") == 0 &&
+            isDeadLlmModel("GROQ", groqModel.length() ? groqModel : String(DEFAULT_GROQ_MODEL)))
+          continue;
+        if (strcmp(cand, "openrouter") == 0 &&
+            isDeadLlmModel("OPENROUTER", openrouterModel.length() ? openrouterModel : String(DEFAULT_OPENROUTER_MODEL)))
+          continue;
+        altProv = cand;
+        break;
+      }
+      if (altProv.length() == 0)
+        break;
+      if (tried2.length() == 0)
+        tried2 = altProv;
+      Serial.printf("[LLM] %s failed code=%d class=%s; failing over to %s\n",
+                    llmDisplayLabel(activeProv), failCode, failClass,
+                    llmDisplayLabel(altProv));
       addTerminalLog(String("[LLM] Primary failed -> failover to ") +
                      llmDisplayLabel(altProv));
       ansTruncated = false;
-      ans = callLlmFor(altProv, question, onSentence, saveChatHistory,
+      ans = callLlmFor(altProv, question, callCb, saveChatHistory,
                        &ansTruncated);
       if (ans.length() > 0) {
         activeProv = altProv;
+        break;
       }
+    }
+    if (origProv == "gemini" && activeProv != "gemini") {
+      prewarmGeminiTlsAsync();
     }
   }
 
-  // Only do a quick continuation call for short mid-sentence network hiccups;
-  // long or token-capped answers use trimTruncatedReply() to avoid double latency/cost.
-  if (ans.length() >= 16 && ans.length() < 300 && !ansTruncated &&
-      !hasCompleteSentenceEnd(ans) && saveChatHistory && !cancelRequest) {
+  // Universal automatic continuation loop (max 3 continuations, safety guards)
+  const int reqCount = saveChatHistory ? parseRequestedCount(question) : 0;
+  const uint32_t contDeadlineMs = millis() + 45000UL;
+  int continuations = 0;
+  const char *lastFinishReason = ansTruncated ? "length" : "stop";
+
+  while (saveChatHistory && !cancelRequest && ans.length() > 0 &&
+         continuations < 3 && ans.length() < 24000 &&
+         (int32_t)(millis() - contDeadlineMs) < 0) {
+    const int gotCount = (reqCount > 0) ? countNumberedPoints(ans) : 0;
+    const bool needLength = ansTruncated;
+    const bool needCount = (reqCount > 0 && gotCount > 0 && gotCount < reqCount);
+    const bool needCut = !needLength && !needCount && !hasCompleteSentenceEnd(ans);
+    if (!needLength && !needCount && !needCut)
+      break;
+
+    const char *reason = needLength ? "length" : (needCount ? "count" : "cut");
+    continuations++;
+    KLOG_DEBUG("[LLM] continuation %d reason=%s\n", continuations, reason);
+
     String cleanPartial = stripAudioCues(stripRobotTags(ans));
     cleanPartial.trim();
-    int tailStart = (cleanPartial.length() > 140)
-                        ? (int)cleanPartial.length() - 140
+    int tailStart = (cleanPartial.length() > 500)
+                        ? (int)cleanPartial.length() - 500
                         : 0;
-    String tail = cleanPartial.substring(tailStart);
-    String contPrompt =
-        "Your previous reply got cut off mid-sentence right at the end:\n\"" +
-        tail +
-        "\"\nFinish ONLY that incomplete sentence naturally in 1 short sentence "
-        "(do NOT repeat words already written above).";
-    bool contTrunc = false;
-    String cont = callLlmFor(activeProv, contPrompt, nullptr, false, &contTrunc);
-    cont = stripRobotTags(cont);
-    cont.replace("\"", "");
-    cont.trim();
-    if (cont.length() > 0) {
-      if (ans[ans.length() - 1] != ' ' && cont[0] != ' ' &&
-          cont[0] != '.' && cont[0] != '!' && cont[0] != '?' &&
-          cont[0] != ',') {
-        ans += ' ';
-      }
-      ans += cont;
-      String contSpeak = cleanSentenceForSpeech(cont);
-      if (contSpeak.length() > 0 && onSentence && !cancelRequest) {
-        onSentence(contSpeak, true);
-      }
-      Serial.printf("[LLM] Auto-completed cut-off sentence: +%s\n", cont.c_str());
+    // F29: advance tailStart to a valid UTF-8 codepoint boundary (never split 0x80..0xBF)
+    while (tailStart < (int)cleanPartial.length() &&
+           (((uint8_t)cleanPartial[tailStart] & 0xC0) == 0x80)) {
+      tailStart++;
     }
+    String tail = cleanPartial.substring(tailStart);
+
+    String contPrompt;
+    if (needCount) {
+      contPrompt = "Original question: " + question + "\nYou gave " +
+                   String(gotCount) + " of " + String(reqCount) +
+                   " points. Continue with point " + String(gotCount + 1) +
+                   " to " + String(reqCount) +
+                   " only, numbered clearly. Do not repeat earlier points, "
+                   "no intro, no follow-up question.\nLast part:\n\"" +
+                   tail + "\"";
+    } else {
+      contPrompt = "Original question: " + question +
+                   "\nContinue exactly from where you stopped. Do not repeat "
+                   "anything already said. Do not restart. No intro, no "
+                   "follow-up question. Finish the answer completely.\nLast "
+                   "part:\n\"" +
+                   tail + "\"";
+    }
+
+    // Stream continuation sentences to TTS immediately while keeping F29 overlap trim
+    // strictly before the first continuation sentence is emitted.
+    bool contTrunc = false;
+    bool contFirstChecked = false;
+    bool contAnyEmitted = false;
+    String contEmittedText;
+    auto trimLeadingOverlap = [&](const String &in) -> String {
+      String seg = in;
+      seg.trim();
+      if (seg.length() < 4 || tail.indexOf(seg) >= 0) {
+        return "";
+      }
+      size_t maxCheck = min((size_t)120, min(tail.length(), seg.length()));
+      size_t bestOverlap = 0;
+      for (size_t ov = maxCheck; ov >= 12; ov--) {
+        if (tail.endsWith(seg.substring(0, ov))) {
+          bestOverlap = ov;
+          break;
+        }
+      }
+      if (bestOverlap > 0) {
+        size_t cut = bestOverlap;
+        while (cut < seg.length() &&
+               (((uint8_t)seg[cut] & 0xC0) == 0x80)) {
+          cut++;
+        }
+        Serial.printf("[LLM] continuation %d trimmed overlap=%u bytes\n",
+                      continuations, (unsigned)cut);
+        seg = seg.substring(cut);
+        seg.trim();
+        if (seg.length() < 4) {
+          Serial.printf("[LLM] continuation %d skipped overlap-only chunk\n",
+                        continuations);
+          return "";
+        }
+      }
+      return seg;
+    };
+    auto appendToAccum = [](String &dst, const String &piece) {
+      if (piece.length() == 0)
+        return;
+      if (dst.length() > 0 && dst[dst.length() - 1] != ' ' &&
+          piece[0] != ' ' && piece[0] != '.' && piece[0] != '!' &&
+          piece[0] != '?' && piece[0] != ',') {
+        dst += ' ';
+      }
+      dst += piece;
+    };
+    SentenceCallback contCb = [&](const String &sent, bool /*isFinal*/) {
+      if (cancelRequest)
+        return;
+      String piece = sent;
+      piece.trim();
+      if (piece.length() == 0)
+        return;
+      if (!contFirstChecked) {
+        piece = trimLeadingOverlap(piece);
+        if (piece.length() == 0) {
+          return;
+        }
+        contFirstChecked = true;
+      }
+      if (onSentence) {
+        onSentence(piece, false);
+      }
+      appendToAccum(contEmittedText, piece);
+      contAnyEmitted = true;
+    };
+
+    Serial.printf("[LLM] continuation %d streaming sentences to TTS\n",
+                  continuations);
+    s_lastLlmHttpCode = 0;
+    String cont = callLlmFor(activeProv, contPrompt, contCb, false,
+                             &contTrunc, true);
+    int contCode = s_lastLlmHttpCode;
+    // Retry once on a fresh socket only if nothing has been emitted yet (zero duplicates)
+    if (!contAnyEmitted && cont.length() == 0 && !cancelRequest &&
+        (contCode == -11 || contCode == -3 || contCode == -2 ||
+         contCode == -4 || contCode == -5)) {
+      Serial.printf("[LLM] continuation %d HTTP %d on reused socket -> retrying once on fresh socket\n",
+                    continuations, contCode);
+      closeIdleGeminiTls();
+      s_lastLlmHttpCode = 0;
+      cont = callLlmFor(activeProv, contPrompt, contCb, false,
+                        &contTrunc, true);
+      contCode = s_lastLlmHttpCode;
+    }
+    // If still failed with nothing emitted, try alternate configured provider
+    if (!contAnyEmitted && cont.length() == 0 && !cancelRequest && allowFailover) {
+      const char *altList[] = {"groq", "gemini", "openrouter"};
+      for (const char *cand : altList) {
+        if (activeProv != cand && hasLlmKeyFor(cand)) {
+          Serial.printf("[LLM] continuation %d trying alternate provider %s (prev HTTP %d)\n",
+                        continuations, cand, contCode);
+          s_lastLlmHttpCode = 0;
+          cont = callLlmFor(cand, contPrompt, contCb, false,
+                            &contTrunc, true);
+          if (cont.length() > 0 || contAnyEmitted)
+            break;
+        }
+      }
+    }
+    if (contAnyEmitted && cont.length() == 0) {
+      Serial.printf("[LLM] continuation %d stopped mid-stream after emitting %u bytes (no duplicate retry)\n",
+                    continuations, (unsigned)contEmittedText.length());
+    }
+    String contTrim = contAnyEmitted ? contEmittedText : trimLeadingOverlap(cont);
+    contTrim.trim();
+    if (contTrim.length() < 4) {
+      Serial.printf("[LLM] WARN: continuation %d failed/empty (last HTTP %d)\n",
+                    continuations, s_lastLlmHttpCode);
+      lastFinishReason = "incomplete";
+      break;
+    }
+    if (ans[ans.length() - 1] != ' ' && contTrim[0] != ' ' &&
+        contTrim[0] != '.' && contTrim[0] != '!' && contTrim[0] != '?' &&
+        contTrim[0] != ',') {
+      ans += ' ';
+    }
+    ans += contTrim;
+    ansTruncated = contTrunc;
+    lastFinishReason = contTrunc ? "length" : "stop";
   }
 
-  restoreWebAndAP(apWasUp);
+  bool endedIncomplete = (ans.length() > 0 && !hasCompleteSentenceEnd(ans)) ||
+                         (strcmp(lastFinishReason, "incomplete") == 0);
+  if (endedIncomplete) {
+    lastFinishReason = "incomplete";
+  }
 
-  if (ans.length() > 0 && !hasCompleteSentenceEnd(ans)) {
+  s_llmStreamActive.store(false, std::memory_order_release);
+  uint32_t llmFree = ESP.getFreeHeap();
+  uint32_t llmMaxBlk = ESP.getMaxAllocHeap();
+  Serial.printf("[HEAP] After LLM: free=%lu maxblk=%lu ratio=%lu%%\n",
+                (unsigned long)llmFree, (unsigned long)llmMaxBlk,
+                (unsigned long)(llmFree > 0 ? (llmMaxBlk * 100UL) / llmFree : 0));
+  kiwiLogThinking(llmDisplayLabel(activeProv), s_lastLlmTtftMs,
+                  (uint32_t)(millis() - askStartedAt), ans.length(),
+                  lastFinishReason, continuations);
+  KLOG_DEBUG("[LLM] finish=%s ansLen=%u continuations=%d\n",
+             lastFinishReason, (unsigned)ans.length(), continuations);
+
+  restoreWebAndAP(apWasUp);
+  s_executeStreamActions = false;
+
+  if (endedIncomplete && ans.length() > 0) {
+    Serial.println("[LLM] WARN: reply ended incomplete; finish=incomplete (not marking complete)");
     String trimmed = trimTruncatedReply(ans);
-    if (trimmed.length() > 0)
+    if (trimmed.length() > 0) {
       ans = trimmed;
+    }
+    ans += " (Sorry, my reply got cut off before finishing.)";
   }
 
   if (ans.length() > 0) {
-
-    // NOTE: With streaming TTS enabled, ACTION tags are executed after the full
-    // LLM reply has completed streaming. Therefore, actions (volume, eye skins,
-    // timer, etc.) fire after the first sentence (and any streaming sentences)
-    // has already been spoken.
     String personaBeforeActions = personalityMode;
     uint32_t histEpochBefore = getConversationHistoryEpoch();
     if (executeActions) {
+      stripExecutedActionTags(ans);
       parseAndExecuteActions(ans, false, ACT_SRC_USER_VOICE, question);
       parseAndSaveMemoriesFromLlm(ans);
     }
-    if (saveChatHistory && personalityMode == personaBeforeActions &&
-        getConversationHistoryEpoch() == histEpochBefore) {
+    // F30: preserve turn history even when a personality switch action ran
+    if (saveChatHistory && getConversationHistoryEpoch() == histEpochBefore) {
       String cleanHistoryAns = stripAudioCues(stripRobotTags(ans));
       cleanHistoryAns.trim();
-      addChatHistory(question, cleanHistoryAns.length() ? cleanHistoryAns : ans);
+      String histVal = cleanHistoryAns.length() ? cleanHistoryAns : ans;
+      if ((isLlmLongMode() || histVal.length() > 350) && histVal.length() > 300) {
+        histVal = utf8Truncate(histVal, 300) + "...(long recitation)";
+      }
+      addChatHistory(question, histVal);
     }
   }
 
@@ -1575,31 +2155,40 @@ static void prewarmGeminiTlsTask(void *arg) {
       SemaphoreHandle_t mux = getGeminiTlsMutex();
       if (mux && xSemaphoreTake(mux, pdMS_TO_TICKS(5000)) == pdTRUE) {
         if (!s_geminiTls.client.connected()) {
+          uint32_t maxBlkNow = ESP.getMaxAllocHeap();
           uint32_t heapBefore = ESP.getFreeHeap();
-          ensureDns(host);
-          s_geminiTls.reset();
-          s_geminiTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
-          s_geminiTls.client.setTimeout(10000);
-          s_geminiTls.client.setHandshakeTimeout(8);
-          s_geminiTls.client.setNoDelay(true);
-          uint32_t c0 = millis();
-          if (s_geminiTls.client.connect(host.c_str(), 443)) {
-            uint32_t ms = millis() - c0;
-            uint32_t heapAfter = ESP.getFreeHeap();
-            s_geminiTls.host = host;
-            s_geminiTls.lastUsedAt = millis();
-            if (!s_geminiHeapLoggedOnce) {
-              s_geminiHeapLoggedOnce = true;
-              Serial.printf(
-                  "[GEMINI] TLS heapBefore=%u heapAfter=%u cost=%d bytes\n",
-                  (unsigned)heapBefore, (unsigned)heapAfter,
-                  (int)heapBefore - (int)heapAfter);
-            }
-            Serial.printf("[GEMINI] Pre-warm TLS ok in %lums (heap=%u)\n",
-                          (unsigned long)ms, (unsigned)heapAfter);
+          if (maxBlkNow < KIWI_VOICE_MIN_MAXBLK) {
+            Serial.printf("[GEMINI] Pre-warm skipped in task (maxblk=%lu < %lu free=%lu)\n",
+                          (unsigned long)maxBlkNow,
+                          (unsigned long)KIWI_VOICE_MIN_MAXBLK,
+                          (unsigned long)heapBefore);
           } else {
+            ensureDns(host);
             s_geminiTls.reset();
-            Serial.println("[GEMINI] Pre-warm TLS failed (non-fatal)");
+            s_geminiTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
+            s_geminiTls.client.setTimeout(10000);
+            s_geminiTls.client.setHandshakeTimeout(8);
+            s_geminiTls.client.setNoDelay(true);
+            uint32_t c0 = millis();
+            if (s_geminiTls.client.connect(host.c_str(), 443)) {
+              uint32_t ms = millis() - c0;
+              uint32_t heapAfter = ESP.getFreeHeap();
+              s_geminiTls.host = host;
+              s_geminiTls.lastUsedAt = millis();
+              resetGeminiTlsCloseLatch();
+              if (!s_geminiHeapLoggedOnce) {
+                s_geminiHeapLoggedOnce = true;
+                Serial.printf(
+                    "[GEMINI] TLS heapBefore=%u heapAfter=%u cost=%d bytes\n",
+                    (unsigned)heapBefore, (unsigned)heapAfter,
+                    (int)heapBefore - (int)heapAfter);
+              }
+              KLOG_DEBUG("[GEMINI] Pre-warm TLS ok in %lums (heap=%u)\n",
+                            (unsigned long)ms, (unsigned)heapAfter);
+            } else {
+              s_geminiTls.reset();
+              Serial.println("[GEMINI] Pre-warm TLS failed (non-fatal)");
+            }
           }
         }
         xSemaphoreGive(mux);
@@ -1610,17 +2199,204 @@ static void prewarmGeminiTlsTask(void *arg) {
   vTaskDelete(nullptr);
 }
 
+bool isLlmStreamActive() {
+  return s_llmStreamActive.load(std::memory_order_acquire);
+}
+
+bool isGeminiTlsWarm() {
+  SemaphoreHandle_t mux = getGeminiTlsMutex();
+  if (!mux || xSemaphoreTake(mux, 0) != pdTRUE)
+    return false;
+  bool warm = (s_geminiTls.lastUsedAt != 0 && s_geminiTls.client.connected() &&
+               s_geminiTls.client.available() == 0);
+  xSemaphoreGive(mux);
+  return warm;
+}
+
+bool isGeminiPrewarmInFlight() {
+  return s_prewarmInFlight.load(std::memory_order_acquire);
+}
+
+bool closeIdleGeminiTls() {
+  if (s_geminiCloseDoneThisTurn.load(std::memory_order_relaxed)) {
+    if (!s_geminiFragWarnedThisTurn.load(std::memory_order_relaxed) &&
+        ESP.getMaxAllocHeap() < 8000UL) {
+      s_geminiFragWarnedThisTurn.store(true, std::memory_order_relaxed);
+      Serial.println("[HEAP] Gemini TLS already closed; fragmentation");
+    }
+    return false;
+  }
+  SemaphoreHandle_t mux = getGeminiTlsMutex();
+  if (!mux)
+    return false;
+  bool didClose = false;
+  if (xSemaphoreTake(mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+    if (s_geminiTls.client.connected() || s_geminiTls.lastUsedAt != 0) {
+      s_geminiTls.reset();
+      didClose = true;
+      s_geminiCloseDoneThisTurn.store(true, std::memory_order_relaxed);
+      Serial.printf("[HEAP] Closed idle Gemini TLS (free=%lu maxblk=%lu)\n",
+                    (unsigned long)ESP.getFreeHeap(),
+                    (unsigned long)ESP.getMaxAllocHeap());
+    } else {
+      s_geminiCloseDoneThisTurn.store(true, std::memory_order_relaxed);
+    }
+    xSemaphoreGive(mux);
+  }
+  if (!didClose && !s_geminiFragWarnedThisTurn.load(std::memory_order_relaxed) &&
+      ESP.getMaxAllocHeap() < 8000UL) {
+    s_geminiFragWarnedThisTurn.store(true, std::memory_order_relaxed);
+    Serial.println("[HEAP] Gemini TLS already closed; fragmentation");
+  }
+  return didClose;
+}
+
+static std::atomic<bool> s_seqPrewarmInFlight{false};
+
+static void prewarmVoiceTlsSeqTask(void *arg) {
+  (void)arg;
+  auto canRun = []() -> bool {
+    return (WiFi.status() == WL_CONNECTED) && !busyProcessing &&
+           !isSpeechPlaying() && !ttsIsAsyncActive() &&
+           !s_llmStreamActive.load(std::memory_order_acquire);
+  };
+
+  if (canRun() && llmProvider == "gemini" && llmKey.length() > 0 &&
+      !isGeminiTlsWarm()) {
+    uint32_t maxBlk = ESP.getMaxAllocHeap();
+    if (maxBlk >= KIWI_VOICE_MIN_MAXBLK) {
+      String host =
+          extractUrlHost(llmEndpoint, "generativelanguage.googleapis.com");
+      if (host.length() > 0) {
+        SemaphoreHandle_t mux = getGeminiTlsMutex();
+        if (mux && xSemaphoreTake(mux, pdMS_TO_TICKS(5000)) == pdTRUE) {
+          if (!s_geminiTls.client.connected()) {
+            uint32_t maxBlkNow = ESP.getMaxAllocHeap();
+            uint32_t heapBefore = ESP.getFreeHeap();
+            if (maxBlkNow < KIWI_VOICE_MIN_MAXBLK) {
+              Serial.printf(
+                  "[GEMINI] Pre-warm skipped in task (maxblk=%lu < %lu free=%lu)\n",
+                  (unsigned long)maxBlkNow,
+                  (unsigned long)KIWI_VOICE_MIN_MAXBLK,
+                  (unsigned long)heapBefore);
+            } else {
+              ensureDns(host);
+              s_geminiTls.reset();
+              s_geminiTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
+              s_geminiTls.client.setTimeout(10000);
+              s_geminiTls.client.setHandshakeTimeout(8);
+              s_geminiTls.client.setNoDelay(true);
+              uint32_t c0 = millis();
+              if (s_geminiTls.client.connect(host.c_str(), 443)) {
+                uint32_t ms = millis() - c0;
+                uint32_t heapAfter = ESP.getFreeHeap();
+                s_geminiTls.host = host;
+                s_geminiTls.lastUsedAt = millis();
+                resetGeminiTlsCloseLatch();
+                if (!s_geminiHeapLoggedOnce) {
+                  s_geminiHeapLoggedOnce = true;
+                  Serial.printf(
+                      "[GEMINI] TLS heapBefore=%u heapAfter=%u cost=%d bytes\n",
+                      (unsigned)heapBefore, (unsigned)heapAfter,
+                      (int)heapBefore - (int)heapAfter);
+                }
+                KLOG_DEBUG("[GEMINI] Pre-warm TLS ok in %lums (heap=%u)\n",
+                           (unsigned long)ms, (unsigned)heapAfter);
+              } else {
+                s_geminiTls.reset();
+                Serial.println("[GEMINI] Pre-warm TLS failed (non-fatal)");
+              }
+            }
+          }
+          xSemaphoreGive(mux);
+        }
+      }
+    } else {
+      Serial.printf("[PREWARM] Gemini skipped, maxblk low (%lu < %lu)\n",
+                    (unsigned long)maxBlk,
+                    (unsigned long)KIWI_VOICE_MIN_MAXBLK);
+    }
+  }
+
+  // Strictly sequential: only start selected TTS prewarm AFTER Gemini handshake finished.
+  bool wantTtsPrewarm =
+      (((ttsProvider == "fish" || ttsProvider == "fishaudio") &&
+        fishKey.length() > 0) ||
+       (ttsProvider == "gnani" && gnaniApiKey.length() > 0));
+  if (canRun() && wantTtsPrewarm && !isSelectedTtsTlsWarm()) {
+    uint32_t maxBlkAfter = ESP.getMaxAllocHeap();
+    if (maxBlkAfter < KIWI_VOICE_MIN_MAXBLK) {
+      Serial.println("[PREWARM] TTS skipped, maxblk low after Gemini");
+    } else {
+      prewarmSelectedTtsTlsAsync();
+    }
+  }
+
+  s_seqPrewarmInFlight.store(false, std::memory_order_release);
+  vTaskDelete(nullptr);
+}
+
+void prewarmVoiceTlsSequentialAsync() {
+  if (WiFi.status() != WL_CONNECTED)
+    return;
+  if (busyProcessing || isSpeechPlaying() || ttsIsAsyncActive() ||
+      s_llmStreamActive.load(std::memory_order_acquire))
+    return;
+  bool needGemini = (llmProvider == "gemini" && llmKey.length() > 0 &&
+                     !isGeminiTlsWarm() && !isGeminiPrewarmInFlight());
+  bool needTts =
+      ((((ttsProvider == "fish" || ttsProvider == "fishaudio") &&
+         fishKey.length() > 0) ||
+        (ttsProvider == "gnani" && gnaniApiKey.length() > 0)) &&
+       !isSelectedTtsTlsWarm());
+  if (!needGemini && !needTts)
+    return;
+  uint32_t maxBlk = ESP.getMaxAllocHeap();
+  if (maxBlk < KIWI_VOICE_MIN_MAXBLK) {
+    Serial.printf("[PREWARM] Sequential prewarm skipped (maxblk=%lu < %lu)\n",
+                  (unsigned long)maxBlk,
+                  (unsigned long)KIWI_VOICE_MIN_MAXBLK);
+    return;
+  }
+  bool expected = false;
+  if (!s_seqPrewarmInFlight.compare_exchange_strong(expected, true,
+                                                    std::memory_order_acq_rel))
+    return;
+  if (xTaskCreatePinnedToCore(prewarmVoiceTlsSeqTask, "voice_prewarm", 6144,
+                              nullptr, 1, nullptr, 0) != pdPASS) {
+    s_seqPrewarmInFlight.store(false, std::memory_order_release);
+  }
+}
+
 void prewarmGeminiTlsAsync() {
-  if (llmProvider != "gemini" && llmKey.length() == 0)
+  if (llmProvider != "gemini" || llmKey.length() == 0)
     return;
   if (WiFi.status() != WL_CONNECTED)
     return;
-  if (s_geminiTls.client.connected())
+  uint32_t maxBlk = ESP.getMaxAllocHeap();
+  if (maxBlk < KIWI_VOICE_MIN_MAXBLK) {
+    Serial.printf("[GEMINI] Pre-warm skipped (maxblk=%lu < %lu free=%lu)\n",
+                  (unsigned long)maxBlk, (unsigned long)KIWI_VOICE_MIN_MAXBLK,
+                  (unsigned long)ESP.getFreeHeap());
+    return;
+  }
+  SemaphoreHandle_t mux = getGeminiTlsMutex();
+  if (!mux)
+    return;
+  if (xSemaphoreTake(mux, 0) != pdTRUE) {
+    KLOG_DEBUG("[GEMINI] Pre-warm skipped (mutex busy)\n");
+    return;
+  }
+  bool alreadyConnected = s_geminiTls.client.connected();
+  xSemaphoreGive(mux);
+  if (alreadyConnected)
     return;
   bool expected = false;
   if (!s_prewarmInFlight.compare_exchange_strong(expected, true,
-                                                 std::memory_order_acq_rel))
+                                                 std::memory_order_acq_rel)) {
+    KLOG_DEBUG("[GEMINI] Pre-warm skipped (already in flight)\n");
     return;
+  }
   if (xTaskCreatePinnedToCore(prewarmGeminiTlsTask, "gemini_prewarm", 6144,
                               nullptr, 1, nullptr, 0) != pdPASS) {
     s_prewarmInFlight.store(false, std::memory_order_release);

@@ -1,4 +1,5 @@
-#include "commands/voice/CommandHandler.h"
+﻿#include "commands/voice/CommandHandler.h"
+#include "games/GamesMenu.h"
 #include "commands/actions/ActionExecutor.h"
 #include "behavior/state/HungerEngine.h"
 #include "behavior/interaction/InteractionManager.h"
@@ -8,14 +9,13 @@
 #include "face/FaceEngine.h"
 #include "face/idle/FaceIdle.h"
 #include "hardware/audio/AudioEngine.h"
-#include "hardware/peripherals/KiwiUsbHid.h"
 #include "hardware/touch/TouchController.h"
 #include "hardware/wakeword/WakeWordEngine.h"
 #include "ai/shared/AiService.h"
 #include "ai/shared/AiTextTools.h"
-#include "integrations/EmailService.h"
 #include "integrations/MusicStreamService.h"
 #include "integrations/WeatherService.h"
+#include "integrations/AqiService.h"
 #include "net/WifiManager.h"
 #include "web/server/WebPortal.h"
 #include <Preferences.h>
@@ -197,6 +197,83 @@ bool handleTimeCommand(const String &qIn) {
 }
 
 // ============================================================
+// COMMAND: AQI (Indian CPCB scale, approx via Open-Meteo CAMS)
+// ============================================================
+bool handleAqiCommand(const String &qIn) {
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
+
+  // F74: reject essay/causes questions and require local/current intent (never bare "pollution")
+  if (hasAny(q, {"aqi kya hota", "what is aqi", "what does aqi",
+                 "aqi ka matlab", "definition", "explain", "formula",
+                 "how is aqi", "aqi kaise", "kyu hota", "why is aqi",
+                 "essay", "paragraph", "speech", "karan", "causes",
+                 "effects", "types of", "par essay", "ke karan"})) {
+    return false;
+  }
+
+  bool hasLocalPollutIntent =
+      hasAny(q, {"pollution", "pradushan", "प्रदूषण"}) &&
+      (hasWord(q, {"aaj", "abhi", "today", "now", "kitna", "level", "index",
+                   "score", "delhi", "mumbai", "yahan", "here"}) ||
+       (weatherCity.length() > 0 && q.indexOf(weatherCity) >= 0));
+  bool isAqi =
+      hasAny(q, {"aqi", "air quality", "hawa kaisi", "hawa ka haal",
+                 "hawa kesi", "हवा कैसी", "हवा का हाल", "एक्यूआई",
+                 "एयर क्वालिटी"}) ||
+      hasLocalPollutIntent;
+  if (!isAqi)
+    return false;
+
+  Serial.println("[CMD] AQI requested");
+  setEmotion(EMOTION_THINKING);
+  if (shouldRefreshAqi(15UL * 60UL * 1000UL)) {
+    fetchAqiAsync();
+  }
+  showClockScreen = false;
+  clockScreenUntil.store(0);
+  showWeatherScreen = true;
+  weatherScreenUntil.store(millis() + 10000UL);
+  updateDisplayBrightnessMode();
+  soundWeather();
+
+  bool hi = (sttLang == "hi" || containsDevanagari(qIn) ||
+             hasAny(q, {"hawa", "pradushan", "प्रदूषण", "हवा", "kitna", "kaisi", "kesi"}));
+  String voiceReply;
+  if (!hasValidAqiData()) {
+    if (hi) {
+      voiceReply = (WiFi.status() != WL_CONNECTED)
+                       ? "Abhi Wi-Fi connected nahi hai, AQI nahi dekh paa raha."
+                       : "Abhi AQI ki jankari nahi mil paa rahi hai, thodi der baad poochna.";
+    } else {
+      voiceReply = (WiFi.status() != WL_CONNECTED)
+                       ? "Wi-Fi is offline, so I cannot fetch the AQI right now."
+                       : "I could not fetch the live AQI right now. Please try again in a moment.";
+    }
+  } else {
+    int aqi = getAqiValue();
+    const char *cat = getAqiCategoryName(aqi);
+    triggerAqiLedFlash(aqi, 5000UL);
+    if (hi) {
+      voiceReply = weatherCity + " ka AQI " + String(aqi) + " hai, " +
+                   String(cat) + ". " + getAqiAdvice(aqi, false);
+    } else {
+      voiceReply = "The AQI in " + weatherCity + " is " + String(aqi) + ", " +
+                   String(cat) + ". " + getAqiAdvice(aqi, true);
+    }
+  }
+
+  setEmotion(EMOTION_SPEAKING);
+  speakText(voiceReply);
+  setEmotion(EMOTION_IDLE);
+
+  if (showWeatherScreen) {
+    weatherScreenUntil.store(millis() + 5000UL);
+  }
+  returnIdleAt = 0;
+  return true;
+}
+
+// ============================================================
 // COMMAND: WEATHER
 // ============================================================
 bool handleWeatherCommand(const String &qIn) {
@@ -253,6 +330,16 @@ bool handleWeatherCommand(const String &qIn) {
   if (!isWeather)
     return false;
 
+  // F74: never report current weather as tomorrow's / future forecast
+  if (hasWord(q, {"kal", "tomorrow", "parso"}) ||
+      hasAny(q, {"कल का", "परसों का", "tomorrow's"})) {
+    bool hi = (sttLang == "hi" || containsDevanagari(qIn) ||
+               hasAny(q, {"kal", "parso", "mausam", "मौसम"}));
+    speakText(hi ? "Abhi mere paas sirf current mausam ka data hai, kal ka forecast available nahi hai."
+                 : "I only have current weather right now; tomorrow's forecast is not available.");
+    return true;
+  }
+
   Serial.println("[CMD] weather requested");
   setEmotion(EMOTION_THINKING);
   if (shouldRefreshWeather(15UL * 60UL * 1000UL)) {
@@ -300,271 +387,17 @@ bool handleWeatherCommand(const String &qIn) {
 }
 
 // ============================================================
-// COMMAND: GMAIL / EMAIL READER
 // ============================================================
-bool handleEmailCommand(const String &qIn) {
+bool handleGameCommand(const String &qIn) {
   KIWI_NORMALIZE_CMD_QUERY(qIn, q)
-
-  // Avoid catching general knowledge, compose, or email-address queries
-  if (hasAny(q, {"what is email", "what is an email", "how does email",
-                 "email kya hota", "gmail kya", "send email", "send an email",
-                 "write email", "write an email", "email bhejo", "mail bhejo",
-                 "email id", "email address", "gmail id", "create gmail",
-                 "gmail account"})) {
+  if (hasNegationIntent(q) || isQuestionFormQuery(qIn, q))
     return false;
-  }
-
-  bool hasMailWord =
-      hasWord(q, {"email", "emails", "gmail", "mail", "mails", "inbox",
-                  "मेल", "मेल्स"}) ||
-      hasAny(q, {"ईमेल", "ई-मेल", "इमेल", "जीमेल", "इनबॉक्स", "मेल।",
-                 "मेल?", "मेल,"});
-  if (!hasMailWord)
-    return false;
-
-  bool hasCheckReadIntent =
-      hasWord(q, {"latest", "last", "new", "unread", "recent", "check", "read",
-                  "open", "show", "tell", "summary", "summarize", "naya",
-                  "nayi", "naye", "aakhri", "akhri", "pichla", "pichhla",
-                  "padh", "padho", "parh", "parho", "sunao", "batao", "bata",
-                  "dikhao", "aaya", "aya", "aayi", "ayi", "aaye", "aye",
-                  "koi", "today", "aaj", "kitne", "count", "second", "2nd",
-                  "third", "3rd", "fourth", "4th", "fifth", "5th", "doosra",
-                  "dusra", "doosri", "dusri", "teesra", "tisra", "chautha",
-                  "paanchva", "panchva", "next", "agla", "wala", "wali"}) ||
-      hasAny(q, {"पढ़", "पढ", "नया", "नई", "नए", "आया", "आयी", "आई", "आए",
-                 "बताओ", "बता", "चेक", "दिखाओ", "सुनाओ", "कोई", "कितने",
-                 "ताजा", "ताज़ा", "आखिरी", "लेटेस्ट", "लास्ट", "पिछला",
-                 "पिछले", "अंतिम", "रीसेंट", "दूसरा", "दूसरी", "सेकंड",
-                 "सेकण्ड", "तीसरा", "तीसरी", "थर्ड", "चौथा", "फोर्थ",
-                 "पांचवा", "पाँचवा", "फिफ्थ", "अगला", "वाला", "वाली"}) ||
-      q.length() <= 24;
-  if (!hasCheckReadIntent)
-    return false;
-
-  bool preferEn =
-      (replyLang == "en") ||
-      (sttLang == "en" && !containsDevanagari(qIn) &&
-       !hasAny(q, {"naya", "nayi", "padh", "padho", "batao", "sunao", "aaya",
-                   "aya", "koi", "mere", "mera", "kya", "doosra", "dusra",
-                   "teesra", "agla"}));
-
-  if (!isEmailBridgeConfigured()) {
-    setEmotion(EMOTION_CONFUSED);
-    String msg = preferEn
-                     ? "Gmail Bridge is not configured yet. Add your Apps Script URL and token in Settings."
-                     : "Gmail Bridge abhi set nahi hai. Web Portal Settings me Apps Script URL aur token daal do!";
-    lastLlmAnswer = msg;
-    speakText(msg);
-    setEmotion(EMOTION_IDLE);
-    returnIdleAt = 0;
+  if (hasAny(q, {"dino game", "dino chalao", "dino khelo", "game khelo",
+                 "play dino", "start dino", "games menu", "game menu"})) {
+    gamesLaunchDino(false);
     return true;
   }
-
-  if (WiFi.status() != WL_CONNECTED) {
-    setEmotion(EMOTION_CONFUSED);
-    String msg = preferEn ? "Wi-Fi is offline, so I cannot check your emails right now."
-                          : "Abhi Wi-Fi connected nahi hai, emails check nahi kar paa raha.";
-    lastLlmAnswer = msg;
-    speakText(msg);
-    setEmotion(EMOTION_IDLE);
-    returnIdleAt = 0;
-    return true;
-  }
-
-  Serial.println("[CMD] Email check requested");
-  setEmotion(EMOTION_THINKING);
-
-  static int s_lastReadEmailIdx = 0;
-  static uint32_t s_lastReadEmailAt = 0;
-  uint32_t nowMs = millis();
-
-  // Detect specific ordinal target (1-based: 1..5), e.g. "2nd latest", "doosra mail", "next mail"
-  int targetOneBased = 0;
-  if (hasWord(q, {"2nd", "second", "doosra", "dusra", "doosri", "dusri"}) ||
-      hasAny(q, {"दूसरा", "दूसरी", "सेकंड", "सेकण्ड"})) {
-    targetOneBased = 2;
-  } else if (hasWord(q, {"3rd", "third", "teesra", "tisra", "teesri"}) ||
-             hasAny(q, {"तीसरा", "तीसरी", "थर्ड"})) {
-    targetOneBased = 3;
-  } else if (hasWord(q, {"4th", "fourth", "chautha", "chauthi"}) ||
-             hasAny(q, {"चौथा", "चौथी", "फोर्थ"})) {
-    targetOneBased = 4;
-  } else if (hasWord(q, {"5th", "fifth", "paanchva", "panchva", "paanchvi"}) ||
-             hasAny(q, {"पांचवा", "पाँचवा", "पांचवां", "फिफ्थ"})) {
-    targetOneBased = 5;
-  } else if (hasWord(q, {"next", "agla"}) || hasAny(q, {"अगला", "आगे वाला"})) {
-    int nextIdx =
-        (s_lastReadEmailAt != 0 && (uint32_t)(nowMs - s_lastReadEmailAt) < 180000UL)
-            ? (s_lastReadEmailIdx + 1)
-            : 1;
-    targetOneBased = constrain(nextIdx + 1, 1, 5);
-  }
-
-  // Range count (e.g. "last 3 mails", "top 2 emails", "sab mails") when no single ordinal was asked
-  int multiCount = 0;
-  if (targetOneBased == 0) {
-    if (hasWord(q, {"5", "five", "paanch", "panch"}) || hasAny(q, {"पांच", "पाँच"})) {
-      multiCount = 5;
-    } else if (hasWord(q, {"4", "four", "chaar", "char"}) || hasAny(q, {"चार"})) {
-      multiCount = 4;
-    } else if (hasWord(q, {"3", "three", "teen"}) || hasAny(q, {"तीन"})) {
-      multiCount = 3;
-    } else if (hasWord(q, {"2", "two", "do"}) || hasAny(q, {"दो"})) {
-      multiCount = 2;
-    } else if (hasWord(q, {"emails", "mails", "all", "sab", "saare", "kitne"}) ||
-               hasAny(q, {"मेल्स", "ईमेल्स", "सब", "सारे", "कितने"})) {
-      multiCount = 3;
-    }
-  }
-
-  bool askLatest =
-      (targetOneBased >= 2) ||
-      hasWord(q, {"latest", "last", "recent", "aakhri", "akhri", "pichla",
-                  "pichhla"}) ||
-      hasAny(q, {"आखिरी", "ताजा", "ताज़ा", "लेटेस्ट", "लास्ट", "पिछला",
-                 "पिछले", "अंतिम", "रीसेंट"});
-  bool wantUnreadOnly =
-      !askLatest && (targetOneBased == 0) &&
-      (hasWord(q, {"unread", "naya", "nayi", "naye", "new", "koi"}) ||
-       hasAny(q, {"नया", "नई", "नए", "कोई"}));
-  bool forceRefresh = hasWord(q, {"refresh", "dubara", "dobara"}) ||
-                      hasAny(q, {"रिफ्रेश", "दोबारा"});
-
-  int neededCount = (targetOneBased > 0) ? targetOneBased
-                                         : (multiCount > 0 ? multiCount : 1);
-  std::vector<KiwiEmailItem> mails;
-  int unreadCount = 0;
-  String fetchErr;
-  bool ok = false;
-
-  // Fast RAM cache hit (<45s) makes follow-ups like "2nd latest mail" near-instant!
-  if (!wantUnreadOnly && !forceRefresh) {
-    ok = getCachedLatestEmails(45000UL, neededCount, mails, unreadCount);
-  }
-  if (!ok) {
-    // Always fetch top 5 when mode="latest" so follow-ups (#2..#5) hit cache in 0ms
-    int fetchLimit = wantUnreadOnly ? max(neededCount, 3) : 5;
-    ok = fetchEmails(wantUnreadOnly ? "unread" : "latest", fetchLimit, mails,
-                     unreadCount, &fetchErr);
-  }
-
-  if (!ok) {
-    setEmotion(EMOTION_CONFUSED);
-    String errVoice =
-        preferEn
-            ? "Sorry, I could not fetch your emails right now. Please check your Gmail Bridge URL and token."
-            : "Sorry, abhi Gmail fetch nahi ho paa raha hai. Settings me Bridge URL aur token check kar lo.";
-    lastLlmAnswer = fetchErr.length() ? ("Gmail error: " + fetchErr) : errVoice;
-    speakText(errVoice);
-    setEmotion(EMOTION_IDLE);
-    returnIdleAt = 0;
-    return true;
-  }
-
-  if (mails.empty()) {
-    setEmotion(EMOTION_HAPPY);
-    String emptyMsg =
-        wantUnreadOnly
-            ? (preferEn ? "You have no unread primary emails right now!"
-                        : "Abhi aapke Primary inbox me koi naya unread mail nahi hai!")
-            : (preferEn ? "Your primary inbox looks empty right now."
-                        : "Primary inbox me abhi koi mail nahi mila.");
-    lastLlmAnswer = emptyMsg;
-    speakText(emptyMsg);
-    setEmotion(EMOTION_IDLE);
-    returnIdleAt = 0;
-    return true;
-  }
-
-  int chosenIdx = (targetOneBased > 0) ? (targetOneBased - 1) : 0;
-  if (chosenIdx >= (int)mails.size()) {
-    setEmotion(EMOTION_CONFUSED);
-    String msg =
-        preferEn
-            ? ("Only " + String((int)mails.size()) +
-               " primary emails are available right now.")
-            : ("Primary inbox me abhi sirf " + String((int)mails.size()) +
-               " mails hi available hain.");
-    lastLlmAnswer = msg;
-    speakText(msg);
-    setEmotion(EMOTION_IDLE);
-    returnIdleAt = 0;
-    return true;
-  }
-
-  s_lastReadEmailIdx = chosenIdx;
-  s_lastReadEmailAt = millis();
-
-  // Point OLED Gmail card directly at the requested email (e.g. 2nd latest!)
-  setEmailAlertCardPreview(mails[chosenIdx].from, mails[chosenIdx].subject);
-  showClockScreen = false;
-  showWeatherScreen = false;
-  showEmailScreen = true;
-  emailScreenUntil.store(millis() + 14000UL);
-  updateDisplayBrightnessMode();
-  soundPetSparkle();
-
-  // Direct crisp formatting in C++ avoids the 3-6s extra askLLM() cloud round-trip!
-  String spokenSummary;
-  spokenSummary.reserve(512);
-
-  if (multiCount > 1 && targetOneBased == 0) {
-    int showN = min(multiCount, (int)mails.size());
-    if (preferEn) {
-      spokenSummary = "Here are your latest " + String(showN) + " emails";
-      if (unreadCount > 0) {
-        spokenSummary += " (" + String(unreadCount) + " unread)";
-      }
-      spokenSummary += ": ";
-      for (int i = 0; i < showN; i++) {
-        spokenSummary += String(i + 1) + ", from " + mails[i].from +
-                         ", subject: " + mails[i].subject + ". ";
-      }
-    } else {
-      spokenSummary = "Latest " + String(showN) + " mails yeh hain";
-      if (unreadCount > 0) {
-        spokenSummary += ", kul " + String(unreadCount) + " unread hain";
-      }
-      spokenSummary += ": ";
-      for (int i = 0; i < showN; i++) {
-        spokenSummary += String(i + 1) + ", " + mails[i].from + " se, " +
-                         mails[i].subject + ". ";
-      }
-    }
-  } else {
-    const KiwiEmailItem &m = mails[chosenIdx];
-    static const char *const kOrdEn[] = {"Latest", "2nd latest", "3rd latest",
-                                         "4th latest", "5th latest"};
-    static const char *const kOrdHi[] = {"Latest", "Doosra latest",
-                                         "Teesra latest", "Chautha latest",
-                                         "Paanchva latest"};
-    int ordIdx = constrain(chosenIdx, 0, 4);
-    String bodyBit = utf8Truncate(m.snippet, 150);
-    if (preferEn) {
-      spokenSummary = String(kOrdEn[ordIdx]) + " email is from " + m.from +
-                      ", subject: " + m.subject + ".";
-      if (bodyBit.length() > 0) {
-        spokenSummary += " " + bodyBit;
-      }
-    } else {
-      spokenSummary = String(kOrdHi[ordIdx]) + " mail " + m.from +
-                      " se aaya hai, subject hai: " + m.subject + ".";
-      if (bodyBit.length() > 0) {
-        spokenSummary += " Isme likha hai: " + bodyBit;
-      }
-    }
-  }
-
-  lastLlmAnswer = spokenSummary;
-  setEmotion(EMOTION_SPEAKING);
-  speakText(spokenSummary, true);
-  setEmotion(EMOTION_IDLE);
-  if (showEmailScreen) {
-    emailScreenUntil.store(millis() + 4500UL);
-  }
-  returnIdleAt = 0;
-  return true;
+  return false;
 }
 
 // ============================================================

@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react'
 import { RefreshCw, CheckCircle, AlertTriangle } from './Icons'
 
-const MAX_REBOOT_ATTEMPTS = 40
+const MAX_REBOOT_ATTEMPTS = 75
 
-function RebootOverlayInner({ message, getBaseUrl, onClose }) {
+function RebootOverlayInner({ message, getBaseUrl, initialBootId, initialUptimeMs, onClose }) {
   const [reconnected, setReconnected] = useState(false)
   const [attempts, setAttempts] = useState(0)
   const [timedOut, setTimedOut] = useState(false)
@@ -15,6 +15,9 @@ function RebootOverlayInner({ message, getBaseUrl, onClose }) {
     let cancelled = false
     let inFlight = false
     let localAttempts = 0
+    let sawDown = false
+    const openedAt = Date.now()
+    const isRetry = pollRunId > 0
 
     const pollOnce = async () => {
       if (cancelled || document.hidden || inFlight) return
@@ -31,18 +34,32 @@ function RebootOverlayInner({ message, getBaseUrl, onClose }) {
         return
       }
       try {
-        const res = await fetch(`${getBaseUrl()}/status`, { signal: AbortSignal.timeout(1500) })
-        const data = res.ok ? await res.json().catch(() => null) : null
-        if (res.ok && data && typeof data === 'object' && !cancelled) {
-          clearInterval(pollInterval)
-          pollInterval = null
-          setReconnected(true)
-          reloadTimer = setTimeout(() => {
-            window.location.reload()
-          }, 1200)
+        const res = await fetch(`${getBaseUrl()}/status`, { signal: AbortSignal.timeout(1200) })
+        if (!res.ok) {
+          sawDown = true
+        } else {
+          const data = await res.json().catch(() => null)
+          if (res.ok && data && typeof data === 'object' && !cancelled) {
+            const bootChanged =
+              initialBootId != null && data.bootId != null &&
+              String(data.bootId) !== String(initialBootId)
+            const uptimeReset =
+              initialUptimeMs != null && data.uptimeMs != null &&
+              Number(data.uptimeMs) < Number(initialUptimeMs)
+            const fallbackElapsed = (Date.now() - openedAt) >= 4500
+            if (sawDown || bootChanged || uptimeReset || fallbackElapsed || isRetry) {
+              clearInterval(pollInterval)
+              pollInterval = null
+              setReconnected(true)
+              reloadTimer = setTimeout(() => {
+                window.location.reload()
+              }, 400)
+            }
+          }
         }
       } catch {
-        // Still rebooting
+        // Device went down / still rebooting
+        sawDown = true
       } finally {
         inFlight = false
       }
@@ -54,12 +71,12 @@ function RebootOverlayInner({ message, getBaseUrl, onClose }) {
       }
     }
 
-    // Wait 2.5 seconds for ESP32 to restart, then poll /status
+    // Fast reboot polling: first poll after 700ms, then every 800ms
     const timer = setTimeout(() => {
       if (cancelled) return
-      pollInterval = setInterval(pollOnce, 1500)
+      pollInterval = setInterval(pollOnce, 800)
       if (!document.hidden) pollOnce()
-    }, 2500)
+    }, isRetry ? 50 : 700)
 
     document.addEventListener('visibilitychange', handleVisibility)
 
@@ -70,7 +87,7 @@ function RebootOverlayInner({ message, getBaseUrl, onClose }) {
       if (reloadTimer) clearTimeout(reloadTimer)
       document.removeEventListener('visibilitychange', handleVisibility)
     }
-  }, [getBaseUrl, pollRunId])
+  }, [getBaseUrl, initialBootId, initialUptimeMs, pollRunId])
 
   const handleRetry = () => {
     setTimedOut(false)
@@ -186,7 +203,15 @@ function RebootOverlayInner({ message, getBaseUrl, onClose }) {
   )
 }
 
-export default function RebootOverlay({ open, message, getBaseUrl, onClose }) {
+export default function RebootOverlay({ open, message, getBaseUrl, initialBootId, initialUptimeMs, onClose }) {
   if (!open) return null
-  return <RebootOverlayInner message={message} getBaseUrl={getBaseUrl} onClose={onClose} />
+  return (
+    <RebootOverlayInner
+      message={message}
+      getBaseUrl={getBaseUrl}
+      initialBootId={initialBootId}
+      initialUptimeMs={initialUptimeMs}
+      onClose={onClose}
+    />
+  )
 }

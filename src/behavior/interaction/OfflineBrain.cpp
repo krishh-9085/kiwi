@@ -10,17 +10,27 @@
 #include "face/emotions/FaceExpressions.h"
 #include "face/idle/FaceIdle.h"
 #include "face/screens/FaceScreens.h"
+#include "games/GamesMenu.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/touch/TouchController.h"
 #include "web/server/WebPortal.h"
 #include <WiFi.h>
 
 static uint32_t lastConnectionCheckAt = 0;
-static bool wasOnline = true;
+static bool wasOnline = false;
+static bool s_offlineBrainInited = false;
+
+static bool canPlayNetTransitionSound() {
+  // F54: never interrupt sleep, OTA, active turn, speech, recording, or games
+  return !inCircadianSleep && !manualSleep && !otaInProgress &&
+         !busyProcessing && !startRecording && !kiwiIsOutputting() &&
+         !gamesIsActive();
+}
 
 void initOfflineBrain() {
   bool online = (WiFi.status() == WL_CONNECTED);
   wasOnline = online;
+  s_offlineBrainInited = true;
   if (!online) {
     Serial.println("[OFFLINE BRAIN] Wi-Fi offline - Offline Brain Active");
     addTerminalLog("[OFFLINE] Offline Brain Active");
@@ -28,6 +38,12 @@ void initOfflineBrain() {
 }
 
 void updateOfflineBrain() {
+  if (!s_offlineBrainInited) {
+    // F54: capture real initial Wi-Fi state so offline boot never triggers a false drop alert
+    initOfflineBrain();
+    lastConnectionCheckAt = millis();
+    return;
+  }
   uint32_t now = millis();
   if (now - lastConnectionCheckAt < 2000)
     return;
@@ -41,7 +57,7 @@ void updateOfflineBrain() {
     Serial.println(
         "[OFFLINE BRAIN] Connection dropped -> Offline Mode Activated");
     addTerminalLog("[OFFLINE] Wi-Fi lost -> Offline Mode Active");
-    if (!inCircadianSleep && !manualSleep && !otaInProgress)
+    if (canPlayNetTransitionSound())
       soundPetSparkle();
   }
   // Transition from OFFLINE to ONLINE
@@ -49,7 +65,7 @@ void updateOfflineBrain() {
     wasOnline = true;
     Serial.println("[OFFLINE BRAIN] Wi-Fi reconnected!");
     addTerminalLog("[NET] Wi-Fi reconnected!");
-    if (!inCircadianSleep && !manualSleep && !otaInProgress)
+    if (canPlayNetTransitionSound())
       soundPetSparkle();
   }
 }
@@ -58,10 +74,11 @@ void handleOfflineBuddyTap() {
   Serial.println("[OFFLINE BRAIN] Triggering instant offline Desk Buddy gesture!");
   addTerminalLog("[OFFLINE] Desk Buddy Gesture");
 
-  // Cycle cleanly across all 7 living-pet cameos + favorite emotes (zero repeats)
+  // Cycle cleanly across all living-pet cameos + 3 favorite emotes (zero repeats)
+  static constexpr uint8_t kOfflineCycleCount = (uint8_t)((CAMEO_COUNT - 1) + 3);
   static uint8_t s_offlineIdx = 0;
   uint8_t pick = s_offlineIdx;
-  s_offlineIdx = (s_offlineIdx + 1) % 10;
+  s_offlineIdx = (uint8_t)((s_offlineIdx + 1) % kOfflineCycleCount);
 
   bool isCameo = false;
   if (pick < (CAMEO_COUNT - 1)) {

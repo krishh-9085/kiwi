@@ -28,10 +28,12 @@
 */
 
 #include "ai/shared/AiService.h"
+#include "core/KiwiLog.h"
 #include "behavior/state/BoredomBehavior.h"
 #include "behavior/state/CircadianEngine.h"
 #include "behavior/state/GreetingEngine.h"
 #include "behavior/state/HungerEngine.h"
+#include "integrations/AqiService.h"
 #include "behavior/interaction/InteractionManager.h"
 #include "behavior/interaction/OfflineBrain.h"
 #include "commands/actions/ActionExecutor.h"
@@ -45,12 +47,11 @@
 #include "face/FaceEngine.h"
 #include "face/emotions/MoodState.h"
 #include "face/screens/SleepyWakeAnim.h"
+#include "games/DinoGame.h"
 #include "hardware/audio/AudioEngine.h"
-#include "hardware/peripherals/KiwiUsbHid.h"
 #include "hardware/peripherals/RgbLed.h"
 #include "hardware/touch/TouchController.h"
 #include "hardware/wakeword/WakeWordEngine.h"
-#include "integrations/EmailService.h"
 #include "integrations/WeatherService.h"
 #include "memory/MemoryService.h"
 #include "net/WifiManager.h"
@@ -94,8 +95,11 @@ static const char *resetReasonName(esp_reset_reason_t r) {
 }
 
 static void initBootDiagnostics() {
+  greetingCaptureBootRtcStage();
   bootResetReason = resetReasonName(esp_reset_reason());
   Serial.printf("[BOOT] Reset reason: %s\n", bootResetReason.c_str());
+  Serial.printf("[BOOT] Previous greeting stage: %s reset=%s\n",
+                greetingGetPreviousRtcStageName(), bootResetReason.c_str());
 }
 
 static bool isCrashResetReason(esp_reset_reason_t r) {
@@ -173,6 +177,10 @@ void setup() {
 #endif
   bootStartAt = millis();
   Serial.begin(115200);
+  kiwiLogInit();
+  // Early power-off wake gate: returns immediately on normal boot; re-sleeps before init on short tap.
+  powerOffWakeGateEarly();
+  kiwiLogBootHeader(FIRMWARE_VERSION);
 #if ARDUINO_USB_CDC_ON_BOOT
 #if BOOT_SERIAL_WAIT_MS > 0
   uint32_t t0 = millis();
@@ -192,7 +200,6 @@ void setup() {
   Serial.println("  MYROBOT (KIWI) - MODULAR ARCHITECTURE   ");
   Serial.println("==========================================");
   initBootDiagnostics();
-  initUsbHid();
   if (psramFound()) {
     Serial.printf(
         "[PSRAM] Hardware 2MB PSRAM Initialized! Total: %u KB, Free: %u KB\n",
@@ -210,6 +217,8 @@ void setup() {
   initBase64Lookup();
   initOtaPendingCache();
   loadConfig();
+  loadWeatherCacheFromNvs();
+  loadAqiCacheFromNvs();
   powerInit();
 
   if (!initDisplay()) {
@@ -266,14 +275,15 @@ void setup() {
     Serial.println("[I2S] Audio initialization FAILED");
   } else {
     detectMicSlot();
-    if (!wakeFromDeepSleepWakeAnim && !suppressBootGreeting) {
-      playBootChime();
-    }
     Serial.printf("[I2S] Audio OK, heap=%u\n", (unsigned)ESP.getFreeHeap());
     // P2: Always initialize wake word engine at boot so it can be
     // enabled/disabled at runtime
     if (!wakeWordInit()) {
-      Serial.println("[WAKEWORD] Engine initialization FAILED at boot!");
+      Serial.println("[WAKEWORD] Engine initialization FAILED at boot; retrying in 2s...");
+      delay(2000);
+      if (!wakeWordInit()) {
+        Serial.println("[WAKEWORD] ERROR: Engine initialization retry FAILED!");
+      }
     }
   }
 #if BOOT_TIMING_LOG
@@ -351,6 +361,7 @@ static void updateBootFlow() {
   eyesInit(now);
   setEmotion(EMOTION_IDLE);
   markDisplayDirty();
+  kiwiLogBootReady("Hey Kiwi");
 }
 
 // ============================================================
@@ -431,20 +442,51 @@ static String buildBootGreeting(int hour, const String &ownerName) {
 // ============================================================
 // BOOT GREETING
 // ============================================================
+static std::atomic<bool> s_bootGreetingPending{true};
+bool isBootGreetingPending() {
+  return greetingsEnabled && s_bootGreetingPending.load(std::memory_order_acquire) &&
+         !isNightQuietTime() && (millis() - bootStartAt) < 25000UL;
+}
+
 static void checkBootGreeting() {
   static bool greetingTriggered = false;
+  static bool s_bootSuppressed = false;
+  static int s_suppressedDayKey = -1;
+  static int s_greetedDayKey = -1;
   if (suppressBootGreeting) {
-    greetingTriggered = true;
+    s_bootSuppressed = true;
+    s_bootGreetingPending.store(false, std::memory_order_release);
     suppressBootGreeting = false;
   }
-  if (greetingTriggered)
-    return;
   if (!bootCompleted)
     return;
-  if (!greetingsEnabled) {
-    greetingTriggered = true;
-    return;
+  // Item 0: allow next-day greeting without reboot even if previous day was suppressed
+  int hour = -1, minute = 0, wday = -1, dayKey = -1;
+  if (timeSynced) {
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 50)) {
+      hour = timeinfo.tm_hour;
+      minute = timeinfo.tm_min;
+      wday = timeinfo.tm_wday;
+      dayKey = (timeinfo.tm_year * 366) + timeinfo.tm_yday;
+    }
   }
+  if (s_bootSuppressed && dayKey >= 0) {
+    if (s_suppressedDayKey < 0) {
+      s_suppressedDayKey = dayKey;
+    } else if (dayKey != s_suppressedDayKey) {
+      s_bootSuppressed = false;
+      s_suppressedDayKey = -1;
+    }
+  }
+  if (dayKey >= 0 && s_greetedDayKey >= 0 && dayKey != s_greetedDayKey) {
+    greetingTriggered = false;
+  }
+  if (s_bootSuppressed || greetingTriggered)
+    return;
+  // F81: do not permanently consume greeting when disabled or during night quiet hours
+  if (!greetingsEnabled)
+    return;
   if (busyProcessing || startRecording || inCircadianSleep || manualSleep ||
       sleepyWakeIsActive() || sleepyFallAsleepIsActive() || showClockScreen ||
       showWeatherScreen || bannerActive || isRobotTimerActive() ||
@@ -463,16 +505,23 @@ static void checkBootGreeting() {
   if (!timeSynced && WiFi.status() == WL_CONNECTED && waitMs < 5500UL)
     return;
 
-  greetingTriggered = true;
-
-  int hour = -1, minute = 0, wday = -1;
-  if (timeSynced) {
-    struct tm timeinfo;
-    if (getLocalTime(&timeinfo, 50)) {
-      hour = timeinfo.tm_hour;
-      minute = timeinfo.tm_min;
-      wday = timeinfo.tm_wday;
+  if (isNightQuietTime()) {
+    static int s_lastNightSkipHour = -2;
+    if (s_lastNightSkipHour != hour) {
+      s_lastNightSkipHour = hour;
+      Serial.printf("[BOOT] Skipping boot greeting during night quiet hours (hour=%d)\n", hour);
     }
+    return;
+  }
+  if (dayKey >= 0 && s_greetedDayKey == dayKey) {
+    greetingTriggered = true;
+    return;
+  }
+
+  greetingTriggered = true;
+  s_bootGreetingPending.store(false, std::memory_order_release);
+  if (dayKey >= 0) {
+    s_greetedDayKey = dayKey;
   }
 
   String owner = getOwnerName();
@@ -491,6 +540,7 @@ void loop() {
     rgbLedUpdate();
   }
   serviceConfigManager();
+  dinoGameFlushHiScoreIfPending();
   servicePendingOta();
   pumpWeb();
   maintainWiFi();
@@ -513,14 +563,20 @@ void loop() {
   checkBootGreeting();
 
   checkCircadianSleep();
+  sleepLightServicePendingClose();
   powerUpdate();
-  checkGreetings();
+  if (!isSleepLightActive()) {
+    checkGreetings();
+    checkAqiAlert();
+  }
+  tickAqiLedRestore();
   updateTouch();
   checkRobotTimer();
   checkReminders();
-  checkEmailNotifications();
   updateOfflineBrain();
-  checkAutonomousBoredom();
+  if (!isSleepLightActive()) {
+    checkAutonomousBoredom();
+  }
   checkHungerBehavior();
   if (!uiTaskRunning) {
     updateIdleVariety();
@@ -539,21 +595,22 @@ void loop() {
     triggerPendingSleepAction();
   }
 
-  if (webQueuedQuestion.length() > 0 && !busyProcessing) {
-    powerNotifyActivity();
-    extendTempWakeIfActive(CIRCADIAN_TEMP_WAKE_MS);
-    String q = cleanTranscribedQuestion(webQueuedQuestion);
-    webQueuedQuestion = "";
-    if (q.length() == 0) {
-      setEmotion(EMOTION_IDLE);
-      robotStateDesc = "Ready";
-    } else {
-      busyProcessing = true;
-      lastLatRecMs = 0;
-      lastLatSttMs = 0;
-      lastProgressAt = millis();
-      cancelRequest = false;
-      lastTranscribedQuestion = q;
+  if (!busyProcessing) {
+    String rawWebQ;
+    if (dequeueWebQuestion(rawWebQ)) {
+      powerNotifyActivity();
+      extendTempWakeIfActive(CIRCADIAN_TEMP_WAKE_MS);
+      String q = cleanTranscribedQuestion(rawWebQ);
+      if (q.length() == 0) {
+        setEmotion(EMOTION_IDLE);
+        robotStateDesc = "Ready";
+      } else {
+        busyProcessing = true;
+        lastLatRecMs = 0;
+        lastLatSttMs = 0;
+        lastProgressAt = millis();
+        cancelRequest = false;
+        lastTranscribedQuestion = q;
       addTerminalLog("[WEB] Prompt received: \"" + q + "\"");
       setEmotion(EMOTION_THINKING);
       handleQuestion(q);
@@ -582,23 +639,42 @@ void loop() {
         setEmotion(EMOTION_IDLE);
       }
       if (!bargeInListen) {
-        spkEndSpeech();
-        wakeWordSuppressUntil(millis() + 1200UL);
+        if (!ttsIsAsyncActive()) {
+          spkEndSpeech();
+        }
+        wakeWordSuppressUntil(millis() + 400UL);
       }
       resyncTouch();
       busyProcessing = false;
+      }
+    }
+  }
+
+  // Safety clear if sttConnecting was set on detect and startRecording wasn't consumed within 4s
+  if (!busyProcessing && sttConnecting.load(std::memory_order_relaxed)) {
+    uint32_t wDet = wakeLastDetectAt.load(std::memory_order_relaxed);
+    if (wDet != 0 && (uint32_t)(millis() - wDet) > 4000UL) {
+      sttConnecting.store(false);
     }
   }
 
   if (startRecording && !busyProcessing) {
-    if (showClockScreen || showWeatherScreen || showEmailScreen) {
+    uint32_t wDet = wakeLastDetectAt.load();
+    if (wDet != 0) {
+      KLOG_DEBUG("[WAKE] detect->loop=%lums\n",
+                    (unsigned long)(millis() - wDet));
+    }
+    if (showClockScreen || showWeatherScreen) {
       showClockScreen = false;
       showWeatherScreen = false;
-      showEmailScreen = false;
       returnIdleAt = 0;
     }
     powerNotifyActivity();
+    powerSetCpuFreq(240);
     extendTempWakeIfActive(CIRCADIAN_TEMP_WAKE_MS);
+    Serial.printf("[HEAP] Turn start: free=%lu maxblk=%lu\n",
+                  (unsigned long)ESP.getFreeHeap(),
+                  (unsigned long)ESP.getMaxAllocHeap());
     startRecording = false;
     busyProcessing = true;
     lastProgressAt = millis();
@@ -612,18 +688,24 @@ void loop() {
 
     if (cancelRequest) {
       Serial.println("[ROBOT] Cancelled before recording");
+      wakeLastDetectAt.store(0);
+      sttConnecting.store(false);
       preWakeReset();
       setEmotion(EMOTION_IDLE);
       robotStateDesc = "Ready";
       resyncTouch();
       busyProcessing = false;
     } else if (WiFi.status() != WL_CONNECTED) {
+      wakeLastDetectAt.store(0);
+      sttConnecting.store(false);
       preWakeReset();
       handleOfflineBuddyTap();
     } else {
       SttCfg cfg = resolveStt();
       bool hasAltStt = (cfg.sarvam ? groqSttKey.length() : sttKey.length()) > 0;
       if (!cfg.key.length() && !hasAltStt) {
+        wakeLastDetectAt.store(0);
+        sttConnecting.store(false);
         robotStateDesc = "No STT API Key";
         addTerminalLog("[REC] Error: No STT API Key configured");
         Serial.println("[ROBOT] Top tap: No STT API Key configured!");
@@ -632,8 +714,11 @@ void loop() {
         showStatus("No STT API Key", "Add in Web Portal", 2500);
         setEmotion(EMOTION_IDLE);
         resyncTouch();
-        busyProcessing = false;
+        busyProcessing.store(false, std::memory_order_release);
       } else {
+        // F49: cap consecutive auto follow-up turns so reminders/boredom/greeting run
+        static constexpr int kMaxFollowUpTurns = 5;
+        int followUpTurns = 0;
         bool isFollowUpTurn = false;
         do {
           if (isFollowUpTurn) {
@@ -643,7 +728,9 @@ void loop() {
             lastUserInteractionAt = millis();
             powerNotifyActivity();
             extendTempWakeIfActive(CIRCADIAN_TEMP_WAKE_MS);
-            spkEndSpeech();
+            if (!ttsIsAsyncActive()) {
+              spkEndSpeech();
+            }
             preWakeReset();
             audioDrainRxDmaOnly();
             uint32_t settleAt = millis();
@@ -687,9 +774,14 @@ void loop() {
                   !showWeatherScreen && !showReminderScreen &&
                   !isRobotTimerRinging() && !isReminderRinging() &&
                   WiFi.status() == WL_CONNECTED) {
-                openFollowUp = true;
-                Serial.println("[ROBOT] Reply ended with '?' -> opening 4s "
-                               "soft follow-up");
+                if (followUpTurns < kMaxFollowUpTurns) {
+                  followUpTurns++;
+                  openFollowUp = true;
+                  Serial.printf("[ROBOT] Reply ended with '?' -> opening 4s soft follow-up (%d/%d)\n",
+                                followUpTurns, kMaxFollowUpTurns);
+                } else {
+                  Serial.println("[TURN] Follow-up cap reached, returning to idle");
+                }
               }
             }
           } else if (!cancelRequest) {
@@ -699,13 +791,13 @@ void loop() {
             if (isFollowUpTurn && (sttFail == "quiet" || sttFail == "empty" ||
                                    sttFail.length() == 0)) {
               // Silent exit when user skips answering the follow-up question
-              wakeWordSuppressUntil(millis() + 800UL);
+              wakeWordSuppressUntil(millis() + 400UL);
               setEmotion(EMOTION_IDLE);
               robotStateDesc = "Ready";
             } else if (sttFail == "quiet" || sttFail == "empty") {
               // Siri / Alexa style: background noise or no meaningful words ->
               // silently cancel, return to idle, and cool off briefly
-              wakeWordSuppressUntil(millis() + 1200UL);
+              wakeWordSuppressUntil(millis() + 400UL);
               setEmotion(EMOTION_IDLE);
               robotStateDesc = "Ready";
             } else if (sttFail == "no API key") {
@@ -744,45 +836,70 @@ void loop() {
           }
           isFollowUpTurn = openFollowUp;
         } while (isFollowUpTurn && !cancelRequest);
-        bool wasCancelled = cancelRequest;
-        bool bargeInListen = startRecording;
-        cancelRequest = false;
-        if (wasCancelled) {
-          pendingSleepAction = false;
-          returnIdleAt = 0;
-          wakeWordReset();
-          if (bargeInListen) {
-            toneStop();
-            setEmotion(EMOTION_LISTENING);
-            robotStateDesc = "Listening...";
-            Serial.println(
-                "[ROBOT] Barge-in during speech -> Immediate listening");
-          } else {
-            setEmotion(EMOTION_IDLE);
-            robotStateDesc = "Ready";
-            toneStop();
-            spkEndSpeech();
-            Serial.println("[ROBOT] Cancelled - returning to Ready");
+        auto endTurnCleanup = [&](bool wasCancelled, bool bargeInListen) {
+          cancelRequest = false;
+          if (wasCancelled) {
+            pendingSleepAction = false;
+            returnIdleAt = 0;
+            wakeWordReset();
+            if (bargeInListen) {
+              toneStop();
+              setEmotion(EMOTION_LISTENING);
+              robotStateDesc = "Listening...";
+              Serial.println(
+                  "[ROBOT] Barge-in during speech -> Immediate listening");
+            } else {
+              setEmotion(EMOTION_IDLE);
+              robotStateDesc = "Ready";
+              toneStop();
+              if (!ttsIsAsyncActive()) {
+                spkEndSpeech();
+              }
+              Serial.println("[ROBOT] Cancelled - returning to Ready");
+            }
+          } else if (pendingSleepAction) {
+            triggerPendingSleepAction();
+          } else if (returnIdleAt == 0 && emotionAutoReturnAt == 0 &&
+                     !manualSleep && !inCircadianSleep &&
+                     !sleepyFallAsleepIsActive() && !isKiwiHungry() &&
+                     !isKiwiAngry()) {
+            if (didLastTurnEndWithQuestion()) {
+              setEmotion(EMOTION_CURIOUS);
+              returnIdleAt = millis() + 1600UL;
+            } else {
+              setEmotion(EMOTION_IDLE);
+            }
           }
-        } else if (pendingSleepAction) {
-          triggerPendingSleepAction();
-        } else if (returnIdleAt == 0 && emotionAutoReturnAt == 0 &&
-                   !manualSleep && !inCircadianSleep &&
-                   !sleepyFallAsleepIsActive() && !isKiwiHungry() &&
-                   !isKiwiAngry()) {
-          if (didLastTurnEndWithQuestion()) {
-            setEmotion(EMOTION_CURIOUS);
-            returnIdleAt = millis() + 1600UL;
-          } else {
-            setEmotion(EMOTION_IDLE);
+          if (!bargeInListen) {
+            uint32_t spkWaitStart = millis();
+            while ((ttsIsAsyncActive() || !spkIsOwnerNone()) &&
+                   (uint32_t)(millis() - spkWaitStart) < 2000UL) {
+              serviceUi();
+              delay(5);
+            }
+            if (!ttsIsAsyncActive() && !spkIsOwnerNone()) {
+              spkEndSpeech();
+            }
+            uint32_t endMaxBlk = ESP.getMaxAllocHeap();
+            if (endMaxBlk < KIWI_VOICE_MIN_MAXBLK) {
+              closeFishTlsIfLowHeap();
+              uint32_t afterFishMaxBlk = ESP.getMaxAllocHeap();
+              if (afterFishMaxBlk < KIWI_VOICE_MIN_MAXBLK) {
+                closeIdleGeminiTls();
+              }
+            } else if (!isSleepLightActive()) {
+              prewarmVoiceTlsSequentialAsync();
+            }
+            wakeWordSuppressUntil(millis() + 400UL);
           }
-        }
-        if (!bargeInListen) {
-          spkEndSpeech();
-          wakeWordSuppressUntil(millis() + 1200UL);
-        }
-        resyncTouch();
-        busyProcessing = false;
+          powerMarkVoiceTurnEnded();
+          Serial.printf("[HEAP] Turn end: free=%lu maxblk=%lu\n",
+                        (unsigned long)ESP.getFreeHeap(),
+                        (unsigned long)ESP.getMaxAllocHeap());
+          resyncTouch();
+          busyProcessing.store(false, std::memory_order_release);
+        };
+        endTurnCleanup(cancelRequest, startRecording);
       }
     }
   }
@@ -811,12 +928,11 @@ void loop() {
       !busyProcessing) {
     returnIdleAt = 0;
     robotStateDesc = "Ready";
-    if (!showClockScreen && !showWeatherScreen && !showEmailScreen)
+    if (!showClockScreen && !showWeatherScreen)
       setEmotion(EMOTION_IDLE);
   }
 
-#if !defined(KIWI_DISABLE_SERIAL_LOGS) || !KIWI_DISABLE_SERIAL_LOGS
-  // Heap monitor: log every 10s, warn once if max alloc drops below 20KB
+  // Heap monitor & gentle recovery (runs even when serial logs are disabled)
   static uint32_t lastHeapCheck = 0;
   static bool lowMemWarned = false;
   if (millis() - lastHeapCheck > 10000UL) {
@@ -824,43 +940,78 @@ void loop() {
     moodSavePersistent(false);
     uint32_t freeH = ESP.getFreeHeap();
     uint32_t maxAlloc = ESP.getMaxAllocHeap();
+#if !defined(KIWI_DISABLE_SERIAL_LOGS) || !KIWI_DISABLE_SERIAL_LOGS
     if (currentLogLevel >= LOG_LEVEL_DEBUG) {
       Serial.printf("[HEAP] Free: %u, MaxAlloc: %u\n", (unsigned)freeH,
                     (unsigned)maxAlloc);
     }
-    if (maxAlloc < 20480UL) {
+#endif
+    if (maxAlloc < KIWI_VOICE_MIN_MAXBLK) {
+      static uint32_t s_lastHeapRecoverAt = 0;
+      uint32_t hNow = millis();
+#if !defined(KIWI_DISABLE_SERIAL_LOGS) || !KIWI_DISABLE_SERIAL_LOGS
       if (!lowMemWarned) {
-        Serial.printf("[HEAP] WARNING: Low memory! MaxAlloc below 20KB (%u "
+        Serial.printf("[HEAP] WARNING: Low memory! MaxAlloc below 12KB (%u "
                       "bytes, free %u bytes)\n",
                       (unsigned)maxAlloc, (unsigned)freeH);
         lowMemWarned = true;
+      }
+#endif
+      // F81: gentle recovery when idle (cooldown 30s, never interrupt active voice)
+      if (!busyProcessing && !startRecording && !isSpeechPlaying() &&
+          !ttsIsAsyncActive() && !isLlmStreamActive() &&
+          (s_lastHeapRecoverAt == 0 || (uint32_t)(hNow - s_lastHeapRecoverAt) >= 30000UL)) {
+        s_lastHeapRecoverAt = hNow;
+        closeFishTlsIfLowHeap();
+        bool closedGem = false;
+        if (ESP.getMaxAllocHeap() < KIWI_VOICE_MIN_MAXBLK) {
+          closedGem = closeIdleGeminiTls();
+        }
+#if !defined(KIWI_DISABLE_SERIAL_LOGS) || !KIWI_DISABLE_SERIAL_LOGS
+        Serial.printf("[HEAP] Recovery ran (closedGemini=%d free=%u maxblk=%u)\n",
+                      closedGem ? 1 : 0, (unsigned)ESP.getFreeHeap(),
+                      (unsigned)ESP.getMaxAllocHeap());
+#else
+        (void)closedGem;
+#endif
       }
     } else {
       lowMemWarned = false;
     }
   }
-#endif
 
   // Serial console commands for live wake word tuning & diagnostics (zero-heap
   // fixed buffer)
   while (Serial.available()) {
     static char s_serialCmdBuf[129];
     static size_t s_serialCmdLen = 0;
+    static bool s_serialCmdTruncated = false;
     char c = (char)Serial.read();
     if (c == '\n' || c == '\r') {
+      if (s_serialCmdTruncated) {
+        Serial.println("[SERIAL] WARN: command exceeded 128 bytes and was truncated");
+        s_serialCmdTruncated = false;
+      }
       if (s_serialCmdLen > 0) {
         s_serialCmdBuf[s_serialCmdLen] = '\0';
         String cmd(s_serialCmdBuf);
         cmd.trim();
         if (cmd.length() > 0) {
-          wakeWordProcessSerialCommand(cmd);
+          if (!kiwiLogProcessSerialCommand(cmd)) {
+            wakeWordProcessSerialCommand(cmd);
+          }
         }
         s_serialCmdLen = 0;
       }
     } else if (s_serialCmdLen < sizeof(s_serialCmdBuf) - 1) {
       s_serialCmdBuf[s_serialCmdLen++] = c;
+    } else {
+      s_serialCmdTruncated = true;
     }
   }
+
+  powerApplyPendingCpuFreq();
+  oledServiceDeferredRecovery();
 
   if (!busyProcessing && !startRecording && !isSpeechPlaying() &&
       !isTonePlaying() && !otaInProgress) {

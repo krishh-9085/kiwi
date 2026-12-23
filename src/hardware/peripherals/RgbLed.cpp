@@ -109,9 +109,16 @@ void rgbLedInit() {
                 (unsigned)s_brightness.load());
 }
 
+static std::atomic<uint32_t> s_pendingBrSaveAt{0};
+
 void rgbLedSetEnabled(bool en) {
   rgbLedEnabled = en;
   if (!en) {
+    // H26: clear stale override color on disable so re-enable resumes normal color
+    portENTER_CRITICAL(&s_rgbStateMux);
+    s_overrideActive = false;
+    s_overrideR = s_overrideG = s_overrideB = 0;
+    portEXIT_CRITICAL(&s_rgbStateMux);
     rgbLedShow(0, 0, 0);
   }
 }
@@ -123,11 +130,9 @@ bool rgbLedIsEnabled() {
 void rgbLedSetBrightness(uint8_t b) {
   uint8_t prev = s_brightness.exchange(b);
   if (prev != b) {
-    Preferences prefs;
-    if (prefs.begin("kiwi_led", false)) {
-      prefs.putUChar("br", b);
-      prefs.end();
-    }
+    // H26: defer NVS write by 3s to prevent flash wear/stall on slider spam
+    uint32_t saveAt = millis() + 3000UL;
+    s_pendingBrSaveAt.store(saveAt == 0 ? 1 : saveAt, std::memory_order_release);
   }
 }
 
@@ -143,7 +148,7 @@ void rgbLedSetOverride(uint8_t r, uint8_t g, uint8_t b) {
   s_overrideB = b;
   portEXIT_CRITICAL(&s_rgbStateMux);
 
-  if (!rgbLock(50))
+  if (!rgbLock(2))
     return;
   uint8_t br = s_brightness.load();
   bool en = rgbLedEnabled.load();
@@ -180,7 +185,7 @@ void rgbLedGetOverrideColor(uint8_t &r, uint8_t &g, uint8_t &b) {
 }
 
 void rgbLedShow(uint8_t r, uint8_t g, uint8_t b) {
-  if (!rgbLock(50))
+  if (!rgbLock(2))
     return;
   uint8_t br = s_brightness.load();
   bool en = rgbLedEnabled.load();
@@ -196,6 +201,20 @@ void rgbLedShow(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 void rgbLedUpdate() {
+  // H26: flush deferred RGB brightness save outside rgbLock
+  uint32_t brSaveAt = s_pendingBrSaveAt.load(std::memory_order_acquire);
+  if (brSaveAt != 0 && (int32_t)(millis() - brSaveAt) >= 0) {
+    s_pendingBrSaveAt.store(0, std::memory_order_release);
+    Preferences prefs;
+    if (prefs.begin("kiwi_led", false)) {
+      if (prefs.putUChar("br", s_brightness.load()) != 1) {
+        Serial.println("[NVS] WARN: rgb brightness save failed");
+      }
+      prefs.end();
+    } else {
+      Serial.println("[NVS] WARN: kiwi_led open failed for brightness save");
+    }
+  }
   if (!rgbLock(0))
     return;
   if (!rgbLedEnabled.load()) {
@@ -364,7 +383,6 @@ void rgbLedUpdate() {
         break;
       }
 
-      case EMOTION_PETTED:
       case EMOTION_HEARTS:
       case EMOTION_CUTE:
       case EMOTION_SHY:
@@ -390,6 +408,15 @@ void rgbLedUpdate() {
         targetB = 10.0f;
         breathScale = 0.35f + 0.20f * periodicSin(now, 2800UL);
         break;
+      case EMOTION_SHIVER: {
+        // Pale blue with soft fast flicker
+        float flick = 0.72f + 0.28f * sinf((float)(now % 60000UL) * 0.042f);
+        targetR = 110.0f * flick;
+        targetG = 175.0f * flick;
+        targetB = 255.0f * flick;
+        breathScale = 0.85f + 0.15f * flick;
+        break;
+      }
 
       case EMOTION_ANGRY:
       case EMOTION_EVIL:

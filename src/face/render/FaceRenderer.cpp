@@ -39,6 +39,32 @@ static bool speakLookingAtUser = true;
 static float s_animOffX = 0.0f, s_animOffY = 0.0f, s_animSc = 1.0f;
 static float s_animTilt = 0.0f;
 
+// Once-per-frame smoothed touch-hold pupil dip->dilate state (shared by both eyes)
+static float s_holdScale = 1.0f;
+static float s_holdDip = 0.0f;
+static float s_holdGrow = 0.0f;
+static bool s_holdActive = false;
+static bool s_holdDipDone = false;
+static uint32_t s_holdStartAt = 0;
+static float s_holdDipEndProg = 0.0f;
+static bool s_holdFullLatched = false;
+static uint32_t s_holdSmileUntil = 0;
+
+float getFaceHoldScale() { return s_holdScale; }
+float getFaceHoldDip() { return s_holdDip; }
+float getFaceHoldGrow() { return s_holdGrow; }
+
+float getFaceHoldSmileAmount(uint32_t now) {
+  if (s_holdSmileUntil == 0)
+    return 0.0f;
+  int32_t rem = (int32_t)(s_holdSmileUntil - now);
+  if (rem <= 0) {
+    s_holdSmileUntil = 0;
+    return 0.0f;
+  }
+  return clampf((float)rem / 350.0f, 0.0f, 1.0f);
+}
+
 void drawFace(float soundLevel) {
   if (!oledOK)
     return;
@@ -76,6 +102,70 @@ void drawFace(float soundLevel) {
   lastRenderAt = now;
   dt = clampf(dt, 0.001f, 0.08f);
 
+  // Update touch-hold pupil dip->dilate once per frame (never per eye).
+  {
+    float rawProg = clampf(getTopTouchHoldProgress(), 0.0f, 1.0f);
+    float targetScale = 1.0f;
+    float targetDip = 0.0f;
+    float targetGrow = 0.0f;
+    float tau = 0.180f;
+
+    if (rawProg > 0.0f) {
+      if (!s_holdActive) {
+        s_holdActive = true;
+        s_holdStartAt = now;
+        s_holdDipDone = false;
+        s_holdDipEndProg = 0.0f;
+        s_holdFullLatched = false;
+      }
+      uint32_t elapsed = (uint32_t)(now - s_holdStartAt);
+      if (elapsed < 200UL) {
+        // Time-based DIP phase: crisp shrink to 0.60 within ~120ms, hold to 200ms
+        targetScale = 0.60f;
+        targetDip = 1.0f;
+        targetGrow = 0.0f;
+        tau = 0.040f;
+      } else {
+        // GROW phase: remap remaining progress after dip end to 0..1
+        if (!s_holdDipDone) {
+          s_holdDipDone = true;
+          s_holdDipEndProg = clampf(rawProg, 0.0f, 0.99f);
+        }
+        float denom = fmaxf(0.01f, 1.0f - s_holdDipEndProg);
+        float growT = clampf((rawProg - s_holdDipEndProg) / denom, 0.0f, 1.0f);
+        float e = (growT > 0.0f) ? powf(growT, 0.85f) : 0.0f;
+        targetScale = 0.60f + 0.78f * e; // 0.60 -> 1.38
+        targetDip = 0.0f;
+        targetGrow = e;
+        tau = 0.050f;
+      }
+
+      if (rawProg >= 0.999f && !s_holdFullLatched) {
+        s_holdFullLatched = true;
+        triggerTouchBlink(now);
+        s_holdSmileUntil = now + 350UL;
+      }
+    } else {
+      s_holdActive = false;
+      s_holdDipDone = false;
+      s_holdDipEndProg = 0.0f;
+      s_holdFullLatched = false;
+    }
+
+    float k = 1.0f - expf(-dt / tau);
+    s_holdScale += (targetScale - s_holdScale) * k;
+    s_holdDip += (targetDip - s_holdDip) * k;
+    s_holdGrow += (targetGrow - s_holdGrow) * k;
+    if (rawProg <= 0.0f) {
+      if (fabsf(s_holdScale - 1.0f) < 0.008f)
+        s_holdScale = 1.0f;
+      if (s_holdDip < 0.01f)
+        s_holdDip = 0.0f;
+      if (s_holdGrow < 0.01f)
+        s_holdGrow = 0.0f;
+    }
+  }
+
   static bool s_snapped = false;
   if (rs.tweenMs <= 0 || skinChanged) {
     faceNow = rs.tgt;
@@ -93,7 +183,10 @@ void drawFace(float soundLevel) {
   } else {
     s_snapped = false;
     onEmotionMotionChange(rs.emotion, now);
-    float speedScale = clampf(220.0f / (float)rs.tweenMs, 0.35f, 2.5f);
+    float effTweenMs = (rs.emotion == EMOTION_LISTENING && rs.tweenMs > 110)
+                           ? 110.0f
+                           : (float)rs.tweenMs;
+    float speedScale = clampf(220.0f / effTweenMs, 0.35f, 2.5f);
     stepFaceMotion(rs, clampf(dt * speedScale, 0.001f, 0.09f));
   }
 
@@ -247,38 +340,85 @@ void drawFace(float soundLevel) {
     tx += gazeMicroX; // involuntary micro-saccades
     ty += gazeMicroY;
   }
+  // Track thinking -> speaking exit for brief center gaze + small nod (no hard cut)
+  static Emotion s_prevRenderEm = EMOTION_IDLE;
+  static uint32_t s_exitNodUntil = 0;
+  static ThinkMood s_lastThinkMood = THINK_RECALL;
+  static uint32_t s_thinkNextSaccadeAt = 0;
+  static float s_thinkFixX = 0.0f;
+  static float s_thinkFixY = 0.0f;
+  static uint8_t s_thinkSaccadeStep = 0;
+
   if (rs.emotion == EMOTION_THINKING) {
-    // Upward-side drift modulated by smooth low-frequency noise (0.2-0.4 Hz)
-    float tTh = (float)(now % 600000UL) * 0.001f;
-    float nX = noise1D(tTh * 0.30f + 5.0f);
-    float nY = noise1D(tTh * 0.24f + 19.0f);
-    switch (rs.thinkMood) {
-    case THINK_CURIOUS_LEFT:
-      tx = -2.8f + nX * 0.60f;
-      ty = -4.0f + nY * 0.45f;
-      break;
-    case THINK_DEEP_CALCULATE:
-      tx = 1.2f + nX * 1.45f;
-      ty = -2.8f + nY * 0.45f;
-      break;
-    case THINK_RECALL_SKY:
-      tx = 1.4f + nX * 0.95f;
-      ty = -4.8f + nY * 0.40f;
-      break;
-    case THINK_PUZZLED_TILT:
-      tx = -2.2f + nX * 0.85f;
-      ty = -3.4f + nY * 0.45f;
-      break;
-    case THINK_AHA_BREW:
-      tx = 2.8f + nX * 0.70f;
-      ty = -3.6f + nY * 0.40f;
-      break;
-    case THINK_QUIZZICAL_RIGHT:
-    default:
-      tx = 2.4f + nX * 0.65f;
-      ty = -3.8f + nY * 0.45f;
-      break;
+    maybeMorphThinkMood(now);
+  }
+  if (s_prevRenderEm == EMOTION_THINKING && rs.emotion == EMOTION_SPEAKING) {
+    s_exitNodUntil = now + 220UL;
+    tx = 0.0f;
+    ty = 0.0f;
+  }
+  if (rs.emotion == EMOTION_THINKING) {
+    bool enteredOrMorphed = (s_prevRenderEm != EMOTION_THINKING) ||
+                            (rs.thinkMood != s_lastThinkMood);
+    s_lastThinkMood = rs.thinkMood;
+    if (enteredOrMorphed || (int32_t)(now - s_thinkNextSaccadeAt) >= 0) {
+      s_thinkSaccadeStep++;
+      uint32_t holdMs = (uint32_t)random(700, 1401);
+      float jitX = (float)random(-7, 8) * 0.1f;
+      float jitY = (float)random(-5, 6) * 0.1f;
+      switch (rs.thinkMood) {
+      case THINK_RECALL:
+        // Gaze up-left (memory recall)
+        s_thinkFixX = -3.8f + jitX;
+        s_thinkFixY = -4.2f + jitY;
+        break;
+      case THINK_IMAGINE:
+        // Gaze up-right (imagination)
+        s_thinkFixX = 3.8f + jitX;
+        s_thinkFixY = -4.0f + jitY;
+        break;
+      case THINK_CALCULATE:
+        // Gaze up scanning left-right (saccades)
+        s_thinkFixX = (s_thinkSaccadeStep & 1) ? -4.6f : 4.6f;
+        s_thinkFixY = -3.4f + jitY * 0.5f;
+        holdMs = (uint32_t)random(420, 760);
+        break;
+      case THINK_DEEP_SQUEEZE:
+        // Gaze up-center
+        s_thinkFixX = jitX * 0.5f;
+        s_thinkFixY = -4.2f + jitY * 0.5f;
+        break;
+      case THINK_HMM:
+        // Gaze up-left
+        s_thinkFixX = -3.4f + jitX;
+        s_thinkFixY = -3.8f + jitY;
+        break;
+      case THINK_HMM_MIRROR:
+        // Gaze up-right
+        s_thinkFixX = 3.4f + jitX;
+        s_thinkFixY = -3.8f + jitY;
+        break;
+      case THINK_SMUG_IDEA:
+        // Gaze side-up right
+        s_thinkFixX = 4.2f + jitX * 0.7f;
+        s_thinkFixY = -2.8f + jitY * 0.6f;
+        break;
+      case THINK_PUZZLED:
+      default:
+        // Gaze up-left then back to up-center
+        if (s_thinkSaccadeStep & 1) {
+          s_thinkFixX = -3.4f + jitX * 0.6f;
+          s_thinkFixY = -3.8f + jitY * 0.5f;
+        } else {
+          s_thinkFixX = jitX * 0.5f;
+          s_thinkFixY = -2.8f + jitY * 0.5f;
+        }
+        break;
+      }
+      s_thinkNextSaccadeAt = now + holdMs;
     }
+    tx = s_thinkFixX;
+    ty = s_thinkFixY;
   } else if (rs.emotion == EMOTION_LISTENING) {
     // Attentive centered gaze with subtle micro-saccades so eyes feel alive
     if (soundLevelIsSpeechLocked()) {
@@ -387,6 +527,14 @@ void drawFace(float soundLevel) {
     eyeOffset += cameo.eyePerk;
   }
 
+  s_prevRenderEm = rs.emotion;
+  if (s_exitNodUntil != 0 && (int32_t)(s_exitNodUntil - now) > 0) {
+    float p = (float)(s_exitNodUntil - now) / 220.0f;
+    offY += sinf(p * PI_F) * 2.0f;
+  } else if (s_exitNodUntil != 0) {
+    s_exitNodUntil = 0;
+  }
+
   // Smooth per-emotion body offsets & tilt so emotion changes glide seamlessly
   const float kPose = 1.0f - expf(-9.5f * dt);
   s_animOffX = approachK(s_animOffX, offX, kPose);
@@ -397,6 +545,22 @@ void drawFace(float soundLevel) {
   offY = s_animOffY;
   sc = s_animSc;
   spkTilt = s_animTilt;
+
+  // High-frequency tremble offsets are applied as direct integer px to eyes/mouth
+  // after sclera calculation so the 0.45 parallax factor never damps them.
+  int trembleX = 0;
+  int trembleY = 0;
+  if (rs.emotion == EMOTION_NERVOUS) {
+    float jitter = ((now / 40) & 1) ? 1.5f : -1.5f;
+    trembleX = iround(redMot ? (jitter * 0.6f) : jitter);
+  } else if (rs.emotion == EMOTION_SHIVER) {
+    float env = clampf((float)(now - rs.emotionStartedAt) / 120.0f, 0.0f, 1.0f);
+    float tSec = (float)(now % 60000UL) * 0.001f;
+    float shX = sinf(tSec * 47.1239f) * (redMot ? 1.0f : 2.0f) * env; // ~7.5 Hz
+    float shY = redMot ? 0.0f : (sinf(tSec * 34.5575f + 1.1f) * 1.0f * env); // ~5.5 Hz
+    trembleX = iround(shX);
+    trembleY = iround(shY);
+  }
 
   // ---- Eye geometry -----------------------------------------------------
   float openL = clampf(eyeOpenAmtL, 0.0f, 1.0f);
@@ -458,18 +622,27 @@ void drawFace(float soundLevel) {
       redMot ? 0
              : iround(faceNow.headTilt + spkTilt + headFollowTilt +
                       microTiltNoise + blinkTilt);
-  int cy = iround(faceNow.y + scleraShiftY);
+  int cy = iround(faceNow.y + scleraShiftY) + trembleY;
   int cyL = cy - tiltPx - (cameo.active ? iround(cameo.closeAmtL * 2.5f) : 0);
   int cyR = cy + tiltPx - (cameo.active ? iround(cameo.closeAmtR * 2.5f) : 0);
   int convPx = cameo.active ? iround(cameo.eyeConvergence) : 0;
-  int cxL = 64 - gap + scleraShiftX + convPx;
-  int cxR = 64 + gap + scleraShiftX - convPx;
+  int cxL = 64 - gap + scleraShiftX + convPx + trembleX;
+  int cxR = 64 + gap + scleraShiftX - convPx + trembleX;
 
   float hLf = hBaseReact * openL * s_spkScaleL;
   float hRf = hBaseReact *
               clampf(faceNow.hR * (cameo.active ? cameo.hRScale : 1.0f), 0.1f,
-                     2.0f) *
+                     3.5f) *
               openR * s_spkScaleR;
+  if (rs.emotion == EMOTION_THINKING && !redMot) {
+    // Non-periodic subtle squeeze pulse on the smaller eye
+    float pulse = noise1D(tNoiseSec * 0.55f + 13.7f) * 0.08f;
+    if (hLf < hRf) {
+      hLf = fmaxf(5.0f, hLf * (1.0f + pulse));
+    } else if (hRf < hLf) {
+      hRf = fmaxf(5.0f, hRf * (1.0f + pulse));
+    }
+  }
   if (cameo.active) {
     if (cameo.closeAmtL > 0.001f)
       hLf += (5.0f - hLf) * clampf(cameo.closeAmtL, 0.0f, 1.0f);
@@ -627,18 +800,29 @@ void drawFace(float soundLevel) {
   (void)faceNow.blush;
 
   // ---- Mouth (hidden completely in EMO-style EMOTION_SINGING so big mic shines)
-  int mx = 64 + iround((headLagX + offX) * 0.35f);
+  int mx = 64 + iround((headLagX + offX) * 0.35f) + trembleX;
+  if (rs.emotion == EMOTION_THINKING) {
+    if (rs.thinkMood == THINK_RECALL)
+      mx -= 4; // Mouth pulled to the left side on Recall
+    else if (rs.thinkMood == THINK_HMM_MIRROR)
+      mx += 4; // Mouth pulled to the right side on Hmm Mirror
+  }
   int myBase =
-      50 + iround(clampf(offY * 0.45f + headLagY * 0.20f, -2.0f, 2.0f));
+      50 + iround(clampf(offY * 0.45f + headLagY * 0.20f, -2.0f, 2.0f)) + trembleY;
   renderMouthBlock(rs, cameo, isSingingMood, speechActive, mx, myBase,
                    s_mouthMorphGain, now, dt);
 
-  // WHISPER cupped-hand prop on viewer's right side of mouth (slide-in 150ms, speech bob)
-  static uint32_t s_whisperEnterAt = 0;
-  if (rs.emotion == EMOTION_WHISPER) {
-    if (s_whisperEnterAt == 0)
-      s_whisperEnterAt = now;
-    float p = clampf((float)(now - s_whisperEnterAt) / 150.0f, 0.0f, 1.0f);
+  // WHISPER cupped-hand prop on viewer's right side of mouth (slide-in 150ms, slide-out 150ms, speech bob)
+  static float s_whisperHandP = 0.0f;
+  const float whisperTarget = (rs.emotion == EMOTION_WHISPER) ? 1.0f : 0.0f;
+  const float whisperStep = dt / 0.150f;
+  if (s_whisperHandP < whisperTarget) {
+    s_whisperHandP = fminf(1.0f, s_whisperHandP + whisperStep);
+  } else if (s_whisperHandP > whisperTarget) {
+    s_whisperHandP = fmaxf(0.0f, s_whisperHandP - whisperStep);
+  }
+  if (s_whisperHandP > 0.001f) {
+    float p = s_whisperHandP;
     int slide = (int)lroundf((1.0f - p) * 14.0f);
     int bob = speechActive ? (int)lroundf(swing(now, 240.0f) * 1.0f) : 0;
     int hx = mx + 10 + slide;
@@ -653,8 +837,6 @@ void drawFace(float soundLevel) {
     // Dark finger separator lines
     display.drawFastVLine(hx + 4, hy, 5, SSD1306_BLACK);
     display.drawFastVLine(hx + 7, hy + 1, 4, SSD1306_BLACK);
-  } else {
-    s_whisperEnterAt = 0;
   }
 
   const int eyeLeftOuter = cxL - wL / 2;

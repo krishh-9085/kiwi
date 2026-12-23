@@ -1,5 +1,13 @@
 # Kiwi Emotion & Animation Rework Plan
 
+> **Status:** Implemented (historical design plan). Current source paths:
+> - `src/face/FaceExpressions.cpp` / `.h` -> `src/face/emotions/FaceExpressions.cpp` / `.h`
+> - `src/face/FaceRenderer.cpp` -> `src/face/render/FaceRenderer.cpp`
+> - `src/face/FaceIdle.cpp` -> `src/face/idle/FaceIdle.cpp`
+> - `src/face/MoodState.cpp` / `.h` -> `src/face/emotions/MoodState.cpp` / `.h`
+> - `src/hardware/AudioEngine.cpp` -> `src/hardware/audio/AudioEngine.h` (+ `AudioI2sDriver.cpp`, `AudioTonePlayer.cpp`, `AudioSoundEffects.cpp`)
+> - `src/ai/AiLlmService.cpp` / `AiTtsService.cpp` / `AiTextTools.cpp` -> `src/ai/llm/AiLlmService.cpp`, `src/ai/tts/AiTtsService.cpp`, `src/ai/shared/AiTextTools.cpp`
+
 ## 1. Current Architecture Summary
 
 ### Core Execution & Timing

@@ -196,8 +196,22 @@ void sleepyWakeStart(bool shortUserWake) {
   s_wakeShowMouth = showMouth.load();
   s_wakeLastDrawAt = 0;
   s_wakeLastSig = 0;
+  bool shortM = s_wakeShortMode;
+  bool redM = s_wakeReduced;
   portEXIT_CRITICAL(&s_sleepyMux);
-  soundPetSleepy();
+  if (redM) {
+    scheduleSoundAt(now + 250UL, soundWakeBell, "wake_bell", 2);
+  } else if (shortM) {
+    if (yawnSound) {
+      scheduleSoundAt(now + 200UL, soundYawn, "wake_yawn", 2);
+    }
+    scheduleSoundAt(now + 1850UL, soundWakeBell, "wake_bell", 2);
+  } else {
+    if (yawnSound) {
+      scheduleSoundAt(now + 300UL, soundYawn, "wake_yawn", 2);
+    }
+    scheduleSoundAt(now + 6500UL, soundWakeBell, "wake_bell", 2);
+  }
 }
 
 bool sleepyWakeIsActive() {
@@ -215,6 +229,7 @@ void sleepyWakeCancel() {
   s_wakeGen++;
   portEXIT_CRITICAL(&s_sleepyMux);
   if (wasActive) {
+    cancelScheduledSounds();
     rgbLedClearOverride();
     updateDisplayBrightnessMode();
   }
@@ -382,7 +397,6 @@ void sleepyFallAsleepStart() {
   s_fallLastDrawAt = 0;
   s_fallLastSig = 0;
   portEXIT_CRITICAL(&s_sleepyMux);
-  soundPetSleepy();
 }
 
 bool sleepyFallAsleepIsActive() {
@@ -401,6 +415,7 @@ void sleepyFallAsleepCancel() {
   s_fallGen++;
   portEXIT_CRITICAL(&s_sleepyMux);
   if (wasActive) {
+    cancelScheduledSounds();
     rgbLedClearOverride();
     updateDisplayBrightnessMode();
   }

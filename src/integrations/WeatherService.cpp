@@ -1,9 +1,13 @@
 #include "integrations/WeatherService.h"
+#include "power/PowerManager.h"
 #include "ai/shared/AiTransport.h"
 #include "config/NetworkConfig.h"
 #include "config/RootCaBundle.h"
+#include "core/NvsHelpers.h"
 #include "core/Timing.h"
-#include "face/core/FaceDisplay.h"
+#include <time.h>
+#include "games/GamesMenu.h"
+#include "hardware/audio/AudioEngine.h"
 #include <HTTPClient.h>
 #include <Stream.h>
 #include <WiFi.h>
@@ -11,14 +15,46 @@
 #include <atomic>
 #include <ctype.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <math.h>
 #include <stdlib.h>
+
+extern std::atomic<bool> busyProcessing;
+extern std::atomic<bool> startRecording;
 
 static std::atomic<bool> s_weatherFetchRunning{false};
 static std::atomic<bool> s_weatherFetchError{false};
 static std::atomic<uint8_t> s_consecutiveFailures{0};
 static std::atomic<uint32_t> s_nextRetryAt{0};
+static SemaphoreHandle_t s_weatherStateMutex = nullptr;
+static portMUX_TYPE s_weatherMuxInit = portMUX_INITIALIZER_UNLOCKED;
+
+bool weatherStateLock(uint32_t waitMs) {
+  if (!s_weatherStateMutex) {
+    SemaphoreHandle_t created = xSemaphoreCreateMutex();
+    if (!created)
+      return false;
+    bool adopted = false;
+    portENTER_CRITICAL(&s_weatherMuxInit);
+    if (!s_weatherStateMutex) {
+      s_weatherStateMutex = created;
+      adopted = true;
+    }
+    portEXIT_CRITICAL(&s_weatherMuxInit);
+    if (!adopted) {
+      vSemaphoreDelete(created);
+    }
+  }
+  if (!s_weatherStateMutex)
+    return false;
+  return xSemaphoreTake(s_weatherStateMutex, pdMS_TO_TICKS(waitMs)) == pdTRUE;
+}
+
+void weatherStateUnlock() {
+  if (s_weatherStateMutex)
+    xSemaphoreGive(s_weatherStateMutex);
+}
 static std::atomic<float> s_feelsLike{NAN};
 static std::atomic<float> s_dailyMin{NAN};
 static std::atomic<float> s_dailyMax{NAN};
@@ -50,24 +86,181 @@ String getWeatherAdvice() {
   return "";
 }
 
-static constexpr uint32_t kWeatherMaxAgeMs = 3UL * 3600000UL; // 3 hours
+static constexpr uint32_t kWeatherMaxAgeMs = 2UL * 3600000UL; // 2 hours
+static constexpr int64_t kWeatherMaxAgeSec = 2LL * 3600LL;
+static std::atomic<int64_t> s_weatherEpoch{0};
+static std::atomic<bool> s_weatherNvsValid{false};
+
+static bool isWeatherTimeSynced(time_t &outNow) {
+  outNow = time(nullptr);
+  return outNow >= 1700000000;
+}
+
+static void saveWeatherCacheNvs(const String &lat, const String &lon,
+                                int64_t epoch, float temp, float feels,
+                                float dmin, float dmax, int hum, int code,
+                                float wind, int rain) {
+  NvsTransaction tx("myrobot");
+  if (!tx.isOpen())
+    return;
+  tx.syncU32("wx_epoch", (epoch > 0) ? (uint32_t)epoch : 0U);
+  if (isfinite(temp)) tx.syncFloat("wx_temp", temp);
+  if (isfinite(feels)) tx.syncFloat("wx_feels", feels);
+  if (isfinite(dmin)) tx.syncFloat("wx_dmin", dmin);
+  if (isfinite(dmax)) tx.syncFloat("wx_dmax", dmax);
+  tx.syncI32("wx_hum", hum);
+  tx.syncI32("wx_code", code);
+  if (isfinite(wind)) tx.syncFloat("wx_wind", wind);
+  tx.syncI32("wx_rain", rain);
+  tx.syncStr("env_lat", lat.c_str());
+  tx.syncStr("env_lon", lon.c_str());
+  tx.commit();
+}
+
+static void eraseWeatherCacheNvs() {
+  NvsTransaction tx("myrobot");
+  if (!tx.isOpen())
+    return;
+  tx.eraseIfExists("wx_epoch");
+  tx.eraseIfExists("wx_temp");
+  tx.eraseIfExists("wx_feels");
+  tx.eraseIfExists("wx_dmin");
+  tx.eraseIfExists("wx_dmax");
+  tx.eraseIfExists("wx_hum");
+  tx.eraseIfExists("wx_code");
+  tx.eraseIfExists("wx_wind");
+  tx.eraseIfExists("wx_rain");
+  tx.commit();
+}
+
+static bool nvsReadFloat(nvs_handle_t h, const char *key, float &out) {
+  float v = NAN;
+  size_t sz = sizeof(v);
+  if (nvs_get_blob(h, key, &v, &sz) == ESP_OK && sz == sizeof(float) &&
+      isfinite(v)) {
+    out = v;
+    return true;
+  }
+  return false;
+}
+
+static bool nvsReadStr(nvs_handle_t h, const char *key, String &out) {
+  size_t sz = 0;
+  if (nvs_get_str(h, key, nullptr, &sz) != ESP_OK || sz == 0 || sz > 64)
+    return false;
+  char buf[64];
+  if (nvs_get_str(h, key, buf, &sz) != ESP_OK)
+    return false;
+  out = String(buf);
+  return true;
+}
+
+void loadWeatherCacheFromNvs() {
+  nvs_handle_t h = 0;
+  if (nvs_open("myrobot", NVS_READONLY, &h) != ESP_OK)
+    return;
+  String savedLat, savedLon;
+  bool locOk = nvsReadStr(h, "env_lat", savedLat) &&
+               nvsReadStr(h, "env_lon", savedLon);
+  uint32_t ep = 0;
+  bool hasEp = (nvs_get_u32(h, "wx_epoch", &ep) == ESP_OK);
+  int32_t code = -1, hum = -1, rain = -1;
+  bool hasCode = (nvs_get_i32(h, "wx_code", &code) == ESP_OK);
+  nvs_get_i32(h, "wx_hum", &hum);
+  nvs_get_i32(h, "wx_rain", &rain);
+  float temp = NAN, feels = NAN, dmin = NAN, dmax = NAN, wind = NAN;
+  bool hasTemp = nvsReadFloat(h, "wx_temp", temp);
+  nvsReadFloat(h, "wx_feels", feels);
+  nvsReadFloat(h, "wx_dmin", dmin);
+  nvsReadFloat(h, "wx_dmax", dmax);
+  nvsReadFloat(h, "wx_wind", wind);
+  nvs_close(h);
+
+  if (!locOk || savedLat != weatherLat || savedLon != weatherLon) {
+    return;
+  }
+  if (!hasEp || !hasCode || !hasTemp || code < 0 || code > 99 ||
+      temp < -60.0f || temp > 70.0f || hum < 0 || hum > 100) {
+    return;
+  }
+  time_t nowSec = 0;
+  if (isWeatherTimeSynced(nowSec) && ep > 0 &&
+      ((int64_t)nowSec - (int64_t)ep) > kWeatherMaxAgeSec) {
+    return;
+  }
+  if (!weatherStateLock(50))
+    return;
+  weatherTemp = temp;
+  weatherHumidity = hum;
+  weatherCode = code;
+  weatherDesc = getWeatherCodeDescription(code);
+  weatherWind = isfinite(wind) ? wind : 0.0f;
+  if (isfinite(feels)) s_feelsLike.store(feels);
+  if (isfinite(dmin)) s_dailyMin.store(dmin);
+  if (isfinite(dmax)) s_dailyMax.store(dmax);
+  if (rain >= 0 && rain <= 100) s_rainChance.store(rain);
+  s_weatherEpoch.store((int64_t)ep);
+  s_weatherNvsValid.store(true);
+  // Do NOT set lastWeatherFetchAt = millis() so unsynced/provisional cache refreshes promptly.
+  weatherStateUnlock();
+  Serial.printf("[WEATHER] Restored cached weather (epoch=%lu, %.1f C, code=%ld)\n",
+                (unsigned long)ep, temp, (long)code);
+}
+
+int getWeatherCacheAgeMinutes() {
+  time_t nowSec = 0;
+  int64_t ep = s_weatherEpoch.load();
+  if (ep > 0 && isWeatherTimeSynced(nowSec)) {
+    int64_t diff = (int64_t)nowSec - ep;
+    return (diff >= 0) ? (int)(diff / 60LL) : 0;
+  }
+  if (lastWeatherFetchAt != 0) {
+    return (int)((uint32_t)(millis() - lastWeatherFetchAt) / 60000UL);
+  }
+  return -1;
+}
+
+void resetWeatherRetryState() {
+  s_nextRetryAt.store(0);
+  s_consecutiveFailures.store(0);
+}
 
 bool hasValidWeatherData() {
-  uint32_t now = millis();
-  if (!displayLock(100)) {
-    return lastWeatherFetchAt != 0 &&
-           (uint32_t)(now - lastWeatherFetchAt) <= kWeatherMaxAgeMs &&
-           weatherCode >= 0;
+  time_t nowSec = 0;
+  bool synced = isWeatherTimeSynced(nowSec);
+  int64_t ep = s_weatherEpoch.load();
+  bool epochOk = false;
+  if (synced && ep > 0) {
+    int64_t age = (int64_t)nowSec - ep;
+    epochOk = (age >= -300 && age <= kWeatherMaxAgeSec);
+    if (!epochOk) {
+      s_weatherNvsValid.store(false);
+    }
+  } else if (lastWeatherFetchAt != 0) {
+    epochOk = (uint32_t)(millis() - lastWeatherFetchAt) <= kWeatherMaxAgeMs;
+  } else if (s_weatherNvsValid.load()) {
+    epochOk = true; // Provisional until NTP syncs
   }
-  bool ok = (lastWeatherFetchAt != 0 &&
-             (uint32_t)(now - lastWeatherFetchAt) <= kWeatherMaxAgeMs &&
-             weatherCode >= 0 && weatherDesc.length() > 0);
-  displayUnlock();
+  if (!epochOk)
+    return false;
+  if (!weatherStateLock(20))
+    return weatherCode >= 0;
+  bool ok = (weatherCode >= 0 && weatherDesc.length() > 0);
+  weatherStateUnlock();
   return ok;
 }
 
 bool shouldRefreshWeather(uint32_t maxAgeMs) {
   if (!hasValidWeatherData())
+    return true;
+  time_t nowSec = 0;
+  int64_t ep = s_weatherEpoch.load();
+  if (isWeatherTimeSynced(nowSec)) {
+    if (ep <= 0)
+      return true;
+    return ((int64_t)nowSec - ep) > (int64_t)(maxAgeMs / 1000UL);
+  }
+  if (lastWeatherFetchAt == 0)
     return true;
   return (uint32_t)(millis() - lastWeatherFetchAt) > maxAgeMs;
 }
@@ -75,12 +268,17 @@ bool shouldRefreshWeather(uint32_t maxAgeMs) {
 void invalidateWeatherCache() {
   s_nextRetryAt.store(0);
   s_consecutiveFailures.store(0);
-  if (displayLock(100)) {
+  s_weatherEpoch.store(0);
+  s_weatherNvsValid.store(false);
+  if (weatherStateLock(20)) {
     lastWeatherFetchAt = 0;
-    displayUnlock();
+    weatherCode = -1;
+    weatherDesc = "";
+    weatherStateUnlock();
   } else {
     lastWeatherFetchAt = 0;
   }
+  eraseWeatherCacheNvs();
 }
 
 static bool extractJsonSection(const String &payload, const char *sectionKey,
@@ -235,6 +433,14 @@ static bool fetchWeatherImpl() {
     Serial.println("[WEATHER] No Wi-Fi");
     return false;
   }
+  // W10: non-blocking shared background TLS fetch gate
+  if (!tryAcquireBgFetchSlot()) {
+    Serial.println("[WEATHER] Shared fetch gate busy; skipping this poll");
+    return false;
+  }
+  struct BgGateGuard {
+    ~BgGateGuard() { releaseBgFetchSlot(); }
+  } bgGate;
 
   String latRaw;
   String lonRaw;
@@ -245,28 +451,41 @@ static bool fetchWeatherImpl() {
   String prevDesc;
   float prevWind = 0.0f;
 
-  if (!displayLock(250)) {
-    Serial.println("[WEATHER] Could not lock display state; skipping fetch");
+  if (!weatherStateLock(50)) {
+    Serial.println("[WEATHER] Could not lock weather state; skipping fetch");
     return false;
   }
-  weatherLat.trim();
-  weatherLon.trim();
-  if (weatherLat.length() == 0 || weatherLon.length() == 0) {
-    weatherLat = "28.6139";
-    weatherLon = "77.2090";
-    if (weatherCity.length() == 0 || weatherCity == "Delhi") {
-      weatherCity = "Delhi (default)";
-    }
-  }
-  latRaw = weatherLat;
-  lonRaw = weatherLon;
-  citySnap = weatherCity;
+  char latBuf[32] = {0};
+  char lonBuf[32] = {0};
+  char cityBuf[64] = {0};
+  strncpy(latBuf, weatherLat.c_str(), sizeof(latBuf) - 1);
+  strncpy(lonBuf, weatherLon.c_str(), sizeof(lonBuf) - 1);
+  strncpy(cityBuf, weatherCity.c_str(), sizeof(cityBuf) - 1);
   prevTemp = weatherTemp;
   prevHumidity = weatherHumidity;
   prevCode = weatherCode;
   prevDesc = weatherDesc;
   prevWind = weatherWind;
-  displayUnlock();
+  weatherStateUnlock();
+
+  latRaw = latBuf;
+  lonRaw = lonBuf;
+  latRaw.trim();
+  lonRaw.trim();
+  citySnap = cityBuf;
+  if (latRaw.length() == 0 || lonRaw.length() == 0) {
+    latRaw = "28.6139";
+    lonRaw = "77.2090";
+    if (citySnap.length() == 0 || citySnap == "Delhi") {
+      citySnap = "Delhi (default)";
+    }
+    if (weatherStateLock(50)) {
+      weatherLat = latRaw;
+      weatherLon = lonRaw;
+      weatherCity = citySnap;
+      weatherStateUnlock();
+    }
+  }
 
   double latVal = 0.0;
   double lonVal = 0.0;
@@ -367,6 +586,15 @@ static bool fetchWeatherImpl() {
   bool gotTemp = false;
   bool gotCode = false;
 
+  float newFeelsLike = NAN;
+  bool gotFeelsLike = false;
+  float newDailyMax = NAN;
+  bool gotDailyMax = false;
+  float newDailyMin = NAN;
+  bool gotDailyMin = false;
+  int newRainChance = -1;
+  bool gotRainChance = false;
+
   if (extractJsonNumber(cur, "temperature_2m", num) &&
       num >= -60.0 && num <= 65.0) {
     newTemp = (float)num;
@@ -378,7 +606,8 @@ static bool fetchWeatherImpl() {
   }
   if (extractJsonNumber(cur, "apparent_temperature", num) &&
       num >= -70.0 && num <= 75.0) {
-    s_feelsLike.store((float)num);
+    newFeelsLike = (float)num;
+    gotFeelsLike = true;
   }
   if (extractJsonNumber(cur, "weather_code", num) &&
       num >= 0.0 && num <= 99.0) {
@@ -395,48 +624,62 @@ static bool fetchWeatherImpl() {
   if (extractJsonSection(payload, "\"daily\"", daily)) {
     if (extractJsonNumber(daily, "temperature_2m_max", num) &&
         num >= -60.0 && num <= 65.0) {
-      s_dailyMax.store((float)num);
+      newDailyMax = (float)num;
+      gotDailyMax = true;
     }
     if (extractJsonNumber(daily, "temperature_2m_min", num) &&
         num >= -60.0 && num <= 65.0) {
-      s_dailyMin.store((float)num);
+      newDailyMin = (float)num;
+      gotDailyMin = true;
     }
     if (extractJsonNumber(daily, "precipitation_probability_max", num) &&
         num >= 0.0 && num <= 100.0) {
-      s_rainChance.store((int)lround(num));
+      newRainChance = (int)lround(num);
+      gotRainChance = true;
     }
   }
 
-  if (!gotTemp && !gotCode) {
-    Serial.println("[WEATHER] No valid weather fields parsed");
+  // W27: require both temp and code before committing any field (no stale/new mixing)
+  if (!gotTemp || !gotCode) {
+    Serial.println("[WEATHER] Incomplete weather fields parsed; keeping previous data");
     return false;
   }
 
-  if (!displayLock(1000)) {
+  if (!weatherStateLock(200)) {
     Serial.println(
-        "[WEATHER] Failed to acquire displayLock; dropping stale update");
+        "[WEATHER] Failed to acquire weatherStateLock; dropping stale update");
     return false;
   }
   // Drop stale result if user changed location while fetch was in flight
   if (weatherLat != latRaw || weatherLon != lonRaw) {
-    displayUnlock();
+    weatherStateUnlock();
     Serial.println("[WEATHER] Location changed during fetch; discarding stale data");
     return false;
   }
-  if (gotTemp)
-    weatherTemp = newTemp;
+  weatherTemp = newTemp;
   weatherHumidity = newHumidity;
-  if (gotCode) {
-    weatherCode = newCode;
-    weatherDesc = newDesc;
-  }
+  weatherCode = newCode;
+  weatherDesc = newDesc;
   weatherWind = newWind;
-  if (gotTemp && gotCode) {
-    lastWeatherFetchAt = millis();
-    if (lastWeatherFetchAt == 0)
-      lastWeatherFetchAt = 1;
-  }
-  displayUnlock();
+  if (gotFeelsLike)
+    s_feelsLike.store(newFeelsLike);
+  if (gotDailyMax)
+    s_dailyMax.store(newDailyMax);
+  if (gotDailyMin)
+    s_dailyMin.store(newDailyMin);
+  if (gotRainChance)
+    s_rainChance.store(newRainChance);
+  lastWeatherFetchAt = millis();
+  if (lastWeatherFetchAt == 0)
+    lastWeatherFetchAt = 1;
+  time_t nowSec = 0;
+  int64_t ep = isWeatherTimeSynced(nowSec) ? (int64_t)nowSec : 0;
+  s_weatherEpoch.store(ep);
+  s_weatherNvsValid.store(true);
+  weatherStateUnlock();
+  saveWeatherCacheNvs(latRaw, lonRaw, ep, newTemp,
+                      s_feelsLike.load(), s_dailyMin.load(), s_dailyMax.load(),
+                      newHumidity, newCode, newWind, s_rainChance.load());
 
   Serial.printf("[WEATHER] %s: %.1f C, %s, H:%d%%, Wind:%.1f km/h\n",
                 citySnap.c_str(), newTemp, newDesc.c_str(), newHumidity,
@@ -460,11 +703,21 @@ bool fetchWeather() {
       return false;
     }
   }
-  waitMs(12500, []() -> bool {
+  waitMs(6000, []() -> bool {
     return !isWeatherFetchRunning() || (bool)cancelRequest;
   });
   return !isWeatherFetchRunning() && !hasWeatherFetchError() &&
          hasValidWeatherData();
+}
+
+static std::atomic<bool> s_bootFetchPending{false};
+
+void setWeatherBootFetchPending(bool pending) {
+  s_bootFetchPending.store(pending, std::memory_order_release);
+}
+
+bool isWeatherBootFetchPending() {
+  return s_bootFetchPending.load(std::memory_order_acquire);
 }
 
 static void weatherFetchTask(void *param) {
@@ -474,12 +727,19 @@ static void weatherFetchTask(void *param) {
   if (ok) {
     s_consecutiveFailures.store(0);
     s_nextRetryAt.store(0);
+    if (s_bootFetchPending.exchange(false, std::memory_order_acq_rel)) {
+      Serial.println("[WEATHER] Boot fetch done");
+    }
   } else {
     uint8_t fails = s_consecutiveFailures.load();
     if (fails < 5)
       fails++;
     s_consecutiveFailures.store(fails);
     uint32_t backoffMs = 30000UL << (fails - 1); // 30s, 60s, 120s, 240s, 480s
+    if (s_bootFetchPending.load(std::memory_order_acquire) &&
+        backoffMs > 15000UL) {
+      backoffMs = 15000UL;
+    }
     uint32_t nextAt = millis() + backoffMs;
     s_nextRetryAt.store(nextAt == 0 ? 1 : nextAt);
   }
@@ -489,6 +749,8 @@ static void weatherFetchTask(void *param) {
 
 bool fetchWeatherAsync() {
   if (WiFi.status() != WL_CONNECTED)
+    return false;
+  if (shouldDeferBgFetch())
     return false;
   uint32_t retryAt = s_nextRetryAt.load();
   if (retryAt != 0 && (int32_t)(millis() - retryAt) < 0) {

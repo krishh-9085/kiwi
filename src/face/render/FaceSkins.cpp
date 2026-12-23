@@ -4,6 +4,7 @@
 #include "face/core/FaceDisplay.h"
 #include "face/core/FaceMath.h"
 #include "face/emotions/FaceExpressions.h"
+#include "face/render/FaceRenderer.h"
 #include "face/render/FaceSkinEmo.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/wakeword/SoundLevel.h"
@@ -43,146 +44,6 @@ void maskEyeCheek(int cx, int bot, int w, int cheek) {
   }
 }
 
-// Smooth happy squinting / winking curved arch (clean crescent with no broken pupil hole)
-static void drawHappyWinkArch(int cx, int cy, int w, int h, bool pixelated) {
-  (void)h;
-  int archW = maxI(14, (w * 84) / 100);
-  int halfW = maxI(4, archW / 2);
-  int rise = maxI(4, minI(6, w / 6));
-  int thick = (w >= 26) ? 4 : 3;
-
-  if (pixelated) {
-    for (int x = -halfW; x <= halfW; x += 2) {
-      float t = (float)x / (float)halfW;
-      int yTop = cy - rise / 2 - 1 + (int)lroundf((float)rise * t * t);
-      display.fillRect(cx + x, yTop, 2, thick, SSD1306_WHITE);
-    }
-    return;
-  }
-
-  for (int x = -halfW; x <= halfW; x++) {
-    float t = (float)x / (float)halfW;
-    int yTop = cy - rise / 2 - 1 + (int)lroundf((float)rise * t * t);
-    int colH = (abs(x) >= halfW - 1) ? maxI(2, thick - 1) : thick;
-    display.drawFastVLine(cx + x, yTop, colH, SSD1306_WHITE);
-  }
-}
-
-// Smooth parametric curved heart renderer (shared across smooth skins + 8-bit pixel)
-static void drawSkinHeartEye(int cx, int cy, int w, int h, bool pixelated) {
-  if (pixelated) {
-    int u = maxI(2, minI(w, h) / 7);
-    int topY = cy - (u * 5) / 2;
-    display.fillRect(cx - 3 * u, topY, 2 * u, 2 * u, SSD1306_WHITE);
-    display.fillRect(cx + u, topY, 2 * u, 2 * u, SSD1306_WHITE);
-    display.fillRect(cx - 3 * u, topY + u, 6 * u, 2 * u, SSD1306_WHITE);
-    display.fillRect(cx - 2 * u, topY + 3 * u, 4 * u, u, SSD1306_WHITE);
-    display.fillRect(cx - u, topY + 4 * u, 2 * u, u, SSD1306_WHITE);
-    if (u >= 3) {
-      display.drawPixel(cx - 2 * u, topY + u, SSD1306_BLACK);
-      display.drawPixel(cx - 2 * u + 1, topY + u - 1, SSD1306_BLACK);
-    }
-    return;
-  }
-
-  const int heartW = maxI(12, minI(42, w));
-  const int heartH = maxI(12, minI(42, h));
-  const int spanRows = minI(44, heartH);
-  const int yTop = cy - spanRows / 2;
-
-  // Cache horizontal span table for (heartW, heartH): avoids ~185 sinf/cosf
-  // calls per eye on every frame when heart pulse holds steady.
-  static int s_cachedW = -1;
-  static int s_cachedH = -1;
-  static int s_cachedCleftR = 0;
-  static int16_t s_cachedMinDx[44];
-  static int16_t s_cachedMaxDx[44];
-
-  if (heartW != s_cachedW || heartH != s_cachedH) {
-    const float halfW = (float)heartW * 0.5f;
-    for (int r = 0; r < spanRows; r++) {
-      s_cachedMinDx[r] = -1;
-      s_cachedMaxDx[r] = -1;
-    }
-
-    auto heartPoint = [&](float t, int &outR, int &outDx, float &outYRaw) {
-      float s = sinf(t);
-      float xRaw = 16.0f * s * s * s;
-      float yRaw = -(13.0f * cosf(t) - 5.0f * cosf(2.0f * t) -
-                     2.0f * cosf(3.0f * t) - cosf(4.0f * t));
-      outYRaw = yRaw;
-      float ny = clampf((yRaw + 11.9f) / 28.9f, 0.0f, 1.0f);
-      outR = (int)lroundf(ny * (float)(spanRows - 1));
-      outDx = (int)lroundf((xRaw / 16.0f) * halfW);
-    };
-
-    int prevR = 0, prevDx = 0;
-    float prevYRaw = 0.0f;
-    heartPoint(0.0f, prevR, prevDx, prevYRaw);
-
-    const int STEPS = 36;
-    for (int step = 1; step <= STEPS; step++) {
-      float t = ((float)step / (float)STEPS) * 3.1415927f;
-      int curR = 0, curDx = 0;
-      float curYRaw = 0.0f;
-      heartPoint(t, curR, curDx, curYRaw);
-
-      bool goingUp = (curYRaw <= prevYRaw);
-      int rStart = minI(prevR, curR);
-      int rEnd = maxI(prevR, curR);
-      for (int r = rStart; r <= rEnd; r++) {
-        float frac = (rEnd == rStart) ? 1.0f
-                                      : (float)(r - prevR) / (float)(curR - prevR);
-        int dx = prevDx + (int)lroundf(frac * (float)(curDx - prevDx));
-        if (dx < 0)
-          dx = 0;
-        if (goingUp) {
-          if (s_cachedMinDx[r] < 0 || dx > s_cachedMinDx[r])
-            s_cachedMinDx[r] = (int16_t)dx;
-        } else {
-          if (dx > s_cachedMaxDx[r])
-            s_cachedMaxDx[r] = (int16_t)dx;
-        }
-      }
-      prevR = curR;
-      prevDx = curDx;
-      prevYRaw = curYRaw;
-    }
-
-    s_cachedCleftR = (int)lroundf(((-5.0f + 11.9f) / 28.9f) * (float)(spanRows - 1));
-    s_cachedW = heartW;
-    s_cachedH = heartH;
-  }
-
-  for (int r = 0; r < spanRows; r++) {
-    if (s_cachedMaxDx[r] < 0)
-      continue;
-    int y = yTop + r;
-    if (r < s_cachedCleftR && s_cachedMinDx[r] > 1) {
-      int lobeSpan = s_cachedMaxDx[r] - s_cachedMinDx[r] + 1;
-      if (lobeSpan > 0) {
-        display.drawFastHLine(cx - s_cachedMaxDx[r], y, lobeSpan, SSD1306_WHITE);
-        display.drawFastHLine(cx + s_cachedMinDx[r], y, lobeSpan, SSD1306_WHITE);
-      }
-    } else {
-      display.drawFastHLine(cx - s_cachedMaxDx[r], y, s_cachedMaxDx[r] * 2 + 1,
-                            SSD1306_WHITE);
-    }
-  }
-
-  // Subtle curved glossy shine streak inside left lobe
-  if (heartW >= 20) {
-    int gx = cx - heartW / 4 - 2;
-    int gy = cy - heartH / 6;
-    display.drawPixel(gx, gy + 1, SSD1306_BLACK);
-    display.drawPixel(gx + 1, gy, SSD1306_BLACK);
-    display.drawPixel(gx + 2, gy - 1, SSD1306_BLACK);
-    if (heartW >= 28) {
-      display.drawPixel(gx, gy + 2, SSD1306_BLACK);
-    }
-  }
-}
-
 static void drawKiwiStyleEye(Emotion emotion, int cx, int cy, int x0, int x1, int top, int bot,
                              int w, int h, int r, int lidIn, int lidOut,
                              int cheek, bool isLeft, bool glint) {
@@ -203,19 +64,22 @@ static void drawKiwiStyleEye(Emotion emotion, int cx, int cy, int x0, int x1, in
   // Dynamic pupil cutout: smoothly scale down as cheek rises so it never pops off
   int availH = h - maxI(0, cheek) - 2;
   if (availH >= 4) {
-    float pScale = getDynamicPupilScale(emotion, 0.65f, 1.45f);
+    float holdScale = getFaceHoldScale();
+    bool inHold = fabsf(holdScale - 1.0f) > 0.001f;
+    float pScale = getDynamicPupilScale(emotion, 0.65f, 1.45f) * holdScale;
+    int maxPw = inHold ? maxI(4, w - 6) : maxI(4, w - 4);
+    int maxPh = inHold ? minI(availH, maxI(4, h - 6))
+                       : minI(availH, maxI(4, h - 4));
     int pw = (int)lroundf(w * 0.48f * pScale);
     if (pw < 5)
       pw = 5;
-    if (pw > w - 4)
-      pw = w - 4;
+    if (pw > maxPw)
+      pw = maxPw;
     int ph = (int)lroundf(h * 0.70f * pScale);
-    if (ph > availH)
-      ph = availH;
+    if (ph > maxPh)
+      ph = maxPh;
     if (ph < 4)
       ph = 4;
-    if (ph > h - 4)
-      ph = maxI(4, h - 4);
     int pr = minI(4, maxI(2, pw / 4));
 
     // 3D Parallax shift: pupil moves faster than sclera for 3D depth illusion
@@ -239,11 +103,17 @@ static void drawKiwiStyleEye(Emotion emotion, int cx, int cy, int x0, int x1, in
 
     // Specular catchlight / glint dot in upper-right corner of pupil
     int dotSize = (pw >= 12 && ph >= 12) ? 3 : 2;
+    if (inHold) {
+      if (holdScale < 0.80f || pw < 8 || ph < 8)
+        dotSize = 1;
+      else if (holdScale > 1.22f && pw >= 9 && ph >= 9)
+        dotSize = 3;
+    }
     int dotX = px + pw - dotSize - 2;
     int dotY = py + 2;
-    if (h > 12) {
+    if (h > 12 && dotX >= px + 1 && dotY + dotSize <= py + ph - 1) {
       display.fillRect(dotX, dotY, dotSize, dotSize, SSD1306_WHITE);
-      if ((glint || pScale > 1.20f) && dotSize >= 3) {
+      if ((glint || pScale > 1.20f) && dotSize >= 3 && dotX - 1 >= px + 1) {
         display.drawPixel(dotX - 1, dotY + dotSize, SSD1306_WHITE);
       }
     }

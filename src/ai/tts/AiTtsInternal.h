@@ -12,11 +12,6 @@ extern uint8_t *ttsRbuf;
 extern size_t ttsPrebufMax;
 extern size_t ttsRbufMax;
 
-static constexpr size_t kMaxReplaySamples = 160000;
-extern int16_t *s_replayPcm;
-extern std::atomic<size_t> s_replayWrite;
-extern std::atomic<bool> s_replayCapturing;
-
 extern std::atomic<bool> s_turnStreamMode;
 extern std::atomic<size_t> s_ringTotalPushed;
 
@@ -25,7 +20,16 @@ extern TtsTimelineCue s_pendingTimeline[8];
 extern int s_pendingTimelineCount;
 
 void ttsQueueTurnEmotionAt(size_t atSample, Emotion emo);
-void ttsRingPushSample(int16_t s);
+bool ttsRingPushSample(int16_t s);
+void ttsRingResetChunkDropped();
+uint32_t ttsRingTakeChunkDropped();
+uint32_t ttsRingGetTotalDropped();
+void ttsProducerEnter();
+void ttsProducerExit();
+int ttsGetActiveSpeakProducers();
+bool ttsTakeTurnFirstChunkFlag();
+void ttsMarkQuestionStartedAt(uint32_t startedAt);
+bool ttsIsFetchWorkerActive();
 bool ttsAsyncBeginSession();
 void ttsAsyncWaitPrefetchWindow();
 void ttsAsyncEndSession();

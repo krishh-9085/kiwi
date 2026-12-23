@@ -131,29 +131,58 @@ bool handleReminderCommand(const String &qIn) {
       if (hasWord(q, {"water", "paani", "pani"}) || hasAny(q, {"पानी"})) {
         targetKw = "paani";
       } else {
-        int remIdx = q.indexOf("reminder");
-        if (remIdx > 0) {
-          String prefix = q.substring(0, remIdx);
-          prefix.trim();
-          int sp = prefix.lastIndexOf(' ');
-          String lastW = (sp >= 0) ? prefix.substring(sp + 1) : prefix;
-          lastW.trim();
-          if (lastW.length() >= 3 && lastW != "cancel" && lastW != "stop" &&
-              lastW != "delete" && lastW != "remove" && lastW != "clear" &&
-              lastW != "mera" && lastW != "mere" && lastW != "my" &&
-              lastW != "the" && lastW != "wala" && lastW != "ka") {
-            targetKw = lastW;
+        // Item 0 (F75 gap): extract target word from both "<target> wala reminder"
+        // and "reminder cancel karo <target> wala"
+        auto isStopWord = [](const String &w) -> bool {
+          return w.length() < 3 || w == "cancel" || w == "stop" ||
+                 w == "delete" || w == "remove" || w == "clear" ||
+                 w == "karo" || w == "kar" || w == "mera" || w == "mere" ||
+                 w == "my" || w == "the" || w == "wala" || w == "wali" ||
+                 w == "reminder" || w == "reminders";
+        };
+        int walaIdx = q.indexOf(" wala");
+        if (walaIdx > 0) {
+          String preWala = q.substring(0, walaIdx);
+          preWala.trim();
+          int sp = preWala.lastIndexOf(' ');
+          String cand = (sp >= 0) ? preWala.substring(sp + 1) : preWala;
+          cand.trim();
+          if (!isStopWord(cand)) {
+            targetKw = cand;
+          }
+        }
+        if (targetKw.length() == 0) {
+          int remIdx = q.indexOf("reminder");
+          if (remIdx > 0) {
+            String prefix = q.substring(0, remIdx);
+            prefix.trim();
+            int sp = prefix.lastIndexOf(' ');
+            String lastW = (sp >= 0) ? prefix.substring(sp + 1) : prefix;
+            lastW.trim();
+            if (!isStopWord(lastW)) {
+              targetKw = lastW;
+            }
           }
         }
       }
     }
+    // F75: NEVER silently cancel all reminders when a specific target word wasn't found!
     if (targetKw.length() > 0) {
       nCleared = cancelRemindersMatching(targetKw);
       if (nCleared == 0 && targetKw == "paani") {
         nCleared = cancelRemindersMatching("water");
       }
-    } else {
+      if (nCleared == 0) {
+        speakText(isHi ? ("'" + targetKw + "' naam ka koi reminder nahi mila.")
+                       : ("I could not find any reminder matching '" + targetKw + "'."));
+        return true;
+      }
+    } else if (wantAll) {
       nCleared = cancelAllReminders();
+    } else {
+      speakText(isHi ? "Kaun sa reminder cancel karna hai? Sab hatane ke liye 'saare reminder cancel karo' bolo."
+                     : "Which reminder should I cancel? Say 'cancel all reminders' to remove all.");
+      return true;
     }
     if (nCleared > 0) {
       speakText(isHi ? ("Reminder hata diya (" + String(nCleared) + ")!")
@@ -186,9 +215,10 @@ bool handleReminderCommand(const String &qIn) {
     return true;
   }
 
-  // 3. Relative duration reminder ("20 minute me paani peene ka reminder")
+  // 3. Relative duration reminder (F75: parse number-unit PAIRS so
+  // "take 2 tablets in 10 minute" = 10 min, "1 hour 30 minute" = 90 min)
   if (hasRelUnit && !hasClockHint) {
-    uint32_t delaySec = 0;
+    uint64_t delayAccum = 0;
     for (int i = 0; i < (int)q.length(); i++) {
       if (isdigit((unsigned char)q[i])) {
         uint32_t val = 0;
@@ -196,20 +226,23 @@ bool handleReminderCommand(const String &qIn) {
           val = val * 10UL + (uint32_t)(q[i] - '0');
           i++;
         }
+        int lookEnd = min((int)q.length(), i + 14);
+        String after = q.substring(i, lookEnd);
+        after.trim();
         if (val > 0) {
-          if (hasWord(q, {"hour", "hours", "hr", "hrs"}) ||
-              hasAny(q, {"ghanta", "ghante", "घंटा", "घंटे"})) {
-            delaySec = val * 3600UL;
-          } else if (hasWord(q, {"second", "seconds", "sec", "secs"}) ||
-                     hasAny(q, {"सेकंड", "सेकेंड"})) {
-            delaySec = val;
-          } else {
-            delaySec = val * 60UL;
+          if (after.startsWith("hour") || after.startsWith("hr") ||
+              after.startsWith("ghant") || after.startsWith("घंट")) {
+            delayAccum += (uint64_t)val * 3600ULL;
+          } else if (after.startsWith("min") || after.startsWith("मिन")) {
+            delayAccum += (uint64_t)val * 60ULL;
+          } else if (after.startsWith("sec") || after.startsWith("सेक")) {
+            delayAccum += (uint64_t)val;
           }
-          break;
+          // Unitless numbers (e.g. "2 tablets") are intentionally ignored
         }
       }
     }
+    uint32_t delaySec = (delayAccum > 86400ULL) ? 86400UL : (uint32_t)delayAccum;
     if (delaySec == 0) {
       if (hasAny(q, {"aadha ghanta", "half hour", "half an hour", "आधा घंटा"}))
         delaySec = 1800;
@@ -253,35 +286,56 @@ bool handleReminderCommand(const String &qIn) {
     }
   }
 
-  // 4. Wall-clock time reminder ("8 baje gym yaad dilana" / "subah 7:30 medicine")
+  // 4. Wall-clock time reminder (F75: prefer number preceded by "at" or followed by "baje"/":"
+  // so "remind 2 tablets at 8" picks 8, keeping "2 tablets" in the label)
   int parsedH = -1;
   int parsedM = 0;
+  int fallbackH = -1;
+  int fallbackM = 0;
   for (int i = 0; i < (int)q.length(); i++) {
     if (isdigit((unsigned char)q[i])) {
+      int numStart = i;
       int v1 = 0;
       while (i < (int)q.length() && isdigit((unsigned char)q[i])) {
         v1 = v1 * 10 + (q[i] - '0');
         i++;
       }
+      int v2 = 0;
+      bool hasColon = false;
       if (i < (int)q.length() && (q[i] == ':' || q[i] == '.') &&
           i + 1 < (int)q.length() && isdigit((unsigned char)q[i + 1])) {
+        hasColon = true;
         i++;
-        int v2 = 0;
         while (i < (int)q.length() && isdigit((unsigned char)q[i])) {
           v2 = v2 * 10 + (q[i] - '0');
           i++;
         }
-        if (v1 >= 0 && v1 <= 23 && v2 >= 0 && v2 <= 59) {
+      }
+      if (v1 >= 0 && v1 <= 23 && v2 >= 0 && v2 <= 59) {
+        int preStart = max(0, numStart - 5);
+        String pre = q.substring(preStart, numStart);
+        int postEnd = min((int)q.length(), i + 8);
+        String post = q.substring(i, postEnd);
+        post.trim();
+        bool isTimeAnchored =
+            hasColon || pre.endsWith("at ") || post.startsWith("baje") ||
+            post.startsWith("am") || post.startsWith("pm") ||
+            post.startsWith("बजे") || post.startsWith("oclock");
+        if (isTimeAnchored) {
           parsedH = v1;
           parsedM = v2;
           break;
         }
-      } else if (v1 >= 0 && v1 <= 23) {
-        parsedH = v1;
-        parsedM = 0;
-        break;
+        if (fallbackH < 0) {
+          fallbackH = v1;
+          fallbackM = v2;
+        }
       }
     }
+  }
+  if (parsedH < 0 && fallbackH >= 0) {
+    parsedH = fallbackH;
+    parsedM = fallbackM;
   }
 
   if (parsedH >= 0) {
@@ -413,7 +467,6 @@ bool handleTimerCommand(const String &qIn) {
   if (hasWord(q, {"stop", "cancel", "off", "dismiss"}) ||
       hasAny(q,
              {"band", "hatao", "rok", "बंद", "रोको", "हटाओ", "कैंसिल", "स्टॉप"})) {
-    bool prevCancel = cancelRequest;
     bool stopped = false;
     if (isRobotTimerRinging()) {
       stopRobotTimerAlarm();
@@ -424,8 +477,6 @@ bool handleTimerCommand(const String &qIn) {
       stopped = true;
     }
     if (stopped) {
-      if (!prevCancel)
-        cancelRequest = false;
       speakText(useHi ? "Alarm band kar diya!" : "Alarm stopped!");
       return true;
     }
@@ -447,8 +498,6 @@ bool handleTimerCommand(const String &qIn) {
         }
       }
       cancelRobotTimer(targetLabel);
-      if (!prevCancel)
-        cancelRequest = false;
       speakText(useHi ? "Timer cancel kar diya!" : "Timer cancelled!");
       return true;
     }
@@ -474,27 +523,16 @@ bool handleTimerCommand(const String &qIn) {
         int lookEnd = min((int)q.length(), i + 14);
         String after = q.substring(i, lookEnd);
         after.trim();
-        uint64_t scaledSec = val;
+        // F75: only add numbers paired with an adjacent time unit
+        // ("timer for 2 eggs 5 minute" -> 5 min, ignoring "2 eggs")
         if (after.startsWith("hour") || after.startsWith("hr") ||
             after.startsWith("ghant") || after.startsWith("घंट")) {
-          scaledSec = (uint64_t)val * 3600ULL;
+          totalAccum += (uint64_t)val * 3600ULL;
         } else if (after.startsWith("min") || after.startsWith("मिन")) {
-          scaledSec = (uint64_t)val * 60ULL;
+          totalAccum += (uint64_t)val * 60ULL;
         } else if (after.startsWith("sec") || after.startsWith("सेक")) {
-          scaledSec = (uint64_t)val;
-        } else if (hasWord(q, {"hour", "hours", "hr", "hrs"}) ||
-                   hasAny(q, {"ghanta", "ghante", "घंटा", "घंटे"})) {
-          scaledSec = (uint64_t)val * 3600ULL;
-        } else if (hasWord(q, {"minute", "minutes", "min", "mins"}) ||
-                   hasAny(q, {"minto", "minut", "minuite", "मिनट", "मिन्ट"})) {
-          scaledSec = (uint64_t)val * 60ULL;
-        } else if (hasWord(q, {"second", "seconds", "sec", "secs"}) ||
-                   hasAny(q, {"सेकंड", "सेकेंड"})) {
-          scaledSec = (uint64_t)val;
-        } else {
-          scaledSec = (val <= 10UL) ? ((uint64_t)val * 60ULL) : (uint64_t)val;
+          totalAccum += (uint64_t)val;
         }
-        totalAccum += scaledSec;
       }
     }
   }
@@ -681,24 +719,30 @@ bool applyRgbLightAction(const String &paramIn, String *outHi, String *outEn) {
 
   if (p == "off" || p == "0" || p == "0%" || p == "false" || p == "disable" ||
       p == "close" || p == "band" || p == "bujha" || p == "बंद" || p == "ऑफ") {
+    bool wasOn = rgbLedIsEnabled();
     rgbLedClearOverride();
     rgbLedSetEnabled(false);
-    saveConfig();
+    if (wasOn)
+      saveConfig();
     setLightOutputs(outHi, outEn, "Light band kar di!", "Light turned off!");
     return true;
   }
 
   if (p == "auto" || p == "default" || p == "normal" || p == "mood" ||
       p == "reset" || p == "ऑटो" || p == "नॉर्मल") {
+    bool changed = rgbLedGetOverride();
     rgbLedClearOverride();
     if (!rgbLedIsEnabled()) {
       rgbLedSetEnabled(true);
+      changed = true;
     }
     if (rgbLedBrightness.load() < 15) {
       rgbLedBrightness = 160;
       rgbLedSetBrightness(160);
+      changed = true;
     }
-    saveConfig();
+    if (changed)
+      saveConfig();
     setLightOutputs(outHi, outEn, "Auto mood light chalu kar di!",
                     "Auto mood light restored!");
     return true;
@@ -707,13 +751,16 @@ bool applyRgbLightAction(const String &paramIn, String *outHi, String *outEn) {
   if (p == "on" || p == "1" || p == "true" || p == "enable" || p == "open" ||
       p == "chalu" || p == "jalao" || p == "ऑन" || p == "चालू" ||
       p == "जलाओ") {
+    bool changed = (!rgbLedIsEnabled() || rgbLedGetOverride());
     rgbLedClearOverride();
     rgbLedSetEnabled(true);
     if (rgbLedBrightness.load() < 15) {
       rgbLedBrightness = 160;
       rgbLedSetBrightness(160);
+      changed = true;
     }
-    saveConfig();
+    if (changed)
+      saveConfig();
     setLightOutputs(outHi, outEn, "Light on kar di!", "Light turned on!");
     return true;
   }
@@ -741,16 +788,21 @@ bool applyRgbLightAction(const String &paramIn, String *outHi, String *outEn) {
   }
   if (pct >= 0) {
     if (pct == 0) {
+      bool wasOn = rgbLedIsEnabled();
       rgbLedClearOverride();
       rgbLedSetEnabled(false);
-      saveConfig();
+      if (wasOn)
+        saveConfig();
       setLightOutputs(outHi, outEn, "Light band kar di!", "Light turned off!");
       return true;
     }
+    uint8_t nextBright = (uint8_t)((pct * 255) / 100);
+    bool changed = (!rgbLedIsEnabled() || rgbLedBrightness.load() != nextBright);
     rgbLedSetEnabled(true);
-    rgbLedBrightness = (uint8_t)((pct * 255) / 100);
+    rgbLedBrightness = nextBright;
     rgbLedSetBrightness(rgbLedBrightness);
-    saveConfig();
+    if (changed)
+      saveConfig();
     setLightOutputs(outHi, outEn,
                     "Light brightness " + String(pct) + " percent kar di!",
                     "Light brightness set to " + String(pct) + " percent!");
@@ -809,10 +861,19 @@ bool handleLightCommand(const String &qIn) {
     return true;
   };
 
+  // F70/F63: check negated-off ("band mat karo") BEFORE turn-OFF so compound
+  // commands like "light band mat karo, red karo" apply color instead of turning off.
+  bool negatedOff =
+      hasAny(q, {"band mat", "mat band", "off mat", "mat off", "bujhao mat",
+                 "mat bujhao", "बंद मत", "मत बंद"});
+  if (!negatedOff && (hasNegationIntent(q) || isQuestionFormQuery(qIn, q))) {
+    return false;
+  }
+
   // 1. Turn OFF (checked first so "band kar do" / "ऑफ कर दो" works even with "neopixel")
-  if (hasWord(q, {"off", "close", "disable"}) ||
-      hasAny(q, {"band", "bujha", "turn off", "switch off", "close light",
-                 "बंद", "ऑफ", "बुझा"})) {
+  if (!negatedOff && (hasWord(q, {"off", "close", "disable"}) ||
+                      hasAny(q, {"band", "bujha", "turn off", "switch off",
+                                 "close light", "बंद", "ऑफ", "बुझा"}))) {
     return respond("off");
   }
 

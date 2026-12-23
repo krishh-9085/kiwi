@@ -10,23 +10,26 @@ enum TtsPlayResult : int {
 
 void initTtsBuffers();
 void initTtsTlsMutex();
+void prewarmSelectedTtsTlsAsync();
+void closeIdleTtsTls();
+void closeTtsTlsIfLowHeap();
+bool isSelectedTtsTlsWarm();
 void prewarmFishTlsAsync();
+void closeIdleFishTls();
+void closeFishTlsIfLowHeap();
+bool isFishTlsWarm();
 void ttsMarkEndOfSpeech(uint32_t ms);
 void clearDeadTtsModels();
-bool speakText(const String &text, bool alreadyCleaned = false);
-bool speakFishAudio(const String &text, uint32_t maxPlayMs = 0,
-                    Emotion playEmotion = EMOTION_SPEAKING);
+bool speakText(const String &text, bool alreadyCleaned = false,
+               size_t *outSpokenOffset = nullptr);
 int ttsSarvam(const String &text);
+int ttsGnani(const String &text);
+String gnaniTagPreview(const String &rawTagToken);
 int ttsFishAudio(const String &text, uint32_t maxPlayMs = 0,
                  Emotion playEmotion = EMOTION_SPEAKING);
 int ttsGemini(const String &text);
 int ttsOpenRouter(const String &text);
 
-// PSRAM 0ms Last-Reply Audio Replay
-void ttsReplayBeginTurn();
-void ttsReplayEndTurn();
-bool hasLastTtsReplay();
-bool playLastTtsReplay();
 bool ttsIsAsyncActive();
 
 // Overlapped PSRAM turn streaming (keeps audio ring open across streamed sentences)

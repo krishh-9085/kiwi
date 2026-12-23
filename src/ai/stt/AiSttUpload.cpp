@@ -11,7 +11,6 @@
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/wakeword/SoundLevel.h"
 #include "hardware/wakeword/WakeWordEngine.h"
-#include "memory/MemoryService.h"
 #include "net/WifiManager.h"
 #include "power/PowerManager.h"
 #include "web/server/WebPortal.h"
@@ -30,14 +29,7 @@ bool sttWriteChunk(WiFiClient &c, const uint8_t *p, size_t n) {
   int hLen = snprintf(hexBuf, sizeof(hexBuf), "%X\r\n", (unsigned int)n);
   if (hLen <= 0)
     return false;
-  if (n <= 2048) {
-    uint8_t frame[2072];
-    memcpy(frame, hexBuf, (size_t)hLen);
-    memcpy(frame + hLen, p, n);
-    frame[hLen + n] = '\r';
-    frame[hLen + n + 1] = '\n';
-    return clientWriteAll(c, frame, (size_t)hLen + n + 2);
-  }
+  // F90: stream header + payload + CRLF directly (avoids 2072B stack frame)
   if (!clientWriteAll(c, (const uint8_t *)hexBuf, (size_t)hLen))
     return false;
   if (!clientWriteAll(c, p, n))
@@ -45,6 +37,13 @@ bool sttWriteChunk(WiFiClient &c, const uint8_t *p, size_t n) {
   if (!clientWriteAll(c, (const uint8_t *)"\r\n", 2))
     return false;
   return true;
+}
+
+String sttMakeBoundary() {
+  char buf[40];
+  snprintf(buf, sizeof(buf), "----KiwiBnd%08lX%08lX",
+           (unsigned long)esp_random(), (unsigned long)millis());
+  return String(buf);
 }
 
 // ============================================================
@@ -66,7 +65,23 @@ static SttCfg resolveSttByProvider(bool useGroq) {
   return c;
 }
 
-SttCfg resolveStt() { return resolveSttByProvider(sttProvider == "groq"); }
+SttCfg resolveStt() {
+  if (sttProvider != "groq" && sttProvider != "sarvam") {
+    Serial.printf("[STT] WARN: unknown provider '%s', falling back to sarvam\n",
+                  sttProvider.c_str());
+  }
+  return resolveSttByProvider(sttProvider == "groq");
+}
+
+static String sanitizeMultipartField(String v, const String &boundary) {
+  v.replace("\r", " ");
+  v.replace("\n", " ");
+  if (boundary.length() > 0 && v.indexOf(boundary) >= 0) {
+    v.replace(boundary, "");
+  }
+  v.trim();
+  return v;
+}
 
 bool sttResolveAlternate(const SttCfg &primary, SttCfg &altOut,
                                 String &altHost, String &altPath) {
@@ -89,10 +104,11 @@ void sttBuildMultipartParts(const SttCfg &cfg, const String &boundary,
   part2.reserve(384);
   if (cfg.sarvam) {
     String sarvamLang = sarvamSttLangCode();
+    String safeModel = sanitizeMultipartField(cfg.model, boundary);
     part2 = "\r\n--" + boundary +
             "\r\n"
             "Content-Disposition: form-data; name=\"model\"\r\n\r\n" +
-            cfg.model + "\r\n";
+            safeModel + "\r\n";
     if (sarvamLang.length()) {
       part2 +=
           "--" + boundary +
@@ -106,34 +122,31 @@ void sttBuildMultipartParts(const SttCfg &cfg, const String &boundary,
         "Content-Disposition: form-data; name=\"mode\"\r\n\r\ntranscribe\r\n";
   } else {
     String wl = whisperSttLangCode();
+    String safeModel = sanitizeMultipartField(cfg.model, boundary);
     part2 = "\r\n--" + boundary +
             "\r\n"
             "Content-Disposition: form-data; name=\"model\"\r\n\r\n" +
-            cfg.model +
+            safeModel +
             "\r\n"
             "--" +
             boundary +
             "\r\n"
             "Content-Disposition: form-data; "
-            "name=\"response_format\"\r\n\r\nverbose_json\r\n";
+            "name=\"response_format\"\r\n\r\nverbose_json\r\n"
+            "--" +
+            boundary +
+            "\r\n"
+            "Content-Disposition: form-data; "
+            "name=\"temperature\"\r\n\r\n0\r\n";
     if (wl.length()) {
       part2 += "--" + boundary +
                "\r\n"
                "Content-Disposition: form-data; name=\"language\"\r\n\r\n" +
                wl + "\r\n";
     }
-    String sttPrompt = "नमस्ते कीवी, हे कीवी, Hey Kiwi, Kiwi";
-    String owner = getOwnerName();
-    if (owner.length() > 0) {
-      sttPrompt += ", " + owner;
-    }
-    String friends = getFriendsFamily();
-    if (friends.length() > 0) {
-      sttPrompt += ", " + friends;
-    }
-    sttPrompt +=
-        "। क्या हाल है? सुनो कीवी, आज का मौसम कैसा है? क्या समय हुआ है? Hello Kiwi, "
-        "how are you? Suno kiwi, time kya hua hai, mausam kaisa hai.\r\n";
+    String sttPrompt =
+        "Hey Kiwi, Kiwi, Kiwi, Alexa, suno, kya haal hai, mausam, time, gaana chalao, reminder";
+    sttPrompt = sanitizeMultipartField(sttPrompt, boundary) + "\r\n";
 
     part2 += "--" + boundary +
              "\r\n"
@@ -178,13 +191,14 @@ int sttReadHttpResponse(WiFiClientSecure &client, const char *logTag,
   bool isChunkedResp = false;
   bool serverClosed = false;
   bool completeBody = false;
+  static constexpr size_t kMaxSttRespBytes = 16384; // F34: ample room for verbose_json
   while ((client.connected() || client.available()) &&
-         millis() - readStart < 10000 && responseOut.length() < 6000) {
+         millis() - readStart < 10000 && responseOut.length() < kMaxSttRespBytes) {
     if (cancelRequest)
       break;
-    while (client.available() && responseOut.length() < 6000) {
+    while (client.available() && responseOut.length() < kMaxSttRespBytes) {
       uint8_t tmp[256];
-      size_t room = (size_t)(6000 - responseOut.length());
+      size_t room = (size_t)(kMaxSttRespBytes - responseOut.length());
       size_t want = room < sizeof(tmp) ? room : sizeof(tmp);
       int nr = client.read(tmp, want);
       if (nr <= 0)
@@ -195,33 +209,39 @@ int sttReadHttpResponse(WiFiClientSecure &client, const char *logTag,
     if (hdrEndIdx < 0) {
       hdrEndIdx = responseOut.indexOf("\r\n\r\n");
       if (hdrEndIdx >= 0) {
-        String hdrLower = responseOut.substring(0, hdrEndIdx);
-        hdrLower.toLowerCase();
-        if (hdrLower.indexOf("transfer-encoding:") >= 0 &&
-            hdrLower.indexOf("chunked") >= 0) {
-          isChunkedResp = true;
-        }
-        if (hdrLower.indexOf("connection:") >= 0 &&
-            hdrLower.indexOf("close") >= 0 &&
-            hdrLower.indexOf("keep-alive") < 0) {
-          serverClosed = true;
-        }
-        int clPos = hdrLower.indexOf("content-length:");
-        if (clPos >= 0) {
-          int clEnd = hdrLower.indexOf('\n', clPos);
-          String clVal = (clEnd > clPos)
-                             ? hdrLower.substring(clPos + 15, clEnd)
-                             : hdrLower.substring(clPos + 15);
-          clVal.trim();
-          expectedContentLen = clVal.toInt();
-        }
-        int raPos = hdrLower.indexOf("retry-after:");
-        if (raPos >= 0) {
-          int raEnd = hdrLower.indexOf('\n', raPos);
-          retryAfterOut = (raEnd > raPos)
-                              ? hdrLower.substring(raPos + 12, raEnd)
-                              : hdrLower.substring(raPos + 12);
-          retryAfterOut.trim();
+        // F34: strict line-by-line HTTP header parsing (no cross-header substring match)
+        int lineStart = 0;
+        while (lineStart < hdrEndIdx) {
+          int lineEnd = responseOut.indexOf('\n', lineStart);
+          if (lineEnd < 0 || lineEnd > hdrEndIdx)
+            lineEnd = hdrEndIdx;
+          String hdrLine = responseOut.substring(lineStart, lineEnd);
+          hdrLine.trim();
+          int colon = hdrLine.indexOf(':');
+          if (colon > 0) {
+            String name = hdrLine.substring(0, colon);
+            String val = hdrLine.substring(colon + 1);
+            name.trim();
+            name.toLowerCase();
+            val.trim();
+            String valLow = val;
+            valLow.toLowerCase();
+            if (name == "transfer-encoding" && valLow.indexOf("chunked") >= 0) {
+              isChunkedResp = true;
+            } else if (name == "connection" && valLow.indexOf("close") >= 0 &&
+                       valLow.indexOf("keep-alive") < 0) {
+              serverClosed = true;
+            } else if (name == "content-length") {
+              char *endPtr = nullptr;
+              long cl = strtol(val.c_str(), &endPtr, 10);
+              if (endPtr && endPtr != val.c_str() && *endPtr == '\0' && cl >= 0) {
+                expectedContentLen = cl;
+              }
+            } else if (name == "retry-after") {
+              retryAfterOut = val;
+            }
+          }
+          lineStart = lineEnd + 1;
         }
       }
     }
@@ -233,12 +253,63 @@ int sttReadHttpResponse(WiFiClientSecure &client, const char *logTag,
             (responseOut.length() == bodyOff + (size_t)expectedContentLen);
         break;
       }
-      if (isChunkedResp &&
-          (responseOut.indexOf("\r\n0\r\n\r\n", hdrEndIdx) >= 0 ||
-           responseOut.startsWith("0\r\n\r\n", bodyOff))) {
-        completeBody = responseOut.endsWith("\r\n0\r\n\r\n") ||
-                       responseOut.endsWith("0\r\n\r\n");
-        break;
+      if (isChunkedResp) {
+        // F34-gap: strict HTTP/1.1 hex chunk-size parsing instead of body marker search.
+        size_t pos = bodyOff;
+        bool malformed = false;
+        bool sawZeroChunk = false;
+        const size_t totalLen = responseOut.length();
+        while (pos < totalLen) {
+          int lineEnd = responseOut.indexOf("\r\n", pos);
+          if (lineEnd < 0)
+            break; // Wait for more bytes of chunk size line
+          String sizeLine = responseOut.substring(pos, lineEnd);
+          int semi = sizeLine.indexOf(';');
+          if (semi >= 0)
+            sizeLine = sizeLine.substring(0, semi);
+          sizeLine.trim();
+          if (sizeLine.length() == 0) {
+            malformed = true;
+            break;
+          }
+          char *endPtr = nullptr;
+          long chunkSz = strtol(sizeLine.c_str(), &endPtr, 16);
+          if (!endPtr || endPtr == sizeLine.c_str() || *endPtr != '\0' || chunkSz < 0) {
+            malformed = true;
+            break;
+          }
+          pos = (size_t)lineEnd + 2;
+          if (chunkSz == 0) {
+            // Drain optional trailer headers until final CRLF
+            if (pos + 2 <= totalLen && responseOut[pos] == '\r' && responseOut[pos + 1] == '\n') {
+              sawZeroChunk = true;
+              break;
+            }
+            int trEnd = responseOut.indexOf("\r\n\r\n", pos);
+            if (trEnd >= 0) {
+              sawZeroChunk = true;
+              break;
+            }
+            break; // Wait for end of trailer
+          }
+          if (pos + (size_t)chunkSz + 2 > totalLen)
+            break; // Wait for full chunk payload + CRLF
+          if (responseOut[pos + (size_t)chunkSz] != '\r' ||
+              responseOut[pos + (size_t)chunkSz + 1] != '\n') {
+            malformed = true;
+            break;
+          }
+          pos += (size_t)chunkSz + 2;
+        }
+        if (malformed) {
+          Serial.println("[STT] WARN: malformed HTTP chunked response size");
+          completeBody = false;
+          break;
+        }
+        if (sawZeroChunk) {
+          completeBody = true;
+          break;
+        }
       }
       if (!isChunkedResp && expectedContentLen < 0 &&
           responseOut.length() > bodyOff + 2) {
@@ -283,7 +354,7 @@ int sttReadHttpResponse(WiFiClientSecure &client, const char *logTag,
       }
     }
     serviceUi();
-    yield();
+    vTaskDelay(1);
   }
   int nlIdx = responseOut.indexOf("\r\n");
   String statusLine = (nlIdx > 0) ? responseOut.substring(0, nlIdx) : responseOut;
@@ -342,7 +413,7 @@ int sttUploadReplay(const SttCfg &cfg, const String &host,
   if (!tlsConnect(fbClient, host, "STT-FB"))
     return 0;
 
-  const String boundary = "----MyRobotBoundary9A7F";
+  const String boundary = sttMakeBoundary();
   String part1, part2, ending;
   sttBuildMultipartParts(cfg, boundary, part1, part2, ending);
   size_t pcmBytes = count * sizeof(int16_t);

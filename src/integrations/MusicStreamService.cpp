@@ -72,7 +72,7 @@ static void musicPcmPlayerTask(void *arg) {
     }
     if (s_httpEof.load(std::memory_order_acquire) && ringAvailable() == 0) {
       s_playerTask = nullptr;
-      vTaskDelete(nullptr);
+      vTaskDeleteWithCaps(nullptr);
       return;
     }
     vTaskDelay(pdMS_TO_TICKS(20));
@@ -81,7 +81,7 @@ static void musicPcmPlayerTask(void *arg) {
   if (s_stopRequested.load(std::memory_order_acquire) || cancelRequest ||
       startRecording) {
     s_playerTask = nullptr;
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
     return;
   }
 
@@ -152,7 +152,7 @@ static void musicPcmPlayerTask(void *arg) {
   }
 
   s_playerTask = nullptr;
-  vTaskDelete(nullptr);
+  vTaskDeleteWithCaps(nullptr);
 }
 
 bool isMusicBridgeConfigured() {
@@ -297,79 +297,199 @@ bool streamMusicFromBridge(const String &songQuery) {
   }
   clientPtr->setNoDelay(true);
 
-  HTTPClient http;
-  // HTTP/1.0 disables chunked encoding headers in raw PCM streams
-  http.useHTTP10(true);
-  // Allow up to 28s for initial YouTube search + ffmpeg startup before 200 OK headers
-  http.setTimeout(28000);
-  http.setConnectTimeout(4500);
-  const char *hdrKeys[] = {"Content-Type"};
-  http.collectHeaders(hdrKeys, 1);
-  if (!http.begin(*clientPtr, url)) {
-    Serial.println("[MUSIC] HTTP begin failed");
-    s_lastHttpStatus.store(-1, std::memory_order_release);
-    heap_caps_free(s_musicRing);
-    s_musicRing = nullptr;
+  // W8: stepped non-blocking HTTP/1.0 GET so face/touch/web stay alive during GET
+  // and stop closes the active socket immediately (<500ms, never waiting 10s).
+  String reqHost;
+  String reqPath;
+  uint16_t reqPort = isHttps ? 443 : 80;
+  {
+    int p = url.indexOf("://");
+    String rest = (p >= 0) ? url.substring(p + 3) : url;
+    int sl = rest.indexOf('/');
+    String hostPort = (sl >= 0) ? rest.substring(0, sl) : rest;
+    reqPath = (sl >= 0) ? rest.substring(sl) : "/";
+    int col = hostPort.lastIndexOf(':');
+    if (col > 0) {
+      reqHost = hostPort.substring(0, col);
+      long parsedPort = hostPort.substring(col + 1).toInt();
+      if (parsedPort > 0 && parsedPort <= 65535)
+        reqPort = (uint16_t)parsedPort;
+    } else {
+      reqHost = hostPort;
+    }
+  }
+
+  auto failCleanup = [&](int statusVal, const char *reason) -> bool {
+    portENTER_CRITICAL(&s_clientMux);
+    s_activeClient = nullptr;
+    portEXIT_CRITICAL(&s_clientMux);
+    clientPtr->stop();
+    s_lastHttpStatus.store(statusVal, std::memory_order_release);
+    if (reason) {
+      Serial.printf("[MUSIC] GET ended: %s (status=%d)\n", reason, statusVal);
+    }
+    if (s_musicRing) {
+      heap_caps_free(s_musicRing);
+      s_musicRing = nullptr;
+    }
+    s_ringHead.store(0, std::memory_order_relaxed);
+    s_ringTail.store(0, std::memory_order_relaxed);
+    s_httpEof.store(false, std::memory_order_relaxed);
     s_musicActive.store(false, std::memory_order_release);
     return false;
+  };
+
+  if (reqHost.length() == 0) {
+    return failCleanup(-1, "invalid bridge host");
   }
 
   portENTER_CRITICAL(&s_clientMux);
   s_activeClient = clientPtr;
   portEXIT_CRITICAL(&s_clientMux);
 
-  int code = http.GET();
-
-  portENTER_CRITICAL(&s_clientMux);
-  s_activeClient = nullptr;
-  portEXIT_CRITICAL(&s_clientMux);
-
-  s_lastHttpStatus.store(code, std::memory_order_release);
-  if (code != 200 || s_stopRequested.load(std::memory_order_acquire) ||
-      cancelRequest || startRecording) {
-    Serial.printf("[MUSIC] HTTP status %d (or aborted)\n", code);
-    http.end();
-    heap_caps_free(s_musicRing);
-    s_musicRing = nullptr;
-    s_musicActive.store(false, std::memory_order_release);
-    return false;
+  serviceUi();
+  if (s_stopRequested.load(std::memory_order_acquire) || cancelRequest || startRecording) {
+    return failCleanup(0, "stopped before connect");
   }
 
-  String ct = http.header("Content-Type");
-  ct.toLowerCase();
+  // W8-gap: stepped connect loop (450ms slices, 4500ms total) so stop/UI stay responsive
+  bool connectedOk = false;
+  uint32_t connStartAt = millis();
+  while ((uint32_t)(millis() - connStartAt) < 4500UL) {
+    if (s_stopRequested.load(std::memory_order_acquire) || cancelRequest || startRecording) {
+      return failCleanup(0, "stopped during connect");
+    }
+    if (clientPtr->connect(reqHost.c_str(), reqPort, 450)) {
+      connectedOk = true;
+      break;
+    }
+    clientPtr->stop();
+    serviceUi();
+    vTaskDelay(pdMS_TO_TICKS(15));
+  }
+  if (!connectedOk) {
+    return failCleanup(-1, "connect timeout (4.5s)");
+  }
+  clientPtr->setNoDelay(true);
+
+  if (s_stopRequested.load(std::memory_order_acquire) || cancelRequest || startRecording) {
+    return failCleanup(0, "stopped after connect");
+  }
+
+  String reqHdr = "GET " + reqPath + " HTTP/1.0\r\n" +
+                  "Host: " + reqHost + "\r\n" +
+                  "User-Agent: KiwiRobot\r\n" +
+                  "Connection: close\r\n\r\n";
+  if (clientPtr->print(reqHdr) == 0) {
+    return failCleanup(-1, "request write failed");
+  }
+
+  // Wait for HTTP response headers with 10s total deadline and <=25ms UI/stop pump
+  static constexpr uint32_t kMusicGetTimeoutMs = 10000UL;
+  uint32_t getStartAt = millis();
+  String statusLine;
+  String contentType;
+  bool headersDone = false;
+  String curLine;
+  while ((uint32_t)(millis() - getStartAt) < kMusicGetTimeoutMs) {
+    if (s_stopRequested.load(std::memory_order_acquire) || cancelRequest || startRecording) {
+      return failCleanup(0, "stopped during GET header wait");
+    }
+    while (clientPtr->available() > 0) {
+      int ch = clientPtr->read();
+      if (ch < 0)
+        break;
+      if (ch == '\r')
+        continue;
+      if (ch == '\n') {
+        if (statusLine.length() == 0) {
+          statusLine = curLine;
+        } else if (curLine.length() == 0) {
+          headersDone = true;
+          break;
+        } else {
+          String low = curLine;
+          low.toLowerCase();
+          if (low.startsWith("content-type:")) {
+            contentType = low.substring(13);
+            contentType.trim();
+          } else if (low.startsWith("transfer-encoding:") &&
+                     low.indexOf("chunked") >= 0) {
+            Serial.println("[MUSIC] WARN: bridge sent chunked encoding on HTTP/1.0 stream");
+          }
+        }
+        curLine = "";
+      } else if (curLine.length() < 512) {
+        curLine += (char)ch;
+      }
+    }
+    if (headersDone)
+      break;
+    if (!clientPtr->connected() && clientPtr->available() == 0) {
+      return failCleanup(-1, "connection closed before headers");
+    }
+    serviceUi();
+    vTaskDelay(pdMS_TO_TICKS(15));
+  }
+
+  if (!headersDone) {
+    return failCleanup(-1, "GET header timeout (10s)");
+  }
+
+  int sp = statusLine.indexOf(' ');
+  int code = (sp > 0) ? statusLine.substring(sp + 1).toInt() : -1;
+  s_lastHttpStatus.store(code, std::memory_order_release);
+  if (code >= 300 && code < 400) {
+    Serial.printf("[MUSIC] WARN: bridge returned HTTP %d redirect (unsupported)\n", code);
+    return failCleanup(code, "redirect unsupported");
+  }
+  if (code != 200 || s_stopRequested.load(std::memory_order_acquire) ||
+      cancelRequest || startRecording) {
+    return failCleanup(code, "non-200 or aborted");
+  }
+
+  String ct = contentType;
   if (ct.indexOf("text/html") >= 0 || ct.indexOf("application/json") >= 0 ||
       ct.indexOf("text/plain") >= 0) {
     Serial.printf("[MUSIC] Rejecting non-audio Content-Type: %s\n", ct.c_str());
-    s_lastHttpStatus.store(-2, std::memory_order_release);
-    http.end();
-    heap_caps_free(s_musicRing);
-    s_musicRing = nullptr;
-    s_musicActive.store(false, std::memory_order_release);
-    return false;
+    return failCleanup(-2, "non-audio content type");
   }
 
-  // Launch Core 0 I2S consumer task (priority 3)
-  BaseType_t ok = xTaskCreatePinnedToCore(musicPcmPlayerTask, "music_pcm", 4096,
-                                          nullptr, 3, &s_playerTask, 0);
+  // Launch Core 0 I2S consumer task (priority 3) with PSRAM stack.
+  // Verified: musicPcmPlayerTask does not touch NVS, flash, OTA, or DMA-direct stack buffers.
+  BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
+      musicPcmPlayerTask, "music_pcm", 4096, nullptr, 3, &s_playerTask, 0,
+      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (ok != pdPASS) {
-    Serial.println("[MUSIC] Failed to start player task");
-    http.end();
-    heap_caps_free(s_musicRing);
-    s_musicRing = nullptr;
-    s_musicActive.store(false, std::memory_order_release);
-    return false;
+    Serial.println("[HEAP] WARN: PSRAM alloc failed, music_pcm stack, 4096");
+    return failCleanup(-1, "failed to start player task");
   }
 
   uint8_t netBuf[2048];
-  WiFiClient *stream = http.getStreamPtr();
+  WiFiClient *stream = clientPtr;
   uint32_t lastDataAt = millis();
   uint8_t carryByte = 0;
   bool hasCarry = false;
   bool checkedFirstBytes = false;
   bool streamTimedOut = false;
+  uint32_t pauseStartedAt = 0;
 
-  while (http.connected() && !s_stopRequested.load(std::memory_order_acquire) &&
+  while (stream->connected() && !s_stopRequested.load(std::memory_order_acquire) &&
          !cancelRequest && !startRecording) {
+    // W44: while paused, stop reading TCP into backpressure and enforce bounded 2m pause timeout
+    if (s_paused.load(std::memory_order_acquire)) {
+      if (pauseStartedAt == 0) {
+        pauseStartedAt = millis();
+      } else if ((uint32_t)(millis() - pauseStartedAt) >= 120000UL) {
+        Serial.println("[MUSIC] WARN: pause timeout reached (120s), closing stream cleanly");
+        break;
+      }
+      lastDataAt = millis();
+      serviceUi();
+      vTaskDelay(pdMS_TO_TICKS(25));
+      continue;
+    }
+    pauseStartedAt = 0;
     int avail = stream ? stream->available() : 0;
     if (avail > 0) {
       size_t freeSamp = ringFreeSpace();
@@ -431,7 +551,10 @@ bool streamMusicFromBridge(const String &songQuery) {
   }
 
   s_httpEof.store(true, std::memory_order_release);
-  http.end();
+  portENTER_CRITICAL(&s_clientMux);
+  s_activeClient = nullptr;
+  portEXIT_CRITICAL(&s_clientMux);
+  clientPtr->stop();
 
   // Wait for player task to drain remaining buffered audio (or abort on touch)
   while (s_playerTask != nullptr) {
@@ -442,12 +565,16 @@ bool streamMusicFromBridge(const String &songQuery) {
     vTaskDelay(pdMS_TO_TICKS(20));
   }
 
-  // Free 160 KB PSRAM ring when stream completes so AI/TTS/TLS keeps headroom
-  heap_caps_free(s_musicRing);
-  s_musicRing = nullptr;
+  // W44: reuse the 160 KB PSRAM ring across streams to avoid fragmentation;
+  // only release if free PSRAM drops below AI/TTS headroom threshold (192 KB).
+  if (s_musicRing && psramFound() && ESP.getFreePsram() < 196608UL) {
+    Serial.println("[MUSIC] Releasing 160KB PSRAM ring for AI/TTS headroom");
+    heap_caps_free(s_musicRing);
+    s_musicRing = nullptr;
+  }
 
   audioDrainRxDmaOnly();
-  wakeWordSuppressUntil(millis() + 1200UL);
+  wakeWordSuppressUntil(millis() + 400UL);
   bool playedAudio = (s_samplesPlayed.load(std::memory_order_relaxed) > 0);
   if (streamTimedOut) {
     Serial.printf("[MUSIC] Truncated song (stalled after %lus played)\n",

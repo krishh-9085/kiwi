@@ -12,8 +12,11 @@ build-cli-upload/
 .pio/
 platformio.local.ini
 
-# Local backups
+# Local backups & secrets
 backups/
+.env
+.env.*
+!.env.example
 *.bak
 *.bak_*
 *.bak*
@@ -37,6 +40,8 @@ __pycache__/
 *.py[cod]
 *.exe
 *.log
+music_bridge.log
 *.pid
+assets/Shinchan.mp3
 *_code_dump.txt
 tools/web_dev/mock_config.json

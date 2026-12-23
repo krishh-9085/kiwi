@@ -24,6 +24,7 @@ static TouchGestureInput makeInput(bool raw, uint32_t nowMs) {
   in.holdTopMs = 1000;
   in.hungerHoldMs = 950;
   in.sleepHoldMs = 5000;
+  in.powerOffHoldMs = 8000;
   in.sleepWakeHoldMs = 2000;
   in.tapCountResetMs = 400;
   return in;
@@ -137,10 +138,92 @@ static void testHoldToSleepArmAfterSingleTap() {
   CHECK(out.event == GESTURE_PRESS);
   CHECK(out.sleepHoldArmed);
 
-  // Hold past SLEEP_HOLD_MS (5000 ms) -> GESTURE_HOLD_SLEEP_TOGGLE
-  touchGestureStep(st, makeInput(true, 1370 + 5000), out);
+  // At 5000 ms -> GESTURE_HOLD_SLEEP_READY (NOT toggle while holding)
+  touchGestureStep(st, makeInput(true, 1300 + 5000), out);
+  CHECK(out.event == GESTURE_HOLD_SLEEP_READY);
+
+  // Hold to 6000 ms -> still no duplicate event
+  touchGestureStep(st, makeInput(true, 1300 + 6000), out);
+  CHECK(out.event == GESTURE_NONE);
+
+  // Release at 6000 ms ([5000, 8000)) -> GESTURE_HOLD_SLEEP_TOGGLE
+  touchGestureStep(st, makeInput(false, 1300 + 6000), out);
+  touchGestureStep(st, makeInput(false, 1300 + 6070), out);
   CHECK(out.event == GESTURE_HOLD_SLEEP_TOGGLE);
   std::printf("[PASS] testHoldToSleepArmAfterSingleTap\n");
+}
+
+static void testHoldToPowerOffAndRelease() {
+  TouchGestureState st;
+  TouchGestureOutput out;
+  // Case b: tap + hold to 8000 -> READY at 5000, POWER_OFF once at 8000, plain RELEASE at 8500
+  CHECK(stepTap(st, 1000, 1120) == GESTURE_RELEASE);
+  touchGestureStep(st, makeInput(true, 1300), out);
+  touchGestureStep(st, makeInput(true, 1370), out);
+  CHECK(out.event == GESTURE_PRESS && out.sleepHoldArmed);
+
+  touchGestureStep(st, makeInput(true, 1300 + 5000), out);
+  CHECK(out.event == GESTURE_HOLD_SLEEP_READY);
+
+  touchGestureStep(st, makeInput(true, 1300 + 8000), out);
+  CHECK(out.event == GESTURE_HOLD_POWER_OFF);
+
+  touchGestureStep(st, makeInput(true, 1300 + 8200), out);
+  CHECK(out.event == GESTURE_NONE);
+
+  touchGestureStep(st, makeInput(false, 1300 + 8500), out);
+  touchGestureStep(st, makeInput(false, 1300 + 8570), out);
+  CHECK(out.event == GESTURE_RELEASE && !out.sleepHoldCancelled);
+  std::printf("[PASS] testHoldToPowerOffAndRelease\n");
+}
+
+static void testPlainHold8sAndBusyBlocked() {
+  TouchGestureState st;
+  TouchGestureOutput out;
+  // Case d: plain 8000 ms hold (no prior tap) -> HOLD_CUE at 1000, HOLD_LISTEN on release, never POWER_OFF
+  touchGestureStep(st, makeInput(true, 1000), out);
+  touchGestureStep(st, makeInput(true, 1070), out);
+  CHECK(out.event == GESTURE_PRESS && !out.sleepHoldArmed);
+
+  touchGestureStep(st, makeInput(true, 2000), out);
+  CHECK(out.event == GESTURE_HOLD_CUE);
+
+  touchGestureStep(st, makeInput(true, 6000), out);
+  CHECK(out.event == GESTURE_NONE);
+
+  touchGestureStep(st, makeInput(true, 9000), out);
+  CHECK(out.event == GESTURE_NONE);
+
+  touchGestureStep(st, makeInput(false, 9500), out);
+  touchGestureStep(st, makeInput(false, 9570), out);
+  CHECK(out.event == GESTURE_HOLD_LISTEN);
+  std::printf("[PASS] testPlainHold8sListenOnly\n");
+
+  // Case g: busy tap + hold to 8000 -> no READY, no POWER_OFF
+  TouchGestureState stBusy;
+  CHECK(stepTap(stBusy, 1000, 1120) == GESTURE_RELEASE);
+  TouchGestureInput bi = makeInput(true, 1300);
+  bi.isBusyOrOutputting = true;
+  touchGestureStep(stBusy, bi, out);
+  bi.nowMs = 1370;
+  touchGestureStep(stBusy, bi, out);
+  CHECK(out.event == GESTURE_PRESS && out.sleepHoldArmed);
+
+  bi.nowMs = 1300 + 5000;
+  touchGestureStep(stBusy, bi, out);
+  CHECK(out.event == GESTURE_NONE);
+
+  bi.nowMs = 1300 + 8000;
+  touchGestureStep(stBusy, bi, out);
+  CHECK(out.event == GESTURE_NONE);
+
+  bi.raw = false;
+  bi.nowMs = 1300 + 8500;
+  touchGestureStep(stBusy, bi, out);
+  bi.nowMs = 1300 + 8570;
+  touchGestureStep(stBusy, bi, out);
+  CHECK(out.event == GESTURE_RELEASE && !out.sleepHoldCancelled);
+  std::printf("[PASS] testBusyTapHoldNoReadyNoPowerOff\n");
 }
 
 struct SeqStep {
@@ -180,7 +263,8 @@ static void testTableDrivenEdgeCases() {
       {1300, true, false, true, false, GESTURE_NONE},
       {1370, true, false, true, false, GESTURE_PRESS}, // sleepHoldArmed=true
       {2300, true, false, true, false, GESTURE_HOLD_FEED},
-      {6400, true, false, true, false, GESTURE_NONE}, // sleep must NOT fire
+      {6400, true, false, true, false, GESTURE_NONE}, // READY must NOT fire
+      {9400, true, false, true, false, GESTURE_NONE}, // POWER_OFF must NOT fire
   };
   runSequence("feed_blocks_sleep_same_hold", feedNotSleep,
               sizeof(feedNotSleep) / sizeof(feedNotSleep[0]));
@@ -241,6 +325,8 @@ int main() {
   testQuadTapRapid();
   testHoldToListen();
   testHoldToSleepArmAfterSingleTap();
+  testHoldToPowerOffAndRelease();
+  testPlainHold8sAndBusyBlocked();
   testTableDrivenEdgeCases();
   std::printf("ALL TOUCH_GESTURE_SIM TESTS PASSED!\n");
   return 0;

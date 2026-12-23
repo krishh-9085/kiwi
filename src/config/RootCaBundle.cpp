@@ -1,6 +1,6 @@
 #include "config/RootCaBundle.h"
 
-// Google services bundle (Gemini, Gmail/Apps Script, Firebase):
+// Google services bundle (Gemini, Firebase):
 // GlobalSign Root CA, GlobalSign Root CA - R3, ISRG Root X1
 const char kKiwiGoogleRootCas[] = R"KIWI_CA(
 -----BEGIN CERTIFICATE-----

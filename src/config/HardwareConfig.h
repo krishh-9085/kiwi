@@ -6,10 +6,16 @@
 // ============================================================
 #define PIN_TOUCH_TOP 12   // RTC GPIO, deep sleep wakeup
 #define PIN_MIC_SD 13
+// HI1 NOTE: GPIO43 (U0TXD) and GPIO44 (U0RXD) are ESP32-S3 hardware UART0 pins.
+// USB-CDC serial is unaffected, but raw UART0 ROM/boot logs share these pins and
+// may garble/vanish. Do NOT rewire in firmware without user hardware decision.
 #define PIN_I2S_BCLK 43
 #define PIN_I2S_WS 44
 #define PIN_AMP_DIN 1
 #define PIN_OLED_SDA 2
+// HI2 NOTE: GPIO3 is an ESP32-S3 JTAG source strapping pin (sampled at reset).
+// Factory default eFuse ignores GPIO3 (uses USB-Serial/JTAG); risk only applies if
+// EFUSE_STRAP_JTAG_SEL is burned. Do NOT rewire in firmware without user hardware decision.
 #define PIN_OLED_SCL 3
 #define PIN_RGB_LED 48     // Built-in WS2812 RGB LED on ESP32-S3
 
@@ -103,6 +109,10 @@ constexpr uint32_t TOUCH_HOLD_TOP_MS = 1000;
 constexpr uint32_t TICKLE_COOLDOWN_MS = 6000;
 constexpr uint32_t CIRCADIAN_TEMP_WAKE_MS = 120000;
 constexpr uint32_t SLEEP_HOLD_MS = 5000;
+constexpr uint32_t POWER_OFF_HOLD_MS = 8000;
+constexpr uint32_t POWER_ON_HOLD_MS = 2500;
+constexpr uint32_t POWER_ON_RELEASE_GRACE_MS = 100;
+constexpr uint32_t POWER_OFF_RELEASE_WAIT_MAX_MS = 30000;
 constexpr uint32_t MANUAL_LIGHT_SLEEP_MAX_MIN = 15;
 constexpr uint32_t FACE_FRAME_MS_ACTIVE = 25;
 constexpr uint32_t FACE_FRAME_MS_IDLE = 50;

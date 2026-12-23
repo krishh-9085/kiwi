@@ -11,7 +11,8 @@ extern volatile uint32_t lastWebRequestAt;
 void pumpWeb();
 void notifyWebRequest();
 
-// ---------- Security (Same-Origin & CSRF) ----------
+// ---------- Security (Same-Origin, CSRF & Rate Limit) ----------
+bool checkPortalRateLimit(uint32_t bucketId, uint32_t minGapMs);
 const String &getPortalCsrfToken();
 bool verifyPortalSameOrigin();
 bool verifyPortalCsrfToken();

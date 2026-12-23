@@ -1,9 +1,9 @@
 #include "hardware/audio/AudioInternal.h"
 #include "hardware/audio/AudioEngine.h"
 #include "config/HardwareConfig.h"
+#include "core/KiwiLog.h"
 #include "core/Timing.h"
 #include "hardware/wakeword/WakeWordEngine.h"
-#include "hardware/audio/shinchan_dance_audio.h"
 #include "power/PowerManager.h"
 #include <Preferences.h>
 #include <atomic>
@@ -50,11 +50,15 @@ static Tone toneQueue[32];
 static int toneCount = 0;
 static int toneIndex = 0;
 static uint32_t toneStartTime = 0;
+// H8: monotonic queue generation counter (prevents same-ms playToneQueue() collision)
+static uint32_t s_toneQueueGen = 0;
 static uint32_t toneNoteSamplesWritten = 0;
 static uint32_t toneNoteTotalSamples = 0;
 static uint32_t toneTotalSamplesSent = 0;
 static uint32_t toneTailUntilMs = 0;
 std::atomic<bool> tonePlaying{false};
+static std::atomic<uint32_t> s_toneFadeStartMs{0};
+static std::atomic<uint32_t> s_toneFadeDurMs{0};
 static bool s_toneMoveMouth = false;
 static float s_toneGainScale = 1.0f;
 std::atomic<float> s_speechAmplitude{0.0f};
@@ -84,6 +88,8 @@ void clearTonePlayerState() {
   toneNoteTotalSamples = 0;
   toneTotalSamplesSent = 0;
   toneTailUntilMs = 0;
+  s_toneFadeStartMs.store(0);
+  s_toneFadeDurMs.store(0);
   portEXIT_CRITICAL(&s_toneMux);
   s_toneMouthAmplitude.store(0.0f);
 }
@@ -124,10 +130,15 @@ void playToneQueue(const Tone *tones, int count, bool lipSync, float gainScale) 
   toneCount = count;
   toneIndex = 0;
   toneStartTime = now;
+  s_toneQueueGen++;
+  if (s_toneQueueGen == 0)
+    s_toneQueueGen = 1;
   toneNoteSamplesWritten = 0;
   toneNoteTotalSamples = toneMsToSamples(toneQueue[0].ms);
   toneTotalSamplesSent = 0;
   toneTailUntilMs = 0;
+  s_toneFadeStartMs.store(0);
+  s_toneFadeDurMs.store(0);
   tonePhase = 0.0f;
   bellPhase = 0.0f;
   vibPhase = 0.0f;
@@ -145,14 +156,135 @@ void playToneQueue(const Tone *tones, int count, bool lipSync, float gainScale) 
     s_toneMouthAmplitude.store(0.0f);
   }
   if (!startRecording) {
-    wakeWordSuppressUntil(now + 600UL);
+    wakeWordSuppressUntil(now + 400UL);
   }
 }
 
 bool isTonePlaying() { return tonePlaying.load(); }
 
+void toneFadeOut(uint32_t fadeMs) {
+  if (!tonePlaying.load())
+    return;
+  if (fadeMs == 0) {
+    toneStop();
+    return;
+  }
+  s_toneFadeDurMs.store(fadeMs);
+  uint32_t now = millis();
+  s_toneFadeStartMs.store(now == 0 ? 1 : now);
+}
+
+
+// Scheduled sound queue (max 8 entries, prio: 2=cameo, 1=emotion, 0=tap)
+struct ScheduledSound {
+  uint32_t atMs;
+  void (*fn)();
+  const char *tag;
+  uint8_t prio;
+  bool used;
+};
+static ScheduledSound s_schedQueue[8] = {};
+
+void scheduleSoundAt(uint32_t atMs, void (*fn)(), const char *tag, uint8_t prio) {
+  if (!fn)
+    return;
+  portENTER_CRITICAL(&s_toneMux);
+  int slot = -1;
+  for (int i = 0; i < 8; i++) {
+    if (!s_schedQueue[i].used) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    // Evict lowest-priority slot (never evict cameo cue for emotion/tap)
+    int best = -1;
+    uint8_t lowPrio = prio;
+    for (int i = 0; i < 8; i++) {
+      if (s_schedQueue[i].prio <= lowPrio) {
+        lowPrio = s_schedQueue[i].prio;
+        best = i;
+      }
+    }
+    slot = best;
+  }
+  if (slot >= 0) {
+    s_schedQueue[slot].atMs = atMs;
+    s_schedQueue[slot].fn = fn;
+    s_schedQueue[slot].tag = tag ? tag : "cue";
+    s_schedQueue[slot].prio = prio;
+    s_schedQueue[slot].used = true;
+  }
+  portEXIT_CRITICAL(&s_toneMux);
+}
+
+void cancelScheduledSounds() {
+  portENTER_CRITICAL(&s_toneMux);
+  for (int i = 0; i < 8; i++) {
+    s_schedQueue[i].used = false;
+    s_schedQueue[i].fn = nullptr;
+  }
+  portEXIT_CRITICAL(&s_toneMux);
+}
+
+static void tickScheduledSounds() {
+  // H9: fire up to 4 due cues per tick in time order, dropping stale cues (>1000ms late).
+  // Stale drops do not consume the fired-cue budget; scan count is bounded to queue size (8).
+  static constexpr int kMaxCuesPerTick = 4;
+  static constexpr int kMaxScansPerTick = 8;
+  static constexpr uint32_t kStaleCueAgeMs = 1000UL;
+  int fired = 0;
+  for (int scanned = 0; scanned < kMaxScansPerTick && fired < kMaxCuesPerTick;
+       scanned++) {
+    uint32_t now = millis();
+    void (*toFire)() = nullptr;
+    const char *fireTag = nullptr;
+    uint32_t fireAt = 0;
+    uint8_t firePrio = 0;
+    int bestIdx = -1;
+
+    portENTER_CRITICAL(&s_toneMux);
+    for (int i = 0; i < 8; i++) {
+      if (s_schedQueue[i].used && (int32_t)(now - s_schedQueue[i].atMs) >= 0) {
+        if (bestIdx < 0 ||
+            (int32_t)(s_schedQueue[i].atMs - s_schedQueue[bestIdx].atMs) < 0 ||
+            (s_schedQueue[i].atMs == s_schedQueue[bestIdx].atMs &&
+             s_schedQueue[i].prio > s_schedQueue[bestIdx].prio)) {
+          bestIdx = i;
+        }
+      }
+    }
+    if (bestIdx >= 0) {
+      toFire = s_schedQueue[bestIdx].fn;
+      fireTag = s_schedQueue[bestIdx].tag;
+      fireAt = s_schedQueue[bestIdx].atMs;
+      firePrio = s_schedQueue[bestIdx].prio;
+      s_schedQueue[bestIdx].used = false;
+      s_schedQueue[bestIdx].fn = nullptr;
+    }
+    portEXIT_CRITICAL(&s_toneMux);
+
+    if (!toFire)
+      break;
+
+    if ((uint32_t)(now - fireAt) > kStaleCueAgeMs) {
+      Serial.printf("[SND] WARN: dropped stale cue=%s age=%lums\n",
+                    fireTag ? fireTag : "cue", (unsigned long)(now - fireAt));
+      continue;
+    }
+    if (firePrio <= 1 && (isSpeechPlaying() || spkOwner.load() == SPK_SPEECH)) {
+      KLOG_DEBUG("[SND] skip speech cue=%s\n", fireTag);
+      continue;
+    }
+    KLOG_DEBUG("[SND] cue=%s at=%lu fired=%lu\n", fireTag,
+               (unsigned long)fireAt, (unsigned long)now);
+    fired++;
+    toFire();
+  }
+}
 
 void updateTonePlayer() {
+  tickScheduledSounds();
   if (!tonePlaying.load()) {
     s_toneMouthAmplitude.store(0.0f);
     return;
@@ -172,7 +304,7 @@ void updateTonePlayer() {
       clearTonePlayerState();
       spkOwner.store(SPK_NONE);
       if (!startRecording) {
-        wakeWordSuppressUntil(now + 500UL);
+        wakeWordSuppressUntil(now + 400UL);
       }
     }
     return;
@@ -180,12 +312,12 @@ void updateTonePlayer() {
 
   // Keep wake word suppressed while tone audio is actively playing
   if (!startRecording) {
-    wakeWordSuppressUntil(now + 600UL);
+    wakeWordSuppressUntil(now + 400UL);
   }
 
-  // Pace synthesis cleanly inside the 96 ms (6 x 256) TX DMA ring.
+  // H7: cap synthesis to 2 blocks (~32ms max) per call so touch/UI stay responsive.
   constexpr uint32_t lookaheadMs = 80UL;
-  constexpr int maxBlocks = 6;
+  constexpr int maxBlocks = 2;
   uint32_t elapsedMs = now - toneStartTime;
   uint32_t sentMs = (uint32_t)(((uint64_t)toneTotalSamplesSent * 1000ULL) /
                                (uint64_t)SAMPLE_RATE);
@@ -199,6 +331,7 @@ void updateTonePlayer() {
   int localCount = 0;
   int localIdx = 0;
   uint32_t localStart = 0;
+  uint32_t localGen = 0;
   uint32_t localNoteWritten = 0;
   uint32_t localNoteTotal = 0;
   uint32_t localTotalSent = 0;
@@ -212,6 +345,7 @@ void updateTonePlayer() {
   localCount = toneCount;
   localIdx = toneIndex;
   localStart = toneStartTime;
+  localGen = s_toneQueueGen;
   localNoteWritten = toneNoteSamplesWritten;
   localNoteTotal = toneNoteTotalSamples;
   localTotalSent = toneTotalSamplesSent;
@@ -265,11 +399,11 @@ void updateTonePlayer() {
         clearTonePlayerState();
         spkOwner.store(SPK_NONE);
         if (!startRecording) {
-          wakeWordSuppressUntil(millis() + 500UL);
+          wakeWordSuppressUntil(millis() + 400UL);
         }
       } else {
         portENTER_CRITICAL(&s_toneMux);
-        if (toneStartTime == localStart) {
+        if (s_toneQueueGen == localGen) {
           toneIndex = localIdx;
           toneNoteSamplesWritten = localNoteWritten;
           toneNoteTotalSamples = localNoteTotal;
@@ -351,10 +485,39 @@ void updateTonePlayer() {
 
       // Smooth Hann-tapered envelope eliminates sharp digital click transients
       float env = 1.0f;
-      if (cur.shape == SHAPE_BELL) {
+      if (cur.env == 1) {
+        // Exponential decay: 4ms Hann attack, exp(-t/tau) with tau = dur/3.5, 10ms tail to 0
+        float att = fminf(0.004f, noteDuration * 0.20f);
+        float rel = fminf(0.010f, noteDuration * 0.25f);
+        if (att > 0.0001f && t < att) {
+          env = 0.5f * (1.0f - fastCosRad((float)M_PI * (t / att)));
+        } else {
+          float tau = fmaxf(0.005f, noteDuration / 3.5f);
+          float x = (t - att) / tau;
+          if (x < 0.0f) x = 0.0f;
+          // H7: fast rational exp(-x) approximation (no per-sample expf)
+          env = 1.0f / (1.0f + x * (1.0f + 0.5f * x + 0.1667f * x * x));
+        }
+        if (rel > 0.0001f && t > noteDuration - rel) {
+          float rProg = (t - (noteDuration - rel)) / rel;
+          if (rProg > 1.0f) rProg = 1.0f;
+          env *= 0.5f * (1.0f + fastCosRad((float)M_PI * rProg));
+        }
+      } else if (cur.env == 2) {
+        // Swell: Hann attack over 55% of duration, Hann release over remaining 45%
+        float att = noteDuration * 0.55f;
+        float rel = noteDuration - att;
+        if (att > 0.0001f && t < att) {
+          env = 0.5f * (1.0f - fastCosRad((float)M_PI * (t / att)));
+        } else if (rel > 0.0001f) {
+          float rProg = (t - att) / rel;
+          if (rProg > 1.0f) rProg = 1.0f;
+          env = 0.5f * (1.0f + fastCosRad((float)M_PI * rProg));
+        }
+      } else if (cur.shape == SHAPE_BELL) {
         // Natural acoustic bell/chime percussive envelope
         if (noteInvBellAttack > 0.0f && t < noteBellAttack) {
-          env = 0.5f * (1.0f - cosf((float)M_PI * (t * noteInvBellAttack)));
+          env = 0.5f * (1.0f - fastCosRad((float)M_PI * (t * noteInvBellAttack)));
         } else {
           float decayProgress = (noteInvDecayDur > 0.0f)
                                     ? ((t - noteBellAttack) * noteInvDecayDur)
@@ -368,7 +531,7 @@ void updateTonePlayer() {
         }
       } else {
         if (noteInvAttack > 0.0f && t < noteAttack) {
-          env = 0.5f * (1.0f - cosf((float)M_PI * (t * noteInvAttack)));
+          env = 0.5f * (1.0f - fastCosRad((float)M_PI * (t * noteInvAttack)));
         } else if (noteInvRelease > 0.0f && t > noteDuration - noteRelease) {
           float rProg = (t - (noteDuration - noteRelease)) * noteInvRelease;
           if (rProg > 1.0f)
@@ -380,6 +543,10 @@ void updateTonePlayer() {
         env = 0.0f;
       else if (env > 1.0f)
         env = 1.0f;
+      float noteGain = cur.gain;
+      if (!(noteGain >= 0.0f)) noteGain = 0.0f;
+      else if (noteGain > 1.0f) noteGain = 1.0f;
+      env *= noteGain;
 
       // Smooth pitch interpolation (glissando / slide)
       float instFreq = cur.freq;
@@ -464,13 +631,13 @@ void updateTonePlayer() {
         s_breathRng ^= s_breathRng >> 17;
         s_breathRng ^= s_breathRng << 5;
         float wn = ((float)(int32_t)(s_breathRng & 0xFFFF) / 32768.0f) - 1.0f;
-        float alpha = instFreq / 3800.0f;
-        if (alpha < 0.06f) alpha = 0.06f;
-        if (alpha > 0.85f) alpha = 0.85f;
+        float alpha = instFreq / 6000.0f;
+        if (alpha < 0.03f) alpha = 0.03f;
+        if (alpha > 0.90f) alpha = 0.90f;
         s_breathLp += alpha * (wn - s_breathLp);
-        float airy = s_breathLp - 0.35f * s_breathHpPrev;
+        float airy = s_breathLp - 0.55f * s_breathHpPrev;
         s_breathHpPrev = s_breathLp;
-        raw = airy * 0.78f + (s1 * 0.75f + s2 * 0.25f) * 0.22f;
+        raw = airy * 0.94f + (s1 * 0.75f + s2 * 0.25f) * 0.06f;
         break;
       }
       default: // SHAPE_SINE
@@ -503,6 +670,18 @@ void updateTonePlayer() {
       }
 
       float s = shaped * amp;
+      uint32_t fStart = s_toneFadeStartMs.load();
+      if (fStart != 0) {
+        uint32_t fDur = s_toneFadeDurMs.load();
+        uint32_t fElapsed = (uint32_t)(millis() - fStart);
+        if (fDur == 0 || fElapsed >= fDur) {
+          clearTonePlayerState();
+          if (spkOwner.load() == SPK_TONE)
+            spkOwner.store(SPK_NONE);
+          return;
+        }
+        s *= (1.0f - (float)fElapsed / (float)fDur);
+      }
       int32_t v = audioToFrame32(s);
       buf[i * 2] = v;
       buf[i * 2 + 1] = v;
@@ -528,7 +707,7 @@ void updateTonePlayer() {
     }
     localTotalSent += TONE_BLOCK_FRAMES;
     portENTER_CRITICAL(&s_toneMux);
-    if (toneStartTime == localStart) {
+    if (s_toneQueueGen == localGen) {
       toneIndex = localIdx;
       toneNoteSamplesWritten = localNoteWritten;
       toneNoteTotalSamples = localNoteTotal;

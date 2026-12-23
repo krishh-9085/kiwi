@@ -36,9 +36,9 @@ extern int tzOffsetMin; // NVS: tz_min (minutes from UTC, default 330)
 extern std::atomic<bool> bootCompleted;
 extern std::atomic<bool> uiTaskRunning;
 extern std::atomic<bool> showClockScreen;
-extern bool timeSynced;
-extern bool timeApproxFromRtc;
-extern bool ntpNeedsRefresh;
+extern std::atomic<bool> timeSynced;
+extern std::atomic<bool> timeApproxFromRtc;
+extern std::atomic<bool> ntpNeedsRefresh;
 extern uint32_t lastNtpTryAt;
 
 extern std::atomic<bool> startRecording;

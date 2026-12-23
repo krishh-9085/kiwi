@@ -1,4 +1,5 @@
 #include "core/Timing.h"
+#include "power/PowerManager.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -11,6 +12,9 @@ void serviceUi() {
   // must not refresh loopTask's progress timestamp.
   if (loopTaskHandle == nullptr || xTaskGetCurrentTaskHandle() != loopTaskHandle)
     return;
+
+  // Hissa 4: apply pending 240MHz CPU request inside turns instead of waiting for loop end
+  powerApplyPendingCpuFreq();
 
   uint32_t now = millis();
   lastProgressAt = now;

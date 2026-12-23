@@ -4,6 +4,7 @@
 #include "commands/actions/ReminderService.h"
 #include "behavior/state/HungerEngine.h"
 #include "config/AppConfig.h"
+#include "core/PsramUtils.h"
 #include "face/FaceEngine.h"
 #include "face/emotions/MoodState.h"
 #include "hardware/audio/AudioEngine.h"
@@ -11,7 +12,6 @@
 #include "hardware/wakeword/WakeWordEngine.h"
 #include "ai/shared/AiService.h"
 #include "ai/shared/AiTextTools.h"
-#include "integrations/EmailService.h"
 #include "memory/MemoryService.h"
 #include "power/PowerManager.h"
 #include "web/server/WebPortal.h"
@@ -19,6 +19,8 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include <algorithm>
+#include <errno.h>
+#include <limits.h>
 #include <esp_ota_ops.h>
 #include <time.h>
 #include <vector>
@@ -54,22 +56,22 @@ static String buildCircadianJson(bool includeRuntime) {
   return c;
 }
 
-String escJson(String s) {
+String escJson(const String &s) {
   return jsonEscape(s);
 }
 
 static uint32_t lastStatusGen = 0;
-static String cachedStatusJson = "";
+static PsramString cachedStatusJson;
 static uint32_t lastConfigGen = 0;
-static String cachedConfigJson = "";
+static PsramString cachedConfigJson;
 static uint32_t lastScanAt = 0;
 static String cachedScanJson = "[]";
 static bool scanRequested = false;
 
 void invalidateStatusCache() {
-  cachedStatusJson = "";
+  cachedStatusJson.clear();
   lastStatusGen = 0;
-  cachedConfigJson = "";
+  cachedConfigJson.clear();
   lastConfigGen = 0;
 }
 
@@ -78,10 +80,13 @@ bool parseStrictInt(const String &raw, int &outVal) {
   s.trim();
   if (s.length() == 0)
     return false;
+  errno = 0;
   char *endPtr = nullptr;
-  long v = strtol(s.c_str(), &endPtr, 10);
-  if (endPtr == s.c_str() || *endPtr != '\0')
+  long long v = strtoll(s.c_str(), &endPtr, 10);
+  if (errno == ERANGE || endPtr == s.c_str() || *endPtr != '\0' ||
+      v < (long long)INT_MIN || v > (long long)INT_MAX) {
     return false;
+  }
   outVal = (int)v;
   return true;
 }
@@ -97,40 +102,6 @@ bool parseStrictFloat(const String &raw, float &outVal) {
     return false;
   outVal = v;
   return true;
-}
-
-struct PortalRateSlot {
-  uint32_t ip = 0;
-  uint32_t lastAt = 0;
-};
-
-static bool checkPortalRateLimit(PortalRateSlot *slots, size_t count,
-                                 uint32_t minGapMs) {
-  uint32_t now = millis();
-  uint32_t ip = (uint32_t)server.client().remoteIP();
-  size_t oldestIdx = 0;
-  uint32_t oldestAge = 0;
-  for (size_t i = 0; i < count; i++) {
-    if (slots[i].ip == ip && ip != 0) {
-      if ((uint32_t)(now - slots[i].lastAt) < minGapMs) {
-        server.sendHeader("Connection", "close");
-        server.sendHeader("Retry-After", "1");
-        server.send(429, "application/json",
-                    "{\"ok\":false,\"error\":\"Rate limit exceeded\"}");
-        return true;
-      }
-      slots[i].lastAt = now;
-      return false;
-    }
-    uint32_t age = (uint32_t)(now - slots[i].lastAt);
-    if (slots[i].ip == 0 || age >= oldestAge) {
-      oldestIdx = i;
-      oldestAge = age;
-    }
-  }
-  slots[oldestIdx].ip = ip;
-  slots[oldestIdx].lastAt = now;
-  return false;
 }
 
 bool tryParseEyeSkinArg(const String &raw, EyeSkin &outSkin) {
@@ -159,8 +130,12 @@ EyeSkin parseEyeSkinArg(const String &raw) {
 }
 
 void handleStatus() {
+  notifyWebRequest();
   if (!verifyPortalSameOrigin()) {
     sendPortalRejectOrigin();
+    return;
+  }
+  if (checkPortalRateLimit(0, 250)) {
     return;
   }
   uint32_t now = millis();
@@ -169,35 +144,33 @@ void handleStatus() {
   if (now - lastStatusGen < 350 && cachedStatusJson.length() > 0) {
     server.sendHeader("Connection", "close");
     server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-    server.send(200, "application/json", cachedStatusJson);
+    server.send(200, "application/json", cachedStatusJson.c_str());
     return;
   }
 
   static const char *names[] = {
       "idle",      "listening",  "thinking", "speaking", "happy",   "excited",
-      "sad",       "confused",   "angry",    "sleeping", "error",   "petted",
-      "surprised", "wink",       "smug",     "curious",  "bored",   "laughing",
-      "scared",    "suspicious", "proud",    "dizzy",    "evil",    "crying",
-      "hearts",    "dead",       "cool",     "singing",  "party",   "nervous",
-      "cute",      "whisper",    "calm",     "tired",    "shy",     "caring"};
+      "sad",       "confused",   "angry",    "sleeping", "error",   "surprised",
+      "wink",      "smug",       "curious",  "bored",    "laughing","scared",
+      "suspicious","proud",      "dizzy",    "evil",     "crying",  "hearts",
+      "dead",      "cool",       "singing",  "party",    "nervous", "cute",
+      "whisper",   "calm",       "tired",    "shy",      "caring",  "shiver"};
   constexpr int kEmotionCount = (int)(sizeof(names) / sizeof(names[0]));
   int idx = startRecording ? (int)EMOTION_LISTENING : (int)currentEmotion;
   if (idx < 0 || idx >= kEmotionCount)
     idx = 0;
   const char *emotionName = names[idx];
-  if (idx == (int)EMOTION_PETTED) {
-    static const char *const petNames[] = {
-        "hearts", "laughing", "shy",    "excited", "kiss",
-        "happy",  "wink",     "sleepy", "proud",   "surprised"};
-    int pm = (int)petMood.load();
-    if (pm >= 0 && pm < PET_MOOD_COUNT) {
-      emotionName = petNames[pm];
-    }
-  }
   String j;
-  j.reserve(3072);
-  j = "{\"host\":\"" + escJson(mdnsHostname + ".local") + "\",\"emotion\":\"" +
-      String(emotionName) + "\",\"busy\":";
+  j.reserve(5120);
+  static uint32_t s_bootId = 0;
+  if (s_bootId == 0) {
+    s_bootId = esp_random();
+    if (s_bootId == 0)
+      s_bootId = 1;
+  }
+  j = "{\"host\":\"" + escJson(mdnsHostname + ".local") + "\",\"bootId\":\"" +
+      String(s_bootId, HEX) + "\",\"uptimeMs\":" + String((unsigned long)millis()) +
+      ",\"emotion\":\"" + String(emotionName) + "\",\"busy\":";
   j += (busyProcessing || startRecording) ? "true," : "false,";
   j += "\"sleeping\":";
   j += (inCircadianSleep || manualSleep) ? "true," : "false,";
@@ -244,7 +217,9 @@ void handleStatus() {
         arr += ",";
       float c = (i == activeModel) ? wakeWordCutoff
                                    : wakeWordGetCachedCutoffForModel(i);
-      arr += String(c, 2);
+      char cBuf[16];
+      snprintf(cBuf, sizeof(cBuf), "%.2f", c);
+      arr += cBuf;
     }
     arr += "]";
     return arr;
@@ -299,12 +274,6 @@ void handleStatus() {
   j += ",\"rem_ringing\":" + String(isReminderRinging() ? "true" : "false");
   j += ",\"rem_ring_label\":\"" + escJson(getRingingReminderLabel()) + "\"";
   j += ",\"reminders\":" + buildRemindersJson();
-  j += ",\"email\":{\"configured\":" +
-       String(isEmailBridgeConfigured() ? "true" : "false") +
-       ",\"alerts\":" + String(emailAlertsEnabled ? "true" : "false") +
-       ",\"unread\":" + String(getLastEmailUnreadCount()) +
-       ",\"latest\":\"" + escJson(getLastEmailSummaryText()) +
-       "\",\"err\":\"" + escJson(getLastEmailError()) + "\"}";
   j += ",\"hunger\":\"" +
        String(isKiwiAngry() ? "angry"
                             : (isKiwiHungry() ? "hungry" : "satisfied")) +
@@ -316,7 +285,6 @@ void handleStatus() {
        escJson(startRecording ? String("Listening...") : robotStateDesc) + "\"";
   j += ",\"question\":\"" + escJson(lastTranscribedQuestion) + "\"";
   j += ",\"answer\":\"" + escJson(lastLlmAnswer) + "\"";
-  j += ",\"repeatReady\":" + String(hasLastTtsReplay() ? "true" : "false");
   j += ",\"latency\":{\"rec\":" + String(lastLatRecMs) +
        ",\"stt\":" + String(lastLatSttMs) +
        ",\"llm\":" + String(lastLatLlmMs) +
@@ -393,14 +361,18 @@ void handleStatus() {
   j += ",\"csrfToken\":\"" + getPortalCsrfToken() + "\"";
   j += "}";
 
-  cachedStatusJson = j;
+  cachedStatusJson.setStrict(j, "status_json");
+  if (!cachedStatusJson.lastAssignOk()) {
+    server.send(503, "application/json", "{\"error\":\"psram_alloc_failed\"}");
+    return;
+  }
   lastStatusGen = now;
 
   server.sendHeader("Connection", "close");
   server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   server.sendHeader("Pragma", "no-cache");
   server.sendHeader("Expires", "0");
-  server.send(200, "application/json", j);
+  server.send(200, "application/json", cachedStatusJson.c_str());
 }
 
 void handleFaceFrame() {
@@ -445,15 +417,14 @@ void handleConfigApi() {
     server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     server.sendHeader("Pragma", "no-cache");
     server.sendHeader("Expires", "0");
-    server.send(200, "application/json", cachedConfigJson);
+    server.send(200, "application/json", cachedConfigJson.c_str());
     return;
   }
-  static PortalRateSlot s_configRate[4];
-  if (checkPortalRateLimit(s_configRate, 4, 250)) {
+  if (checkPortalRateLimit(1, 250)) {
     return;
   }
   String j;
-  j.reserve(3072);
+  j.reserve(4096);
   j = "{";
   j += "\"wifi\":{\"ssid\":\"" + escJson(wifiSSID) + "\",\"password\":\"" +
        escJson(maskSecret(wifiPassword)) + "\",\"saved\":[";
@@ -486,6 +457,8 @@ void handleConfigApi() {
   j += "\"fishUrl\":\"" + escJson(fishEndpoint) + "\",\"fishKey\":\"" +
        escJson(maskSecret(fishKey)) + "\",\"fishModel\":\"" +
        escJson(fishModel) + "\",\"fishVoice\":\"" + escJson(fishVoice) + "\",";
+  j += "\"gnaniApiKey\":\"" + escJson(maskSecret(gnaniApiKey)) + "\",\"gnaniVoice\":\"" +
+       escJson(gnaniVoice) + "\",";
   j += "\"geminiUrl\":\"" + escJson(geminiTtsEndpoint) + "\",\"geminiKey\":\"" +
        escJson(maskSecret(geminiTtsKey)) + "\",\"geminiModel\":\"" +
        escJson(geminiTtsModel) + "\",\"geminiVoice\":\"" +
@@ -517,7 +490,9 @@ void handleConfigApi() {
       wwCutoffs += ",";
     float c = (i == activeWwModel) ? wakeWordCutoff
                                    : wakeWordGetCachedCutoffForModel(i);
-    wwCutoffs += String(c, 2);
+    char cBuf[16];
+    snprintf(cBuf, sizeof(cBuf), "%.2f", c);
+    wwCutoffs += cBuf;
   }
   wwCutoffs += "]";
   j += "\"wakeWord\":{\"enabled\":" +
@@ -537,13 +512,8 @@ void handleConfigApi() {
   j += "\"boredom\":{\"enabled\":" + String(boredomEnabled ? "true" : "false") +
        ",\"minutes\":" + String(boredomMinutes) + "},";
   j += "\"weather\":{\"city\":\"" + escJson(weatherCity) + "\",\"lat\":\"" +
-       escJson(weatherLat) + "\",\"lon\":\"" + escJson(weatherLon) + "\"},";
-  j += "\"email\":{\"url\":\"" + escJson(emailBridgeUrl) + "\",\"token\":\"" +
-       escJson(maskSecret(emailBridgeToken)) + "\",\"alerts\":" +
-       String(emailAlertsEnabled ? "true" : "false") + ",\"speak\":" +
-       String(emailReadAloud ? "true" : "false") + ",\"mins\":" +
-       String(emailPollMinutes) + ",\"unread\":" +
-       String(getLastEmailUnreadCount()) + "},";
+       escJson(weatherLat) + "\",\"lon\":\"" + escJson(weatherLon) +
+       "\",\"aqiEn\":" + String(aqiAlertsEnabled ? "true" : "false") + "},";
   j += "\"musicUrl\":\"" + escJson(musicBridgeUrl) + "\",";
   j += "\"hostname\":\"" + escJson(mdnsHostname) + "\",\"host\":\"" +
        escJson(mdnsHostname + ".local") +
@@ -553,7 +523,8 @@ void handleConfigApi() {
        ",\"noiseK\":" + String(sttNoiseK, 2) +
        ",\"relK\":" + String(sttRelK, 2) +
        ",\"maxSilenceMs\":" + String(sttMaxSilenceMs) + "},";
-  j += "\"apSSID\":\"" + escJson(apSSID) + "\",";
+  j += "\"apSSID\":\"" + escJson(apSSID) + "\",\"apPassword\":\"" +
+       escJson(maskSecret(String(apPasswordBuf))) + "\",";
   j += "\"touch\":{\"topTap\":\"" + touchActionToString(touchActTopTap) +
        "\",\"topDbl\":\"" + touchActionToString(touchActTopDbl) +
        "\",\"topTpl\":\"" + touchActionToString(touchActTopTpl) +
@@ -576,13 +547,17 @@ void handleConfigApi() {
   }
   j += "],\"followUp\":\"" + escJson(kiwiMemory.pendingFollowUp) +
        "\"},\"csrfToken\":\"" + getPortalCsrfToken() + "\"}";
-  cachedConfigJson = j;
+  cachedConfigJson.setStrict(j, "config_json");
+  if (!cachedConfigJson.lastAssignOk()) {
+    server.send(503, "application/json", "{\"error\":\"psram_alloc_failed\"}");
+    return;
+  }
   lastConfigGen = now;
   server.sendHeader("Connection", "close");
   server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   server.sendHeader("Pragma", "no-cache");
   server.sendHeader("Expires", "0");
-  server.send(200, "application/json", j);
+  server.send(200, "application/json", cachedConfigJson.c_str());
 }
 
 void handleScanNetworks() {
@@ -592,8 +567,7 @@ void handleScanNetworks() {
     return;
   }
   lastUserInteractionAt = millis();
-  static PortalRateSlot s_scanRate[4];
-  if (checkPortalRateLimit(s_scanRate, 4, 250)) {
+  if (checkPortalRateLimit(2, 250)) {
     return;
   }
   uint32_t now = millis();
@@ -618,12 +592,16 @@ void handleScanNetworks() {
         server.send(202, "application/json", "{\"scanning\":true}");
         return;
       }
+      scanRequested = false;
       n = started;
     } else if (now - lastScanAt < 3000) {
+      scanRequested = false;
       server.sendHeader("Connection", "close");
       server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       server.send(200, "application/json", cachedScanJson);
       return;
+    } else {
+      scanRequested = false;
     }
   }
 
@@ -676,7 +654,9 @@ void handleScanNetworks() {
       json += "{\"ssid\":\"";
       json += escJson(nets[i].ssid);
       json += "\",\"rssi\":";
-      json += String(nets[i].rssi);
+      char rssiBuf[16];
+      snprintf(rssiBuf, sizeof(rssiBuf), "%d", nets[i].rssi);
+      json += rssiBuf;
       json += ",\"secure\":";
       json += (nets[i].secure ? "true" : "false");
       json += "}";
@@ -735,9 +715,6 @@ void processPendingSound() {
     break;
   case 10:
     executeShinchanDanceAction();
-    break;
-  case 11:
-    playLastTtsReplay();
     break;
   }
 }

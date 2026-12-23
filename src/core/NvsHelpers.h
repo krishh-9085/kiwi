@@ -41,8 +41,11 @@ inline void nvsSyncStr(nvs_handle_t h, const char *key, const char *val,
   size_t targetLen = strlen(target);
   size_t curSize = 0;
   bool same = false;
-  if (nvs_get_str(h, key, nullptr, &curSize) == ESP_OK &&
-      curSize == targetLen + 1) {
+  esp_err_t st = nvs_get_str(h, key, nullptr, &curSize);
+  if (st == ESP_ERR_NVS_TYPE_MISMATCH) {
+    Serial.printf("[NVS] WARN: type mismatch on key '%s'; overwriting as string\n", key);
+  }
+  if (st == ESP_OK && curSize == targetLen + 1) {
     if (curSize <= 192) {
       char buf[192];
       if (nvs_get_str(h, key, buf, &curSize) == ESP_OK &&
@@ -72,7 +75,11 @@ inline void nvsSyncStr(nvs_handle_t h, const char *key, const char *val,
 inline void nvsSyncI32(nvs_handle_t h, const char *key, int32_t val, bool &ok,
                        bool &wroteAny) {
   int32_t cur = 0;
-  if (nvs_get_i32(h, key, &cur) != ESP_OK || cur != val) {
+  esp_err_t st = nvs_get_i32(h, key, &cur);
+  if (st == ESP_ERR_NVS_TYPE_MISMATCH) {
+    Serial.printf("[NVS] WARN: type mismatch on key '%s'; overwriting as i32\n", key);
+  }
+  if (st != ESP_OK || cur != val) {
     if (nvs_set_i32(h, key, val) != ESP_OK) {
       ok = false;
     } else {
@@ -84,7 +91,11 @@ inline void nvsSyncI32(nvs_handle_t h, const char *key, int32_t val, bool &ok,
 inline void nvsSyncU32(nvs_handle_t h, const char *key, uint32_t val, bool &ok,
                        bool &wroteAny) {
   uint32_t cur = 0;
-  if (nvs_get_u32(h, key, &cur) != ESP_OK || cur != val) {
+  esp_err_t st = nvs_get_u32(h, key, &cur);
+  if (st == ESP_ERR_NVS_TYPE_MISMATCH) {
+    Serial.printf("[NVS] WARN: type mismatch on key '%s'; overwriting as u32\n", key);
+  }
+  if (st != ESP_OK || cur != val) {
     if (nvs_set_u32(h, key, val) != ESP_OK) {
       ok = false;
     } else {
@@ -126,8 +137,12 @@ inline void nvsSyncFloat(nvs_handle_t h, const char *key, float val, bool &ok,
 }
 
 inline void nvsEraseIfExists(nvs_handle_t h, const char *key, bool &wroteAny) {
-  if (nvs_erase_key(h, key) == ESP_OK) {
+  esp_err_t err = nvs_erase_key(h, key);
+  if (err == ESP_OK) {
     wroteAny = true;
+  } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+    Serial.printf("[NVS] ERROR: failed to erase key '%s' (err=0x%x)\n",
+                  key ? key : "?", (unsigned)err);
   }
 }
 

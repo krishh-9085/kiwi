@@ -4,8 +4,11 @@
 #include <string.h>
 
 // Compact trusted root CA PEM bundles split by service family so mbedTLS
-// parses only 3 Google/ISRG roots (~4.4 KB) or 6 Cloud/API roots (~8.4 KB)
-// per new TLS handshake instead of parsing all 8 CAs every time.
+// parses only 3 Google/ISRG roots (4,421 B, kKiwiGoogleRootCas) or 8 Cloud/API
+// roots (10,890 B, kKiwiCloudRootCas) per new TLS handshake. All 3 Google certs
+// are also present in kKiwiCloudRootCas (8 unique CAs total); GCC does not merge
+// separate const char[] arrays, kept intentionally separate so setCACert() avoids
+// runtime String concatenation and skips parsing 5 extra CAs on Google handshakes.
 extern const char kKiwiGoogleRootCas[];
 extern const char kKiwiCloudRootCas[];
 

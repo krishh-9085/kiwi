@@ -10,12 +10,10 @@
 #include "face/screens/SleepyWakeAnim.h"
 #include "behavior/state/CircadianEngine.h"
 #include "hardware/audio/AudioEngine.h"
-#include "hardware/peripherals/KiwiUsbHid.h"
 #include "hardware/peripherals/RgbLed.h"
 #include "hardware/wakeword/WakeWordEngine.h"
 #include "ai/shared/AiService.h"
 #include "memory/MemoryService.h"
-#include "integrations/EmailService.h"
 #include "integrations/WeatherService.h"
 #include "net/WifiManager.h"
 #include "web/server/WebPortal.h"
@@ -31,15 +29,66 @@ bool isValidSafeMemoryText(const String &s, size_t maxBytes, bool allowEmpty) {
     return false;
   if (!allowEmpty && s.length() == 0)
     return false;
-  for (size_t i = 0; i < s.length(); i++) {
+  // W20: allow valid UTF-8 (Hindi/Devanagari/emoji), reject ASCII control chars & invalid UTF-8
+  const size_t n = s.length();
+  size_t i = 0;
+  while (i < n) {
     unsigned char c = (unsigned char)s[i];
-    if (c < 0x20 || c >= 0x7F)
+    if (c < 0x80) {
+      if (c < 0x20 || c == 0x7F)
+        return false;
+      i++;
+    } else if ((c & 0xE0) == 0xC0) {
+      if (i + 1 >= n || ((unsigned char)s[i + 1] & 0xC0) != 0x80)
+        return false;
+      uint32_t cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)((unsigned char)s[i + 1] & 0x3F);
+      if (cp < 0x80) return false;
+      i += 2;
+    } else if ((c & 0xF0) == 0xE0) {
+      if (i + 2 >= n || ((unsigned char)s[i + 1] & 0xC0) != 0x80 ||
+          ((unsigned char)s[i + 2] & 0xC0) != 0x80)
+        return false;
+      uint32_t cp = ((uint32_t)(c & 0x0F) << 12) |
+                    ((uint32_t)((unsigned char)s[i + 1] & 0x3F) << 6) |
+                    (uint32_t)((unsigned char)s[i + 2] & 0x3F);
+      if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+      i += 3;
+    } else if ((c & 0xF8) == 0xF0) {
+      if (i + 3 >= n || ((unsigned char)s[i + 1] & 0xC0) != 0x80 ||
+          ((unsigned char)s[i + 2] & 0xC0) != 0x80 ||
+          ((unsigned char)s[i + 3] & 0xC0) != 0x80)
+        return false;
+      uint32_t cp = ((uint32_t)(c & 0x07) << 18) |
+                    ((uint32_t)((unsigned char)s[i + 1] & 0x3F) << 12) |
+                    ((uint32_t)((unsigned char)s[i + 2] & 0x3F) << 6) |
+                    (uint32_t)((unsigned char)s[i + 3] & 0x3F);
+      if (cp < 0x10000 || cp > 0x10FFFF) return false;
+      i += 4;
+    } else {
       return false;
+    }
   }
   String low = s;
   low.toLowerCase();
   if (low.indexOf("[mem:") >= 0 || low.indexOf("[followup:") >= 0 ||
-      low.indexOf("[action:") >= 0) {
+      low.indexOf("[action:") >= 0 || low.indexOf("[emotion:") >= 0 ||
+      low.indexOf("[mood:") >= 0) {
+    return false;
+  }
+  if (low.indexOf("ignore previous") >= 0 ||
+      low.indexOf("ignore all") >= 0 ||
+      low.indexOf("disregard ") >= 0 ||
+      low.indexOf("system prompt") >= 0 ||
+      low.indexOf("forget previous") >= 0 ||
+      low.indexOf("override ") >= 0 ||
+      (low.indexOf("hamesha") >= 0 &&
+       (low.indexOf("bolo") >= 0 || low.indexOf("karo") >= 0 ||
+        low.indexOf("reply") >= 0 || low.indexOf("respond") >= 0 ||
+        low.indexOf("say") >= 0)) ||
+      (low.indexOf("always ") >= 0 &&
+       (low.indexOf("say ") >= 0 || low.indexOf("reply ") >= 0 ||
+        low.indexOf("respond ") >= 0 || low.indexOf("tell ") >= 0 ||
+        low.indexOf("ignore ") >= 0))) {
     return false;
   }
   return true;
@@ -48,6 +97,9 @@ bool isValidSafeMemoryText(const String &s, size_t maxBytes, bool allowEmpty) {
 
 void handleDoAction() {
   if (!verifyPortalWriteRequest()) {
+    return;
+  }
+  if (checkPortalRateLimit(3, 250)) {
     return;
   }
   if (server.hasHeader("Content-Length") &&
@@ -60,6 +112,23 @@ void handleDoAction() {
   lastUserInteractionAt = millis();
   extendTempWakeIfActive(CIRCADIAN_TEMP_WAKE_MS);
   invalidateStatusCache();
+
+  // Portal Restart action (protected by verifyPortalWriteRequest above; allowed even when busy)
+  if (server.hasArg("restart") && server.arg("restart") == "1") {
+    if (otaInProgress) {
+      server.send(409, "application/json", "{\"ok\":false,\"reason\":\"ota_in_progress\"}");
+      return;
+    }
+    Serial.println("[PORTAL] Restart requested from portal");
+    addTerminalLog("[PORTAL] Restart requested from portal");
+    saveConfigImmediate();
+    server.send(200, "application/json",
+                "{\"ok\":true,\"reboot\":true,\"message\":\"Kiwi is restarting...\"}");
+    server.client().flush();
+    delay(500);
+    ESP.restart();
+    return;
+  }
 
   // Web Mic Audio Record Trigger
   if (server.hasArg("record")) {
@@ -122,14 +191,18 @@ void handleDoAction() {
                   "{\"ok\":false,\"reason\":\"invalid_length\",\"error\":\"Prompt must be 1..500 characters\"}");
       return;
     }
-    webQueuedQuestion = q;
+    if (!enqueueWebQuestion(q)) {
+      server.send(429, "application/json",
+                  "{\"ok\":false,\"reason\":\"queue_full\",\"error\":\"Question queue is full, please wait\"}");
+      return;
+    }
     if (busyProcessing) {
       cancelRequest = true;
-      addTerminalLog("[WEB] Interrupting active task -> Queued prompt: \"" + q + "\"");
+      addTerminalLog("[WEB] Interrupting active task -> Queued prompt");
       server.send(200, "application/json", "{\"ok\":true,\"queued\":true,\"interrupted\":true}");
       return;
     }
-    addTerminalLog("[WEB] Queued prompt: \"" + q + "\"");
+    addTerminalLog("[WEB] Queued prompt");
     server.send(200, "application/json", "{\"ok\":true,\"queued\":true}");
     return;
   }
@@ -182,9 +255,13 @@ void handleDoAction() {
                   "{\"ok\":false,\"error\":\"Timer must be between 1 and 86400 seconds\"}");
       return;
     }
-    startRobotTimer(sec, "Portal Timer");
-    server.send(200, "application/json",
-                "{\"ok\":true,\"timer\":true,\"sec\":" + String(sec) + "}");
+    if (startRobotTimer(sec, "Portal Timer")) {
+      server.send(200, "application/json",
+                  "{\"ok\":true,\"timer\":true,\"sec\":" + String(sec) + "}");
+    } else {
+      server.send(500, "application/json",
+                  "{\"ok\":false,\"error\":\"Failed to start timer\"}");
+    }
     return;
   }
 
@@ -194,6 +271,30 @@ void handleDoAction() {
     rCmd.trim();
     String lbl = server.hasArg("lbl") ? server.arg("lbl") : String("Reminder");
     lbl.trim();
+    // W22: cap reminder label cleanly on UTF-8 boundary (max 64 bytes, no control chars)
+    {
+      String cleanLbl;
+      cleanLbl.reserve(lbl.length() < 64 ? lbl.length() : 64);
+      size_t i = 0;
+      while (i < lbl.length() && cleanLbl.length() < 64) {
+        unsigned char c = (unsigned char)lbl[i];
+        size_t seqLen = 1;
+        if (c < 0x20 || c == 0x7F) {
+          i++;
+          continue;
+        }
+        if ((c & 0xE0) == 0xC0) seqLen = 2;
+        else if ((c & 0xF0) == 0xE0) seqLen = 3;
+        else if ((c & 0xF8) == 0xF0) seqLen = 4;
+        if (i + seqLen > lbl.length() || cleanLbl.length() + seqLen > 64)
+          break;
+        for (size_t k = 0; k < seqLen; k++)
+          cleanLbl += lbl[i + k];
+        i += seqLen;
+      }
+      lbl = cleanLbl;
+      lbl.trim();
+    }
     if (!lbl.length())
       lbl = "Reminder";
     bool rep = server.hasArg("repeat") &&
@@ -240,7 +341,13 @@ void handleDoAction() {
                     "{\"ok\":false,\"error\":\"Interval must be 60..86400s\"}");
         return;
       }
-      addReminderInSeconds((uint32_t)sec, "Paani peena", (uint32_t)sec);
+      if (!addReminderInSeconds((uint32_t)sec, "Paani peena", (uint32_t)sec)) {
+        server.send(409, "application/json",
+                    areReminderSlotsFull()
+                        ? "{\"ok\":false,\"error\":\"Reminder slots are full (max 6)\"}"
+                        : "{\"ok\":false,\"error\":\"Failed to add water reminder\"}");
+        return;
+      }
       invalidateStatusCache();
       server.send(200, "application/json",
                   "{\"ok\":true,\"water\":true,\"sec\":" + String(sec) + "}");
@@ -253,7 +360,13 @@ void handleDoAction() {
                     "{\"ok\":false,\"error\":\"Delay must be 30..604800s\"}");
         return;
       }
-      addReminderInSeconds((uint32_t)sec, lbl, rep ? (uint32_t)sec : 0);
+      if (!addReminderInSeconds((uint32_t)sec, lbl, rep ? (uint32_t)sec : 0)) {
+        server.send(409, "application/json",
+                    areReminderSlotsFull()
+                        ? "{\"ok\":false,\"error\":\"Reminder slots are full (max 6)\"}"
+                        : "{\"ok\":false,\"error\":\"Failed to add reminder\"}");
+        return;
+      }
       invalidateStatusCache();
       server.send(200, "application/json", "{\"ok\":true}");
       return;
@@ -273,8 +386,10 @@ void handleDoAction() {
                                        rep ? 86400UL : 0);
       invalidateStatusCache();
       if (!ok) {
-        server.send(400, "application/json",
-                    "{\"ok\":false,\"error\":\"Clock time not synced yet\"}");
+        bool full = areReminderSlotsFull();
+        server.send(full ? 409 : 400, "application/json",
+                    full ? "{\"ok\":false,\"error\":\"Reminder slots are full (max 6)\"}"
+                         : "{\"ok\":false,\"error\":\"Clock time not synced yet\"}");
         return;
       }
       server.send(200, "application/json", "{\"ok\":true}");
@@ -282,20 +397,6 @@ void handleDoAction() {
     }
     server.send(400, "application/json",
                 "{\"ok\":false,\"error\":\"Unknown reminder command\"}");
-    return;
-  }
-
-  // Host PC / Laptop Control over USB HID (/do?pc=sleep|wake|lock|play|next|prev|mute|vol_up|vol_dn)
-  if (server.hasArg("pc")) {
-    String pcAct = server.arg("pc");
-    pcAct.trim();
-    pcAct.toLowerCase();
-    bool ready = isUsbHidReady();
-    bool ok = ready && executeUsbPcAction(pcAct);
-    server.send(ok ? 200 : (ready ? 400 : 503), "application/json",
-                "{\"ok\":" + String(ok ? "true" : "false") +
-                    ",\"usbReady\":" + String(ready ? "true" : "false") +
-                    ",\"action\":\"" + escJson(pcAct) + "\"}");
     return;
   }
 
@@ -350,7 +451,7 @@ void handleDoAction() {
     } else if (s == "chime") {
       setEmotion(EMOTION_EXCITED);
       setFlourish(FL_STAR);
-      playBootChime();
+      soundWakeBell();
     } else if (s == "dance" || s == "shinchan" || s == "balle" || s == "shava") {
       pendingSound = 10;
       addTerminalLog("[WEB] Shinchan Balle Balle Dance queued!");
@@ -361,6 +462,10 @@ void handleDoAction() {
       addTerminalLog("[WEB] Gesture cameo triggered: " + s);
       server.send(200, "application/json",
                   "{\"ok\":true,\"cameo\":\"" + escJson(s) + "\"}");
+      return;
+    } else {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Unknown sound name\"}");
       return;
     }
     returnIdleAt = millis() + 3000;
@@ -389,60 +494,20 @@ void handleDoAction() {
                    : "{\"ok\":false,\"error\":\"Unknown cameo\"}");
     return;
   }
-  if (server.hasArg("repeat")) {
-    if (!hasLastTtsReplay()) {
-      server.send(200, "application/json",
-                  "{\"ok\":false,\"reason\":\"empty\"}");
-      return;
-    }
-    pendingSound = 11;
-    server.send(200, "application/json",
-                "{\"ok\":true,\"replaying\":true}");
-    return;
-  }
-
-  // Test & Check Gmail Bridge Now (/do?check_email=1)
-  if (server.hasArg("check_email")) {
-    if (otaInProgress) {
-      server.send(409, "application/json",
-                  "{\"ok\":false,\"error\":\"ota_in_progress\"}");
-      return;
-    }
-    if (!isEmailBridgeConfigured()) {
-      server.send(400, "application/json",
-                  "{\"ok\":false,\"error\":\"Save your Gmail Bridge URL first\"}");
-      return;
-    }
-    if (WiFi.status() != WL_CONNECTED) {
-      server.send(503, "application/json",
-                  "{\"ok\":false,\"error\":\"Wi-Fi offline\"}");
-      return;
-    }
-    std::vector<KiwiEmailItem> mails;
-    int unread = 0;
-    String err;
-    bool ok = fetchEmails("latest", 1, mails, unread, &err);
-    invalidateStatusCache();
-    if (!ok) {
-      server.send(200, "application/json",
-                  "{\"ok\":false,\"error\":\"" + escJson(err) + "\"}");
-      return;
-    }
-    String from = mails.empty() ? "" : mails[0].from;
-    String subj = mails.empty() ? "" : mails[0].subject;
-    server.send(200, "application/json",
-                "{\"ok\":true,\"unread\":" + String(unread) +
-                    ",\"from\":\"" + escJson(from) +
-                    "\",\"subject\":\"" + escJson(subj) + "\"}");
-    return;
-  }
-
   if (handleWebSystemAndSettingsAction())
     return;
 
   String e = server.hasArg("e") ? server.arg("e") : "";
-  uint32_t ms =
-      server.hasArg("ms") ? (uint32_t)server.arg("ms").toInt() : 60000;
+  uint32_t ms = 10000;
+  if (server.hasArg("ms")) {
+    int rawMs = 0;
+    if (!parseStrictInt(server.arg("ms"), rawMs) || rawMs < 0 || rawMs > 10000) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Duration ms must be between 0 and 10000\"}");
+      return;
+    }
+    ms = (uint32_t)rawMs;
+  }
   bool snd = server.hasArg("s") ? (server.arg("s").toInt() != 0) : true;
   if (busyProcessing) {
     server.send(200, "application/json", "{\"ok\":false,\"reason\":\"busy\"}");

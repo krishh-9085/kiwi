@@ -34,13 +34,6 @@ extern uint32_t lastWeatherFetchAt;
 extern std::atomic<bool> showWeatherScreen;
 
 // ============================================================
-// GMAIL BRIDGE & LAPTOP MUSIC RELAY BRIDGE
+// LAPTOP MUSIC RELAY BRIDGE
 // ============================================================
-extern String emailBridgeUrl;
-extern String emailBridgeToken;
-extern bool emailAlertsEnabled;
-extern bool emailReadAloud;
-extern int emailPollMinutes;
-extern std::atomic<bool> showEmailScreen;
-
 extern String musicBridgeUrl;

@@ -45,11 +45,17 @@ bool handleEmotionCommand(const String &qIn) {
   // ============================================================
   auto executeCryAction = [&]() -> bool {
     const uint32_t CRY_TARGET_MS = 4600UL;
-    Serial.printf("[CMD] Crying action requested ('cry / ro kr dikhao') "
-                  "[tts=%s, fishKey=%d, wifi=%d]\n",
-                  ttsProvider.c_str(), (int)fishKey.length(),
-                  (int)(WiFi.status() == WL_CONNECTED));
-    wakeWordSuppressUntil(millis() + CRY_TARGET_MS + 3000UL);
+    const bool wifiOk = (WiFi.status() == WL_CONNECTED);
+    const bool isGnaniSel = (ttsProvider == "gnani");
+    const bool isFishSel = (ttsProvider == "fish" || ttsProvider == "fishaudio");
+    const int activeKeyLen = isGnaniSel ? (int)gnaniApiKey.length()
+                             : isFishSel ? (int)fishKey.length()
+                                         : 0;
+    Serial.printf("[CMD] Crying action requested [tts=%s, %s=%d, wifi=%d]\n",
+                  ttsProvider.c_str(),
+                  isGnaniSel ? "gnaniKey" : (isFishSel ? "fishKey" : "key"),
+                  activeKeyLen, (int)wifiOk);
+    wakeWordSuppressUntil(millis() + 400UL);
     cancelRequest = false;
     startRecording = false;
 
@@ -58,10 +64,14 @@ bool handleEmotionCommand(const String &qIn) {
     emotionAutoReturnAt = returnIdleAt.load();
 
     bool spoke = false;
-    if (fishKey.length() > 0 && WiFi.status() == WL_CONNECTED) {
-      spoke = speakFishAudio(
-          "[sobbing] Uwaaaah, huhuhu! [sigh] Hmm... [crying] Uwaaah!",
-          CRY_TARGET_MS, EMOTION_CRYING);
+    if (isGnaniSel && gnaniApiKey.length() > 0 && wifiOk) {
+      setEmotion(EMOTION_CRYING);
+      spoke = speakText(
+          "<sniffles> Uwaaaah, huhuhu! <sigh> Hmm... <sniffles> Uwaaah!", false);
+    } else if (isFishSel && fishKey.length() > 0 && wifiOk) {
+      setEmotion(EMOTION_CRYING);
+      spoke = speakText(
+          "[sobbing] Uwaaaah, huhuhu! [sigh] Hmm... [crying] Uwaaah!", false);
     }
 
     if (!spoke && !cancelRequest) {
@@ -98,19 +108,25 @@ bool handleEmotionCommand(const String &qIn) {
 
     wakeWordReset();
     preWakeReset();
-    wakeWordSuppressUntil(millis() + 1500UL);
+    wakeWordSuppressUntil(millis() + 400UL);
     return true;
   };
 
   auto executeLaughAction = [&]() -> bool {
     const uint32_t LAUGH_TARGET_MS = 5000UL; // Strictly 5 seconds
-    Serial.printf("[CMD] Laughing action requested ('laugh / haske dikhao') "
-                  "[tts=%s, fishKey=%d, wifi=%d]\n",
-                  ttsProvider.c_str(), (int)fishKey.length(),
-                  (int)(WiFi.status() == WL_CONNECTED));
+    const bool wifiOk = (WiFi.status() == WL_CONNECTED);
+    const bool isGnaniSel = (ttsProvider == "gnani");
+    const bool isFishSel = (ttsProvider == "fish" || ttsProvider == "fishaudio");
+    const int activeKeyLen = isGnaniSel ? (int)gnaniApiKey.length()
+                             : isFishSel ? (int)fishKey.length()
+                                         : 0;
+    Serial.printf("[CMD] Laughing action requested [tts=%s, %s=%d, wifi=%d]\n",
+                  ttsProvider.c_str(),
+                  isGnaniSel ? "gnaniKey" : (isFishSel ? "fishKey" : "key"),
+                  activeKeyLen, (int)wifiOk);
 
     // Suppress wake word for full laugh + network margin + post-laugh echo guard
-    wakeWordSuppressUntil(millis() + LAUGH_TARGET_MS + 3500UL);
+    wakeWordSuppressUntil(millis() + 400UL);
     cancelRequest = false;
     startRecording = false;
 
@@ -119,15 +135,17 @@ bool handleEmotionCommand(const String &qIn) {
     emotionAutoReturnAt = returnIdleAt.load();
 
     bool spoke = false;
-    // Generate vocal laugh via Fish Audio whenever a Fish API key & Wi-Fi exist
-    // (works even when general chat TTS provider is set to Sarvam)
-    if (fishKey.length() > 0 && WiFi.status() == WL_CONNECTED) {
-      spoke = speakFishAudio(
-          "[laughing] Hahahahaha! Ahahaha, hahahaha! Hehehe, hahaha!",
-          LAUGH_TARGET_MS, EMOTION_LAUGHING);
-    } else if ((ttsProvider == "sarvam") && ttsKey.length() > 0 &&
-               fishKey.length() == 0 && WiFi.status() == WL_CONNECTED) {
-      Serial.println("[CMD/Laugh] No Fish Audio key configured -> fallback synth");
+    if (isGnaniSel && gnaniApiKey.length() > 0 && wifiOk) {
+      setEmotion(EMOTION_LAUGHING);
+      spoke = speakText(
+          "<laugh> Hahahahaha! Ahahaha! <giggle> Hehehe, hahaha! <laugh> Hahaha!",
+          false);
+    } else if (isFishSel && fishKey.length() > 0 && wifiOk) {
+      setEmotion(EMOTION_LAUGHING);
+      spoke = speakText(
+          "[laughing] Hahahahaha! Ahahaha, hahahaha! Hehehe, hahaha!", false);
+    } else {
+      Serial.println("[CMD/Laugh] Selected provider unavailable or missing key -> fallback synth");
     }
 
     if (!spoke && !cancelRequest) {
@@ -160,7 +178,7 @@ bool handleEmotionCommand(const String &qIn) {
       }
     } else {
       // Hold a warm happy smile briefly after Fish Audio laugh finishes
-      wakeWordSuppressUntil(millis() + 2000UL);
+      wakeWordSuppressUntil(millis() + 400UL);
       setEmotion(EMOTION_HAPPY);
       uint32_t settleStart = millis();
       while (millis() - settleStart < 450UL) {
@@ -191,24 +209,31 @@ bool handleEmotionCommand(const String &qIn) {
     // Reset audio queues and protect against echo
     wakeWordReset();
     preWakeReset();
-    wakeWordSuppressUntil(millis() + 1500UL);
+    wakeWordSuppressUntil(millis() + 400UL);
 
     Serial.println("[CMD] Laughing action completed cleanly after 5s.");
     return true;
   };
 
+  // F69/F63: run shared negation/question guard BEFORE cry/laugh/dance triggers
+  // so "mat ro", "haso mat", "dance mat karo", "why are you laughing" never fire.
+  if (hasNegationIntent(q) || isQuestionFormQuery(qIn, q)) {
+    return false;
+  }
+
   bool isCryReq =
       hasAny(q, {"ro kr",       "ro kar",      "ro ke",      "ro k ",
                  "rokar",       "roke dikha",  "ro ke dikha","ro kar dikha",
-                 "rone ki",     "ro do",       "ro lo",      "rona dikha",
+                 "rone ki",     "ro do",       "ro lo",      "ro na",      "rona dikha",
                  "rona shuru",  "rone lago",   "ro pad",     "ro pado",
                  "thoda ro",    "zara ro",     "cry karke",  "cry kar",
                  "cry karo",    "cry for me",  "can you cry","please cry",
                  "रो के",        "रो कर",       "रोकर",       "रोके",
                  "रोने की",     "रो दो",       "रो पड़",     "रो पड़ो",
-                 "थोड़ा रो",     "ज़रा रो",     "रोना दिखा"}) ||
-      hasWord(q, {"cry", "crying", "sob", "sobbing", "weep", "tears", "rona",
-                  "roona", "roke", "ro", "रो", "रोना", "रोओ"});
+                 "थोड़ा रो",     "ज़रा रो",     "रोना दिखा",
+                 "رو کر دکھاؤ", "رو کے دکھاؤ", "رو کر دکھانا", "رونا دکھاؤ",
+                 "رو کر", "رو کے", "رونے کی", "رو دو"}) ||
+      hasWord(q, {"ro", "rona", "rooo", "cry", "रोओ", "رونا", "روؤ", "رو"});
 
   if (isCryReq) {
     return executeCryAction();
@@ -253,12 +278,12 @@ bool handleEmotionCommand(const String &qIn) {
                  "हँस के",       "हँस कर",
                  "हँसकर",       "हँसके",
                  "हँसने",        "हँसना",
-                 "हँसी",        "हँस दो"}) ||
-      hasWord(q, {"laugh", "laughing", "laughter", "giggle", "giggling",
-                  "chuckle", "haso", "hanso", "hasso", "hasna", "hansna",
-                  "hasne", "hansne", "hasao", "hansao", "hasi", "hansi",
-                  "hass", "hans", "haste", "hanste", "हंस", "हंसो", "हंसते",
-                  "हस", "हसो", "हसते", "हँस", "हँसो", "हँसते"});
+                 "हँसी",        "हँस दो",
+                 "ہس کر دکھانا", "ہس کر دکھاؤ", "ہنس کر دکھاؤ", "ہنس کر دکھانا",
+                 "ہس کے دکھاؤ", "ہنس کے دکھاؤ", "ہنس کر", "ہس کر",
+                 "ہنس کے", "ہس کے", "ہنسنا", "ہسنا", "ہنسی", "ہسی"}) ||
+      hasWord(q, {"haso", "hanso", "hasso", "hasao", "hansao", "laugh",
+                  "हंसो", "हसो", "हँसो", "ہنسو", "ہسو", "ہنساؤ"});
 
   if (isLaughReq) {
     return executeLaughAction();
@@ -358,6 +383,12 @@ bool handleEmotionCommand(const String &qIn) {
                     "seeti"}) ||
         hasAny(q, {"सीटी", "व्हिसल"});
 
+    // F71: require explicit cameo action verb/phrase (never bare noun mention like "I love coffee")
+    bool hasCameoVerb =
+        hasWord(q, {"peelo", "piyo", "sip", "drink", "have", "dikhao", "dikha",
+                    "karo", "khao", "khila", "padho", "sunao", "show", "blow",
+                    "play", "vibe", "break", "time", "do", "lo"}) ||
+        hasAny(q, {"पी लो", "पियो", "खाओ", "दिखाओ", "करो", "पढ़ो"});
     if (hasAny(q, {"chai peelo", "chai pi lo", "chai piyo", "chai pee lo",
                    "chai break", "chai time", "coffee peelo", "coffee pi lo",
                    "coffee piyo", "coffee pee lo", "coffee break",
@@ -365,28 +396,28 @@ bool handleEmotionCommand(const String &qIn) {
                    "drink chai", "have a coffee", "have some coffee",
                    "have some chai", "चाय पी लो", "चाय पियो", "चाय ब्रेक",
                    "कॉफी पी लो", "कॉफी पियो", "कॉफी ब्रेक", "कॉफी टाइम"}) ||
-        hasChaiNoun) {
+        (hasChaiNoun && hasCameoVerb)) {
       cameoMatch = CAMEO_CHAI;
       cameoLog = "*sipping warm chai/coffee*";
-    } else if (hasCookieNoun) {
+    } else if (hasCookieNoun && hasCameoVerb) {
       cameoMatch = CAMEO_COOKIE;
       cameoLog = "*munching a cookie*";
     } else if (hasSneezeNoun) {
       cameoMatch = CAMEO_SNEEZE;
       cameoLog = "*achoo!*";
-    } else if (hasBubbleNoun) {
+    } else if (hasBubbleNoun && hasCameoVerb) {
       cameoMatch = CAMEO_BUBBLE;
       cameoLog = "*blowing a bubblegum pop*";
-    } else if (hasBookNoun) {
+    } else if (hasBookNoun && hasCameoVerb) {
       cameoMatch = CAMEO_BOOK;
       cameoLog = "*reading a book*";
-    } else if (hasAny(q, {"lo-fi"}) || hasLofiNoun) {
+    } else if (hasAny(q, {"lo-fi"}) || (hasLofiNoun && hasCameoVerb)) {
       cameoMatch = CAMEO_LOFI;
       cameoLog = "*vibing to lo-fi beats*";
-    } else if (hasStretchNoun) {
+    } else if (hasStretchNoun && hasCameoVerb) {
       cameoMatch = CAMEO_STRETCH;
       cameoLog = "*doing a big cozy stretch*";
-    } else if (hasWhistleNoun) {
+    } else if (hasWhistleNoun && hasCameoVerb) {
       cameoMatch = CAMEO_WHISTLE;
       cameoLog = "*whistling a cheerful tune*";
     }
@@ -397,7 +428,7 @@ bool handleEmotionCommand(const String &qIn) {
         return true;
       }
       lastLlmAnswer = cameoLog;
-      wakeWordSuppressUntil(millis() + 1800UL);
+      wakeWordSuppressUntil(millis() + 400UL);
       triggerIdleCameo(cameoMatch, true);
       Serial.printf("[CMD] Living-pet cameo triggered: %d\n", (int)cameoMatch);
       return true;
@@ -460,10 +491,6 @@ bool handleEmotionCommand(const String &qIn) {
     showPetMood(PET_LOVE);
     return true;
   }
-  if (hasWord(q, {"laugh", "laughing", "giggle", "haso", "hanso", "hasso", "hans", "hass"}) ||
-      hasAny(q, {"लाफ", "हंस", "hans", "हस", "हसो", "हंसो"})) {
-    return executeLaughAction();
-  }
   if (hasWord(q, {"shy"}) || hasAny(q, {"शाई", "शर्मा", "sharma", "sharam"})) {
     showPetMood(PET_SHY);
     return true;
@@ -486,10 +513,6 @@ bool handleEmotionCommand(const String &qIn) {
       hasAny(q, {"शैतान", "shaitan", "rakshas"})) {
     showEmotionFor(EMOTION_EVIL);
     return true;
-  }
-  if (hasWord(q, {"cry", "crying", "sob", "ro", "rona"}) ||
-      hasAny(q, {"रोना", "rona", "ro mat", "aansu"})) {
-    return executeCryAction();
   }
   if (hasWord(q, {"heart", "hearts"}) || hasAny(q, {"dil", "दिल"})) {
     showEmotionFor(EMOTION_HEARTS);
@@ -544,11 +567,23 @@ bool handleSkinCommand(const String &qIn) {
     return false;
   }
 
+  // F70/F63: require negation/question guard AND an explicit skin-change intent verb
+  if (hasNegationIntent(q) || isQuestionFormQuery(qIn, q)) {
+    return false;
+  }
+
   bool isThemeIntent = hasWord(q, {"skin", "eyes", "eye skin", "looks", "theme",
                                    "look", "face"}) ||
                        hasAny(q, {"थीम", "स्किन", "आंखें", "चश्मा", "चेहरा"});
   bool isExplicitSkinWord = hasWord(q, {"skin", "eyes", "eye", "eye skin", "theme"}) ||
                             hasAny(q, {"थीम", "स्किन", "आंखें"});
+  bool hasSkinIntentVerb =
+      hasWord(q, {"change", "badlo", "lagao", "set", "switch", "cycle", "toggle",
+                  "karo", "kardo", "rakho", "banao", "use", "apply", "next"}) ||
+      hasAny(q, {"बदलो", "लगाओ", "करो", "रखो", "चेंज"});
+  if (!hasSkinIntentVerb) {
+    return false;
+  }
 
   String name = "";
   EyeSkin targetSkin = currentEyeSkin;
@@ -583,8 +618,11 @@ bool handleSkinCommand(const String &qIn) {
   if (name.length() == 0 && isCycleCommand) {
     FaceStateGuard guard;
     targetSkin = (EyeSkin)(((uint8_t)currentEyeSkin.load() + 1) % SKIN_COUNT);
-    const char *skinNames[SKIN_COUNT] = {"Kiwi", "EMO Style"};
-    name = skinNames[targetSkin];
+    static const char *const skinNames[] = {"Kiwi", "EMO Style"};
+    static_assert((sizeof(skinNames) / sizeof(skinNames[0])) == SKIN_COUNT,
+                  "skinNames count must match SKIN_COUNT");
+    int skIdx = (int)targetSkin;
+    name = (skIdx >= 0 && skIdx < SKIN_COUNT) ? skinNames[skIdx] : "Kiwi";
   }
 
   if (name.length() == 0)

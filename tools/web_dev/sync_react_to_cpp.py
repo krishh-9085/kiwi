@@ -64,12 +64,6 @@ def sync_react_to_cpp():
     header_content = format_progmem_header("DASHBOARD_HTML_GZ", gz_data)
     header_path = os.path.join(SRC_WEB, "dashboard_html_gz.h")
 
-    # Safety backup of original html header if not already backed up
-    bak_path = header_path + ".bak_classic"
-    if not os.path.exists(bak_path) and os.path.exists(header_path):
-        shutil.copy2(header_path, bak_path)
-        print(f"Backed up original firmware UI to: {bak_path}")
-
     # Atomic write via temporary file in the same directory
     os.makedirs(SRC_WEB, exist_ok=True)
     tmp_path = None

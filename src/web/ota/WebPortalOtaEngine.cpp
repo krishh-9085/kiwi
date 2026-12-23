@@ -7,6 +7,12 @@
 #include "face/screens/FaceScreens.h"
 #include "web/server/WebPortal.h"
 #include <Arduino.h>
+
+#ifndef KIWI_ENABLE_WEB_OTA
+#define KIWI_ENABLE_WEB_OTA 1
+#endif
+
+#if KIWI_ENABLE_WEB_OTA
 #include <HTTPClient.h>
 #include <Update.h>
 #include <WebServer.h>
@@ -35,7 +41,7 @@ static volatile int s_otaProgress = 0;
 static volatile size_t s_otaBytesRead = 0;
 static volatile size_t s_otaBytesTotal = 0;
 static char s_otaErrorBuf[160] = {0};
-static String s_otaTargetUrl = "";
+static char s_otaTargetUrlBuf[512] = {0};
 static volatile bool s_otaTaskActive = false;
 static volatile bool s_pendingOtaCommitReboot = false;
 static TaskHandle_t s_otaTaskHandle = NULL;
@@ -71,11 +77,75 @@ static void otaShowOled(const char *l1, const char *l2) {
 }
 
 /**
- * Validates that an OTA URL strictly targets HTTPS on port 443 of an explicit
- * GitHub release host without credentials, fragments, or control characters.
+ * Parses a dotted numeric version (e.g. "v2.0", "2.1.3") into major/minor/patch.
  */
-static bool isAllowedGitHubOtaUrl(const String &rawUrl, String *outAuthPrefix = nullptr) {
-  if (rawUrl.length() < 12 || rawUrl.length() > 1024)
+static bool parseSimpleVersion(const char *s, int &maj, int &min, int &pat) {
+  if (!s)
+    return false;
+  while (*s == 'v' || *s == 'V' || *s == ' ')
+    s++;
+  if (!isdigit((unsigned char)*s))
+    return false;
+  maj = 0;
+  min = 0;
+  pat = 0;
+  while (isdigit((unsigned char)*s)) {
+    maj = maj * 10 + (*s - '0');
+    s++;
+  }
+  if (*s == '.') {
+    s++;
+    if (!isdigit((unsigned char)*s))
+      return false;
+    while (isdigit((unsigned char)*s)) {
+      min = min * 10 + (*s - '0');
+      s++;
+    }
+  }
+  if (*s == '.') {
+    s++;
+    if (!isdigit((unsigned char)*s))
+      return false;
+    while (isdigit((unsigned char)*s)) {
+      pat = pat * 10 + (*s - '0');
+      s++;
+    }
+  }
+  return true;
+}
+
+static int compareVersions(int aMaj, int aMin, int aPat,
+                           int bMaj, int bMin, int bPat) {
+  if (aMaj != bMaj) return (aMaj < bMaj) ? -1 : 1;
+  if (aMin != bMin) return (aMin < bMin) ? -1 : 1;
+  if (aPat != bPat) return (aPat < bPat) ? -1 : 1;
+  return 0;
+}
+
+static bool extractVersionFromUrl(const String &url, int &maj, int &min, int &pat) {
+  for (int i = 0; i < (int)url.length() - 2; i++) {
+    char c = url[i];
+    if ((c == 'v' || c == 'V') && isdigit((unsigned char)url[i + 1])) {
+      char prev = (i > 0) ? url[i - 1] : '/';
+      if (prev == '/' || prev == '_' || prev == '-' || prev == ' ') {
+        if (parseSimpleVersion(url.c_str() + i, maj, min, pat)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates that an OTA URL strictly targets HTTPS on port 443 of the pinned
+ * repository (krishh-9085/kiwi). Asset CDN hosts are permitted only during
+ * redirect hops after starting from the pinned repo URL.
+ */
+static bool isAllowedGitHubOtaUrl(const String &rawUrl,
+                                  String *outAuthPrefix = nullptr,
+                                  bool allowRedirectAssetHost = false) {
+  if (rawUrl.length() < 12 || rawUrl.length() > 511)
     return false;
 
   for (size_t i = 0; i < rawUrl.length(); i++) {
@@ -120,19 +190,29 @@ static bool isAllowedGitHubOtaUrl(const String &rawUrl, String *outAuthPrefix = 
   if (host.length() == 0 || host.endsWith("."))
     return false;
 
-  static const char *kAllowedHosts[] = {
-      "github.com",
-      "api.github.com",
-      "objects.githubusercontent.com",
-      "release-assets.githubusercontent.com",
-      "github-releases.githubusercontent.com",
-      "codeload.github.com",
-  };
+  String path = rawUrl.substring(authEnd);
+  String pathLower = path;
+  pathLower.toLowerCase();
+  // Block path traversal tricks
+  if (pathLower.indexOf("..") != -1)
+    return false;
+
   bool hostAllowed = false;
-  for (size_t i = 0; i < sizeof(kAllowedHosts) / sizeof(kAllowedHosts[0]); i++) {
-    if (host == kAllowedHosts[i]) {
-      hostAllowed = true;
-      break;
+  if (host == "github.com") {
+    hostAllowed = pathLower.startsWith("/krishh-9085/kiwi/releases/");
+  } else if (host == "api.github.com") {
+    hostAllowed = pathLower.startsWith("/repos/krishh-9085/kiwi/releases/");
+  } else if (allowRedirectAssetHost) {
+    static const char *kAllowedAssetHosts[] = {
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    };
+    for (size_t i = 0; i < sizeof(kAllowedAssetHosts) / sizeof(kAllowedAssetHosts[0]); i++) {
+      if (host == kAllowedAssetHosts[i]) {
+        hostAllowed = true;
+        break;
+      }
     }
   }
   if (!hostAllowed)
@@ -151,7 +231,7 @@ static bool resolveOtaRedirectUrl(const String &currentUrl, String location,
     return false;
 
   String authPrefix;
-  if (!isAllowedGitHubOtaUrl(currentUrl, &authPrefix))
+  if (!isAllowedGitHubOtaUrl(currentUrl, &authPrefix, true))
     return false;
 
   if (location.startsWith("//")) {
@@ -162,7 +242,7 @@ static bool resolveOtaRedirectUrl(const String &currentUrl, String location,
     nextUrl = location;
   }
 
-  return isAllowedGitHubOtaUrl(nextUrl);
+  return isAllowedGitHubOtaUrl(nextUrl, nullptr, true);
 }
 
 static bool isValidEsp32S3Header(const uint8_t *hdr, size_t len) {
@@ -274,13 +354,13 @@ static bool parseOtaInstallJson(const String &body, bool &hasUrlKey,
 
 static void otaDownloadTask(void *param) {
   (void)param;
-  String currentUrl;
+  char urlCopy[512] = {0};
   portENTER_CRITICAL(&s_otaStateMux);
-  currentUrl = s_otaTargetUrl;
+  strlcpy(urlCopy, s_otaTargetUrlBuf, sizeof(urlCopy));
   portEXIT_CRITICAL(&s_otaStateMux);
+  String currentUrl = String(urlCopy);
 
-  Serial.printf("[OTA-URL] Starting verified HTTPS OTA: %s\n",
-                currentUrl.c_str());
+  Serial.println("[OTA-URL] Starting verified HTTPS OTA");
   otaShowOled("OTA UPDATE", "Connecting...");
 
   WiFiClientSecure client;
@@ -291,7 +371,7 @@ static void otaDownloadTask(void *param) {
   bool connectedOk = false;
 
   for (int hop = 0; hop <= kMaxOtaRedirects; hop++) {
-    if (!isAllowedGitHubOtaUrl(currentUrl)) {
+    if (!isAllowedGitHubOtaUrl(currentUrl, nullptr, hop > 0)) {
       setOtaStatus(OTA_ERROR, -1, "Blocked disallowed OTA host or scheme");
       otaShowOled("OTA ERROR", "Blocked Host");
       break;
@@ -701,9 +781,20 @@ void handleOtaInstall() {
     url = kDefaultOtaUrl;
   }
 
-  if (!isAllowedGitHubOtaUrl(url)) {
+  if (!isAllowedGitHubOtaUrl(url, nullptr, false)) {
     server.send(400, "application/json",
-                "{\"ok\":false,\"error\":\"Invalid OTA URL. Must use HTTPS on an official GitHub release domain.\"}");
+                "{\"ok\":false,\"error\":\"Invalid OTA URL. Only official krishh-9085/kiwi GitHub releases over HTTPS are allowed.\"}");
+    return;
+  }
+
+  int curMaj = 0, curMin = 0, curPat = 0;
+  int newMaj = 0, newMin = 0, newPat = 0;
+  if (parseSimpleVersion(FIRMWARE_VER, curMaj, curMin, curPat) &&
+      extractVersionFromUrl(url, newMaj, newMin, newPat) &&
+      compareVersions(newMaj, newMin, newPat, curMaj, curMin, curPat) < 0) {
+    Serial.println("[OTA] OTA rejected: downgrade");
+    server.send(400, "application/json",
+                "{\"ok\":false,\"error\":\"OTA rejected: downgrade is not allowed.\"}");
     return;
   }
 
@@ -715,7 +806,7 @@ void handleOtaInstall() {
                 "{\"ok\":false,\"error\":\"Robot is currently busy or OTA is already running.\"}");
     return;
   }
-  s_otaTargetUrl = url;
+  strlcpy(s_otaTargetUrlBuf, url.c_str(), sizeof(s_otaTargetUrlBuf));
   s_otaState = OTA_STARTING;
   s_otaProgress = 0;
   s_otaBytesRead = 0;
@@ -774,3 +865,39 @@ void handleOtaRollback() {
     Serial.println("[OTA] Rollback call failed!");
   }
 }
+
+#else // !KIWI_ENABLE_WEB_OTA (single-app USB partition layout)
+
+#include <WebServer.h>
+
+bool isOtaTaskActive() { return false; }
+void servicePendingOta() {}
+
+void handleOtaStatus() {
+  notifyWebRequest();
+  if (!verifyPortalSameOrigin()) {
+    sendPortalRejectOrigin();
+    return;
+  }
+  server.send(200, "application/json",
+              "{\"state\":\"error\",\"progress\":0,\"bytes_read\":0,"
+              "\"bytes_total\":0,\"running\":false,\"disabled\":true,"
+              "\"error\":\"Web OTA is disabled in USB single-app layout. Flash via USB.\"}");
+}
+
+void handleOtaInstall() {
+  if (!verifyPortalWriteRequest())
+    return;
+  Serial.println("[OTA] Rejected: Web OTA is disabled in USB single-app layout");
+  server.send(501, "application/json",
+              "{\"ok\":false,\"error\":\"Web OTA is disabled in USB single-app layout. Please flash firmware via USB.\"}");
+}
+
+void handleOtaRollback() {
+  if (!verifyPortalWriteRequest())
+    return;
+  server.send(501, "application/json",
+              "{\"ok\":false,\"error\":\"OTA rollback is unavailable in USB single-app layout.\"}");
+}
+
+#endif // KIWI_ENABLE_WEB_OTA

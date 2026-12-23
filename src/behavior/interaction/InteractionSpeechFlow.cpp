@@ -1,4 +1,5 @@
 #include "behavior/interaction/InteractionManager.h"
+#include "core/KiwiLog.h"
 #include "ai/shared/AiService.h"
 #include "ai/shared/AiTextTools.h"
 #include "commands/actions/ActionExecutor.h"
@@ -21,36 +22,213 @@
 // UI PUMP (Display + Touch + Tone Update)
 // ============================================================
 #include "behavior/interaction/InteractionSpeechFlow.h"
+#include "ai/tts/AiTtsInternal.h"
+#include "core/PsramUtils.h"
 #include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
-static String s_turnStreamAccumulated = "";
+extern uint32_t ttsGetLastTurnUnderruns();
+
+static PsramString s_turnStreamAccumulated;
 static bool s_turnHadTtsOutput = false;
 static bool s_turnStreamAborted = false;
 static bool s_turnSpokeSomething = false;
 
 static portMUX_TYPE s_ttsWorkMux = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t s_ttsWorkSem = nullptr;
+static SemaphoreHandle_t s_ttsQueueBufMux = nullptr;
+static portMUX_TYPE s_ttsInitMux = portMUX_INITIALIZER_UNLOCKED;
+static std::atomic<uint32_t> s_streamTurnId{0};
 static std::atomic<bool> s_ttsWorkerActive{false};
 static std::atomic<bool> s_ttsWorkerStop{false};
-static String s_ttsWorkQueue = "";
+static char *s_ttsWorkBuf[2] = {nullptr, nullptr};
+static uint8_t s_ttsProdIdx = 0;
+static size_t s_ttsProdLen = 0;
+static uint32_t s_ttsOldestQueuedAt = 0;
+
+static void ensureTtsWorkBuffers() {
+  if (!s_ttsQueueBufMux) {
+    SemaphoreHandle_t created = xSemaphoreCreateMutex();
+    bool keep = false;
+    taskENTER_CRITICAL(&s_ttsInitMux);
+    if (!s_ttsQueueBufMux && created) {
+      s_ttsQueueBufMux = created;
+      keep = true;
+    }
+    taskEXIT_CRITICAL(&s_ttsInitMux);
+    if (!keep && created) {
+      vSemaphoreDelete(created);
+    }
+  }
+  const size_t cap = StreamSpeakerState::kMaxPendingBytes + 1;
+  if (!s_ttsWorkBuf[0]) {
+    s_ttsWorkBuf[0] = (char *)kiwiPsramCalloc(1, cap);
+  }
+  if (!s_ttsWorkBuf[1]) {
+    s_ttsWorkBuf[1] = (char *)kiwiPsramCalloc(1, cap);
+  }
+}
+
+static size_t ttsQueueLen() {
+  taskENTER_CRITICAL(&s_ttsWorkMux);
+  size_t len = s_ttsProdLen;
+  taskEXIT_CRITICAL(&s_ttsWorkMux);
+  return len;
+}
+
+static void ttsQueueClear() {
+  taskENTER_CRITICAL(&s_ttsWorkMux);
+  s_ttsProdLen = 0;
+  s_ttsOldestQueuedAt = 0;
+  taskEXIT_CRITICAL(&s_ttsWorkMux);
+}
+
+static void ttsQueueAppend(const String &s) {
+  if (s.length() == 0)
+    return;
+  ensureTtsWorkBuffers();
+  if (!s_ttsQueueBufMux || !s_ttsWorkBuf[0] || !s_ttsWorkBuf[1]) {
+    Serial.printf("[STREAM] WARN: TTS queue unavailable, dropped bytes=%u\n",
+                  (unsigned)s.length());
+    return;
+  }
+
+  // F46: chunked backpressure append — never truncate or drop a long sentence.
+  // Consumer never waits on producer, so waiting for space cannot deadlock.
+  static constexpr uint32_t kQueueAppendTimeoutMs = 15000UL;
+  const size_t maxBytes = StreamSpeakerState::kMaxPendingBytes;
+  const uint32_t tStart = millis();
+  size_t pos = 0;
+  const size_t totalLen = s.length();
+
+  while (pos < totalLen) {
+    const bool stopped =
+        cancelRequest || s_ttsWorkerStop.load(std::memory_order_acquire);
+    if (stopped) {
+      Serial.printf(
+          "[STREAM] WARN: ttsQueueAppend cancelled remainingBytes=%u\n",
+          (unsigned)(totalLen - pos));
+      return;
+    }
+    if ((uint32_t)(millis() - tStart) >= kQueueAppendTimeoutMs) {
+      Serial.printf(
+          "[STREAM] WARN: ttsQueueAppend timeout (%lums) remainingBytes=%u\n",
+          (unsigned long)kQueueAppendTimeoutMs, (unsigned)(totalLen - pos));
+      return;
+    }
+
+    if (xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(50)) != pdTRUE) {
+      serviceUi();
+      vTaskDelay(pdMS_TO_TICKS(5));
+      continue;
+    }
+
+    taskENTER_CRITICAL(&s_ttsWorkMux);
+    uint8_t idx = s_ttsProdIdx;
+    size_t curLen = s_ttsProdLen;
+    taskEXIT_CRITICAL(&s_ttsWorkMux);
+
+    size_t sep = (curLen > 0) ? 1 : 0;
+    if (curLen + sep >= maxBytes) {
+      xSemaphoreGive(s_ttsQueueBufMux);
+      if (s_ttsWorkSem)
+        xSemaphoreGive(s_ttsWorkSem);
+      serviceUi();
+      vTaskDelay(pdMS_TO_TICKS(8));
+      continue;
+    }
+
+    size_t avail = maxBytes - curLen - sep;
+    size_t rem = totalLen - pos;
+    size_t copyLen = rem;
+    if (copyLen > avail) {
+      // Prefer sentence/clause/space boundary without splitting UTF-8 codepoints
+      size_t cut = avail;
+      while (cut > 0 && (((uint8_t)s[pos + cut] & 0xC0) == 0x80)) {
+        cut--;
+      }
+      size_t bestSent = 0;
+      size_t bestSpace = 0;
+      for (size_t k = cut; k > 0; k--) {
+        char c = s[pos + k - 1];
+        if (bestSent == 0 && (c == '.' || c == '!' || c == '?' || c == ';' || c == ',')) {
+          bestSent = k;
+          if (k >= cut / 2)
+            break;
+        }
+        if (bestSpace == 0 && (c == ' ' || c == '\n' || c == '\t')) {
+          bestSpace = k;
+        }
+      }
+      if (bestSent >= cut / 3) {
+        copyLen = bestSent;
+      } else if (bestSpace >= cut / 3) {
+        copyLen = bestSpace;
+      } else {
+        copyLen = (cut > 0) ? cut : 1;
+      }
+    }
+
+    char *dst = s_ttsWorkBuf[idx];
+    if (sep) {
+      dst[curLen] = ' ';
+    }
+    memcpy(dst + curLen + sep, s.c_str() + pos, copyLen);
+    size_t newLen = curLen + sep + copyLen;
+    dst[newLen] = '\0';
+
+    bool committed = false;
+    taskENTER_CRITICAL(&s_ttsWorkMux);
+    if (s_ttsProdIdx == idx) {
+      if (s_ttsProdLen == 0)
+        s_ttsOldestQueuedAt = millis();
+      s_ttsProdLen = newLen;
+      committed = true;
+    }
+    taskEXIT_CRITICAL(&s_ttsWorkMux);
+
+    xSemaphoreGive(s_ttsQueueBufMux);
+    if (s_ttsWorkSem)
+      xSemaphoreGive(s_ttsWorkSem);
+
+    // F46-gap: if consumer swapped buffers mid-copy, do NOT advance pos; retry this slice.
+    if (!committed) {
+      serviceUi();
+      vTaskDelay(pdMS_TO_TICKS(5));
+      continue;
+    }
+
+    pos += copyLen;
+    // Skip leading spaces after a split boundary so next piece starts cleanly
+    while (pos < totalLen && s[pos] == ' ') {
+      pos++;
+    }
+  }
+}
 
 static void appendBoundedText(String &dst, const String &s, size_t maxBytes) {
   if (s.length() == 0)
     return;
   size_t curLen = dst.length();
   size_t sep = (curLen > 0) ? 1 : 0;
-  if (curLen + sep >= maxBytes)
+  if (curLen + sep >= maxBytes) {
+    Serial.printf("[STREAM] DROPPED bytes=%u queueFull\n", (unsigned)s.length());
     return;
+  }
   size_t avail = maxBytes - curLen - sep;
   if (s.length() > avail) {
+    size_t origAvail = avail;
     while (avail > 0 && (((uint8_t)s[avail] & 0xC0) == 0x80)) {
       avail--;
     }
-    if (avail == 0)
+    Serial.printf("[STREAM] DROPPED bytes=%u queueFull\n",
+                  (unsigned)(s.length() - avail));
+    if (avail == 0) {
+      (void)origAvail;
       return;
+    }
   }
   if (sep)
     dst += " ";
@@ -62,9 +240,7 @@ void resetInteractionTurnState() {
   s_turnHadTtsOutput = false;
   s_turnStreamAborted = false;
   s_turnSpokeSomething = false;
-  taskENTER_CRITICAL(&s_ttsWorkMux);
-  s_ttsWorkQueue = "";
-  taskEXIT_CRITICAL(&s_ttsWorkMux);
+  ttsQueueClear();
   s_ttsWorkerStop.store(false, std::memory_order_release);
 }
 
@@ -90,10 +266,6 @@ static Emotion inferFallbackTextEmotion(const String &plainText) {
       padded.indexOf(" lmao ") >= 0) {
     return EMOTION_LAUGHING;
   }
-  if (low.indexOf('?') >= 0 || padded.indexOf(" kya ") >= 0 ||
-      padded.indexOf(" kaise ") >= 0 || padded.indexOf(" kyun ") >= 0) {
-    return EMOTION_CURIOUS;
-  }
   if (padded.indexOf(" sorry ") >= 0 || padded.indexOf(" sorry,") >= 0 ||
       padded.indexOf(" maaf ") >= 0 || padded.indexOf(" afsos ") >= 0 ||
       padded.indexOf(" sad ") >= 0 || padded.indexOf(" dukh ") >= 0) {
@@ -117,6 +289,8 @@ static Emotion inferFallbackTextEmotion(const String &plainText) {
       padded.indexOf(" welcome") >= 0 || padded.indexOf(" badhiya") >= 0) {
     return EMOTION_HAPPY;
   }
+  // Never trigger CURIOUS on a bare '?' or trailing follow-up question;
+  // default untagged neutral sentences to EMOTION_SPEAKING.
   return EMOTION_SPEAKING;
 }
 
@@ -181,7 +355,9 @@ static int buildMergedTimelineCues(const String &mergedText,
     for (int i = 0; i < rawCount && candCount < 8; i++) {
       candidates[candCount++] = rawCues[i];
     }
-  } else {
+  } else if (!hasExplicitSubCues) {
+    // Only infer sentence-level emotions for fully untagged segments;
+    // explicit tags must never be overridden by a trailing question.
     size_t sentStart = 0;
     for (size_t idx = 0; idx < totalLen && candCount < 8; idx++) {
       char c = mergedText[idx];
@@ -266,6 +442,12 @@ bool speakExpressiveSegments(const String &rawText,
   int segCount = 0;
 
   bool useFish = (ttsProvider == "fish" || ttsProvider == "fishaudio");
+  bool useGnani = (ttsProvider == "gnani");
+  auto keepCueForTts = [&](const String &lowerTag) -> bool {
+    if (useGnani)
+      return true;
+    return useFish && isFishVocalTag(lowerTag);
+  };
   Emotion activeEmo = EMOTION_SPEAKING;
   bool activeExplicit = false;
   String pendingFishPrefix = "";
@@ -322,7 +504,7 @@ bool speakExpressiveSegments(const String &rawText,
     lowerTag.toLowerCase();
     if (lowerTag == "break" || lowerTag == "long-break" ||
         lowerTag == "pause" || lowerTag == "long pause") {
-      if (useFish && isFishVocalTag(lowerTag)) {
+      if (keepCueForTts(lowerTag)) {
         pendingFishPrefix += "[" + lowerTag + "] ";
       }
       pos = b2 + 1;
@@ -331,8 +513,8 @@ bool speakExpressiveSegments(const String &rawText,
     Emotion tagEmo = detectVocalEmotion("[" + lowerTag + "]");
 
     if (tagEmo == EMOTION_SPEAKING) {
-      // Unknown natural-language cue: keep for Fish if valid, never force SPEAKING
-      if (useFish && isFishVocalTag(lowerTag)) {
+      // Unknown natural-language cue: keep for Fish/Gnani if valid, never force SPEAKING
+      if (keepCueForTts(lowerTag)) {
         pendingFishPrefix += "[" + lowerTag + "] ";
       } else {
         pushTextChunk(clean.substring(b1, b2 + 1));
@@ -342,18 +524,21 @@ bool speakExpressiveSegments(const String &rawText,
     }
 
     if (pendingTagNeedsText) {
-      // Consecutive cues like [mysterious][whispering]: first cue keeps the face,
-      // both cues pass to Fish.
+      // Consecutive cues like [mysterious][whispering]: LAST/most-specific cue
+      // wins the face; valid Fish/Gnani cues still pass to TTS copy only.
+      activeEmo = tagEmo;
+      activeExplicit = true;
       pendingTagToken += "[" + lowerTag + "] ";
-      if (useFish && isFishVocalTag(lowerTag)) {
+      if (keepCueForTts(lowerTag)) {
         pendingFishPrefix += "[" + lowerTag + "] ";
       }
     } else {
+      // Face cue parsed from original tag; valid Fish/Gnani cues enter TTS copy
+      // (Fish filters out face-only tags; Gnani maps/drops them in mapFishTagsToGnani).
       activeEmo = tagEmo;
       activeExplicit = true;
       pendingTagToken = "[" + lowerTag + "] ";
-      pendingFishPrefix =
-          (useFish && isFishVocalTag(lowerTag)) ? pendingTagToken : "";
+      pendingFishPrefix = keepCueForTts(lowerTag) ? pendingTagToken : "";
       pendingTagNeedsText = true;
     }
     pos = b2 + 1;
@@ -385,7 +570,7 @@ bool speakExpressiveSegments(const String &rawText,
     uint8_t emo;
   };
   struct SegmentTimeline {
-    MergedSubCue cues[8];
+    MergedSubCue cues[16];
     uint8_t count;
   };
   static SegmentTimeline s_timelines[kMaxSegments];
@@ -407,13 +592,10 @@ bool speakExpressiveSegments(const String &rawText,
     if (mergedCount > 0) {
       size_t combinedLen = segs[mergedCount - 1].text.length() + 1 +
                            segs[i].fishPrefix.length() + segs[i].text.length();
-      if (useFish) {
-        canMerge = (combinedLen <= 450);
-      } else {
-        int maxSarvamMerge = psramFound() ? 650 : 280;
-        canMerge = (segs[i].emo == segs[mergedCount - 1].emo) ||
-                   (combinedLen <= maxSarvamMerge);
-      }
+      int mergeCap = !streamSpk.firstSpoken.load(std::memory_order_acquire)
+                         ? 180
+                         : 260;
+      canMerge = (combinedLen <= (size_t)mergeCap);
     }
 
     if (canMerge) {
@@ -423,7 +605,7 @@ bool speakExpressiveSegments(const String &rawText,
       if (segs[i].fishPrefix.length() > 0)
         segs[mIdx].text += segs[i].fishPrefix;
       segs[mIdx].text += segs[i].text;
-      if (s_timelines[mIdx].count < 8) {
+      if (s_timelines[mIdx].count < 16) {
         uint16_t safeOff = (appendOff > 65535U) ? 65535U : (uint16_t)appendOff;
         s_timelines[mIdx].cues[s_timelines[mIdx].count++] = {
             safeOff, (uint8_t)segs[i].emo};
@@ -450,63 +632,164 @@ bool speakExpressiveSegments(const String &rawText,
   if (mergedCount == 0)
     return false;
 
-  const bool turnStream = ttsIsTurnStreamOpen();
+  const bool preExistingTurnStream = ttsIsTurnStreamOpen();
+  bool openedLocalTurnStream = false;
+  if (!preExistingTurnStream && mergedCount > 1 && psramFound()) {
+    ttsTurnStreamBegin();
+    openedLocalTurnStream = ttsIsTurnStreamOpen();
+  }
+  const bool turnStream = preExistingTurnStream || openedLocalTurnStream;
+  static uint32_t s_lastEmoSoundAt = 0;
+  static std::atomic<int> s_lastSpokenEmo{(int)EMOTION_IDLE};
   bool anyOk = false;
   for (int i = 0; i < mergedCount; i++) {
     if (cancelRequest)
       break;
-    Serial.printf("[FACE] tag=%s emotion=%d explicit=%d\n",
-                  segs[i].rawTagToken.length() ? segs[i].rawTagToken.c_str()
-                                               : "(none)",
-                  (int)segs[i].emo, segs[i].explicitTag ? 1 : 0);
+    if (currentLogLevel >= LOG_LEVEL_DEBUG) {
+      static const char *const kFaceEmoNames[] = {
+          "IDLE", "LISTENING", "THINKING", "SPEAKING", "HAPPY", "EXCITED",
+          "SAD", "CONFUSED", "ANGRY", "SLEEPING", "ERROR", "SURPRISED",
+          "WINK", "SMUG", "CURIOUS", "BORED", "LAUGHING", "SCARED",
+          "SUSPICIOUS", "PROUD", "DIZZY", "EVIL", "CRYING", "HEARTS",
+          "DEAD", "COOL", "SINGING", "PARTY", "NERVOUS", "CUTE",
+          "WHISPER", "CALM", "TIRED", "SHY", "CARING", "SHIVER"};
+      const int eIdx = (int)segs[i].emo;
+      const char *eName = (eIdx >= 0 && eIdx < (int)(sizeof(kFaceEmoNames) / sizeof(kFaceEmoNames[0])))
+                              ? kFaceEmoNames[eIdx]
+                              : "UNKNOWN";
+      String gPrev = useGnani ? gnaniTagPreview(segs[i].rawTagToken) : String("n/a");
+      Serial.printf("[FACE] tag=%s emotion=%s gnani=%s\n",
+                    segs[i].rawTagToken.length() ? segs[i].rawTagToken.c_str()
+                                                 : "(none)",
+                    eName, gPrev.c_str());
+    }
     if (!holdFaceEmotion) {
+      const char *soundStatus = "skip-implicit";
+      EmotionSoundFn sndFn = nullptr;
+      if (turnStream || i > 0) {
+        soundStatus = "skip-midturn";
+      } else if (!segs[i].explicitTag) {
+        soundStatus = "skip-implicit";
+      } else if (segs[i].emo == (Emotion)s_lastSpokenEmo.load(std::memory_order_relaxed)) {
+        soundStatus = "skip-same";
+      } else if (segs[i].emo == EMOTION_IDLE ||
+                 segs[i].emo == EMOTION_LISTENING ||
+                 segs[i].emo == EMOTION_THINKING ||
+                 segs[i].emo == EMOTION_SPEAKING ||
+                 segs[i].emo == EMOTION_SLEEPING) {
+        soundStatus = "skip-state";
+      } else if ((useFish || useGnani) &&
+                 (segs[i].emo == EMOTION_LAUGHING ||
+                  segs[i].emo == EMOTION_CRYING ||
+                  segs[i].emo == EMOTION_WHISPER ||
+                  segs[i].emo == EMOTION_SINGING)) {
+        soundStatus = useGnani ? "skip-gnani" : "skip-fish";
+      } else if (isSpeechPlaying()) {
+        soundStatus = "skip-speech";
+      } else if (s_lastEmoSoundAt != 0 &&
+                 (uint32_t)(millis() - s_lastEmoSoundAt) < 2500UL) {
+        soundStatus = "skip-cooldown";
+      } else {
+        sndFn = emotionSoundFn(segs[i].emo);
+        soundStatus = sndFn ? "play" : "skip-nosound";
+      }
+      if (currentLogLevel >= LOG_LEVEL_DEBUG) {
+        Serial.printf("[FACE] emotion=%d explicit=%d sound=%s\n",
+                      (int)segs[i].emo, segs[i].explicitTag ? 1 : 0,
+                      soundStatus);
+      }
       if (turnStream) {
         ttsQueueTurnEmotion(segs[i].emo);
       } else {
         setEmotion(segs[i].emo);
       }
-      static TtsTimelineCue s_rawFrac[8];
-      static TtsTimelineCue s_schedCues[8];
+      if (sndFn) {
+        sndFn();
+        s_lastEmoSoundAt = millis();
+        uint32_t p0 = millis();
+        while ((uint32_t)(millis() - p0) < 150UL && !cancelRequest) {
+          updateTonePlayer();
+          serviceUi();
+          delay(5);
+        }
+      }
+      s_lastSpokenEmo.store((int)segs[i].emo, std::memory_order_relaxed);
+      TtsTimelineCue rawFrac[8];
+      TtsTimelineCue schedCues[8];
       size_t mLen = segs[i].text.length();
       for (int k = 0; k < s_timelines[i].count; k++) {
         float f = (mLen > 0)
                       ? ((float)s_timelines[i].cues[k].charOff / (float)mLen)
                       : 0.0f;
-        s_rawFrac[k] = {f, (Emotion)s_timelines[i].cues[k].emo};
+        rawFrac[k] = {f, (Emotion)s_timelines[i].cues[k].emo};
       }
       int schedCount = buildMergedTimelineCues(
-          segs[i].text, s_rawFrac, s_timelines[i].count, s_schedCues, 8,
+          segs[i].text, rawFrac, s_timelines[i].count, schedCues, 8,
           segs[i].explicitTag || (s_timelines[i].count > 1));
-      ttsSetPendingTimelineCues(s_schedCues, schedCount);
+      ttsSetPendingTimelineCues(schedCues, schedCount);
     } else {
       ttsSetPendingTimelineCues(nullptr, 0);
     }
-    bool segClean = alreadyPreCleaned && !useFish &&
+    bool segClean = alreadyPreCleaned && !useFish && !useGnani &&
                     (segs[i].text.indexOf('[') < 0) &&
                     (segs[i].text.indexOf('(') < 0);
-    bool ok = speakText(segs[i].text, segClean);
+    size_t segSpokenOff = 0;
+    bool ok = speakText(segs[i].text, segClean, &segSpokenOff);
     if (cancelRequest) {
+      if (openedLocalTurnStream)
+        ttsTurnStreamEnd();
       if (anySpokenOut)
         *anySpokenOut = anyOk;
       return anyOk;
     }
     if (!ok) {
+      // F48-gap: exclude already-spoken segments (0..i-1) AND spoken prefix of segs[i]
+      size_t spokenBytes = segSpokenOff;
+      for (int p = 0; p < i; p++) {
+        spokenBytes += segs[p].text.length();
+      }
       if (unspokenOut) {
         String rem;
-        for (int j = i; j < mergedCount; j++) {
+        if (segSpokenOff < segs[i].text.length()) {
+          size_t cut = segSpokenOff;
+          while (cut < segs[i].text.length() &&
+                 (((uint8_t)segs[i].text[cut] & 0xC0) == 0x80)) {
+            cut++;
+          }
+          String tail = segs[i].text.substring(cut);
+          tail.trim();
+          if (tail.length() > 0) {
+            if (!useFish && !useGnani && segSpokenOff == 0 && segs[i].rawTagToken.length() > 0)
+              rem += segs[i].rawTagToken;
+            rem += tail;
+          }
+        }
+        for (int j = i + 1; j < mergedCount; j++) {
           if (rem.length() > 0)
             rem += " ";
-          if (!useFish && segs[j].rawTagToken.length() > 0)
+          if (!useFish && !useGnani && segs[j].rawTagToken.length() > 0)
             rem += segs[j].rawTagToken;
           rem += segs[j].text;
         }
         *unspokenOut = rem;
+        Serial.printf(
+            "[STREAM] WARN: segment %d/%d failed (spokenBytes=%u, remainingBytes=%u)\n",
+            i + 1, mergedCount, (unsigned)spokenBytes, (unsigned)rem.length());
       }
       if (anySpokenOut)
         *anySpokenOut = anyOk;
+      if (openedLocalTurnStream)
+        ttsTurnStreamEnd();
       return false;
     }
     anyOk = true;
+  }
+  if (openedLocalTurnStream) {
+    ttsTurnStreamEnd();
+  }
+  if (mergedCount > 1) {
+    Serial.printf("[TTS] multi-segment complete chunks=%d underruns=%lu\n",
+                  mergedCount, (unsigned long)ttsGetLastTurnUnderruns());
   }
   if (anySpokenOut)
     *anySpokenOut = anyOk;
@@ -515,29 +798,131 @@ bool speakExpressiveSegments(const String &rawText,
 
 #if LLM_STREAM_TTS
 void StreamSpeakerState::reset(uint32_t startedAt) {
-  firstSpoken = false;
-  ttsFailed = false;
-  streamActive = true;
-  pending = "";
+  ensureTtsWorkBuffers();
+  s_streamTurnId.fetch_add(1, std::memory_order_acq_rel);
+  ttsMarkQuestionStartedAt(startedAt);
+  firstSpoken.store(false, std::memory_order_release);
+  ttsFailed.store(false, std::memory_order_release);
+  streamActive.store(true, std::memory_order_release);
+  clearPending();
   questionStartedAt = startedAt;
-  anySpoken = false;
+  anySpoken.store(false, std::memory_order_release);
   heapDecided = false;
   heapOk = false;
-  ttsInProgress = false;
-  s_turnStreamAccumulated = "";
-  taskENTER_CRITICAL(&s_ttsWorkMux);
-  s_ttsWorkQueue = "";
-  taskEXIT_CRITICAL(&s_ttsWorkMux);
+  ttsInProgress.store(false, std::memory_order_release);
+  s_turnStreamAccumulated.clear();
+  ttsQueueClear();
   s_ttsWorkerStop.store(false, std::memory_order_release);
 }
 
 void StreamSpeakerState::appendPending(const String &s) {
-  appendBoundedText(pending, s, kMaxPendingBytes);
+  ensureTtsWorkBuffers();
+  if (!s_ttsQueueBufMux) {
+    Serial.printf("[STREAM] ERROR: pending mutex unavailable, dropping %u chars\n",
+                  (unsigned)s.length());
+    ttsFailed.store(true, std::memory_order_release);
+    return;
+  }
+  bool gotLock = (xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(50)) == pdTRUE);
+  if (!gotLock) {
+    vTaskDelay(pdMS_TO_TICKS(5));
+    gotLock = (xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(50)) == pdTRUE);
+  }
+  if (gotLock) {
+    if (s.length() > 0) {
+      if (pending.length() > 0) {
+        pending.appendStrict(" ", 1, "stream_pending_sep", kMaxPendingBytes);
+      }
+      pending.appendStrict(s.c_str(), s.length(), "stream_pending", kMaxPendingBytes);
+      if (!pending.lastAssignOk()) {
+        Serial.println("[STREAM] WARN: PSRAM pending append failed");
+      }
+    }
+    xSemaphoreGive(s_ttsQueueBufMux);
+  } else {
+    Serial.printf("[STREAM] ERROR: pending lock timeout on appendPending, dropping %u chars\n",
+                  (unsigned)s.length());
+    ttsFailed.store(true, std::memory_order_release);
+  }
+}
+
+void StreamSpeakerState::setPending(const String &s) {
+  ensureTtsWorkBuffers();
+  if (!s_ttsQueueBufMux) {
+    Serial.printf("[STREAM] ERROR: pending mutex unavailable, dropping %u chars\n",
+                  (unsigned)s.length());
+    ttsFailed.store(true, std::memory_order_release);
+    return;
+  }
+  if (xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(50)) == pdTRUE) {
+    pending.setStrict(s, "stream_pending_set");
+    if (!pending.lastAssignOk()) {
+      Serial.println("[STREAM] WARN: PSRAM pending set failed");
+    }
+    xSemaphoreGive(s_ttsQueueBufMux);
+  } else {
+    Serial.println("[STREAM] WARN: pending lock timeout on setPending");
+  }
+}
+
+void StreamSpeakerState::clearPending() {
+  ensureTtsWorkBuffers();
+  if (!s_ttsQueueBufMux) {
+    Serial.println("[STREAM] ERROR: pending mutex unavailable on clearPending");
+    return;
+  }
+  if (xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(50)) == pdTRUE) {
+    pending.clear();
+    xSemaphoreGive(s_ttsQueueBufMux);
+  } else {
+    Serial.println("[STREAM] WARN: pending lock timeout on clearPending");
+  }
+}
+
+String StreamSpeakerState::takePending() {
+  String out;
+  ensureTtsWorkBuffers();
+  if (!s_ttsQueueBufMux) {
+    Serial.println("[STREAM] ERROR: pending mutex unavailable on takePending");
+    return out;
+  }
+  if (xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(50)) == pdTRUE) {
+    out = pending.toString();
+    pending.clear();
+    xSemaphoreGive(s_ttsQueueBufMux);
+  } else {
+    Serial.println("[STREAM] WARN: pending lock timeout on takePending");
+  }
+  return out;
+}
+
+size_t StreamSpeakerState::pendingLength() const {
+  size_t len = 0;
+  ensureTtsWorkBuffers();
+  if (!s_ttsQueueBufMux) {
+    Serial.println("[STREAM] ERROR: pending mutex unavailable on pendingLength");
+    return len;
+  }
+  if (xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(20)) == pdTRUE) {
+    len = pending.length();
+    xSemaphoreGive(s_ttsQueueBufMux);
+  } else {
+    Serial.println("[STREAM] WARN: pending lock timeout on pendingLength");
+  }
+  return len;
 }
 
 StreamSpeakerState streamSpk;
 
-static void ttsFetchWorkerTask(void *) {
+bool ttsIsFetchWorkerActive() {
+  return s_ttsWorkerActive.load(std::memory_order_acquire);
+}
+
+static std::atomic<bool> s_firstBatchDispatched{false};
+
+static void ttsFetchWorkerTask(void *arg) {
+  const uint32_t workerTurnId = (uint32_t)(uintptr_t)arg;
+  s_firstBatchDispatched.store(false, std::memory_order_release);
   while (!cancelRequest) {
     if (s_ttsWorkSem) {
       xSemaphoreTake(s_ttsWorkSem, pdMS_TO_TICKS(25));
@@ -550,70 +935,133 @@ static void ttsFetchWorkerTask(void *) {
     String batch;
     bool shouldExit = false;
     bool isFirstBatch = false;
+    char *swapBuf = nullptr;
+    size_t swapLen = 0;
 
-    taskENTER_CRITICAL(&s_ttsWorkMux);
-    const bool stopReq = s_ttsWorkerStop.load(std::memory_order_acquire);
-    const size_t qLen = s_ttsWorkQueue.length();
-    if (!streamSpk.ttsFailed && qLen > 0) {
-      if (!streamSpk.firstSpoken) {
-        batch = s_ttsWorkQueue;
-        s_ttsWorkQueue = "";
-        streamSpk.firstSpoken = true;
-        isFirstBatch = true;
-      } else {
-        const bool ringLow = ttsIsTurnStreamOpen() &&
-                             (ttsTurnBufferedMs() < 2500UL) && (qLen >= 60);
-        if (stopReq || ringLow || qLen >= 450) {
-          batch = s_ttsWorkQueue;
-          s_ttsWorkQueue = "";
+    // Fish TLS is warmed sequentially at Wi-Fi connect/endpoint/turn-end; avoid
+    // racing a background prewarm task against chunk 1 inside the fetch worker.
+    const size_t batchFlushLimit = KIWI_TTS_CHUNK_CHARS;
+    if (s_ttsQueueBufMux && xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(10)) == pdTRUE) {
+      taskENTER_CRITICAL(&s_ttsWorkMux);
+      const bool stopReq = s_ttsWorkerStop.load(std::memory_order_acquire);
+      const size_t qLen = s_ttsProdLen;
+      if (!streamSpk.ttsFailed.load(std::memory_order_acquire) && qLen > 0) {
+        if (!s_firstBatchDispatched.load(std::memory_order_acquire)) {
+          swapBuf = s_ttsWorkBuf[s_ttsProdIdx];
+          swapLen = qLen;
+          s_ttsProdIdx ^= 1U;
+          s_ttsProdLen = 0;
+          s_firstBatchDispatched.store(true, std::memory_order_release);
+          isFirstBatch = true;
+        } else {
+          const bool ringLow = ttsIsTurnStreamOpen() &&
+                               (ttsTurnBufferedMs() < 9000UL) && (qLen >= 20);
+          const bool staleQueue =
+              (s_ttsOldestQueuedAt != 0) &&
+              ((uint32_t)(millis() - s_ttsOldestQueuedAt) > 400UL);
+          if (stopReq || ringLow || staleQueue || qLen >= batchFlushLimit) {
+            swapBuf = s_ttsWorkBuf[s_ttsProdIdx];
+            swapLen = qLen;
+            s_ttsProdIdx ^= 1U;
+            s_ttsProdLen = 0;
+            s_ttsOldestQueuedAt = 0;
+          }
         }
       }
+      if (stopReq && s_ttsProdLen == 0 && swapLen == 0) {
+        shouldExit = true;
+      }
+      if (streamSpk.ttsFailed.load(std::memory_order_acquire)) {
+        shouldExit = true;
+      }
+      taskEXIT_CRITICAL(&s_ttsWorkMux);
+
+      if (swapBuf && swapLen > 0) {
+        batch.reserve(swapLen + 1);
+        batch.concat(swapBuf, swapLen);
+      }
+      xSemaphoreGive(s_ttsQueueBufMux);
+    } else {
+      taskENTER_CRITICAL(&s_ttsWorkMux);
+      const bool stopReq = s_ttsWorkerStop.load(std::memory_order_acquire);
+      if ((stopReq && s_ttsProdLen == 0) ||
+          streamSpk.ttsFailed.load(std::memory_order_acquire)) {
+        shouldExit = true;
+      }
+      taskEXIT_CRITICAL(&s_ttsWorkMux);
     }
-    if (stopReq && s_ttsWorkQueue.length() == 0 && batch.length() == 0) {
-      shouldExit = true;
-    }
-    if (streamSpk.ttsFailed) {
-      shouldExit = true;
-    }
-    taskEXIT_CRITICAL(&s_ttsWorkMux);
 
     if (batch.length() > 0 && !cancelRequest) {
+      static int s_consecutiveWorkerFails = 0;
+      if (isFirstBatch)
+        s_consecutiveWorkerFails = 0;
       uint32_t ttsStartAt = millis();
-      streamSpk.ttsInProgress = true;
+      streamSpk.ttsInProgress.store(true, std::memory_order_release);
       String remaining;
       bool anySegSpoken = false;
       bool ok = speakExpressiveSegments(batch, false, &remaining, &anySegSpoken,
                                         true);
-      streamSpk.ttsInProgress = false;
+      streamSpk.ttsInProgress.store(false, std::memory_order_release);
       if (isFirstBatch && (ok || anySegSpoken) && lastLatTtsMs == 0) {
         lastLatTtsMs = millis() - ttsStartAt;
-        lastLatTotalMs = lastLatSttMs + (millis() - streamSpk.questionStartedAt);
+        lastLatTotalMs = lastLatRecMs + lastLatSttMs + lastLatLlmMs + lastLatTtsMs;
       }
       if (anySegSpoken) {
-        streamSpk.anySpoken = true;
+        streamSpk.anySpoken.store(true, std::memory_order_release);
+        streamSpk.firstSpoken.store(true, std::memory_order_release);
       }
       if (!ok) {
-        streamSpk.ttsFailed = true;
-        if (!anySegSpoken && isFirstBatch && ttsIsTurnStreamOpen()) {
-          ttsTurnStreamEnd();
-        }
+        s_consecutiveWorkerFails++;
         if (remaining.length() > 0) {
+          // F05: always preserve unspoken remainder on any worker failure
           streamSpk.appendPending(remaining);
         }
+        if (s_consecutiveWorkerFails >= 3) {
+          streamSpk.ttsFailed.store(true, std::memory_order_release);
+          if (!anySegSpoken && isFirstBatch && ttsIsTurnStreamOpen()) {
+            ttsTurnStreamEnd();
+          }
+        } else {
+          Serial.printf("[TTS] WARN: worker batch failed (%d/3), saved remainder and continuing\n",
+                        s_consecutiveWorkerFails);
+        }
+      } else {
+        s_consecutiveWorkerFails = 0;
       }
     }
 
-    if (shouldExit || streamSpk.ttsFailed) {
+    if (shouldExit || streamSpk.ttsFailed.load(std::memory_order_acquire)) {
       break;
     }
   }
 
-  taskENTER_CRITICAL(&s_ttsWorkMux);
-  if (s_ttsWorkQueue.length() > 0) {
-    streamSpk.appendPending(s_ttsWorkQueue);
-    s_ttsWorkQueue = "";
+  String leftover;
+  if (s_ttsQueueBufMux && xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(50)) == pdTRUE) {
+    char *leftBuf = nullptr;
+    size_t leftLen = 0;
+    taskENTER_CRITICAL(&s_ttsWorkMux);
+    if (s_ttsProdLen > 0) {
+      leftBuf = s_ttsWorkBuf[s_ttsProdIdx];
+      leftLen = s_ttsProdLen;
+      s_ttsProdIdx ^= 1U;
+      s_ttsProdLen = 0;
+    }
+    taskEXIT_CRITICAL(&s_ttsWorkMux);
+    if (leftBuf && leftLen > 0) {
+      leftover.concat(leftBuf, leftLen);
+    }
+    xSemaphoreGive(s_ttsQueueBufMux);
   }
-  taskEXIT_CRITICAL(&s_ttsWorkMux);
+  if (leftover.length() > 0) {
+    uint32_t curTurnId = s_streamTurnId.load(std::memory_order_acquire);
+    if (workerTurnId == curTurnId) {
+      streamSpk.appendPending(leftover);
+    } else {
+      Serial.printf("[STREAM] WARN: dropped stale worker leftover (turn %lu != %lu len=%u)\n",
+                    (unsigned long)workerTurnId, (unsigned long)curTurnId,
+                    (unsigned)leftover.length());
+    }
+  }
 
   s_ttsWorkerActive.store(false, std::memory_order_release);
   vTaskDelete(nullptr);
@@ -626,7 +1074,24 @@ void finishStreamSpeakerTurn() {
   if (s_ttsWorkSem) {
     xSemaphoreGive(s_ttsWorkSem);
   }
+  static constexpr uint32_t kStallAbortMs = 20000UL;
+  size_t lastPushed = s_ringTotalPushed.load(std::memory_order_acquire);
+  uint32_t lastAdvanceMs = millis();
   while (s_ttsWorkerActive.load(std::memory_order_acquire)) {
+    uint32_t now = millis();
+    size_t curPushed = s_ringTotalPushed.load(std::memory_order_acquire);
+    if (curPushed != lastPushed) {
+      lastPushed = curPushed;
+      lastAdvanceMs = now;
+    } else if (!cancelRequest && (uint32_t)(now - lastAdvanceMs) >= kStallAbortMs) {
+      Serial.println("[TTS] WARN: finishStreamSpeakerTurn stalled 20s without progress; cancelling");
+      cancelRequest = true;
+      lastAdvanceMs = now;
+    } else if (cancelRequest && (uint32_t)(now - lastAdvanceMs) >= kStallAbortMs) {
+      Serial.println("[TTS] WARN: fetch worker did not exit after cancel");
+      break;
+    }
+    lastProgressAt = now;
     serviceUi();
     vTaskDelay(pdMS_TO_TICKS(5));
   }
@@ -635,10 +1100,8 @@ void finishStreamSpeakerTurn() {
 void streamSentenceCallback(const String &sentence, bool isFinal) {
   // a. If cancelRequest is true -> clear pending, return.
   if (cancelRequest) {
-    streamSpk.pending = "";
-    taskENTER_CRITICAL(&s_ttsWorkMux);
-    s_ttsWorkQueue = "";
-    taskEXIT_CRITICAL(&s_ttsWorkMux);
+    streamSpk.clearPending();
+    ttsQueueClear();
     return;
   }
 
@@ -647,18 +1110,35 @@ void streamSentenceCallback(const String &sentence, bool isFinal) {
     return;
   }
 
-  appendBoundedText(s_turnStreamAccumulated, stripAudioCues(stripRobotTags(sentence)),
-                    StreamSpeakerState::kMaxPendingBytes);
+  {
+    String cleaned = stripAudioCues(stripRobotTags(sentence));
+    if (cleaned.length() > 0) {
+      if (s_turnStreamAccumulated.length() > 0) {
+        s_turnStreamAccumulated.appendStrict(" ", 1, "turn_accum_sep",
+                                             StreamSpeakerState::kMaxPendingBytes);
+      }
+      s_turnStreamAccumulated.appendStrict(cleaned.c_str(), cleaned.length(),
+                                           "turn_accum",
+                                           StreamSpeakerState::kMaxPendingBytes);
+    }
+  }
 
   // Decide heap mode ONCE per question at the first sentence:
   if (!streamSpk.heapDecided) {
     uint32_t maxAlloc = ESP.getMaxAllocHeap();
-    streamSpk.heapOk = psramFound() ? (ESP.getFreePsram() >= 65536)
-                                    : (maxAlloc >= STREAM_TTS_MIN_MAX_ALLOC);
+    uint32_t freePsram = ESP.getFreePsram();
+    streamSpk.heapOk =
+        psramFound() ? ((freePsram >= 65536UL) && (maxAlloc >= KIWI_VOICE_MIN_MAXBLK))
+                     : (maxAlloc >= STREAM_TTS_MIN_MAX_ALLOC);
     streamSpk.heapDecided = true;
-    Serial.printf("[STREAM] maxAlloc=%u psram=%u heapOk=%d\n",
-                  (unsigned)maxAlloc, (unsigned)ESP.getFreePsram(),
-                  streamSpk.heapOk ? 1 : 0);
+    if (!streamSpk.heapOk) {
+      Serial.printf("[HEAP] sequential mode, maxblk=%lu\n",
+                    (unsigned long)maxAlloc);
+    } else {
+      KLOG_DEBUG("[STREAM] maxAlloc=%u psram=%u heapOk=%d\n",
+                    (unsigned)maxAlloc, (unsigned)freePsram,
+                    streamSpk.heapOk ? 1 : 0);
+    }
   }
 
   if (!streamSpk.heapOk) {
@@ -681,53 +1161,74 @@ void streamSentenceCallback(const String &sentence, bool isFinal) {
       s_ttsWorkSem = xSemaphoreCreateBinary();
     }
     if (s_ttsWorkSem && !s_ttsWorkerActive.load(std::memory_order_acquire) &&
-        !streamSpk.firstSpoken && !streamSpk.ttsFailed) {
+        !streamSpk.firstSpoken.load(std::memory_order_acquire) &&
+        !streamSpk.ttsFailed.load(std::memory_order_acquire)) {
       if (!ttsIsTurnStreamOpen()) {
         ttsTurnStreamBegin();
       }
       if (ttsIsTurnStreamOpen()) {
         robotStateDesc = "Speaking...";
-        Serial.printf(
-            "[LATENCY] question->first_audio=%lu ms (PSRAM async worker)\n",
-            (unsigned long)(millis() - streamSpk.questionStartedAt));
         if (lastLatLlmMs == 0) {
           lastLatLlmMs = millis() - streamSpk.questionStartedAt;
         }
+        uint32_t spawnTurnId = s_streamTurnId.load(std::memory_order_acquire);
         s_ttsWorkerStop.store(false, std::memory_order_release);
         s_ttsWorkerActive.store(true, std::memory_order_release);
-        BaseType_t ok = xTaskCreatePinnedToCore(ttsFetchWorkerTask, "tts_fetch",
-                                                8192, nullptr, 1, nullptr, 0);
+        BaseType_t ok = xTaskCreatePinnedToCore(
+            ttsFetchWorkerTask, "tts_fetch", 8192,
+            (void *)(uintptr_t)spawnTurnId, 2, nullptr, 0);
         if (ok != pdPASS) {
           s_ttsWorkerActive.store(false, std::memory_order_release);
         }
       }
     }
     if (s_ttsWorkerActive.load(std::memory_order_acquire)) {
-      taskENTER_CRITICAL(&s_ttsWorkMux);
-      appendBoundedText(s_ttsWorkQueue, sentence,
-                        StreamSpeakerState::kMaxPendingBytes);
-      taskEXIT_CRITICAL(&s_ttsWorkMux);
+      // Backpressure: wait while queue is near full so long stories/recitations never drop text
+      while (!cancelRequest && s_ttsWorkerActive.load(std::memory_order_acquire)) {
+        size_t qNow = ttsQueueLen();
+        if (qNow + sentence.length() + 1 <= StreamSpeakerState::kMaxPendingBytes)
+          break;
+        xSemaphoreGive(s_ttsWorkSem);
+        serviceUi();
+        vTaskDelay(pdMS_TO_TICKS(15));
+        qNow = ttsQueueLen();
+        if (qNow < 2048)
+          break;
+      }
+      if (cancelRequest)
+        return;
+      ttsQueueAppend(sentence);
       xSemaphoreGive(s_ttsWorkSem);
       return;
     }
   } else if (s_ttsWorkerActive.load(std::memory_order_acquire)) {
-    taskENTER_CRITICAL(&s_ttsWorkMux);
-    appendBoundedText(s_ttsWorkQueue, sentence,
-                      StreamSpeakerState::kMaxPendingBytes);
-    taskEXIT_CRITICAL(&s_ttsWorkMux);
+    while (!cancelRequest && s_ttsWorkerActive.load(std::memory_order_acquire)) {
+      size_t qNow = ttsQueueLen();
+      if (qNow + sentence.length() + 1 <= StreamSpeakerState::kMaxPendingBytes)
+        break;
+      xSemaphoreGive(s_ttsWorkSem);
+      serviceUi();
+      vTaskDelay(pdMS_TO_TICKS(15));
+      qNow = ttsQueueLen();
+      if (qNow < 2048)
+        break;
+    }
+    if (cancelRequest)
+      return;
+    ttsQueueAppend(sentence);
     xSemaphoreGive(s_ttsWorkSem);
     return;
   }
 
   // Never start overlapping TTS while another fetch is actively encoding
-  if (streamSpk.ttsInProgress) {
+  if (streamSpk.ttsInProgress.load(std::memory_order_acquire)) {
     streamSpk.appendPending(sentence);
     return;
   }
 
   // First sentence (whether mid-stream OR single-sentence isFinal): start
   // overlapped PSRAM turn audio ring immediately without blocking on playback!
-  if (!streamSpk.firstSpoken) {
+  if (!streamSpk.firstSpoken.load(std::memory_order_acquire)) {
     if (!psramFound() && ESP.getMaxAllocHeap() < STREAM_TTS_MIN_MAX_ALLOC) {
       Serial.printf("[STREAM] Contiguous heap low for first sentence (%u < "
                     "%u). Deferring.\n",
@@ -738,16 +1239,16 @@ void streamSentenceCallback(const String &sentence, bool isFinal) {
     }
 
     const bool usePendingForFirst =
-        isFinal || (isGeminiTts && streamSpk.pending.length() > 0);
+        isFinal || (isGeminiTts && streamSpk.pendingLength() > 0);
+    String firstText;
     if (usePendingForFirst) {
       streamSpk.appendPending(sentence);
+      firstText = streamSpk.takePending();
+    } else {
+      firstText = sentence;
     }
-    const String &firstText = usePendingForFirst ? streamSpk.pending : sentence;
 
     robotStateDesc = "Speaking...";
-    Serial.printf(
-        "[LATENCY] question->first_audio=%lu ms (PSRAM overlapped stream)\n",
-        (unsigned long)(millis() - streamSpk.questionStartedAt));
 
     if (lastLatLlmMs == 0) {
       lastLatLlmMs = millis() - streamSpk.questionStartedAt;
@@ -757,27 +1258,25 @@ void streamSentenceCallback(const String &sentence, bool isFinal) {
       ttsTurnStreamBegin();
     }
 
-    streamSpk.firstSpoken = true;
-    streamSpk.ttsInProgress = true;
+    streamSpk.ttsInProgress.store(true, std::memory_order_release);
     String remaining;
     bool anySegSpoken = false;
     bool ok =
         speakExpressiveSegments(firstText, false, &remaining, &anySegSpoken, true);
-    streamSpk.ttsInProgress = false;
+    streamSpk.ttsInProgress.store(false, std::memory_order_release);
+    if (ok || anySegSpoken) {
+      streamSpk.firstSpoken.store(true, std::memory_order_release);
+    }
     if ((ok || anySegSpoken) && lastLatTtsMs == 0) {
       lastLatTtsMs = millis() - ttsStartAt;
-      lastLatTotalMs = lastLatSttMs + (millis() - streamSpk.questionStartedAt);
+      lastLatTotalMs = lastLatRecMs + lastLatSttMs + lastLatLlmMs + lastLatTtsMs;
     }
 
     if (anySegSpoken) {
-      streamSpk.anySpoken = true;
+      streamSpk.anySpoken.store(true, std::memory_order_release);
     }
-    if (ok) {
-      if (usePendingForFirst) {
-        streamSpk.pending = "";
-      }
-    } else {
-      streamSpk.ttsFailed = true;
+    if (!ok) {
+      streamSpk.ttsFailed.store(true, std::memory_order_release);
       if (!anySegSpoken && ttsIsTurnStreamOpen()) {
         ttsTurnStreamEnd();
       }
@@ -785,7 +1284,7 @@ void streamSentenceCallback(const String &sentence, bool isFinal) {
         String appendRem = remaining.length() > 0 ? remaining : sentence;
         streamSpk.appendPending(appendRem);
       } else if (remaining.length() > 0) {
-        streamSpk.pending = remaining;
+        streamSpk.setPending(remaining);
       }
     }
     return;
@@ -796,17 +1295,19 @@ void streamSentenceCallback(const String &sentence, bool isFinal) {
     return;
   }
 
-  // Later sentences: flush once ~450 chars accumulate OR when PSRAM ring dips
-  // below ~2.5s so sentence 2+ plays with zero gap without stalling LLM stream.
+  // Later sentences: flush once ~150 chars accumulate OR when PSRAM ring dips
+  // below ~8.0s so sentence 2+ plays with zero gap without stalling LLM stream.
   streamSpk.appendPending(sentence);
 
+  const size_t pendLen = streamSpk.pendingLength();
+  const size_t pendFlushLimit = KIWI_TTS_CHUNK_CHARS;
   const bool ringRunningLow = ttsIsTurnStreamOpen() &&
-                              (ttsTurnBufferedMs() < 2500UL) &&
-                              (streamSpk.pending.length() >= 60);
-  if (!streamSpk.ttsFailed &&
-      (ringRunningLow || streamSpk.pending.length() >= 450)) {
+                              (ttsTurnBufferedMs() < 8000UL) &&
+                              (pendLen >= 20);
+  if (!streamSpk.ttsFailed.load(std::memory_order_acquire) &&
+      (ringRunningLow || pendLen >= pendFlushLimit)) {
     if (cancelRequest) {
-      streamSpk.pending = "";
+      streamSpk.clearPending();
       return;
     }
     // Contiguous heap protection: Check heap before initiating secondary TLS
@@ -818,21 +1319,24 @@ void streamSentenceCallback(const String &sentence, bool isFinal) {
                     (unsigned)STREAM_TTS_MIN_MAX_ALLOC);
       return;
     }
-    streamSpk.ttsInProgress = true;
+    String batch = streamSpk.takePending();
+    if (batch.length() == 0)
+      return;
+    streamSpk.ttsInProgress.store(true, std::memory_order_release);
     String remaining;
     bool anySegSpoken = false;
-    bool ok = speakExpressiveSegments(streamSpk.pending, false, &remaining,
+    bool ok = speakExpressiveSegments(batch, false, &remaining,
                                       &anySegSpoken, true);
-    streamSpk.ttsInProgress = false;
+    streamSpk.ttsInProgress.store(false, std::memory_order_release);
 
     if (anySegSpoken) {
-      streamSpk.anySpoken = true;
+      streamSpk.anySpoken.store(true, std::memory_order_release);
     }
-    if (ok) {
-      streamSpk.pending = "";
-    } else {
-      streamSpk.ttsFailed = true;
-      streamSpk.pending = remaining;
+    if (!ok) {
+      streamSpk.ttsFailed.store(true, std::memory_order_release);
+      if (remaining.length() > 0) {
+        streamSpk.setPending(remaining);
+      }
     }
   }
 }

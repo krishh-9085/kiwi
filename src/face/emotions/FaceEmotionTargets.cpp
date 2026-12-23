@@ -21,6 +21,21 @@ extern std::atomic<ThinkMood> thinkMood;
 void setFaceUnlocked(float w, float h, float gap, float y, float r,
                             float lidIn, float lidOut, float cheek,
                             float blush) {
+  // HI10: reject non-finite targets so malformed values never corrupt the active face
+  if (!isfinite(w) || !isfinite(h) || !isfinite(gap) || !isfinite(y) ||
+      !isfinite(r) || !isfinite(lidIn) || !isfinite(lidOut) ||
+      !isfinite(cheek) || !isfinite(blush)) {
+    return;
+  }
+  w = fmaxf(2.0f, fminf((float)SCREEN_WIDTH, w));
+  h = fmaxf(0.0f, fminf((float)SCREEN_HEIGHT, h));
+  gap = fmaxf(0.0f, fminf((float)SCREEN_WIDTH, gap));
+  y = fmaxf(0.0f, fminf((float)SCREEN_HEIGHT, y));
+  r = fmaxf(0.0f, fminf(24.0f, r));
+  lidIn = fmaxf(-20.0f, fminf(30.0f, lidIn));
+  lidOut = fmaxf(-20.0f, fminf(30.0f, lidOut));
+  cheek = fmaxf(0.0f, fminf(24.0f, cheek));
+  blush = fmaxf(0.0f, fminf(1.0f, blush));
 #if OLED_DRIVER_SH1106
   // 1.3" OLED scaling: trim unused side/top margins while preserving mouth &
   // corner badge clearance.
@@ -138,90 +153,112 @@ void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.mouthW = 0;
     break;
   case EMOTION_THINKING:
+    // Pure-face asymmetric squeezed thinking variants (NO brows, NO props; idle H=32)
     switch (thinkMood.load()) {
-    case THINK_CURIOUS_LEFT:
-      // Human pondering up-left: thoughtful left squint, open right eye, quiet pensive lip
-      setFace(30, 23, 29, 29, 6, 4, 2, 0);
-      faceTgt.wR = 1.05f;
-      faceTgt.hR = 1.24f;
-      faceTgt.lidInR = 1.0f;
-      faceTgt.lidOutR = 1.0f;
-      faceTgt.cheekR = 0.0f;
+    case THINK_RECALL:
+      // 1. Recall: L ~78% (25), R ~38% (12), gaze up-left, mouth pulled left, slight left tilt
+      setFace(33, 25, 29, 29, 6, 1, 1);
+      faceTgt.hR = 0.48f;
       faceTgt.glint = 1;
-      faceTgt.headTilt = -1.8f;
-      faceTgt.mouthW = 13;
+      faceTgt.headTilt = -1.6f;
+      faceTgt.mouthW = 12;
       faceTgt.mouthH = 2;
-      faceTgt.mouthCurve = 0.08f;
-      faceTgt.mouthStyle = MOUTH_SMIRK;
+      faceTgt.mouthCurve = -0.08f;
+      faceTgt.mouthStyle = MOUTH_NORMAL;
       faceTgt.mouthY = 1;
       faceTgt.pupilScale = 0.96f;
       break;
-    case THINK_DEEP_CALCULATE:
-      // Deep concentration: relaxed lowered brows, tight focused mouth
-      setFace(34, 22, 30, 29, 6, 4, 2, 1);
-      faceTgt.headTilt = 0.8f;
+    case THINK_IMAGINE:
+      // 2. Imagine: L ~38% (12), R ~78% (25), gaze up-right, soft smile, slight right tilt
+      setFace(33, 12, 29, 29, 6, 1, 1);
+      faceTgt.hR = 2.08f;
+      faceTgt.glint = 1;
+      faceTgt.headTilt = 1.6f;
+      faceTgt.mouthW = 15;
+      faceTgt.mouthH = 2;
+      faceTgt.mouthCurve = 0.42f;
+      faceTgt.mouthStyle = MOUTH_NORMAL;
+      faceTgt.mouthY = 1;
+      faceTgt.pupilScale = 1.00f;
+      break;
+    case THINK_CALCULATE:
+      // 3. Calculate: L ~52% (17), R ~42% (13), gaze up L-R scan, flat tight mouth line
+      setFace(34, 17, 30, 29, 5, 2, 1);
+      faceTgt.hR = 0.78f;
+      faceTgt.glint = 1;
+      faceTgt.headTilt = 0.0f;
       faceTgt.mouthW = 11;
       faceTgt.mouthH = 1;
-      faceTgt.mouthCurve = -0.06f;
+      faceTgt.mouthCurve = 0.0f;
       faceTgt.mouthStyle = MOUTH_NORMAL;
       faceTgt.mouthY = 1;
       faceTgt.pupilScale = 0.88f;
       break;
-    case THINK_RECALL_SKY:
-      // Memory recall: soft upward stare, calm slightly-pursed lips
-      setFace(32, 27, 29, 29, 7, 2, 1);
+    case THINK_DEEP_SQUEEZE:
+      // 4. Deep Squeeze: L ~34% (11), R ~46% (15), gaze up-center, small 'o' mouth
+      setFace(34, 11, 30, 30, 5, 1, 1);
+      faceTgt.hR = 1.36f;
       faceTgt.glint = 1;
-      faceTgt.headTilt = -1.4f;
-      faceTgt.mouthW = 10;
-      faceTgt.mouthH = 2;
-      faceTgt.mouthCurve = 0.06f;
-      faceTgt.mouthStyle = MOUTH_NORMAL;
+      faceTgt.headTilt = 0.0f;
+      faceTgt.mouthW = 6;
+      faceTgt.mouthH = 5;
+      faceTgt.mouthCurve = 0.0f;
+      faceTgt.mouthStyle = MOUTH_KISS;
       faceTgt.mouthY = 1;
-      faceTgt.pupilScale = 1.04f;
+      faceTgt.pupilScale = 0.88f;
       break;
-    case THINK_PUZZLED_TILT:
-      // Hand-on-chin wonder: tilted head, raised left brow, narrowed right brow
-      setFace(33, 31, 30, 28, 6, 0, 2);
-      faceTgt.hR = 0.72f;
-      faceTgt.lidInR = 5.0f;
-      faceTgt.lidOutR = 2.0f;
+    case THINK_HMM:
+      // 5. Hmm: L ~88% (28), R slit ~28% (9), gaze up-left, asymmetric lip-bite, strong left tilt
+      setFace(33, 28, 30, 29, 6, 0, 1);
+      faceTgt.hR = 0.32f;
       faceTgt.glint = 1;
-      faceTgt.headTilt = -2.6f;
-      faceTgt.mouthW = 13;
+      faceTgt.headTilt = -2.4f;
+      faceTgt.mouthW = 12;
       faceTgt.mouthH = 2;
-      faceTgt.mouthCurve = -0.10f;
-      faceTgt.mouthStyle = MOUTH_NORMAL;
-      faceTgt.mouthY = 1;
-      faceTgt.pupilScale = 0.95f;
-      break;
-    case THINK_AHA_BREW:
-      // Quiet realization: focused eyes with bright glint & subtle knowing half-smile
-      setFace(33, 26, 30, 29, 6, 3, 1, 2);
-      faceTgt.glint = 1;
-      faceTgt.headTilt = 1.8f;
-      faceTgt.mouthW = 16;
-      faceTgt.mouthH = 2;
-      faceTgt.mouthCurve = 0.30f;
+      faceTgt.mouthCurve = -0.18f;
       faceTgt.mouthStyle = MOUTH_SMIRK;
       faceTgt.mouthY = 1;
       faceTgt.pupilScale = 0.94f;
       break;
-    case THINK_QUIZZICAL_RIGHT:
-    default:
-      // Classic pensive quizzical look: Left eye open, Right eye lightly narrowed
-      setFace(32, 29, 29, 29, 6, 1, 1);
-      faceTgt.wR = 0.90f;
-      faceTgt.hR = 0.72f;
-      faceTgt.lidInR = 5.0f;
-      faceTgt.lidOutR = 3.0f;
-      faceTgt.cheekR = 2.0f;
-      faceTgt.headTilt = 1.6f;
-      faceTgt.mouthW = 14;
+    case THINK_HMM_MIRROR:
+      // 6. Hmm Mirror: L slit ~28% (9), R ~88% (28), gaze up-right, mouth right, strong right tilt
+      setFace(33, 9, 30, 29, 6, 1, 0);
+      faceTgt.hR = 3.11f;
+      faceTgt.glint = 1;
+      faceTgt.headTilt = 2.4f;
+      faceTgt.mouthW = 12;
       faceTgt.mouthH = 2;
-      faceTgt.mouthCurve = 0.25f;
+      faceTgt.mouthCurve = -0.10f;
+      faceTgt.mouthStyle = MOUTH_SMIRK;
+      faceTgt.mouthY = 1;
+      faceTgt.pupilScale = 0.94f;
+      break;
+    case THINK_SMUG_IDEA:
+      // 7. Smug Idea: L ~62% (20), R ~45% (14), gaze side-up right, smirk, slight right tilt
+      setFace(33, 20, 30, 28, 6, 1, 1);
+      faceTgt.hR = 0.70f;
+      faceTgt.glint = 1;
+      faceTgt.headTilt = 1.6f;
+      faceTgt.mouthW = 16;
+      faceTgt.mouthH = 2;
+      faceTgt.mouthCurve = 0.45f;
       faceTgt.mouthStyle = MOUTH_SMIRK;
       faceTgt.mouthY = 1;
       faceTgt.pupilScale = 0.92f;
+      break;
+    case THINK_PUZZLED:
+    default:
+      // 8. Puzzled: L ~45% (14), R ~82% (26), gaze up-left -> center, wavy mouth, strongest tilt
+      setFace(33, 14, 30, 29, 6, 1, 1);
+      faceTgt.hR = 1.86f;
+      faceTgt.glint = 1;
+      faceTgt.headTilt = -3.2f;
+      faceTgt.mouthW = 15;
+      faceTgt.mouthH = 3;
+      faceTgt.mouthCurve = 0.0f;
+      faceTgt.mouthStyle = MOUTH_WAVY;
+      faceTgt.mouthY = 1;
+      faceTgt.pupilScale = 0.96f;
       break;
     }
     break;
@@ -543,115 +580,17 @@ void faceTargetsForEmotionUnlocked(Emotion e, PetMood pm) {
     faceTgt.mouthStyle = MOUTH_NORMAL;
     faceTgt.pupilScale = 1.32f;
     break;
-  case EMOTION_PETTED:
-    switch (pm) {
-    case PET_LOVE:
-      setFace(34, 30, 30, 29, 7, 0, 0, 15, 0.9f);
-      faceTgt.mouthW = 24;
-      faceTgt.mouthH = 3;
-      faceTgt.mouthCurve = 0.85f;
-      faceTgt.pupilScale = 1.32f;
-      break;
-    case PET_GIGGLE:
-      setFace(34, 30, 30, 29, 7, 0, 0, 13, 0.5f);
-      faceTgt.mouthW = 26;
-      faceTgt.mouthH = 5;
-      faceTgt.mouthCurve = 0.7f;
-      faceTgt.pupilScale = 1.15f;
-      break;
-    case PET_SHY:
-      setFace(32, 26, 30, 32, 6, 0, 5, 0, 1.0f);
-      faceTgt.gazeLock = true;
-      faceTgt.lockX = -5;
-      faceTgt.lockY = 4;
-      faceTgt.headTilt = -2.0f;
-      faceTgt.mouthW = 14;
-      faceTgt.mouthH = 2;
-      faceTgt.mouthCurve = 0.4f;
-      faceTgt.mouthStyle = MOUTH_CAT;
-      faceTgt.pupilScale = 1.20f;
-      break;
-    case PET_SPARKLE:
-      setFace(38, 38, 32, 28, 7);
-      faceTgt.glint = 1;
-      faceTgt.mouthW = 24;
-      faceTgt.mouthH = 6;
-      faceTgt.mouthCurve = 0.85f;
-      faceTgt.pupilScale = 1.25f;
-      break;
-    case PET_KISS:
-      setFace(34, 32, 30, 29, 6, 0, 0, 0, 0.7f);
-      faceTgt.hR = 0.34f;
-      faceTgt.cheekR = 14;
-      faceTgt.headTilt = 1.5f;
-      faceTgt.mouthW = 10;
-      faceTgt.mouthH = 5;
-      faceTgt.mouthCurve = 0.5f;
-      faceTgt.mouthStyle = MOUTH_KISS;
-      faceTgt.pupilScale = 1.16f;
-      break;
-    case PET_CUDDLE:
-      setFace(34, 20, 30, 31, 6, 0, 0, 0, 0.6f);
-      faceTgt.lidIn = 8;
-      faceTgt.lidOut = 8;
-      faceTgt.lidInR = 8;
-      faceTgt.lidOutR = 8;
-      faceTgt.mouthW = 20;
-      faceTgt.mouthH = 3;
-      faceTgt.mouthCurve = 0.6f;
-      faceTgt.pupilScale = 1.22f;
-      break;
-    case PET_PLAYFUL:
-      setFace(36, 30, 30, 28, 7);
-      faceTgt.hR = 0.36f;
-      faceTgt.cheekR = 12;
-      faceTgt.headTilt = -2.0f;
-      faceTgt.mouthW = 26;
-      faceTgt.mouthH = 5;
-      faceTgt.mouthCurve = 0.85f;
-      faceTgt.mouthStyle = MOUTH_TONGUE;
-      faceTgt.pupilScale = 1.18f;
-      break;
-    case PET_SLEEPY:
-      setFace(34, 18, 30, 31, 6);
-      faceTgt.lidIn = 6;
-      faceTgt.lidOut = 6;
-      faceTgt.lidInR = 6;
-      faceTgt.lidOutR = 6;
-      faceTgt.mouthW = 16;
-      faceTgt.mouthH = 2;
-      faceTgt.mouthCurve = 0.3f;
-      faceTgt.gazeLock = true;
-      faceTgt.lockY = 3;
-      break;
-    case PET_PROUD:
-      setFace(34, 20, 30, 28, 6);
-      faceTgt.lidIn = 5;
-      faceTgt.lidOut = 5;
-      faceTgt.lidInR = 5;
-      faceTgt.lidOutR = 5;
-      faceTgt.mouthW = 22;
-      faceTgt.mouthH = 2;
-      faceTgt.mouthCurve = 0.4f;
-      faceTgt.mouthY = -1;
-      faceTgt.gazeLock = true;
-      faceTgt.lockY = -2;
-      break;
-    case PET_SURPRISED:
-      // Map to happy sparkle reaction instead of wide-eyed surprise
-      setFace(34, 30, 30, 28, 7, 0, 0, 14, 0.3f);
-      faceTgt.glint = 1;
-      faceTgt.mouthW = 26;
-      faceTgt.mouthH = 3;
-      faceTgt.mouthCurve = 0.9f;
-      break;
-    default:
-      setFace(34, 30, 30, 29, 7, 0, 0, 12, 0.5f);
-      faceTgt.mouthW = 22;
-      faceTgt.mouthH = 3;
-      faceTgt.mouthCurve = 0.6f;
-      break;
-    }
+  case EMOTION_SHIVER:
+    // Squeezed rect eyes, gaze offset side, small wavy mouth (tremble in FaceMotion)
+    setFace(34, 16, 30, 30, 5, 6, 6);
+    faceTgt.gazeLock = true;
+    faceTgt.lockX = -2.5f;
+    faceTgt.lockY = 0.0f;
+    faceTgt.mouthW = 20;
+    faceTgt.mouthH = 4;
+    faceTgt.mouthCurve = -0.2f;
+    faceTgt.mouthStyle = MOUTH_WAVY;
+    faceTgt.pupilScale = 0.80f;
     break;
   default:
     setFace(34, 32, 30, 29, 6);

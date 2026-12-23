@@ -28,7 +28,7 @@ String getFriendsFamily();
 bool addMemoryFactNoSave(const String &fact, bool stampDate = true);
 bool removeMemoryFact(int index);
 bool syncMemoryFacts(const String *facts, int count);
-void clearAllMemory();
+bool clearAllMemory();
 
 String getFormattedMemoryPrompt();
 void parseAndSaveMemoriesFromLlm(String &response);

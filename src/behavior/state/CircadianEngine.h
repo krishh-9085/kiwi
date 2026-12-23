@@ -16,6 +16,12 @@ void extendTempWakeIfActive(uint32_t extraMs = CIRCADIAN_TEMP_WAKE_MS);
 void onCircadianScheduleChanged();
 bool parseScheduleTimeString(const String &raw, int &outHour, int &outMin);
 
+void sleepLightModeEnter(const char *reason);
+void sleepLightModeExit(const char *reason);
+bool isSleepLightActive();
+void sleepLightServicePendingClose();
+uint32_t getSleepLightExitAt();
+
 enum KiwiDayPeriod : uint8_t {
   DAY_PERIOD_MORNING = 0,   // 05:00 .. 11:59
   DAY_PERIOD_AFTERNOON = 1, // 12:00 .. 16:59

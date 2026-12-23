@@ -1,12 +1,16 @@
 #include "net/WifiManager.h"
 #include "ai/llm/AiLlmService.h"
+#include "ai/tts/AiTtsService.h"
 #include <Preferences.h>
 #include "behavior/interaction/OfflineBrain.h"
+#include "behavior/state/CircadianEngine.h"
 #include "config/BehaviorConfig.h"
 #include "config/NetworkConfig.h"
 #include "config/ConfigManager.h"
 #include "core/Timing.h"
 #include "integrations/WeatherService.h"
+#include "hardware/audio/AudioEngine.h"
+#include "integrations/AqiService.h"
 #include "web/server/WebPortal.h"
 #include <DNSServer.h>
 #include <ESPmDNS.h>
@@ -20,8 +24,10 @@ DNSServer dnsServer;
 static const wifi_power_t WIFI_TX = WIFI_POWER_15dBm;
 static bool wifiConnecting = false;
 static uint32_t wifiConnectStartAt = 0;
+static portMUX_TYPE s_netSuspendMux = portMUX_INITIALIZER_UNLOCKED;
 static int netSuspendDepth = 0;
 static bool originalApState = false;
+static bool s_sntpStarted = false;
 static bool s_wifiBootFinalized = false;
 static bool s_everConnected = false;
 static bool s_fallbackApStarted = false;
@@ -218,8 +224,19 @@ void finalizeWifiConnected() {
   initMdns("STA");
   startNtpAsync();
   lastNtpTryAt = millis();
-  invalidateWeatherCache();
-  prewarmGeminiTlsAsync();
+  resetWeatherRetryState();
+  if (shouldRefreshWeather(1800000UL)) {
+    setWeatherBootFetchPending(true);
+    Serial.println("[WEATHER] Boot fetch scheduled");
+  } else {
+    setWeatherBootFetchPending(false);
+    Serial.println("[WEATHER] Boot fetch skipped (fresh cache <30m)");
+  }
+  if (shouldRefreshAqi(1800000UL) && !isAqiFetchRunning()) {
+    fetchAqiAsync();
+    Serial.println("[AQI] Boot fetch scheduled");
+  }
+  prewarmVoiceTlsSequentialAsync();
   Serial.printf("[WIFI] Connected! IP: %s\n",
                 WiFi.localIP().toString().c_str());
 }
@@ -260,8 +277,11 @@ void maintainWiFi() {
         }
       }
       if (wifiSSID != connSsid && s_tryWifiSlot < wifiSavedCount) {
-        wifiSSID = wifiSsidList[s_tryWifiSlot];
-        wifiPassword = wifiPassList[s_tryWifiSlot];
+        // W30: promote connected network to slot 0 so portal, NVS, and next boot agree
+        addOrUpdateSavedWifi(wifiSsidList[s_tryWifiSlot],
+                             wifiPassList[s_tryWifiSlot]);
+        s_tryWifiSlot = 0;
+        saveConfig();
       }
       saveLastGoodWifiSsid(connSsid);
     }
@@ -281,6 +301,11 @@ void maintainWiFi() {
       }
       WiFi.setSleep(false);
       initMdns("STA");
+      if (!isSleepLightActive()) {
+        prewarmVoiceTlsSequentialAsync();
+      } else {
+        Serial.println("[WIFI] Reconnected in sleep light mode; prewarm skipped");
+      }
     }
 
     if (!timeSynced) {
@@ -303,14 +328,47 @@ void maintainWiFi() {
       }
     }
     static uint32_t lastWeatherAttempt = 0;
+    static uint32_t s_lastBootWeatherAttempt = 0;
     uint32_t nowMs = millis();
-    if (bootCompleted && !busyProcessing && !startRecording && nowMs > 8000) {
+    extern bool isBootGreetingPending();
+    // Boot weather fetch: runs once after greeting finishes (ignores 60s sleep-wake cooldown).
+    if (isWeatherBootFetchPending()) {
+      if (hasValidWeatherData() || nowMs >= 300000UL) {
+        setWeatherBootFetchPending(false);
+      } else if (bootCompleted && !busyProcessing && !startRecording &&
+                 !isSpeechPlaying() && !isBootGreetingPending() &&
+                 !isSleepLightActive() &&
+                 (s_lastBootWeatherAttempt == 0 ||
+                  (uint32_t)(nowMs - s_lastBootWeatherAttempt) >= 3000UL)) {
+        s_lastBootWeatherAttempt = nowMs;
+        if (fetchWeatherAsync()) {
+          lastWeatherAttempt = nowMs;
+        }
+      }
+    }
+    uint32_t wakeExitAt = getSleepLightExitAt();
+    bool wakeCooldownDone =
+        (wakeExitAt == 0) || ((uint32_t)(nowMs - wakeExitAt) >= 60000UL);
+    if (bootCompleted && !busyProcessing && !startRecording &&
+        !isSpeechPlaying() && !isBootGreetingPending() &&
+        !isSleepLightActive() && wakeCooldownDone && nowMs > 8000) {
       uint32_t weatherRetryMs = showWeatherScreen ? 10000UL : 60000UL;
       if (lastWeatherAttempt == 0 ||
           (uint32_t)(nowMs - lastWeatherAttempt) > weatherRetryMs) {
-        lastWeatherAttempt = nowMs;
-        if (shouldRefreshWeather(30UL * 60UL * 1000UL)) {
-          fetchWeatherAsync();
+        bool startedAny = false;
+        bool needWeather = shouldRefreshWeather(30UL * 60UL * 1000UL);
+        if (needWeather) {
+          if (fetchWeatherAsync()) {
+            startedAny = true;
+          }
+        } else if (!isWeatherFetchRunning() &&
+                   shouldRefreshAqi(30UL * 60UL * 1000UL)) {
+          if (fetchAqiAsync()) {
+            startedAny = true;
+          }
+        }
+        if (startedAny) {
+          lastWeatherAttempt = nowMs;
         }
       }
     }
@@ -365,9 +423,9 @@ void maintainWiFi() {
 // ============================================================
 static void onNtpTimeSynced(struct timeval *tv) {
   (void)tv;
-  timeSynced = true;
-  timeApproxFromRtc = false;
-  ntpNeedsRefresh = false;
+  timeSynced.store(true, std::memory_order_release);
+  timeApproxFromRtc.store(false, std::memory_order_release);
+  ntpNeedsRefresh.store(false, std::memory_order_release);
 }
 
 void applyConfiguredTimezone() {
@@ -382,14 +440,15 @@ void applyConfiguredTimezone() {
 
 void startNtpAsync() {
   long offsetSec = (long)tzOffsetMin * 60L;
+  applyConfiguredTimezone();
   if (WiFi.status() != WL_CONNECTED) {
-    applyConfiguredTimezone();
     return;
   }
   sntp_set_time_sync_notification_cb(onNtpTimeSynced);
   Serial.printf("[NTP] Background SNTP configured (UTC%+d:%02d)\n",
                 tzOffsetMin / 60, abs(tzOffsetMin) % 60);
   configTime(offsetSec, TZ_DST_SEC, NTP_SERVER_1, NTP_SERVER_2);
+  s_sntpStarted = true;
 }
 
 bool checkNtpSync() {
@@ -398,9 +457,9 @@ bool checkNtpSync() {
   struct tm timeinfo;
   if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED &&
       getLocalTime(&timeinfo, 10)) {
-    timeSynced = true;
-    timeApproxFromRtc = false;
-    ntpNeedsRefresh = false;
+    timeSynced.store(true, std::memory_order_release);
+    timeApproxFromRtc.store(false, std::memory_order_release);
+    ntpNeedsRefresh.store(false, std::memory_order_release);
     Serial.printf("[NTP] Synced: %02d:%02d:%02d %02d/%02d/%04d\n",
                   timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec,
                   timeinfo.tm_mday, timeinfo.tm_mon + 1,
@@ -415,23 +474,9 @@ bool syncTimeFromNTP() {
     return false;
   if (checkNtpSync())
     return true;
-  startNtpAsync();
-  struct tm timeinfo;
-  for (int tries = 0; tries < 8; tries++) {
-    if ((!timeApproxFromRtc ||
-         sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) &&
-        getLocalTime(&timeinfo, 100)) {
-      timeSynced = true;
-      if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
-        timeApproxFromRtc = false;
-        ntpNeedsRefresh = false;
-      }
-      Serial.printf("[NTP] %02d:%02d:%02d %02d/%02d/%04d\n", timeinfo.tm_hour,
-                    timeinfo.tm_min, timeinfo.tm_sec, timeinfo.tm_mday,
-                    timeinfo.tm_mon + 1, timeinfo.tm_year + 1900);
-      return true;
-    }
-    waitMs(50);
+  // W31: never block the loop task for 1.2s waiting on SNTP; trigger async & return immediately
+  if (!s_sntpStarted || ntpNeedsRefresh.load(std::memory_order_acquire)) {
+    startNtpAsync();
   }
   return false;
 }
@@ -443,25 +488,41 @@ bool suspendLocalNet() {
   if (psramFound()) {
     return false;
   }
+  bool needDisconnect = false;
+  bool wasUp = false;
+  portENTER_CRITICAL(&s_netSuspendMux);
   if (netSuspendDepth++ == 0) {
     originalApState = apMode;
-    if (originalApState) {
-      dnsServer.stop();
-      WiFi.softAPdisconnect(true);
-      apMode = false;
-      delay(20);
-    }
+    wasUp = originalApState;
+    needDisconnect = originalApState;
+  } else {
+    wasUp = originalApState;
   }
-  return originalApState;
+  portEXIT_CRITICAL(&s_netSuspendMux);
+  if (needDisconnect) {
+    dnsServer.stop();
+    WiFi.softAPdisconnect(true);
+    apMode = false;
+    delay(20);
+  }
+  return wasUp;
 }
 
 void restoreWebAndAP(bool apWasUp) {
   if (psramFound()) {
     return;
   }
+  bool shouldRestore = false;
+  bool restoreAp = false;
+  portENTER_CRITICAL(&s_netSuspendMux);
   if (--netSuspendDepth <= 0) {
     netSuspendDepth = 0;
-    if (apWasUp || originalApState)
+    shouldRestore = true;
+    restoreAp = (apWasUp || originalApState);
+  }
+  portEXIT_CRITICAL(&s_netSuspendMux);
+  if (shouldRestore) {
+    if (restoreAp)
       startAPParallel();
     startWeb();
     Serial.printf("[NET] Free heap: %u\n", (unsigned)ESP.getFreeHeap());

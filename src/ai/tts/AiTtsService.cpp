@@ -1,8 +1,10 @@
 #include "ai/tts/AiTtsService.h"
+#include "ai/llm/AiLlmService.h"
 #include "ai/shared/AiTransport.h"
 #include "ai/shared/AiTextTools.h"
 #include "config/AiConfig.h"
 #include "config/HardwareConfig.h"
+#include "core/KiwiLog.h"
 #include "config/BehaviorConfig.h"
 #include "config/RootCaBundle.h"
 #include "core/PsramUtils.h"
@@ -15,6 +17,7 @@
 #include "power/PowerManager.h"
 #include "web/server/WebPortal.h"
 #include "behavior/interaction/InteractionManager.h"
+#include "behavior/state/CircadianEngine.h"
 #include <WiFiClientSecure.h>
 #include <atomic>
 #include <freertos/FreeRTOS.h>
@@ -35,8 +38,9 @@ struct TtsTlsSession {
 };
 static TtsTlsSession s_ttsTls;
 static SemaphoreHandle_t s_ttsTlsMux = nullptr;
-static std::atomic<bool> s_fishPrewarmInFlight{false};
+static std::atomic<bool> s_ttsPrewarmInFlight{false};
 static std::atomic<int> s_ttsActiveUse{0};
+static const char *const kGnaniTtsUrl = "https://api.vachana.ai/api/v1/tts/inference";
 
 static volatile uint32_t s_endOfSpeechAt = 0;
 static uint32_t s_lastFishTlsMs = 0;
@@ -60,6 +64,10 @@ static bool isFishProvider() {
   return (ttsProvider == "fish" || ttsProvider == "fishaudio");
 }
 
+static bool isGnaniProvider() {
+  return (ttsProvider == "gnani");
+}
+
 static bool isGeminiProvider() {
   return (ttsProvider == "gemini" || ttsProvider == "google");
 }
@@ -75,10 +83,18 @@ enum TtsProvIdx {
   TTS_IDX_SARVAM = 0,
   TTS_IDX_GEMINI = 1,
   TTS_IDX_FISH = 2,
-  TTS_IDX_OPENROUTER = 3
+  TTS_IDX_OPENROUTER = 3,
+  TTS_IDX_GNANI = 4
 };
 static constexpr uint32_t TTS_QUOTA_COOLDOWN_MS = 10UL * 60UL * 1000UL;
-static uint32_t s_ttsCooldownUntil[4] = {0, 0, 0, 0};
+static constexpr uint32_t TTS_FISH_NOHDR_PAUSE_MS = 5UL * 60UL * 1000UL;
+static constexpr uint32_t TTS_GNANI_PAUSE_MS = 5UL * 60UL * 1000UL;
+static constexpr uint32_t TTS_SARVAM_402_COOLDOWN_MS = 6UL * 60UL * 60UL * 1000UL;
+static constexpr uint32_t TTS_GNANI_AUTH_COOLDOWN_MS = 6UL * 60UL * 60UL * 1000UL;
+static uint32_t s_ttsCooldownUntil[5] = {0, 0, 0, 0, 0};
+static int s_fishConsecNoHdrFails = 0;
+static int s_gnaniConsecFails = 0;
+static String s_stickyFallbackProv = "";
 
 static bool isTtsProviderHealthy(TtsProvIdx idx) {
   uint32_t until = s_ttsCooldownUntil[idx];
@@ -86,13 +102,56 @@ static bool isTtsProviderHealthy(TtsProvIdx idx) {
     return true;
   if ((int32_t)(millis() - until) >= 0) {
     s_ttsCooldownUntil[idx] = 0;
+    if (idx == TTS_IDX_FISH) {
+      s_fishConsecNoHdrFails = 0;
+      s_stickyFallbackProv = "";
+    } else if (idx == TTS_IDX_GNANI) {
+      s_gnaniConsecFails = 0;
+    }
     return true;
   }
   return false;
 }
 
+static void markGnaniFailure() {
+  s_gnaniConsecFails++;
+  if (s_gnaniConsecFails >= 2) {
+    uint32_t until = millis() + TTS_GNANI_PAUSE_MS;
+    s_ttsCooldownUntil[TTS_IDX_GNANI] = (until == 0) ? 1 : until;
+    s_gnaniConsecFails = 0;
+    Serial.println("[TTS/Gnani] Pausing Gnani 5m, using fallback");
+    addTerminalLog("[TTS/Gnani] Pausing Gnani 5m, using fallback");
+  }
+}
+
+static void markFishNoHeadersFailure() {
+  s_fishConsecNoHdrFails++;
+  if (s_fishConsecNoHdrFails >= 2) {
+    uint32_t until = millis() + TTS_FISH_NOHDR_PAUSE_MS;
+    s_ttsCooldownUntil[TTS_IDX_FISH] = (until == 0) ? 1 : until;
+    s_fishConsecNoHdrFails = 0;
+    Serial.println("[TTS/Fish] No headers twice, pausing Fish 5m, using fallback");
+    addTerminalLog("[TTS/Fish] No headers twice -> paused 5m, using fallback");
+  }
+}
+
 static void markTtsProviderCooldown(TtsProvIdx idx, const char *label,
                                     int httpStatus) {
+  if (idx == TTS_IDX_GNANI && (httpStatus == 401 || httpStatus == 403)) {
+    uint32_t until = millis() + TTS_GNANI_AUTH_COOLDOWN_MS;
+    s_ttsCooldownUntil[idx] = (until == 0) ? 1 : until;
+    s_gnaniConsecFails = 0;
+    Serial.printf("[TTS/Gnani] Pausing Gnani 6h (HTTP %d auth error)\n", httpStatus);
+    addTerminalLog("[TTS/Gnani] Paused 6h (HTTP " + String(httpStatus) + " auth)");
+    return;
+  }
+  if (idx == TTS_IDX_SARVAM && httpStatus == 402) {
+    uint32_t until = millis() + TTS_SARVAM_402_COOLDOWN_MS;
+    s_ttsCooldownUntil[idx] = (until == 0) ? 1 : until;
+    Serial.println("[TTS] Sarvam marked unhealthy for 6h (HTTP 402 no credits)");
+    addTerminalLog("[TTS] Sarvam paused 6h (HTTP 402 no credits)");
+    return;
+  }
   uint32_t until = millis() + TTS_QUOTA_COOLDOWN_MS;
   s_ttsCooldownUntil[idx] = (until == 0) ? 1 : until;
   Serial.printf("[TTS] %s marked unhealthy for 10m (HTTP %d)\n", label,
@@ -102,13 +161,15 @@ static void markTtsProviderCooldown(TtsProvIdx idx, const char *label,
 }
 
 static bool hasAvailableTtsProvider() {
+  if (gnaniApiKey.length() > 0 && isTtsProviderHealthy(TTS_IDX_GNANI))
+    return true;
+  if (fishKey.length() > 0 && isTtsProviderHealthy(TTS_IDX_FISH))
+    return true;
   if (ttsKey.length() > 0 && isTtsProviderHealthy(TTS_IDX_SARVAM))
     return true;
   if (hasGeminiTtsKey() && isTtsProviderHealthy(TTS_IDX_GEMINI))
     return true;
   if (openrouterKey.length() > 0 && isTtsProviderHealthy(TTS_IDX_OPENROUTER))
-    return true;
-  if (fishKey.length() > 0 && isTtsProviderHealthy(TTS_IDX_FISH))
     return true;
   return false;
 }
@@ -127,6 +188,8 @@ static bool isTtsQuotaError(int status, const String &errBody) {
 }
 
 static bool canUseTtsFallback(const char *prov) {
+  if (strcmp(prov, "gnani") == 0)
+    return gnaniApiKey.length() > 0 && isTtsProviderHealthy(TTS_IDX_GNANI);
   if (strcmp(prov, "sarvam") == 0)
     return ttsKey.length() > 0 && isTtsProviderHealthy(TTS_IDX_SARVAM);
   if (strcmp(prov, "gemini") == 0)
@@ -139,6 +202,8 @@ static bool canUseTtsFallback(const char *prov) {
 }
 
 static int runTtsProviderByName(const char *prov, const String &txt) {
+  if (strcmp(prov, "gnani") == 0)
+    return ttsGnani(txt);
   if (strcmp(prov, "sarvam") == 0)
     return ttsSarvam(txt);
   if (strcmp(prov, "gemini") == 0)
@@ -176,17 +241,26 @@ static void markDeadFishModel(const String &m) {
   if (m.length() == 0)
     return;
   uint32_t now = millis();
+  int evictIdx = 0;
+  uint32_t oldestAge = 0;
   for (int i = 0; i < s_deadFishCount; i++) {
     if (s_deadFishModels[i].model == m) {
       s_deadFishModels[i].markedAt = now;
       return;
     }
+    uint32_t age = (uint32_t)(now - s_deadFishModels[i].markedAt);
+    if (age >= kDeadTtsModelTtlMs || age >= oldestAge) {
+      oldestAge = age;
+      evictIdx = i;
+    }
   }
   if (s_deadFishCount < 6) {
     s_deadFishModels[s_deadFishCount++] = {m, now};
-    Serial.printf("[TTS/Fish] Marked dead model (TTL 10m, 404): %s\n",
-                  m.c_str());
+  } else {
+    s_deadFishModels[evictIdx] = {m, now};
   }
+  Serial.printf("[TTS/Fish] Marked dead model (TTL 10m, 404): %s\n",
+                m.c_str());
 }
 
 void clearDeadTtsModels() {
@@ -197,54 +271,131 @@ void clearDeadTtsModels() {
 }
 
 static int speakTtsChunk(const String &chunk, const String &provider,
-                         bool allowFallback) {
+                         bool allowFallback, String *outUsedProv = nullptr) {
   lastProgressAt = millis();
   spkSetSpeechWhisperMode(chunkContainsWhisperCue(chunk));
-  const char *prim = "sarvam";
-  if (provider == "fish" || provider == "fishaudio")
+  const char *prim = "gnani";
+  if (provider == "gnani")
+    prim = "gnani";
+  else if (provider == "fish" || provider == "fishaudio")
     prim = "fish";
+  else if (provider == "sarvam")
+    prim = "sarvam";
   else if (provider == "gemini" || provider == "google")
     prim = "gemini";
   else if (provider == "openrouter")
     prim = "openrouter";
 
-  int res = runTtsProviderByName(prim, chunk);
+  int res = TTS_NONE;
+  if (canUseTtsFallback(prim)) {
+    res = runTtsProviderByName(prim, chunk);
+    if (res != TTS_NONE && outUsedProv) {
+      *outUsedProv = String(prim);
+    }
+  }
   if (!allowFallback || res != TTS_NONE || cancelRequest)
     return res;
 
-  String fallbackTxt = (strcmp(prim, "fish") == 0)
+  String fallbackTxt = (strcmp(prim, "fish") == 0 || strcmp(prim, "gnani") == 0)
                            ? stripAudioCues(stripFishScopedTags(chunk))
                            : chunk;
+  // Strip any Gnani inline angle tags on failover so Fish/other providers never speak them aloud.
+  if (fallbackTxt.indexOf('<') >= 0) {
+    static const char *const kGnaniStrip[13] = {
+        "<laugh>", "<giggle>", "<sigh>", "<exhales>", "<sniffles>",
+        "<yawns>", "<coughs>", "<clears throat>", "<whispers>",
+        "<shouting>", "<excited>", "<slow>", "<pauses>"};
+    for (const char *gt : kGnaniStrip) {
+      fallbackTxt.replace(gt, "");
+    }
+  }
   fallbackTxt.trim();
   if (fallbackTxt.length() == 0)
     return res;
 
-  static const char *const kFallbackOrder[4] = {"sarvam", "gemini",
-                                                "openrouter", "fish"};
+  static const char *const kFallbackOrder[5] = {"gnani", "fish", "gemini",
+                                                "openrouter", "sarvam"};
   for (const char *cand : kFallbackOrder) {
     if (strcmp(cand, prim) == 0 || !canUseTtsFallback(cand))
       continue;
     Serial.printf("[TTS] %s failed -> falling back to %s\n", prim, cand);
     addTerminalLog(String("[TTS] ") + prim + " failed -> falling back to " +
                    cand);
-    res = runTtsProviderByName(cand, fallbackTxt);
+    const bool hasGnaniAngleTag = (chunk.indexOf('<') >= 0);
+    const String &candTxt =
+        (strcmp(cand, "gnani") == 0 ||
+         (strcmp(cand, "fish") == 0 && !hasGnaniAngleTag))
+            ? chunk
+            : fallbackTxt;
+    res = runTtsProviderByName(cand, candTxt);
+    if (res != TTS_NONE && outUsedProv) {
+      *outUsedProv = String(cand);
+    }
     if (res != TTS_NONE || cancelRequest)
       break;
   }
   return res;
 }
 
-bool speakText(const String &text, bool alreadyCleaned) {
+bool speakText(const String &text, bool alreadyCleaned,
+               size_t *outSpokenOffset) {
+  struct SpeakProducerGuard {
+    bool released = false;
+    SpeakProducerGuard() { ttsProducerEnter(); }
+    void release() {
+      if (!released) {
+        released = true;
+        ttsProducerExit();
+      }
+    }
+    ~SpeakProducerGuard() { release(); }
+  } producerGuard;
+  if (outSpokenOffset)
+    *outSpokenOffset = 0;
   initTtsBuffers();
   bool isFish = isFishProvider();
+  bool isGnani = isGnaniProvider();
   String activeProv = ttsProvider;
-  if (!isFish && isGeminiProvider()) {
+  if (activeProv != "gnani" && activeProv != "sarvam" && activeProv != "fish" &&
+      activeProv != "fishaudio" && activeProv != "gemini" &&
+      activeProv != "google" && activeProv != "openrouter") {
+    Serial.printf("[TTS] WARN: unknown provider '%s', falling back to fish\n",
+                  activeProv.c_str());
+    activeProv = "fish";
+  } else if (!isFish && !isGnani && isGeminiProvider()) {
     activeProv = "gemini";
+  }
+  if (isGnani && !canUseTtsFallback("gnani")) {
+    static const char *const kGnaniFastFallback[4] = {"fish", "gemini",
+                                                      "openrouter", "sarvam"};
+    for (const char *cand : kGnaniFastFallback) {
+      if (canUseTtsFallback(cand)) {
+        activeProv = cand;
+        break;
+      }
+    }
+  } else if (isFish && !isTtsProviderHealthy(TTS_IDX_FISH)) {
+    if (s_stickyFallbackProv.length() > 0 &&
+        canUseTtsFallback(s_stickyFallbackProv.c_str())) {
+      activeProv = s_stickyFallbackProv;
+    } else {
+      static const char *const kFastFallback[4] = {"gnani", "gemini",
+                                                   "openrouter", "sarvam"};
+      for (const char *cand : kFastFallback) {
+        if (canUseTtsFallback(cand)) {
+          activeProv = cand;
+          break;
+        }
+      }
+    }
+  } else if (isFish && isTtsProviderHealthy(TTS_IDX_FISH)) {
+    s_stickyFallbackProv = "";
   }
   String toSpeak = alreadyCleaned
                        ? text
-                       : cleanForSpeechForProvider(text, false, isFish, 0);
-  Serial.printf("[TTS] speakText() prov='%s' len=%d heap=%u txHandle=%s\n",
+                       : (isGnani ? cleanForSpeechForGnani(text, 0)
+                                  : cleanForSpeechForProvider(text, false, isFish, 0));
+  KLOG_DEBUG("[TTS] speakText() prov='%s' len=%d heap=%u txHandle=%s\n",
                 activeProv.c_str(), (int)toSpeak.length(),
                 (unsigned)ESP.getFreeHeap(), txHandle ? "OK" : "NULL");
 
@@ -277,18 +428,34 @@ bool speakText(const String &text, bool alreadyCleaned) {
   bool useAsync = turnKeepOpen ? true : ttsAsyncBeginSession();
   const size_t uttStartSample =
       useAsync ? s_ringTotalPushed.load(std::memory_order_acquire) : 0;
-  const int kSafeTtsChunkChars =
-      (activeProv == "gemini")
-          ? 1400
-          : ((activeProv == "fish" || activeProv == "fishaudio")
-                 ? 450
-                 : (psramFound() ? 650 : 420));
+  // Queue merged-timeline (sub-sentence) emotion cues BEFORE first chunk fetch
+  // so playback cannot outrun them. Estimate ~70ms/char (1120 samples @ 16kHz).
+  if (useAsync && localCueCount > 0 && !cancelRequest) {
+    size_t estSpan = (size_t)toSpeak.length() * 1120UL;
+    if (estSpan < 4800UL)
+      estSpan = 4800UL;
+    for (int k = 0; k < localCueCount; k++) {
+      if (localCues[k].progress01 <= 0.02f)
+        continue;
+      size_t atSample =
+          uttStartSample + (size_t)(localCues[k].progress01 * (float)estSpan);
+      ttsQueueTurnEmotionAt(atSample, localCues[k].emo);
+    }
+    localCueCount = 0;
+  }
   bool anyOk = false;
   size_t offset = 0;
   int chunkIdx = 0;
+  int consecutiveChunkFails = 0;
   String chunk;
-  while (!cancelRequest &&
-         nextSpeechChunk(toSpeak, offset, kSafeTtsChunkChars, chunk)) {
+  while (!cancelRequest) {
+    bool isFirstTurnChunk = ttsTakeTurnFirstChunkFlag();
+    static constexpr int kTtsChunkHardCap = 300;
+    if (!nextSentenceSpeechChunk(toSpeak, offset, isFirstTurnChunk, chunk))
+      break;
+    if ((int)chunk.length() > kTtsChunkHardCap) {
+      chunk = utf8Truncate(chunk, kTtsChunkHardCap);
+    }
     if (!chunk.length())
       continue;
     if (chunkIdx > 0 && useAsync) {
@@ -296,27 +463,68 @@ bool speakText(const String &text, bool alreadyCleaned) {
       if (cancelRequest)
         break;
     }
-    bool allowFallback = (chunkIdx == 0);
-    int res = speakTtsChunk(chunk, activeProv, allowFallback);
-    if (res == TTS_NONE && chunkIdx > 0 && !cancelRequest &&
-        hasAvailableTtsProvider()) {
+    Serial.printf("[TTS] sentence idx=%d chars=%u ring_ms=%lu\n",
+                  chunkIdx, (unsigned)chunk.length(),
+                  (unsigned long)(useAsync ? ttsTurnBufferedMs() : 0));
+    if (useAsync) {
+      ttsRingResetChunkDropped();
+    }
+    String usedProv;
+    int res = speakTtsChunk(chunk, activeProv, true, &usedProv);
+    if (res == TTS_NONE && !cancelRequest && hasAvailableTtsProvider()) {
       waitMs((activeProv == "gemini") ? 800 : 300,
              []() -> bool { return (bool)cancelRequest; });
       if (!cancelRequest) {
-        res = speakTtsChunk(chunk, activeProv, false);
+        // Keep dropped-sample counter accumulating across retries in this chunk.
+        res = speakTtsChunk(chunk, activeProv, true, &usedProv);
       }
+    }
+    uint32_t droppedInChunk = useAsync ? ttsRingTakeChunkDropped() : 0;
+    if (droppedInChunk > 0) {
+      Serial.printf("[TTS] WARN: ring push dropped %lu samples\n",
+                    (unsigned long)droppedInChunk);
+      if (res == TTS_COMPLETE) {
+        res = TTS_PARTIAL;
+      }
+    }
+    if (usedProv.length() > 0 && usedProv != activeProv) {
+      activeProv = usedProv; // F03: keep working fallback sticky for remaining chunks
+      if (isFish && !isTtsProviderHealthy(TTS_IDX_FISH)) {
+        s_stickyFallbackProv = usedProv;
+      }
+    } else if (res != TTS_NONE && isFish &&
+               !isTtsProviderHealthy(TTS_IDX_FISH) &&
+               activeProv != "fish" && activeProv != "fishaudio") {
+      s_stickyFallbackProv = activeProv;
     }
     if (res == TTS_COMPLETE) {
       anyOk = true;
+      consecutiveChunkFails = 0;
+      gPerfSpeakChunks++;
+      if (outSpokenOffset)
+        *outSpokenOffset = offset;
       chunkIdx++;
     } else if (res == TTS_PARTIAL) {
+      // F39: partial is progress, not a failure; advance without duplicating or aborting reply
       anyOk = true;
+      consecutiveChunkFails = 0;
+      gPerfSpeakChunks++;
+      if (outSpokenOffset)
+        *outSpokenOffset = offset;
       if (!cancelRequest) {
-        addTerminalLog("[TTS] Partial chunk played; stopped at chunk " +
-                       String(chunkIdx + 1));
+        Serial.printf("[TTS] WARN: chunk partial idx=%d, advancing to next chunk\n", chunkIdx);
+        chunkIdx++;
+        continue;
       }
       break;
     } else {
+      consecutiveChunkFails++;
+      if (!cancelRequest && consecutiveChunkFails < 3) {
+        Serial.printf("[TTS] WARN: chunk skip idx=%d continuing (%d/3)\n",
+                      chunkIdx, consecutiveChunkFails);
+        chunkIdx++;
+        continue;
+      }
       if (chunkIdx > 0 && !cancelRequest) {
         addTerminalLog("[TTS] Stopped mid-reply at chunk " +
                        String(chunkIdx + 1));
@@ -325,38 +533,26 @@ bool speakText(const String &text, bool alreadyCleaned) {
     }
   }
 
-  if (useAsync && anyOk && localCueCount > 0 && !cancelRequest) {
-    size_t uttEndSample = s_ringTotalPushed.load(std::memory_order_acquire);
-    size_t span = (uttEndSample > uttStartSample) ? (uttEndSample - uttStartSample) : 0;
-    if (span >= 1600) {
-      for (int k = 0; k < localCueCount; k++) {
-        if (localCues[k].progress01 <= 0.02f) continue;
-        size_t atSample =
-            uttStartSample + (size_t)(localCues[k].progress01 * (float)span);
-        ttsQueueTurnEmotionAt(atSample, localCues[k].emo);
-      }
-    }
-  }
-
   if (turnKeepOpen) {
     // Keep pcmRingPlayerTask playing in background so askLLM() resumes immediately
-    Serial.printf("[TTS] speakText() streamed chunk returned %d\n", anyOk ? 1 : 0);
+    KLOG_DEBUG("[TTS] speakText() streamed chunk returned %d\n", anyOk ? 1 : 0);
     return anyOk;
   }
 
   if (useAsync) {
+    producerGuard.release();
     ttsAsyncEndSession();
   } else {
     spkEndSpeech();
   }
   if (!cancelRequest) {
     audioDrainRxDmaOnly();
-    wakeWordSuppressUntil(millis() + 2000UL);
+    wakeWordSuppressUntil(millis() + 400UL);
   }
   if (currentEmotion == EMOTION_SPEAKING) {
     setEmotion(EMOTION_IDLE);
   }
-  Serial.printf("[TTS] speakText() returned %d\n", anyOk ? 1 : 0);
+  KLOG_DEBUG("[TTS] speakText() returned %d\n", anyOk ? 1 : 0);
   return anyOk;
 }
 
@@ -386,18 +582,15 @@ struct TtsPrebuf {
   bool done = false;
   bool asyncDirect = false;
   void emitOut(int16_t s) {
-    if (s_replayCapturing.load(std::memory_order_acquire) && s_replayPcm) {
-      size_t rw = s_replayWrite.load(std::memory_order_relaxed);
-      if (rw < kMaxReplaySamples) {
-        s_replayPcm[rw] = s;
-        s_replayWrite.store(rw + 1, std::memory_order_relaxed);
-      }
-    }
     spkPushSample(s);
   }
   void push(int16_t s) {
     if (asyncDirect) {
       ttsRingPushSample(s);
+      return;
+    }
+    if (!ttsPrebuf || ttsPrebufMax == 0) {
+      emitOut(s);
       return;
     }
     if (!done) {
@@ -413,7 +606,7 @@ struct TtsPrebuf {
     }
   }
   void flushRemaining() {
-    if (asyncDirect)
+    if (asyncDirect || !ttsPrebuf || ttsPrebufMax == 0)
       return;
     if (!done && count > 0) {
       for (size_t k = 0; k < count; k++)
@@ -451,7 +644,7 @@ static bool prepareTtsConnection(const char *tag, const String &url,
     return false;
   }
   if (logDetail) {
-    Serial.printf("[%s] Free heap before: %u\n", tag, (unsigned)ESP.getFreeHeap());
+    KLOG_DEBUG("[%s] Free heap before: %u\n", tag, (unsigned)ESP.getFreeHeap());
   }
   initTtsBuffers();
   if (!ttsPrebuf || !ttsRbuf) {
@@ -496,11 +689,11 @@ static bool prepareTtsConnection(const char *tag, const String &url,
     return false;
   }
 
-  // Reuse TTS TLS within a turn or quick follow-up (<= 120s) so a fresh
-  // turn avoids an extra ~300-1300ms TLS handshake when the socket is still warm.
+  static constexpr uint32_t kTtsTlsReuseWindowMs = 45000UL;
+  // Reuse TTS TLS within a turn or quick follow-up (<= 45s) before server closes idle socket.
   bool canReuse = psramFound() && s_ttsTls.host == host &&
                   s_ttsTls.lastUsedAt != 0 &&
-                  (uint32_t)(millis() - s_ttsTls.lastUsedAt) <= 120000UL &&
+                  (uint32_t)(millis() - s_ttsTls.lastUsedAt) <= kTtsTlsReuseWindowMs &&
                   s_ttsTls.client.connected() &&
                   s_ttsTls.client.available() == 0;
   if (!canReuse) {
@@ -565,9 +758,13 @@ static bool readTtsHttpResponse(const char *tag, WiFiClientSecure &client,
       hs.chunked = true;
     if (l.startsWith("content-length:"))
       hs.contentLeft = l.substring(15).toInt();
-    if (l.startsWith("connection:") && l.indexOf("close") >= 0 &&
-        l.indexOf("keep-alive") < 0 && outServerClosed)
-      *outServerClosed = true;
+    if (l.startsWith("connection:")) {
+      Serial.printf("[%s] hdr %s\n", tag, line.c_str());
+      if (l.indexOf("close") >= 0 && l.indexOf("keep-alive") < 0 &&
+          outServerClosed) {
+        *outServerClosed = true;
+      }
+    }
   }
   if (!gotBlank) {
     client.stop();
@@ -577,15 +774,30 @@ static bool readTtsHttpResponse(const char *tag, WiFiClientSecure &client,
     Serial.printf("[TTS] HTTP %d%s\n", status, hs.chunked ? " (chunked)" : "");
   }
   if (status != 200) {
-    uint32_t tErr = millis();
-    while (!client.available() && client.connected() && millis() - tErr < 1200) {
-      serviceUi();
-      yield();
+    if (status >= 300 && status < 400) {
+      Serial.printf("[TTS] WARN: unexpected HTTP %d redirect (not treated as audio)\n",
+                    status);
     }
+    // F43: read full error body (up to 1024B) with bounded 1500ms wait for quota detection
+    uint32_t tErr = millis();
     String errBody;
-    while (client.available() && errBody.length() < 400)
-      errBody += (char)client.read();
-    Serial.printf("[%s] HTTP %d: %s\n", tag, status, errBody.c_str());
+    errBody.reserve(256);
+    while ((client.available() || client.connected()) &&
+           errBody.length() < 1024 && (uint32_t)(millis() - tErr) < 1500UL) {
+      while (client.available() && errBody.length() < 1024) {
+        errBody += (char)client.read();
+        tErr = millis();
+      }
+      if (errBody.length() >= 1024 || (!client.connected() && !client.available()))
+        break;
+      serviceUi();
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (errBody.length() == 0) {
+      Serial.printf("[%s] WARN: empty error body on HTTP %d\n", tag, status);
+    } else {
+      Serial.printf("[%s] HTTP %d: %s\n", tag, status, errBody.c_str());
+    }
     if (logTerminalErr) {
       addTerminalLog("[" + String(tag) + "] HTTP " + String(status) +
                      (errBody.length() ? (": " + errBody) : String("")));
@@ -602,12 +814,21 @@ static bool readTtsHttpResponse(const char *tag, WiFiClientSecure &client,
 
 static void finishTtsTlsUse(const String &host, const HttpStream &hs,
                             bool aborted, bool serverClosed) {
+  bool conn = s_ttsTls.client.connected();
+  int avail = s_ttsTls.client.available();
   if (psramFound() && !cancelRequest && !aborted && !serverClosed &&
       hs.finished && (hs.chunked || hs.contentLeft == 0) &&
-      s_ttsTls.client.connected() && s_ttsTls.client.available() == 0) {
+      conn && avail == 0) {
     s_ttsTls.host = host;
     s_ttsTls.lastUsedAt = millis();
   } else {
+    Serial.printf("[TTS/Fish] TLS not kept: serverClosed=%d finished=%d chunked=%d contentLeft=%ld connected=%d available=%d\n",
+                  serverClosed ? 1 : 0,
+                  hs.finished ? 1 : 0,
+                  hs.chunked ? 1 : 0,
+                  (long)hs.contentLeft,
+                  conn ? 1 : 0,
+                  avail);
     s_ttsTls.reset();
   }
 }
@@ -629,12 +850,18 @@ static bool performTtsHttpPost(const char *tag, const String &url,
   if (outQuotaError)
     *outQuotaError = false;
   String path;
-  for (int attempt = 0; attempt < 2 && !cancelRequest; attempt++) {
+  const bool isFishTag = (strcmp(tag, "TTS/FishAudio") == 0);
+  int freshAttemptsDone = 0;
+  const int maxFreshAttempts = isFishTag ? 2 : 1;
+  for (int attempt = 0; attempt < 3 && !cancelRequest; attempt++) {
     bool reused = false;
     if (!prepareTtsConnection(tag, url, key, host, path, net, socketTimeoutMs,
                               handshakeTimeoutSec,
                               (attempt == 0) && useKeepAlive, &reused)) {
       return false;
+    }
+    if (!reused) {
+      freshAttemptsDone++;
     }
     WiFiClientSecure &client = s_ttsTls.client;
     String reqHdr;
@@ -652,16 +879,16 @@ static bool performTtsHttpPost(const char *tag, const String &url,
     reqHdr += "Connection: " +
               String((psramFound() && useKeepAlive) ? "keep-alive" : "close") +
               "\r\n\r\n";
-    if (strcmp(tag, "TTS/FishAudio") == 0) {
+    if (isFishTag) {
       s_lastFishReqSentAt = millis();
       s_lastFishTtfbMs = 0;
     }
     if (!clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) ||
         !clientWriteAll(client, (const uint8_t *)body.c_str(), body.length())) {
       s_ttsTls.reset();
-      if (attempt == 0 && !cancelRequest) {
-        if (!reused)
-          waitMs(150, []() -> bool { return (bool)cancelRequest; });
+      if (!cancelRequest && (reused || (isFishTag && freshAttemptsDone < maxFreshAttempts))) {
+        Serial.printf("[%s] WARN: socket write failed (reused=%d, fresh=%d/%d), retrying on fresh TLS\n",
+                      tag, reused ? 1 : 0, freshAttemptsDone, maxFreshAttempts);
         continue;
       }
       return false;
@@ -670,9 +897,9 @@ static bool performTtsHttpPost(const char *tag, const String &url,
     serverClosed = false;
     int httpStatus = 0;
     bool quotaErr = false;
+    uint32_t hdrWaitMs = reused ? reusedHeaderWaitMs : firstHeaderWaitMs;
     if (!readTtsHttpResponse(tag, client, hs, checkRedirect, !reused || attempt > 0,
-                             &serverClosed,
-                             reused ? reusedHeaderWaitMs : firstHeaderWaitMs,
+                             &serverClosed, hdrWaitMs,
                              &httpStatus, &quotaErr)) {
       s_ttsTls.reset();
       if (outHttpStatus)
@@ -680,12 +907,18 @@ static bool performTtsHttpPost(const char *tag, const String &url,
       if (outQuotaError)
         *outQuotaError = quotaErr;
       if (quotaErr || httpStatus == 429 ||
-          (httpStatus >= 400 && httpStatus < 500)) {
+          (httpStatus >= 300 && httpStatus < 500)) {
         return false;
       }
-      if (attempt == 0 && !cancelRequest) {
-        if (!reused)
-          waitMs(250, []() -> bool { return (bool)cancelRequest; });
+      const bool allowFishSecondFresh =
+          !isFishTag || (freshAttemptsDone < maxFreshAttempts &&
+                         ttsTurnBufferedMs() > 3000UL);
+      if (!cancelRequest && httpStatus == 0 &&
+          (reused || (isFishTag && freshAttemptsDone < maxFreshAttempts &&
+                      allowFishSecondFresh))) {
+        Serial.printf("[%s] WARN: no headers received (reused=%d, fresh=%d/%d, wait=%lums), retrying on fresh TLS\n",
+                      tag, reused ? 1 : 0, freshAttemptsDone, maxFreshAttempts,
+                      (unsigned long)hdrWaitMs);
         continue;
       }
       return false;
@@ -953,8 +1186,10 @@ struct StreamWavPcmDecoder {
 };
 
 int ttsSarvam(const String &text) {
-  if (!isTtsProviderHealthy(TTS_IDX_SARVAM))
+  if (!isTtsProviderHealthy(TTS_IDX_SARVAM)) {
+    Serial.println("[TTS/Sarvam] Skipped, cooldown active");
     return 0;
+  }
   String key = ttsKey;
   String host, path;
   TtsNetGuard net;
@@ -1000,7 +1235,7 @@ int ttsSarvam(const String &text) {
   SemaphoreHandle_t tlsMux = s_ttsTlsMux;
   bool tlsLocked = (tlsMux && xSemaphoreTake(tlsMux, pdMS_TO_TICKS(10000)) == pdTRUE);
   if (tlsMux && !tlsLocked) {
-    Serial.println("[TTS/Fish] TLS mutex busy.");
+    KLOG_DEBUG("[TTS/Fish] TLS mutex busy." "\n");
     return 0;
   }
   struct TtsMuxGuard {
@@ -1025,11 +1260,12 @@ int ttsSarvam(const String &text) {
     return 0;
   }
 
-  enum ScanState { S_KEY, S_BRACKET, S_OPEN_Q, S_DECODE, S_DONE };
+  enum ScanState { S_KEY, S_BRACKET, S_OPEN_Q, S_DECODE, S_AFTER_ENTRY, S_DONE };
   ScanState st = S_KEY;
   static const char KEY[] = "\"audios\"";
   int keyPos = 0;
   int b64val = 0, b64bits = 0;
+  int audioEntryCount = 0;
   StreamWavPcmDecoder dec(false, 16000);
 
   uint8_t *rbuf = ttsRbuf;
@@ -1047,7 +1283,10 @@ int ttsSarvam(const String &text) {
     if (n == 0) {
       if (millis() - readStart > 12000)
         break;
-      serviceUi();
+      if (millis() - lastUiPump >= 100) {
+        serviceUi();
+        lastUiPump = millis();
+      }
       vTaskDelay(pdMS_TO_TICKS(1));
       continue;
     }
@@ -1072,16 +1311,23 @@ int ttsSarvam(const String &text) {
           keyPos = 0;
         }
       } else if (st == S_OPEN_Q) {
-        if (c == '"')
+        if (c == '"') {
           st = S_DECODE;
-        else if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+          b64val = 0;
+          b64bits = 0;
+          audioEntryCount++;
+        } else if (c == ']') {
+          st = S_DONE;
+          break;
+        } else if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
           st = S_KEY;
           keyPos = 0;
         }
       } else if (st == S_DECODE) {
         if (c == '"') {
-          st = S_DONE;
-          break;
+          // F42-gap: continue scanning for additional entries in Sarvam "audios": [...]
+          st = S_AFTER_ENTRY;
+          continue;
         }
         int8_t d = b64_lookup[(unsigned char)c];
         if (d < 0)
@@ -1097,9 +1343,21 @@ int ttsSarvam(const String &text) {
             break;
           }
         }
+      } else if (st == S_AFTER_ENTRY) {
+        if (c == ',') {
+          dec.beginNextChunk();
+          st = S_OPEN_Q;
+        } else if (c == ']') {
+          st = S_DONE;
+          break;
+        } else if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+          Serial.println("[TTS/Sarvam] WARN: unexpected token after audios[] entry");
+          st = S_DONE;
+          break;
+        }
       }
     }
-    if (st != S_DONE && millis() - lastUiPump >= 25) {
+    if (st != S_DONE && millis() - lastUiPump >= 100) {
       serviceUi();
       lastUiPump = millis();
     }
@@ -1170,7 +1428,7 @@ int ttsGemini(const String &text) {
   SemaphoreHandle_t tlsMux = s_ttsTlsMux;
   bool tlsLocked = (tlsMux && xSemaphoreTake(tlsMux, pdMS_TO_TICKS(10000)) == pdTRUE);
   if (tlsMux && !tlsLocked) {
-    Serial.println("[TTS/Fish] TLS mutex busy.");
+    KLOG_DEBUG("[TTS/Fish] TLS mutex busy." "\n");
     return 0;
   }
   struct TtsMuxGuard {
@@ -1233,7 +1491,10 @@ int ttsGemini(const String &text) {
     if (n == 0) {
       if (millis() - readStart > 20000)
         break;
-      serviceUi();
+      if (millis() - lastUiPump >= 100) {
+        serviceUi();
+        lastUiPump = millis();
+      }
       vTaskDelay(pdMS_TO_TICKS(1));
       continue;
     }
@@ -1321,14 +1582,16 @@ int ttsGemini(const String &text) {
           gst = G_KEY;
       } else if (gst == G_DECODE) {
         if (c == '"') {
-          // Finish this Base64 inlineData chunk and keep scanning for next SSE chunk
+          // F42-gap (Gemini): finish Base64 chunk and stay in G_KEY if mimeType follows
           dec.flushTailChunk();
+          if (mimeLen == 0) {
+            Serial.println("[TTS/Gemini] WARN: mimeType not yet seen before data; defaulting to 24000Hz until seen");
+          }
           b64val = 0;
           b64bits = 0;
-          inlinePos = 0;
           mimePos = 0;
           dataPos = 0;
-          gst = G_INLINE;
+          gst = G_KEY;
           continue;
         }
         int8_t d = b64_lookup[(unsigned char)c];
@@ -1347,7 +1610,7 @@ int ttsGemini(const String &text) {
         }
       }
     }
-    if (gst != G_DONE && millis() - lastUiPump >= 25) {
+    if (gst != G_DONE && millis() - lastUiPump >= 100) {
       serviceUi();
       lastUiPump = millis();
     }
@@ -1388,6 +1651,435 @@ static String normalizeFishRefId(const String &raw) {
   return v;
 }
 
+static bool isCitationBracketContent(const String &inner) {
+  if (inner.length() == 0)
+    return false;
+  bool hasDigit = false;
+  for (size_t i = 0; i < inner.length(); i++) {
+    char c = inner[i];
+    if (c >= '0' && c <= '9') {
+      hasDigit = true;
+    } else if (c != '-' && c != ',' && c != ' ') {
+      return false;
+    }
+  }
+  return hasDigit;
+}
+
+static bool isExactGnaniTag(const String &tagLower) {
+  return (tagLower == "laugh" || tagLower == "giggle" || tagLower == "sigh" ||
+          tagLower == "exhales" || tagLower == "sniffles" ||
+          tagLower == "yawns" || tagLower == "coughs" ||
+          tagLower == "clears throat" || tagLower == "whispers" ||
+          tagLower == "shouting" || tagLower == "excited" ||
+          tagLower == "slow" || tagLower == "pauses");
+}
+
+static bool isSpecificGnaniEffect(const char *gtag) {
+  return (strcmp(gtag, "<excited>") != 0 && strcmp(gtag, "<slow>") != 0);
+}
+
+static void pushGnaniRunTag(const char **run, int &runCount, const char *gtag) {
+  if (!gtag || gtag[0] == '\0')
+    return;
+  for (int k = 0; k < runCount; k++) {
+    if (strcmp(run[k], gtag) == 0)
+      return; // collapse exact duplicates
+  }
+  if (runCount < 8) {
+    run[runCount++] = gtag;
+  }
+}
+
+static void emitGnaniTagRun(String &out, const char **run, int &runCount) {
+  if (runCount <= 0)
+    return;
+  const char *selected[2] = {nullptr, nullptr};
+  int selCount = 0;
+  if (runCount <= 2) {
+    for (int i = 0; i < runCount; i++)
+      selected[selCount++] = run[i];
+  } else {
+    // Cap at 2 tags at one point; effect tags win over <excited>/<slow>.
+    for (int i = 0; i < runCount && selCount < 2; i++) {
+      if (isSpecificGnaniEffect(run[i]))
+        selected[selCount++] = run[i];
+    }
+    for (int i = 0; i < runCount && selCount < 2; i++) {
+      if (!isSpecificGnaniEffect(run[i]))
+        selected[selCount++] = run[i];
+    }
+  }
+  for (int i = 0; i < selCount; i++) {
+    if (out.length() > 0 && out[out.length() - 1] != ' ')
+      out += ' ';
+    out += selected[i];
+    out += ' ';
+  }
+  runCount = 0;
+}
+
+static void mapBracketTagToGnani(const String &tag, const char **run,
+                                 int &runCount) {
+  // HAPPY: normal happy/cheerful/etc. -> none; giggle/chuckle -> <giggle>
+  if (tag == "giggle" || tag == "giggles" || tag == "giggling" ||
+      tag == "chuckle" || tag == "chuckles" || tag == "chuckling") {
+    pushGnaniRunTag(run, runCount, "<giggle>");
+  } else if (tag == "happy" || tag == "cheerful" || tag == "joyful" ||
+             tag == "glad" || tag == "optimistic") {
+    return;
+  }
+  // PARTY / ECSTATIC -> <excited> then <laugh>
+  else if (tag == "party" || tag == "ecstatic") {
+    pushGnaniRunTag(run, runCount, "<excited>");
+    pushGnaniRunTag(run, runCount, "<laugh>");
+  }
+  // EXCITED / SURPRISED / PROUD / HEARTS -> <excited>
+  else if (tag == "excited" || tag == "delighted" || tag == "enthusiastic" ||
+           tag == "energetic" || tag == "pant" || tag == "panting" ||
+           tag == "surprised" || tag == "amazed" || tag == "astonished" ||
+           tag == "gasp" || tag == "gasps" || tag == "gasping" ||
+           tag == "proud" || tag == "confident" || tag == "determined" ||
+           tag == "assertive" || tag == "emphasis" ||
+           tag == "hearts" || tag == "love" || tag == "lovestruck") {
+    pushGnaniRunTag(run, runCount, "<excited>");
+  }
+  // SAD / BORED / TIRED / ERROR -> <sigh>
+  else if (tag == "sad" || tag == "unhappy" || tag == "upset" ||
+           tag == "disappointed" || tag == "lonely" || tag == "depressed" ||
+           tag == "melancholic" || tag == "heartbroken" ||
+           tag == "pessimistic" || tag == "regretful" || tag == "error" ||
+           tag == "bored" || tag == "indifferent" || tag == "resigned" ||
+           tag == "groaning" || tag == "groan" ||
+           tag == "tired" || tag == "exhausted" ||
+           tag == "sigh" || tag == "sighs" || tag == "sighing") {
+    pushGnaniRunTag(run, runCount, "<sigh>");
+  }
+  // DEAD -> <sigh> then <slow>
+  else if (tag == "dead") {
+    pushGnaniRunTag(run, runCount, "<sigh>");
+    pushGnaniRunTag(run, runCount, "<slow>");
+  }
+  // SLEEPING / snoring -> <yawns> then <slow>
+  else if (tag == "sleepy" || tag == "snoring" || tag == "snore") {
+    pushGnaniRunTag(run, runCount, "<yawns>");
+    pushGnaniRunTag(run, runCount, "<slow>");
+  }
+  // CONFUSED / SUSPICIOUS / PAUSE -> <pauses>
+  else if (tag == "confused" || tag == "uncertain" || tag == "puzzled" ||
+           tag == "suspicious" || tag == "doubtful" || tag == "jealous" ||
+           tag == "envious" || tag == "mysterious" ||
+           tag == "pause" || tag == "break" ||
+           tag == "long-break" || tag == "long pause") {
+    pushGnaniRunTag(run, runCount, "<pauses>");
+  }
+  // ANGRY -> none; ONLY shouting/scream/screaming -> <shouting>
+  else if (tag == "shouting" || tag == "shout" || tag == "scream" ||
+           tag == "screaming") {
+    pushGnaniRunTag(run, runCount, "<shouting>");
+  } else if (tag == "angry" || tag == "frustrated" || tag == "disgusted" ||
+             tag == "furious") {
+    return;
+  }
+  // WINK / SMUG / EVIL / CUTE -> <giggle>
+  else if (tag == "wink" || tag == "winking" || tag == "smug" ||
+           tag == "sarcastic" || tag == "disdainful" || tag == "contemptuous" ||
+           tag == "evil" || tag == "cute" || tag == "gentle" ||
+           tag == "nostalgic") {
+    pushGnaniRunTag(run, runCount, "<giggle>");
+  }
+  // LAUGHING -> <laugh>
+  else if (tag == "laughing" || tag == "laugh" || tag == "laughs" ||
+           tag == "laughter" || tag == "hysterical" ||
+           tag == "audience laughing" || tag == "background laughter" ||
+           tag == "crowd laughing") {
+    pushGnaniRunTag(run, runCount, "<laugh>");
+  }
+  // SCARED / WHISPER / SHY -> <whispers>
+  else if (tag == "scared" || tag == "fearful" || tag == "terrified" ||
+           tag == "nervous tension" || tag == "whisper" ||
+           tag == "whispering" || tag == "whispers" || tag == "soft" ||
+           tag == "soft tone" || tag == "breathy" ||
+           tag == "shy" || tag == "embarrassed" || tag == "guilty" ||
+           tag == "ashamed") {
+    pushGnaniRunTag(run, runCount, "<whispers>");
+  }
+  // CRYING / SHIVER / SNIFFLES -> <sniffles>
+  else if (tag == "crying" || tag == "cry" || tag == "sob" ||
+           tag == "sobbing" || tag == "crying loudly" ||
+           tag == "shiver" || tag == "shivering" || tag == "trembling" ||
+           tag == "tremble" || tag == "chattering" ||
+           tag == "sniffle" || tag == "sniffles") {
+    pushGnaniRunTag(run, runCount, "<sniffles>");
+  }
+  // NERVOUS / EXHALES -> <exhales>
+  else if (tag == "nervous" || tag == "anxious" || tag == "worried" ||
+           tag == "hesitant" || tag == "exhale" || tag == "exhales" ||
+           tag == "breath out") {
+    pushGnaniRunTag(run, runCount, "<exhales>");
+  }
+  // DIZZY / SLOW -> <slow>
+  else if (tag == "dizzy" || tag == "slow" || tag == "slowly") {
+    pushGnaniRunTag(run, runCount, "<slow>");
+  }
+  // COUGH / YAWN / CLEAR THROAT
+  else if (tag == "cough" || tag == "coughing") {
+    pushGnaniRunTag(run, runCount, "<coughs>");
+  } else if (tag == "yawn" || tag == "yawning") {
+    pushGnaniRunTag(run, runCount, "<yawns>");
+  } else if (tag == "clear throat" || tag == "clears throat" ||
+             tag == "clearing throat") {
+    pushGnaniRunTag(run, runCount, "<clears throat>");
+  }
+  // CURIOUS / CALM / COOL / SINGING / CARING -> none (drop tag)
+}
+
+static String mapFishTagsToGnani(const String &text) {
+  String out;
+  out.reserve(text.length() + 32);
+  const char *run[8];
+  int runCount = 0;
+  size_t len = text.length();
+  for (size_t i = 0; i < len; ) {
+    if (text[i] == '[') {
+      int close = text.indexOf(']', (int)i + 1);
+      if (close > (int)i) {
+        String raw = text.substring((int)i + 1, close);
+        raw.trim();
+        if (isCitationBracketContent(raw)) {
+          emitGnaniTagRun(out, run, runCount);
+          out += text.substring((int)i, close + 1);
+          i = (size_t)close + 1;
+          continue;
+        }
+        String tag = raw;
+        tag.toLowerCase();
+        mapBracketTagToGnani(tag, run, runCount);
+        i = (size_t)close + 1;
+        continue;
+      }
+    } else if (text[i] == '<') {
+      int close = text.indexOf('>', (int)i + 1);
+      if (close > (int)i) {
+        String raw = text.substring((int)i + 1, close);
+        raw.trim();
+        String tag = raw;
+        tag.toLowerCase();
+        if (isExactGnaniTag(tag)) {
+          static const char *const kGnaniLiterals[13] = {
+              "<laugh>", "<giggle>", "<sigh>", "<exhales>", "<sniffles>",
+              "<yawns>", "<coughs>", "<clears throat>", "<whispers>",
+              "<shouting>", "<excited>", "<slow>", "<pauses>"};
+          for (const char *lit : kGnaniLiterals) {
+            String litInner = String(lit).substring(1, strlen(lit) - 1);
+            if (tag == litInner) {
+              pushGnaniRunTag(run, runCount, lit);
+              break;
+            }
+          }
+        } else if (tag == "whisper") {
+          pushGnaniRunTag(run, runCount, "<whispers>");
+        }
+        // Any other <...> marker (including closing tags, Fish scoped tags) is stripped.
+        i = (size_t)close + 1;
+        continue;
+      }
+    }
+    if (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n') {
+      if (runCount > 0) {
+        i++;
+        continue;
+      }
+      if (out.length() > 0 && out[out.length() - 1] != ' ') {
+        out += ' ';
+      }
+      i++;
+      continue;
+    }
+    emitGnaniTagRun(out, run, runCount);
+    out += text[i++];
+  }
+  emitGnaniTagRun(out, run, runCount);
+  out.trim();
+  return out;
+}
+
+String gnaniTagPreview(const String &rawTagToken) {
+  if (rawTagToken.length() == 0)
+    return "<none>";
+  String mapped = mapFishTagsToGnani(rawTagToken);
+  mapped.trim();
+  return mapped.length() > 0 ? mapped : String("<none>");
+}
+
+int ttsGnani(const String &text) {
+  if (gnaniApiKey.length() == 0) {
+    Serial.println("[TTS/Gnani] No API key, skipping");
+    return TTS_NONE;
+  }
+  if (!isTtsProviderHealthy(TTS_IDX_GNANI))
+    return TTS_NONE;
+
+  String gnaniText = mapFishTagsToGnani(text);
+  if (gnaniText.length() == 0)
+    return TTS_NONE;
+
+  String host;
+  TtsNetGuard net;
+
+  String voice = gnaniVoice.length() ? gnaniVoice : String("Shivani");
+  String body = "{\"text\":\"" + jsonEscape(gnaniText) +
+                "\",\"voice\":\"" + jsonEscape(voice) +
+                "\",\"model\":\"timbre-v3.0\","
+                "\"language\":\"hi-en\",\"audio_config\":{"
+                "\"container\":\"raw\",\"encoding\":\"linear_pcm\",\"sample_rate\":16000}}";
+
+  KLOG_DEBUG("[TTS/Gnani] model='timbre-v3.0' voice='%s' lang='hi-en' len=%d\n",
+             voice.c_str(), (int)text.length());
+
+  s_ttsActiveUse.fetch_add(1, std::memory_order_acq_rel);
+  struct TtsUseGuard {
+    ~TtsUseGuard() { s_ttsActiveUse.fetch_sub(1, std::memory_order_acq_rel); }
+  } ttsUseGuard;
+  SemaphoreHandle_t tlsMux = s_ttsTlsMux;
+  bool tlsLocked = (tlsMux && xSemaphoreTake(tlsMux, pdMS_TO_TICKS(10000)) == pdTRUE);
+  if (tlsMux && !tlsLocked) {
+    KLOG_DEBUG("[TTS/Gnani] TLS mutex busy.\n");
+    return TTS_NONE;
+  }
+  struct TtsMuxGuard {
+    SemaphoreHandle_t m;
+    bool locked;
+    ~TtsMuxGuard() {
+      if (locked && m)
+        xSemaphoreGive(m);
+    }
+  } tlsMuxGuard{tlsMux, tlsLocked};
+
+  uint32_t gnaniMaxBlk = ESP.getMaxAllocHeap();
+  if (gnaniMaxBlk < 8000UL && !isLlmStreamActive()) {
+    if (closeIdleGeminiTls()) {
+      Serial.printf("[HEAP] WARN: maxblk=%lu < 8000 before Gnani chunk; closed idle Gemini TLS\n",
+                    (unsigned long)gnaniMaxBlk);
+    }
+  }
+
+  HttpStream hs;
+  bool serverClosed = false;
+  int httpStatus = 0;
+  bool quotaErr = false;
+  uint32_t reqStartMs = millis();
+  bool postOk = performTtsHttpPost("TTS/Gnani", String(kGnaniTtsUrl), gnaniApiKey,
+                                   "X-API-Key-ID: " + gnaniApiKey, body,
+                                   15000, 6000UL, 2000UL, net, host, hs,
+                                   serverClosed, false, true, 6,
+                                   "", &httpStatus, &quotaErr);
+  if (!postOk) {
+    if (httpStatus == 401 || httpStatus == 403 || httpStatus == 429) {
+      markTtsProviderCooldown(TTS_IDX_GNANI, "Gnani", httpStatus);
+    } else if (!cancelRequest) {
+      markGnaniFailure();
+    }
+    return TTS_NONE;
+  }
+  s_gnaniConsecFails = 0;
+
+  uint32_t prevFaceMs = gFaceFrameMs.load();
+  gFaceFrameMs = FACE_FRAME_MS_ACTIVE;
+  bool playing = false, haveLo = false;
+  uint8_t lo = 0;
+  uint8_t *rbuf = ttsRbuf;
+  uint32_t readStart = millis();
+  uint32_t firstByteWaitStart = reqStartMs;
+  bool gotAnyByte = false;
+
+  TtsPrebuf prebuf;
+  prebuf.asyncDirect = ttsIsAsyncActive();
+
+  uint32_t lastUiPump = 0;
+  uint32_t gnaniBytesTotal = 0;
+  uint32_t gnaniChunkStartAt = millis();
+  while (true) {
+    if (cancelRequest)
+      break;
+    int n = httpReadBlock(hs, rbuf, ttsRbufMax);
+    if (n < 0)
+      break;
+    if (n == 0) {
+      if (!gotAnyByte && (millis() - firstByteWaitStart) > 6000UL) {
+        Serial.println("[TTS/Gnani] First byte timeout (>6s), falling back");
+        break;
+      }
+      if (millis() - readStart > 15000)
+        break;
+      if (millis() - lastUiPump >= 100) {
+        serviceUi();
+        lastUiPump = millis();
+      }
+      vTaskDelay(pdMS_TO_TICKS(1));
+      continue;
+    }
+    gotAnyByte = true;
+    gnaniBytesTotal += (uint32_t)n;
+    readStart = millis();
+    lastProgressAt = readStart;
+    for (int i = 0; i < n; i++) {
+      if (!haveLo) {
+        lo = rbuf[i];
+        haveLo = true;
+      } else {
+        int16_t s = (int16_t)(lo | (rbuf[i] << 8));
+        haveLo = false;
+        prebuf.push(s);
+        if (!playing) {
+          playing = true;
+          uint32_t ttfb = (uint32_t)(readStart - reqStartMs);
+          uint32_t eosMs = (s_endOfSpeechAt != 0)
+                               ? (uint32_t)(readStart - s_endOfSpeechAt)
+                               : 0;
+          if (gPerfSpeakFirstAudioMs == 0 && eosMs > 0) {
+            gPerfSpeakFirstAudioMs = eosMs;
+          }
+          Serial.printf("[TTS/Gnani] first_audio=%lums eos_to_audio=%lums\n",
+                        (unsigned long)ttfb, (unsigned long)eosMs);
+        }
+      }
+    }
+    if (millis() - lastUiPump >= 100) {
+      serviceUi();
+      lastUiPump = millis();
+    }
+    taskYIELD();
+  }
+
+  finishTtsTlsUse(host, hs, false, serverClosed);
+  uint32_t elapsedMs = (uint32_t)(millis() - gnaniChunkStartAt);
+  uint32_t bps = (elapsedMs > 0)
+                     ? (uint32_t)(((uint64_t)gnaniBytesTotal * 1000ULL) / elapsedMs)
+                     : 0;
+  Serial.printf("[TTS/Gnani] chunk bytes=%lu rate_Bps=%lu\n",
+                (unsigned long)gnaniBytesTotal, (unsigned long)bps);
+  bool streamComplete = hs.finished || serverClosed;
+  TtsPlayResult res = TTS_NONE;
+  if (!cancelRequest && playing) {
+    if (!prebuf.asyncDirect) {
+      prebuf.flushRemaining();
+      res = streamComplete ? TTS_COMPLETE : TTS_PARTIAL;
+      spkFlush();
+    } else {
+      res = streamComplete ? TTS_COMPLETE : TTS_PARTIAL;
+    }
+  } else if (!cancelRequest && !gotAnyByte) {
+    markGnaniFailure();
+  }
+  if (!prebuf.asyncDirect) {
+    spkEndSpeech();
+    gFaceFrameMs = prevFaceMs;
+  }
+  net.leave();
+  return res;
+}
+
 int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
   if (!isTtsProviderHealthy(TTS_IDX_FISH))
     return 0;
@@ -1396,7 +2088,7 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
 
   String refId = normalizeFishRefId(fishVoice);
   String body = "{\"text\":\"" + jsonEscape(text) +
-                "\",\"format\":\"pcm\",\"sample_rate\":16000";
+                "\",\"format\":\"pcm\",\"sample_rate\":16000,\"latency\":\"low\"";
   if (refId.length() > 0) {
     body += ",\"reference_id\":\"" + jsonEscape(refId) + "\"";
   }
@@ -1404,13 +2096,11 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
 
   // Fish Audio: inline [tag] cues carry emotion; numeric prosody hook is a no-op
   (void)ttsGetCurrentProsody();
-  Serial.printf("[TTS/Fish] model='%s' ref='%s' len=%d\n",
+  KLOG_DEBUG("[TTS/Fish] model='%s' ref='%s' len=%d\n",
                 fishModel.c_str(), refId.length() ? refId.c_str() : "(default)",
                 (int)text.length());
-  {
-    String preview =
-        (text.length() > 180) ? (text.substring(0, 180) + "...") : text;
-    Serial.printf("[TTS/Fish] payload=\"%s\"\n", preview.c_str());
+  if (currentLogLevel >= LOG_LEVEL_DEBUG) {
+    Serial.printf("[TTS/Fish] payload len=%u\n", (unsigned)text.length());
   }
 
   s_ttsActiveUse.fetch_add(1, std::memory_order_acq_rel);
@@ -1420,7 +2110,7 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
   SemaphoreHandle_t tlsMux = s_ttsTlsMux;
   bool tlsLocked = (tlsMux && xSemaphoreTake(tlsMux, pdMS_TO_TICKS(10000)) == pdTRUE);
   if (tlsMux && !tlsLocked) {
-    Serial.println("[TTS/Fish] TLS mutex busy.");
+    KLOG_DEBUG("[TTS/Fish] TLS mutex busy." "\n");
     return 0;
   }
   struct TtsMuxGuard {
@@ -1445,19 +2135,59 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
       (activeModel.length() > 0) ? ("model: " + activeModel + "\r\n") : String("");
   int httpStatus = 0;
   bool quotaErr = false;
+  uint32_t fishFree = ESP.getFreeHeap();
+  uint32_t fishMaxBlk = ESP.getMaxAllocHeap();
+  Serial.printf("[HEAP] Before Fish chunk: free=%lu maxblk=%lu ratio=%lu%%\n",
+                (unsigned long)fishFree, (unsigned long)fishMaxBlk,
+                (unsigned long)(fishFree > 0 ? (fishMaxBlk * 100UL) / fishFree : 0));
+  // Only close idle Gemini after the LLM stream is complete (never mid-stream).
+  if (fishMaxBlk < 8000UL && !isLlmStreamActive()) {
+    static bool s_fishFragLogged = false;
+    bool closedNow = closeIdleGeminiTls();
+    if (closedNow) {
+      Serial.printf("[HEAP] WARN: maxblk=%lu < 8000 before Fish chunk; closing idle Gemini TLS\n",
+                    (unsigned long)fishMaxBlk);
+      s_fishFragLogged = false;
+    } else if (!s_fishFragLogged && ESP.getMaxAllocHeap() < 8000UL) {
+      s_fishFragLogged = true;
+      Serial.println("[HEAP] Gemini TLS already closed; fragmentation");
+    }
+  }
+  // Keep-alive enabled so pre-warmed Fish TLS can be reused (2s fast-failover if stale).
   bool postOk = performTtsHttpPost("TTS/FishAudio", fishEndpoint, fishKey,
                                    "Authorization: Bearer " + fishKey, body,
-                                   15000, 15000UL, 4000UL, net, host, hs,
-                                   serverClosed, false, (maxPlayMs == 0), 12,
+                                   15000, 6000UL, 2000UL, net, host, hs,
+                                   serverClosed, false, (maxPlayMs == 0), 6,
                                    extraHdr, &httpStatus, &quotaErr);
-  if (quotaErr || httpStatus == 429) {
+  // F41: long 10m cooldown only on quota errors; transient 429 does not blackhole Fish for 10m
+  if (quotaErr) {
     markTtsProviderCooldown(TTS_IDX_FISH, "Fish Audio", httpStatus);
     return 0;
+  }
+  if (!postOk && httpStatus == 429 && !cancelRequest) {
+    Serial.println("[TTS/Fish] WARN: transient HTTP 429 rate limit; retrying once after 350ms");
+    vTaskDelay(pdMS_TO_TICKS(350));
+    hs = HttpStream();
+    serverClosed = false;
+    postOk = performTtsHttpPost("TTS/FishAudio", fishEndpoint, fishKey,
+                                "Authorization: Bearer " + fishKey, body,
+                                15000, 6000UL, 2000UL, net, host, hs,
+                                serverClosed, false, (maxPlayMs == 0), 6,
+                                extraHdr, &httpStatus, &quotaErr);
+    if (quotaErr) {
+      markTtsProviderCooldown(TTS_IDX_FISH, "Fish Audio", httpStatus);
+      return 0;
+    }
+    if (!postOk && httpStatus == 429) {
+      Serial.println("[TTS/Fish] WARN: transient HTTP 429 after retry (no 10m cooldown)");
+      return 0;
+    }
   }
   if (!postOk && httpStatus == 404) {
     markDeadFishModel(activeModel);
   }
-  if (!postOk && !cancelRequest && httpStatus != 429 && httpStatus != 0 &&
+  // F41: retry fallback model only on 404 or 5xx (never on 400/401/403)
+  if (!postOk && !cancelRequest && (httpStatus == 404 || httpStatus >= 500) &&
       activeModel != "s3-pro-free" && !isDeadFishModel("s3-pro-free")) {
     Serial.printf(
         "[TTS/Fish] model '%s' failed, retrying with 's3-pro-free' (ref='%s')\n",
@@ -1467,19 +2197,29 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
     serverClosed = false;
     postOk = performTtsHttpPost("TTS/FishAudio", fishEndpoint, fishKey,
                                 "Authorization: Bearer " + fishKey, body,
-                                15000, 15000UL, 4000UL, net, host, hs,
-                                serverClosed, false, (maxPlayMs == 0), 12,
+                                15000, 6000UL, 2000UL, net, host, hs,
+                                serverClosed, false, (maxPlayMs == 0), 6,
                                 "model: s3-pro-free\r\n", &httpStatus, &quotaErr);
-    if (quotaErr || httpStatus == 429) {
+    // F41-gap: long 10m cooldown ONLY on quota errors (model retry path too)
+    if (quotaErr) {
       markTtsProviderCooldown(TTS_IDX_FISH, "Fish Audio", httpStatus);
+      return 0;
+    }
+    if (!postOk && httpStatus == 429) {
+      Serial.println("[TTS/Fish] WARN: transient HTTP 429 after model retry (no 10m cooldown)");
       return 0;
     }
     if (!postOk && httpStatus == 404) {
       markDeadFishModel("s3-pro-free");
     }
   }
-  if (!postOk)
+  if (!postOk) {
+    if (!cancelRequest && httpStatus == 0) {
+      markFishNoHeadersFailure();
+    }
     return 0;
+  }
+  s_fishConsecNoHdrFails = 0;
   uint32_t prevFaceMs = gFaceFrameMs.load();
   gFaceFrameMs = FACE_FRAME_MS_ACTIVE;
   bool playing = false, haveLo = false;
@@ -1493,6 +2233,9 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
   prebuf.asyncDirect = (maxPlayMs == 0) && ttsIsAsyncActive();
 
   uint32_t lastUiPump = 0;
+  uint32_t fishBytesTotal = 0;
+  uint32_t fishChunkStartAt = millis();
+  uint32_t ringMsAtChunkStart = ttsTurnBufferedMs();
   bool hitMaxPlay = false;
   while (true) {
     if (cancelRequest)
@@ -1507,10 +2250,14 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
     if (n == 0) {
       if (millis() - readStart > 15000)
         break;
-      serviceUi();
+      if (millis() - lastUiPump >= 100) {
+        serviceUi();
+        lastUiPump = millis();
+      }
       vTaskDelay(pdMS_TO_TICKS(1));
       continue;
     }
+    fishBytesTotal += (uint32_t)n;
     readStart = millis();
     lastProgressAt = readStart;
     for (int i = 0; i < n; i++) {
@@ -1532,7 +2279,10 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
             uint32_t eosMs = (s_endOfSpeechAt != 0)
                                  ? (uint32_t)(readStart - s_endOfSpeechAt)
                                  : 0;
-            Serial.printf(
+            if (gPerfSpeakFirstAudioMs == 0 && eosMs > 0) {
+              gPerfSpeakFirstAudioMs = eosMs;
+            }
+            KLOG_DEBUG(
                 "[LATENCY] end_of_speech->first_audio=%lums fish_ttfb=%lums "
                 "fish_tls=%lums reused=%d\n",
                 (unsigned long)eosMs, (unsigned long)ttfb,
@@ -1547,13 +2297,21 @@ int ttsFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
         }
       }
     }
-    if (millis() - lastUiPump >= 25) {
+    if (millis() - lastUiPump >= 100) {
       serviceUi();
       lastUiPump = millis();
     }
     taskYIELD();
   }
   finishTtsTlsUse(host, hs, hitMaxPlay, serverClosed || (maxPlayMs > 0));
+  uint32_t fishElapsedMs = (uint32_t)(millis() - fishChunkStartAt);
+  uint32_t fishBps = (fishElapsedMs > 0)
+                         ? (uint32_t)(((uint64_t)fishBytesTotal * 1000ULL) / fishElapsedMs)
+                         : 0;
+  Serial.printf("[TTS/Fish] chunk ring_ms_at_chunk_start=%lu bytes=%lu rate_Bps=%lu\n",
+                (unsigned long)ringMsAtChunkStart,
+                (unsigned long)fishBytesTotal,
+                (unsigned long)fishBps);
   bool streamComplete = hs.finished || serverClosed || hitMaxPlay;
   TtsPlayResult res = TTS_NONE;
   if (!cancelRequest && playing) {
@@ -1614,7 +2372,7 @@ int ttsOpenRouter(const String &text) {
   SemaphoreHandle_t tlsMux = s_ttsTlsMux;
   bool tlsLocked = (tlsMux && xSemaphoreTake(tlsMux, pdMS_TO_TICKS(10000)) == pdTRUE);
   if (tlsMux && !tlsLocked) {
-    Serial.println("[TTS/Fish] TLS mutex busy.");
+    KLOG_DEBUG("[TTS/Fish] TLS mutex busy." "\n");
     return 0;
   }
   struct TtsMuxGuard {
@@ -1658,6 +2416,7 @@ int ttsOpenRouter(const String &text) {
   static constexpr float kA1 = -0.6807f;
   static constexpr float kA2 = 0.2547f;
   static constexpr float kResampStep = 44100.0f / (float)SAMPLE_RATE;
+  Serial.println("[TTS/OpenRouter] WARN: assuming 44100Hz raw PCM rate (no rate header in stream)");
 
   float x1 = 0.0f, x2 = 0.0f, y1 = 0.0f, y2 = 0.0f;
   float prevFilt = 0.0f;
@@ -1671,7 +2430,10 @@ int ttsOpenRouter(const String &text) {
     if (n == 0) {
       if (millis() - readStart > 15000)
         break;
-      serviceUi();
+      if (millis() - lastUiPump >= 100) {
+        serviceUi();
+        lastUiPump = millis();
+      }
       vTaskDelay(pdMS_TO_TICKS(1));
       continue;
     }
@@ -1729,7 +2491,7 @@ int ttsOpenRouter(const String &text) {
       prevFilt = y0;
     }
 
-    if (millis() - lastUiPump >= 25) {
+    if (millis() - lastUiPump >= 100) {
       serviceUi();
       lastUiPump = millis();
     }
@@ -1754,32 +2516,91 @@ int ttsOpenRouter(const String &text) {
   return res;
 }
 
-static void prewarmFishTlsTask(void *arg) {
+struct TtsPrewarmTarget {
+  const char *name = nullptr;
+  const char *url = nullptr;
+  const String *key = nullptr;
+  TtsProvIdx idx = TTS_IDX_FISH;
+};
+
+static bool resolvePrewarmTtsTarget(TtsPrewarmTarget &out) {
+  if (isFishProvider()) {
+    out.name = "fish";
+    out.url = fishEndpoint.c_str();
+    out.key = &fishKey;
+    out.idx = TTS_IDX_FISH;
+    return true;
+  }
+  if (isGnaniProvider()) {
+    out.name = "gnani";
+    out.url = kGnaniTtsUrl;
+    out.key = &gnaniApiKey;
+    out.idx = TTS_IDX_GNANI;
+    return true;
+  }
+  return false;
+}
+
+static bool isTtsTlsFreshForHostLocked(const String &host) {
+  return (host.length() > 0 && s_ttsTls.host == host &&
+          s_ttsTls.lastUsedAt != 0 &&
+          (uint32_t)(millis() - s_ttsTls.lastUsedAt) <= 45000UL &&
+          s_ttsTls.client.connected() &&
+          s_ttsTls.client.available() == 0);
+}
+
+static const char *prewarmLogTagForProvider(const char *name) {
+  return (strcmp(name, "gnani") == 0) ? "TTS/Gnani" : "TTS/Fish";
+}
+
+static void prewarmSelectedTtsTlsTask(void *arg) {
   (void)arg;
-  if (WiFi.status() == WL_CONNECTED && isFishProvider() &&
-      fishKey.length() > 0 && s_ttsActiveUse.load(std::memory_order_acquire) == 0) {
+  TtsPrewarmTarget target;
+  if (!isSleepLightActive() && !powerIsHardwareSleeping() &&
+      WiFi.status() == WL_CONNECTED && resolvePrewarmTtsTarget(target) &&
+      target.key && target.key->length() > 0 &&
+      isTtsProviderHealthy(target.idx) &&
+      s_ttsActiveUse.load(std::memory_order_acquire) == 0) {
+    const char *tag = prewarmLogTagForProvider(target.name);
     uint32_t freeHeap = ESP.getFreeHeap();
     uint32_t maxBlk = ESP.getMaxAllocHeap();
     uint32_t freePsram = psramFound() ? ESP.getFreePsram() : 0;
-    // Safe floors (above runtime floors 38KB/18KB non-PSRAM, 64KB PSRAM / 24KB heap)
-    bool lowMem = psramFound() ? (freePsram < 80000 || freeHeap < 32000)
-                               : (freeHeap < 48000 || maxBlk < 22000);
+    // Unified voice policy: single maxblk floor; PSRAM keeps its 80KB headroom check.
+    bool lowMem = (maxBlk < KIWI_VOICE_MIN_MAXBLK) ||
+                  (psramFound() && freePsram < 80000);
     if (lowMem) {
-      Serial.printf("[TTS/Fish] Pre-warm skipped (low mem: heap=%u maxblk=%u psram=%u)\n",
-                    (unsigned)freeHeap, (unsigned)maxBlk, (unsigned)freePsram);
+      Serial.printf("[%s] Pre-warm skipped in task (heap=%u maxblk=%u < %lu psram=%u)\n",
+                    tag, (unsigned)freeHeap, (unsigned)maxBlk,
+                    (unsigned long)KIWI_VOICE_MIN_MAXBLK, (unsigned)freePsram);
     } else {
       String host, path;
-      if (parseUrl(fishEndpoint, host, path) && host.length() > 0) {
+      if (parseUrl(String(target.url), host, path) && host.length() > 0) {
         if (!s_ttsTlsMux)
           initTtsTlsMutex();
         if (s_ttsTlsMux && xSemaphoreTake(s_ttsTlsMux, 0) == pdTRUE) {
-          if (s_ttsActiveUse.load(std::memory_order_acquire) == 0 &&
-              !(s_ttsTls.host == host && s_ttsTls.client.connected() &&
-                s_ttsTls.client.available() == 0)) {
+          TtsPrewarmTarget nowTarget;
+          String nowHost, nowPath;
+          bool stillSelected =
+              !isSleepLightActive() && !powerIsHardwareSleeping() &&
+              resolvePrewarmTtsTarget(nowTarget) &&
+              strcmp(nowTarget.name, target.name) == 0 &&
+              parseUrl(String(nowTarget.url), nowHost, nowPath) &&
+              nowHost == host;
+          bool alreadyFresh = isTtsTlsFreshForHostLocked(host);
+          if (stillSelected &&
+              s_ttsActiveUse.load(std::memory_order_acquire) == 0 &&
+              !alreadyFresh) {
+            bool wasConnected = s_ttsTls.client.connected() || (s_ttsTls.lastUsedAt != 0);
+            bool hostChanged = (s_ttsTls.host.length() > 0 && s_ttsTls.host != host);
+            bool socketStale = (s_ttsTls.lastUsedAt == 0) ||
+                               ((uint32_t)(millis() - s_ttsTls.lastUsedAt) > 45000UL);
             uint32_t hb = ESP.getFreeHeap();
             uint32_t mb = ESP.getMaxAllocHeap();
             ensureDns(host);
             s_ttsTls.reset();
+            if (wasConnected && socketStale && !hostChanged) {
+              Serial.printf("[%s] Pre-warm refreshed stale socket\n", tag);
+            }
             s_ttsTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
             s_ttsTls.client.setTimeout(15000);
             s_ttsTls.client.setHandshakeTimeout(8);
@@ -1787,15 +2608,27 @@ static void prewarmFishTlsTask(void *arg) {
             uint32_t t0 = millis();
             if (s_ttsTls.client.connect(host.c_str(), 443)) {
               uint32_t ms = millis() - t0;
-              s_ttsTls.host = host;
-              s_ttsTls.lastUsedAt = millis();
-              Serial.printf(
-                  "[TTS/Fish] Pre-warm TLS ok in %lums (heap %u->%u maxblk %u->%u)\n",
-                  (unsigned long)ms, (unsigned)hb, (unsigned)ESP.getFreeHeap(),
-                  (unsigned)mb, (unsigned)ESP.getMaxAllocHeap());
+              TtsPrewarmTarget postTarget;
+              String postHost, postPath;
+              bool postStillSelected =
+                  !isSleepLightActive() && !powerIsHardwareSleeping() &&
+                  resolvePrewarmTtsTarget(postTarget) &&
+                  strcmp(postTarget.name, target.name) == 0 &&
+                  parseUrl(String(postTarget.url), postHost, postPath) &&
+                  postHost == host;
+              if (postStillSelected) {
+                s_ttsTls.host = host;
+                s_ttsTls.lastUsedAt = millis();
+                Serial.printf(
+                    "[%s] Pre-warm TLS ok in %lums (heap %u->%u maxblk %u->%u)\n",
+                    tag, (unsigned long)ms, (unsigned)hb, (unsigned)ESP.getFreeHeap(),
+                    (unsigned)mb, (unsigned)ESP.getMaxAllocHeap());
+              } else {
+                s_ttsTls.reset();
+              }
             } else {
               s_ttsTls.reset();
-              Serial.println("[TTS/Fish] Pre-warm TLS failed (non-fatal)");
+              Serial.printf("[%s] Pre-warm TLS failed (non-fatal)\n", tag);
             }
           }
           xSemaphoreGive(s_ttsTlsMux);
@@ -1803,81 +2636,113 @@ static void prewarmFishTlsTask(void *arg) {
       }
     }
   }
-  s_fishPrewarmInFlight.store(false, std::memory_order_release);
+  s_ttsPrewarmInFlight.store(false, std::memory_order_release);
   vTaskDelete(nullptr);
 }
 
-void prewarmFishTlsAsync() {
-  if (!isFishProvider() || fishKey.length() == 0)
+void prewarmSelectedTtsTlsAsync() {
+  if (isSleepLightActive() || powerIsHardwareSleeping())
     return;
+  TtsPrewarmTarget target;
+  if (!resolvePrewarmTtsTarget(target))
+    return;
+  if (!target.key || target.key->length() == 0)
+    return;
+  const char *tag = prewarmLogTagForProvider(target.name);
+  if (!isTtsProviderHealthy(target.idx)) {
+    KLOG_DEBUG("[%s] Pre-warm skipped (cooldown)\n", tag);
+    return;
+  }
   if (WiFi.status() != WL_CONNECTED)
     return;
-  if (s_ttsActiveUse.load(std::memory_order_acquire) > 0)
+  if (s_ttsActiveUse.load(std::memory_order_acquire) > 0) {
+    KLOG_DEBUG("[%s] Pre-warm skipped (activeUse>0)\n", tag);
     return;
-  if (s_ttsTls.client.connected() && s_ttsTls.client.available() == 0)
+  }
+  uint32_t maxBlk = ESP.getMaxAllocHeap();
+  if (maxBlk < KIWI_VOICE_MIN_MAXBLK) {
+    Serial.printf("[%s] Pre-warm skipped (maxblk=%lu < %lu free=%lu)\n",
+                  tag, (unsigned long)maxBlk, (unsigned long)KIWI_VOICE_MIN_MAXBLK,
+                  (unsigned long)ESP.getFreeHeap());
+    return;
+  }
+  String host, path;
+  if (!parseUrl(String(target.url), host, path) || host.length() == 0)
+    return;
+  if (isSelectedTtsTlsWarm())
     return;
   bool expected = false;
-  if (!s_fishPrewarmInFlight.compare_exchange_strong(expected, true,
-                                                     std::memory_order_acq_rel))
+  if (!s_ttsPrewarmInFlight.compare_exchange_strong(expected, true,
+                                                    std::memory_order_acq_rel)) {
+    KLOG_DEBUG("[%s] Pre-warm skipped (already in flight)\n", tag);
     return;
-  if (xTaskCreatePinnedToCore(prewarmFishTlsTask, "fish_prewarm", 6144,
+  }
+  Serial.printf("[TTS] Pre-warm selected provider=%s host=%s\n",
+                target.name, host.c_str());
+  if (xTaskCreatePinnedToCore(prewarmSelectedTtsTlsTask, "tts_prewarm", 6144,
                               nullptr, 1, nullptr, 0) != pdPASS) {
-    s_fishPrewarmInFlight.store(false, std::memory_order_release);
+    s_ttsPrewarmInFlight.store(false, std::memory_order_release);
   }
 }
 
-bool speakFishAudio(const String &text, uint32_t maxPlayMs, Emotion playEmotion) {
-  initTtsBuffers();
-  String toSpeak = cleanForSpeechForProvider(
-      text, false, true, (maxPlayMs > 0) ? TTS_MAX_CHARS : 0);
-  Serial.printf("[TTS] speakFishAudio() model='%s' len=%d keyLen=%d heap=%u txHandle=%s\n",
-                fishModel.c_str(), (int)toSpeak.length(), (int)fishKey.length(),
-                (unsigned)ESP.getFreeHeap(), txHandle ? "OK" : "NULL");
+void prewarmFishTlsAsync() {
+  prewarmSelectedTtsTlsAsync();
+}
 
-  if (!txHandle || !fishKey.length() || WiFi.status() != WL_CONNECTED ||
-      !toSpeak.length()) {
+bool isSelectedTtsTlsWarm() {
+  TtsPrewarmTarget target;
+  if (!resolvePrewarmTtsTarget(target))
     return false;
-  }
+  String host, path;
+  if (!parseUrl(String(target.url), host, path) || host.length() == 0)
+    return false;
+  if (!s_ttsTlsMux || xSemaphoreTake(s_ttsTlsMux, 0) != pdTRUE)
+    return false;
+  bool warm = isTtsTlsFreshForHostLocked(host);
+  xSemaphoreGive(s_ttsTlsMux);
+  return warm;
+}
 
-  bool anyOk = false;
-  bool useAsync = false;
-  if (maxPlayMs > 0) {
-    anyOk = (ttsFishAudio(toSpeak, maxPlayMs, playEmotion) == 1);
-  } else {
-    useAsync = ttsAsyncBeginSession();
-    static constexpr int kSafeTtsChunkChars = 420;
-    size_t offset = 0;
-    int chunkIdx = 0;
-    String chunk;
-    while (!cancelRequest &&
-           nextSpeechChunk(toSpeak, offset, kSafeTtsChunkChars, chunk)) {
-      if (!chunk.length())
-        continue;
-      if (chunkIdx > 0 && useAsync) {
-        ttsAsyncWaitPrefetchWindow();
-        if (cancelRequest)
-          break;
-      }
-      if (ttsFishAudio(chunk, 0, playEmotion) == 1) {
-        anyOk = true;
-        chunkIdx++;
-      } else {
-        break;
-      }
+bool isFishTlsWarm() {
+  return isSelectedTtsTlsWarm();
+}
+
+void closeIdleTtsTls() {
+  if (s_ttsActiveUse.load(std::memory_order_acquire) > 0)
+    return;
+  if (s_ttsTlsMux && xSemaphoreTake(s_ttsTlsMux, pdMS_TO_TICKS(50)) == pdTRUE) {
+    if (s_ttsTls.client.connected() || s_ttsTls.lastUsedAt != 0) {
+      s_ttsTls.reset();
+      Serial.printf("[HEAP] Closed idle TTS TLS (free=%lu maxblk=%lu)\n",
+                    (unsigned long)ESP.getFreeHeap(),
+                    (unsigned long)ESP.getMaxAllocHeap());
     }
+    xSemaphoreGive(s_ttsTlsMux);
   }
-  if (useAsync) {
-    ttsAsyncEndSession();
-  } else {
-    spkEndSpeech();
+}
+
+void closeIdleFishTls() {
+  closeIdleTtsTls();
+}
+
+void closeTtsTlsIfLowHeap() {
+  uint32_t freeH = ESP.getFreeHeap();
+  uint32_t maxB = ESP.getMaxAllocHeap();
+  if (freeH >= KIWI_KEEP_WARM_MIN_FREE && maxB >= KIWI_VOICE_MIN_MAXBLK)
+    return;
+  if (s_ttsActiveUse.load(std::memory_order_acquire) > 0)
+    return;
+  if (s_ttsTlsMux && xSemaphoreTake(s_ttsTlsMux, pdMS_TO_TICKS(50)) == pdTRUE) {
+    if (s_ttsTls.client.connected() || s_ttsTls.lastUsedAt != 0) {
+      s_ttsTls.reset();
+      Serial.printf("[HEAP] Closed idle TTS TLS (free=%lu < %lu or maxblk=%lu < %lu)\n",
+                    (unsigned long)freeH, (unsigned long)KIWI_KEEP_WARM_MIN_FREE,
+                    (unsigned long)maxB, (unsigned long)KIWI_VOICE_MIN_MAXBLK);
+    }
+    xSemaphoreGive(s_ttsTlsMux);
   }
-  if (!cancelRequest) {
-    audioDrainRxDmaOnly();
-    wakeWordSuppressUntil(millis() + 2000UL);
-  }
-  if (currentEmotion == EMOTION_SPEAKING) {
-    setEmotion(EMOTION_IDLE);
-  }
-  Serial.printf("[TTS] speakFishAudio() returned %d\n", anyOk ? 1 : 0);
-  return anyOk;
+}
+
+void closeFishTlsIfLowHeap() {
+  closeTtsTlsIfLowHeap();
 }

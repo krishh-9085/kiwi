@@ -4,7 +4,7 @@ set(CMAKE_CXX_STANDARD 14)
 
 add_executable(emotion_mood_sim
     emotion_mood_sim.cpp
-    ../../src/face/MoodState.cpp
+    ../../src/face/emotions/MoodState.cpp
 )
 
 target_include_directories(emotion_mood_sim PRIVATE

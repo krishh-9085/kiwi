@@ -145,9 +145,9 @@ export default function DeviceSection({ form, setField, handleChange }) {
               <span className="u13 u2">Debounce Sensitivity: <strong className="u4">{form.tch_deb} ms</strong></span>
             </div>
             <WakeSlider
-              value={Number(form.tch_deb || 50)}
-              min={10}
-              max={150}
+              value={Number(form.tch_deb || 65)}
+              min={65}
+              max={200}
               step={5}
               bars={34}
               height={46}

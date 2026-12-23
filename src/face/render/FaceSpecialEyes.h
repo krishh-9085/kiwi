@@ -5,8 +5,6 @@
 #include <stdint.h>
 
 void drawSleepingFace(uint32_t now);
-void drawDizzySpiral(int cx, int cy, int maxR, uint32_t now, bool ccw);
-void drawDeadKoEye(int cx, int cy, int w, int h);
 void drawCoolSunglasses(int cxL, int cyL, int cxR, int cyR, int wL, int wR,
                         int hL, int hR, uint32_t now);
 void renderEmotionBadges(const FaceRenderState &rs, const CameoPose &cameo,

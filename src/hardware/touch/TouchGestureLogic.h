@@ -9,12 +9,15 @@ enum TouchGestureEvent : uint8_t {
   GESTURE_DOUBLE_TAP,
   GESTURE_TRIPLE_TAP,
   GESTURE_QUAD_TAP,
+  GESTURE_PENTA_TAP,
   GESTURE_BARGE_IN_OR_BUSY_TAP,
   GESTURE_ASLEEP_TAP,
   GESTURE_HOLD_FEED,
   GESTURE_HOLD_CUE,
   GESTURE_HOLD_LISTEN,
   GESTURE_HOLD_SLEEP_TOGGLE,
+  GESTURE_HOLD_SLEEP_READY,
+  GESTURE_HOLD_POWER_OFF,
   GESTURE_HOLD_REPEAT
 };
 
@@ -26,9 +29,13 @@ struct TouchGestureState {
   uint32_t startedAt = 0;
   uint32_t lastReleaseAt = 0;
   uint32_t lastRepeatAt = 0;
+  uint32_t tapSeqStartAt = 0;
   uint8_t tapCount = 0;
+  bool pentaSeqValid = false;
   bool holdHandled = false;
   bool sleepHandled = false;
+  bool sleepReadyHandled = false;
+  bool powerHandled = false;
   bool sleepHoldArmed = false;
   bool holdCuePlayed = false;
 };
@@ -41,6 +48,7 @@ struct TouchGestureInput {
   uint32_t holdTopMs = 1000;
   uint32_t hungerHoldMs = 950;
   uint32_t sleepHoldMs = 5000;
+  uint32_t powerOffHoldMs = 8000;
   uint32_t sleepWakeHoldMs = 2000;
   uint32_t tapCountResetMs = 400;
   uint32_t holdRepeatMs = 0; // >0 enables periodic GESTURE_HOLD_REPEAT after hold
@@ -48,6 +56,7 @@ struct TouchGestureInput {
   bool isHungryOrAngry = false;
   bool isBusyOrOutputting = false;
   bool bootReady = true;
+  bool pentaTapEnabled = false;
 };
 
 struct TouchGestureOutput {

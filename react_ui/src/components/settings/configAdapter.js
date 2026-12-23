@@ -11,6 +11,7 @@ export const INITIAL_FORM = {
   orkey: '',
   groqsttkey: '',
   fishkey: '',
+  gnaniApiKey: '',
   geminittskey: '',
   sttprovider: 'sarvam',
   sttlang: 'auto',
@@ -21,7 +22,7 @@ export const INITIAL_FORM = {
   stt_trail_ms: 800,
   stt_noise_k: 2.2,
   stt_rel_k: 0.30,
-  stt_max_sil: 2600,
+  stt_max_sil: 1800,
   ww_en: '1',
   ww_model: '2',
   ww_cutoff: null,
@@ -38,7 +39,7 @@ export const INITIAL_FORM = {
   groqurl: PROVIDERS.llm.groq.endpointFor(),
   ormodel: 'nvidia/nemotron-3.5-lightning:free',
   orurl: PROVIDERS.llm.openrouter.endpointFor(),
-  ttsprovider: 'sarvam',
+  ttsprovider: 'gnani',
   ttsurl: 'https://api.sarvam.ai/text-to-speech',
   ttsmodel: 'bulbul:v3',
   ttsvoice: 'priya',
@@ -46,6 +47,8 @@ export const INITIAL_FORM = {
   fishurl: 'https://api.fish.audio/v1/tts',
   fishmodel: 's3-pro-free',
   fishvoice: '',
+  gnanimodel: 'timbre-v3.0',
+  gnanivoice: 'Shivani',
   geminittsurl: PROVIDERS.tts.gemini.endpointFor('gemini-3.8-flash-lite-tts'),
   geminittsmodel: 'gemini-3.8-flash-lite-tts',
   geminittsvoice: 'Puck',
@@ -53,7 +56,7 @@ export const INITIAL_FORM = {
   orttsmod: 'heygen/heygen-voice-1-turbo:free',
   orttsvox: 'nadine',
   tch_snd: '1',
-  tch_deb: 30,
+  tch_deb: 65,
   face_tween: 220,
   act_top_tap: 'pet',
   act_top_dbl: 'clock',
@@ -62,12 +65,8 @@ export const INITIAL_FORM = {
   wthr_city: '',
   wthr_lat: '',
   wthr_lon: '',
-  mail_url: '',
-  mail_tok: '',
+  aqi_en: '1',
   music_url: '',
-  mail_alrt: '1',
-  mail_spk: '1',
-  mail_mins: '2',
   personality: 'friendly',
   prompt: '',
   mem_name: '',
@@ -109,6 +108,7 @@ export function mapConfigToForm(config, prev, dirty) {
     orkey: config.llm?.openrouterKey || config.openrouterKey || prev.orkey,
     groqsttkey: config.stt?.groqKey || config.groqSttKey || prev.groqsttkey,
     fishkey: config.tts?.fishKey || config.fishKey || prev.fishkey,
+    gnaniApiKey: config.tts?.gnaniApiKey || config.gnaniApiKey || prev.gnaniApiKey,
     geminittskey: config.tts?.geminiKey || prev.geminittskey,
     sttprovider: config.stt?.provider || config.sttProvider || prev.sttprovider,
     sttlang: config.stt?.lang || config.sttLang || prev.sttlang,
@@ -144,6 +144,7 @@ export function mapConfigToForm(config, prev, dirty) {
     fishurl: config.tts?.fishUrl || config.fishEndpoint || prev.fishurl,
     fishmodel: config.tts?.fishModel || config.fishModel || prev.fishmodel,
     fishvoice: normalizeFishVoice(config.tts?.fishVoice ?? config.fishVoice ?? prev.fishvoice),
+    gnanivoice: config.tts?.gnaniVoice || config.gnaniVoice || prev.gnanivoice,
     geminittsurl: loadedGemTtsUrl,
     geminittsmodel: loadedGemTtsModel,
     geminittsvoice: config.tts?.geminiVoice || prev.geminittsvoice,
@@ -160,12 +161,8 @@ export function mapConfigToForm(config, prev, dirty) {
     wthr_city: config.weather?.city || config.weatherCity || prev.wthr_city,
     wthr_lat: config.weather?.lat || config.weatherLat || prev.wthr_lat,
     wthr_lon: config.weather?.lon || config.weatherLon || prev.wthr_lon,
-    mail_url: config.email?.url ?? prev.mail_url,
-    mail_tok: config.email?.token ?? prev.mail_tok,
+    aqi_en: config.weather?.aqiEn != null ? (config.weather.aqiEn ? '1' : '0') : prev.aqi_en,
     music_url: config.musicUrl ?? prev.music_url,
-    mail_alrt: config.email?.alerts != null ? (config.email.alerts ? '1' : '0') : prev.mail_alrt,
-    mail_spk: config.email?.speak != null ? (config.email.speak ? '1' : '0') : prev.mail_spk,
-    mail_mins: config.email?.mins != null ? String(config.email.mins) : prev.mail_mins,
     personality: config.personality || prev.personality,
     prompt: (() => {
       const loadedPersona = config.personality || prev.personality || 'friendly'
@@ -223,16 +220,13 @@ export function buildSavePayload({ form, dirtyFields, facts, dirtyFacts, config 
 
   const oldSsid = config?.wifi?.ssid || config?.wifiSSID || config?.ssid || ''
   const oldPass = config?.wifi?.password || config?.wifiPassword || config?.pass || ''
-  const nextSsid = String(form.ssid || '').trim()
-  const nextPass = String(form.pass || '').trim()
+  const nextSsid = String(form.ssid || '')
+  const nextPass = String(form.pass || '')
 
   if (dirtyFields.has('pass') && nextPass === '') {
     payload.append('pass_clear', '1')
   }
-  if (dirtyFields.has('mail_tok') && String(form.mail_tok || '').trim() === '') {
-    payload.append('mail_tok_clear', '1')
-  }
-  const apiKeyFields = ['sttkey', 'groqsttkey', 'llmkey', 'groqkey', 'orkey', 'ttskey', 'fishkey', 'geminittskey']
+  const apiKeyFields = ['sttkey', 'groqsttkey', 'llmkey', 'groqkey', 'orkey', 'ttskey', 'fishkey', 'gnaniApiKey', 'geminittskey']
   for (const kf of apiKeyFields) {
     if (dirtyFields.has(kf) && String(form[kf] || '').trim() === '') {
       payload.append(`${kf}_clear`, '1')

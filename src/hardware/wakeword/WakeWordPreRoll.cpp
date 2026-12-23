@@ -12,7 +12,7 @@
 // ============================================================
 // PRE-WAKE AUDIO RING-BUFFER IN PSRAM
 // ============================================================
-static const size_t PRE_WAKE_RING_SAMPLES = 48000; // 3.0s @ 16kHz (96KB)
+static const size_t PRE_WAKE_RING_SAMPLES = 96000; // 6.0s @ 16kHz (192KB)
 static int16_t *s_preWakeRingBuf = nullptr;
 static size_t s_preWakeCap = 0;
 static size_t s_preWakeHead = 0;
@@ -24,6 +24,7 @@ std::atomic<bool> s_bridgeInRead{false};
 std::atomic<bool> s_sttMicYield{false};
 std::atomic<bool> s_wwInRxRead{false};
 std::atomic<uint32_t> s_bridgeStartAt{0};
+std::atomic<uint32_t> s_bridgeDroppedSamples{0};
 static std::atomic<bool> s_wakeWordDetectedTrigger{false};
 
 bool ensurePreWakeMutex() {
@@ -93,16 +94,22 @@ bool preWakeBufferInit() {
       s_preWakeCap = PRE_WAKE_RING_SAMPLES;
       memset(s_preWakeRingBuf, 0, s_preWakeCap * sizeof(int16_t));
       Serial.printf(
-          "[PRE-WAKE] 3.0s (96KB) Audio Ring-Buffer allocated in PSRAM!\n");
+          "[PRE-WAKE] 6.0s (192KB) Audio Ring-Buffer allocated in PSRAM!\n");
       return true;
     }
   }
-  // Fallback to internal heap if no PSRAM (0.5s = 8000 samples = 16KB)
-  s_preWakeRingBuf = (int16_t *)malloc(8000 * sizeof(int16_t));
+  // HI6: never silently eat 16KB of tight internal heap when PSRAM fails.
+  if (psramFound()) {
+    Serial.println("[PRE-WAKE] WARN: PSRAM alloc failed (192KB); skipping pre-roll to protect internal heap");
+    s_preWakeCap = 0;
+    return false;
+  }
+  // Non-PSRAM target only: small 0.125s (2000 samples = 4KB) fallback with WARN
+  s_preWakeRingBuf = (int16_t *)malloc(2000 * sizeof(int16_t));
   if (s_preWakeRingBuf) {
-    s_preWakeCap = 8000;
+    s_preWakeCap = 2000;
     memset(s_preWakeRingBuf, 0, s_preWakeCap * sizeof(int16_t));
-    Serial.printf("[PRE-WAKE] 0.5s (16KB) fallback buffer allocated in SRAM\n");
+    Serial.println("[PRE-WAKE] WARN: 0.125s (4KB) fallback buffer allocated in SRAM (no PSRAM)");
     return true;
   }
   s_preWakeCap = 0;
@@ -147,14 +154,20 @@ bool preWakeHasData() {
   return has;
 }
 
+static std::atomic<uint32_t> s_preWakeLockFails{0};
+
 void preWakeReset() {
   if (!preWakeLock(100)) {
+    uint32_t n = s_preWakeLockFails.fetch_add(1, std::memory_order_relaxed) + 1;
+    Serial.printf("[PRE-WAKE] WARN: preWakeReset lock failed (total=%lu)\n",
+                  (unsigned long)n);
     s_preWakeBridgeActive.store(false, std::memory_order_seq_cst);
     s_wakeWordDetectedTrigger.store(false, std::memory_order_seq_cst);
     return;
   }
   s_preWakeHead = 0;
   s_preWakeTotalCount = 0;
+  s_bridgeDroppedSamples.store(0, std::memory_order_relaxed);
   s_preWakeBridgeActive.store(false, std::memory_order_seq_cst);
   s_wakeWordDetectedTrigger.store(false, std::memory_order_seq_cst);
   preWakeUnlock();
@@ -163,8 +176,12 @@ void preWakeReset() {
 size_t preWakeDrain(int16_t *dest, size_t maxSamples) {
   if (!s_preWakeRingBuf || s_preWakeCap == 0 || !dest || maxSamples == 0)
     return 0;
-  if (!preWakeLock(150))
+  if (!preWakeLock(150)) {
+    uint32_t n = s_preWakeLockFails.fetch_add(1, std::memory_order_relaxed) + 1;
+    Serial.printf("[PRE-WAKE] WARN: preWakeDrain lock failed (total=%lu)\n",
+                  (unsigned long)n);
     return 0;
+  }
   size_t cap = s_preWakeCap;
   size_t count = s_preWakeTotalCount;
   if (count > maxSamples)
@@ -190,11 +207,26 @@ size_t preWakeDrain(int16_t *dest, size_t maxSamples) {
 
 void preWakeArmBridgeOnWake() {
   if (preWakeLock(50)) {
+    // Keep only the most recent 300ms before wake detection as true pre-roll;
+    // older idle audio is discarded while subsequent bridge audio appends cleanly.
+    if (s_preWakeTotalCount > kPreWakePreRollSamples) {
+      s_preWakeTotalCount = kPreWakePreRollSamples;
+    }
+    s_bridgeDroppedSamples.store(0, std::memory_order_relaxed);
     s_wakeWordDetectedTrigger.store(true, std::memory_order_seq_cst);
     s_preWakeBridgeActive.store(true, std::memory_order_seq_cst);
     s_bridgeStartAt.store(millis());
     preWakeUnlock();
+  } else {
+    uint32_t n = s_preWakeLockFails.fetch_add(1, std::memory_order_relaxed) + 1;
+    Serial.printf("[PRE-WAKE] WARN: preWakeArmBridgeOnWake lock failed (total=%lu)\n",
+                  (unsigned long)n);
   }
+}
+
+uint32_t preWakeGetBridgeDroppedMs() {
+  uint32_t samples = s_bridgeDroppedSamples.load(std::memory_order_relaxed);
+  return (uint32_t)(((uint64_t)samples * 1000ULL) / 16000ULL);
 }
 
 void preWakeCleanup() {

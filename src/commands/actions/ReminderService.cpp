@@ -244,8 +244,14 @@ bool addReminderInSeconds(uint32_t delaySec, const String &label,
     delaySec = 60;
   if (delaySec > 86400UL * 7UL)
     delaySec = 86400UL * 7UL;
+  // F66: enforce explicit cap of 30 days on repeat interval (no silent reboot drop)
   if (repeatSec > 0 && repeatSec < 30)
     repeatSec = 30;
+  if (repeatSec > 86400UL * 30UL) {
+    Serial.printf("[REMINDER] WARN: repeatSec %lu exceeds 30-day max; rejecting\n",
+                  (unsigned long)repeatSec);
+    return false;
+  }
 
   int idx = allocReminderSlot(label, repeatSec);
   if (idx < 0) {
@@ -279,7 +285,7 @@ bool addReminderInSeconds(uint32_t delaySec, const String &label,
     s_reminders[idx].active = 0;
     return false;
   }
-  soundPetSparkle();
+  soundReminderSet();
   Serial.printf("[REMINDER] Scheduled +%us (repeat=%us, %02u:%02u): '%s'\n",
                 (unsigned)delaySec, (unsigned)repeatSec, s_reminders[idx].hour,
                 s_reminders[idx].minute, s_reminders[idx].label);
@@ -292,10 +298,14 @@ bool addReminderAtClockTime(uint8_t hh, uint8_t mm, const String &label,
     initReminders();
   if (hh > 23 || mm > 59)
     return false;
+  // Item 0 (F66 gap): match addReminderInSeconds() — reject >30 day repeat instead of silent cap
   if (repeatSec > 0 && repeatSec < 60)
     repeatSec = 60;
-  if (repeatSec > 86400UL * 30UL)
-    repeatSec = 86400UL * 30UL;
+  if (repeatSec > 86400UL * 30UL) {
+    Serial.printf("[REMINDER] WARN: clock repeatSec %lu exceeds 30-day max; rejecting\n",
+                  (unsigned long)repeatSec);
+    return false;
+  }
 
   time_t nowT = time(nullptr);
   if (nowT <= 1500000000LL && WiFi.status() == WL_CONNECTED) {
@@ -316,6 +326,11 @@ bool addReminderAtClockTime(uint8_t hh, uint8_t mm, const String &label,
   if (targetT <= 0)
     return false;
 
+  // F67: validate dayOffsetHint bounds to avoid negative ignore or epoch overflow
+  if (dayOffsetHint < 0 || dayOffsetHint > 365) {
+    Serial.printf("[REMINDER] WARN: invalid dayOffsetHint=%d; rejecting\n", dayOffsetHint);
+    return false;
+  }
   if (dayOffsetHint > 0) {
     targetT += (time_t)dayOffsetHint * 86400LL;
   } else if (targetT <= nowT) {
@@ -334,6 +349,13 @@ bool addReminderAtClockTime(uint8_t hh, uint8_t mm, const String &label,
   s_reminders[idx].hour = hh;
   s_reminders[idx].minute = mm;
   s_reminders[idx].dueEpoch = (int64_t)targetT;
+  // Item 0 (F67 gap): only set fallbackMs when delta fits safely inside uint32_t (~24 days signed)
+  int64_t deltaSec = (int64_t)targetT - (int64_t)nowT;
+  if (deltaSec > 0 && deltaSec <= (int64_t)(86400LL * 20LL)) {
+    s_reminders[idx].fallbackMs = millis() + (uint32_t)(deltaSec * 1000LL);
+  } else {
+    s_reminders[idx].fallbackMs = 0; // Rely on dueEpoch for long-horizon clock reminders
+  }
 
   String clean = sanitizeReminderLabel(label);
   strlcpy(s_reminders[idx].label, clean.c_str(), sizeof(s_reminders[idx].label));
@@ -342,7 +364,7 @@ bool addReminderAtClockTime(uint8_t hh, uint8_t mm, const String &label,
     s_reminders[idx].active = 0;
     return false;
   }
-  soundPetSparkle();
+  soundReminderSet();
   Serial.printf("[REMINDER] Scheduled for %02u:%02u (repeat=%us, epoch=%lld): '%s'\n",
                 hh, mm, (unsigned)repeatSec, (long long)targetT,
                 s_reminders[idx].label);
@@ -352,15 +374,24 @@ bool addReminderAtClockTime(uint8_t hh, uint8_t mm, const String &label,
 int cancelAllReminders() {
   if (!s_remindersLoaded)
     initReminders();
+  uint8_t prevActive[MAX_REMINDERS];
   int count = 0;
   for (int i = 0; i < MAX_REMINDERS; i++) {
+    prevActive[i] = s_reminders[i].active;
     if (s_reminders[i].active) {
       s_reminders[i].active = 0;
       count++;
     }
   }
   if (count > 0) {
-    saveRemindersToNvs();
+    if (!saveRemindersToNvs()) {
+      // Item 0 (F67 gap): roll back RAM state when NVS save fails so RAM and flash stay consistent
+      for (int i = 0; i < MAX_REMINDERS; i++) {
+        s_reminders[i].active = prevActive[i];
+      }
+      Serial.println("[REMINDER] WARN: cancelAllReminders NVS save failed; rolled back");
+      return 0;
+    }
   }
   if (s_remRinging) {
     stopReminderAlarm();
@@ -392,8 +423,10 @@ int cancelRemindersMatching(const String &keyword) {
   kw.trim();
   if (!kw.length())
     return 0;
+  uint8_t prevActive[MAX_REMINDERS];
   int count = 0;
   for (int i = 0; i < MAX_REMINDERS; i++) {
+    prevActive[i] = s_reminders[i].active;
     if (!s_reminders[i].active)
       continue;
     String lbl(s_reminders[i].label);
@@ -404,7 +437,14 @@ int cancelRemindersMatching(const String &keyword) {
     }
   }
   if (count > 0) {
-    saveRemindersToNvs();
+    if (!saveRemindersToNvs()) {
+      // Item 0 (F67 gap): roll back RAM state when NVS save fails so RAM and flash stay consistent
+      for (int i = 0; i < MAX_REMINDERS; i++) {
+        s_reminders[i].active = prevActive[i];
+      }
+      Serial.println("[REMINDER] WARN: cancelRemindersMatching NVS save failed; rolled back");
+      return 0;
+    }
   }
   if (s_remRinging) {
     String cur = s_remRingLabel;
@@ -478,9 +518,12 @@ String getRemindersSummary(bool hindi) {
         localtime_r(&nowT, &tmNow);
         time_t dueT = (time_t)s_reminders[i].dueEpoch;
         localtime_r(&dueT, &tmDue);
-        int dayDiff = tmDue.tm_yday - tmNow.tm_yday;
-        if (tmDue.tm_year > tmNow.tm_year)
-          dayDiff += 365;
+        // F68: leap-year accurate calendar day difference
+        struct tm tmDue0 = tmDue, tmNow0 = tmNow;
+        tmDue0.tm_hour = tmDue0.tm_min = tmDue0.tm_sec = 0;
+        tmNow0.tm_hour = tmNow0.tm_min = tmNow0.tm_sec = 0;
+        tmDue0.tm_isdst = tmNow0.tm_isdst = -1;
+        int dayDiff = (int)((mktime(&tmDue0) - mktime(&tmNow0)) / 86400LL);
         if (dayDiff == 0)
           dayTag = hindi ? "aaj " : "today ";
         else if (dayDiff == 1)
@@ -563,7 +606,7 @@ void getRingingReminderTime(uint8_t &outHour, uint8_t &outMin) {
   outMin = s_remRingMin;
 }
 
-void stopReminderAlarm() {
+static void stopReminderAlarmImpl(bool playStopSound) {
   if (!s_remRinging && !showReminderScreen.load())
     return;
   s_remRinging = false;
@@ -571,14 +614,18 @@ void stopReminderAlarm() {
   showReminderScreen = false;
   toneStop();
   spkAbortSpeech();
-  cancelRequest = true;
-  soundPetSparkle();
+  timerAlarmCancel.store(true, std::memory_order_release);
+  if (playStopSound) {
+    soundPetSparkle();
+  }
   updateDisplayBrightnessMode();
   setEmotion(EMOTION_IDLE);
   returnIdleAt = 0;
-  wakeWordSuppressUntil(millis() + 1200UL);
+  wakeWordSuppressUntil(millis() + 400UL);
   Serial.println("[REMINDER] Alarm dismissed.");
 }
+
+void stopReminderAlarm() { stopReminderAlarmImpl(true); }
 
 bool snoozeReminder(uint32_t snoozeSec) {
   if (!s_remRinging)
@@ -586,7 +633,7 @@ bool snoozeReminder(uint32_t snoozeSec) {
   if (snoozeSec == 0)
     snoozeSec = 300;
   String lbl = s_remRingLabel;
-  stopReminderAlarm();
+  stopReminderAlarmImpl(false);
   bool ok = addReminderInSeconds(snoozeSec, lbl, 0);
   if (ok) {
     addTerminalLog("[REMINDER] Snoozed '" + lbl + "'");
@@ -614,9 +661,9 @@ void checkReminders() {
     if (WiFi.status() == WL_CONNECTED && isTtsKeyConfigured(true) &&
         speakerVolume > 0) {
       busyProcessing = true;
-      cancelRequest = false;
+      timerAlarmCancel.store(false, std::memory_order_release);
       speakText(msg);
-      cancelRequest = false;
+      timerAlarmCancel.store(false, std::memory_order_release);
       busyProcessing = false;
     }
   }
@@ -689,6 +736,8 @@ void checkReminders() {
 
     if (dueIdx >= 0) {
       if (isMusicStreaming()) {
+        // F68: log reason clearly before stopping music for a due reminder
+        Serial.println("[REMINDER] Stopping music stream for due reminder");
         stopMusicStream();
       }
       s_remRingLabel = String(s_reminders[dueIdx].label);
@@ -734,6 +783,7 @@ void checkReminders() {
       saveRemindersToNvs();
 
       powerNotifyActivity();
+      sleepLightModeExit("reminder");
       wakeKiwiFromSleep(false, CIRCADIAN_TEMP_WAKE_MS, false);
       showClockScreen = false;
       showWeatherScreen = false;
@@ -757,7 +807,7 @@ void checkReminders() {
     }
     if (s_remLastAlertAt == 0 || (nowMs - s_remLastAlertAt) >= 8500UL) {
       s_remAlertCount++;
-      soundFanfare();
+      soundReminderAlarm();
       uint32_t t0 = millis();
       while (isTonePlaying() && (millis() - t0 < 750)) {
         serviceUi();
@@ -775,9 +825,9 @@ void checkReminders() {
                             ". Band karne ke liye touch karo.")
                          : ("Reminder! " + s_remRingLabel +
                             ". Tap me to dismiss.");
-        cancelRequest = false;
+        timerAlarmCancel.store(false, std::memory_order_release);
         speakText(msg);
-        cancelRequest = false;
+        timerAlarmCancel.store(false, std::memory_order_release);
       }
       s_remLastAlertAt = millis();
     }

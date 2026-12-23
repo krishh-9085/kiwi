@@ -28,6 +28,8 @@ void touchGestureStep(TouchGestureState &st, const TouchGestureInput &in,
       st.lastRepeatAt = pressEdgeAt;
       st.holdHandled = false;
       st.sleepHandled = false;
+      st.sleepReadyHandled = false;
+      st.powerHandled = false;
       st.holdCuePlayed = false;
       st.sleepHoldArmed =
           (!in.isAsleep && st.tapCount == 1 &&
@@ -59,16 +61,60 @@ void touchGestureStep(TouchGestureState &st, const TouchGestureInput &in,
           emitGestureEvent(out, GESTURE_BARGE_IN_OR_BUSY_TAP);
           return;
         }
-        if (st.tapCount < 4)
+        if (st.tapCount < 5)
           st.tapCount++;
+        if (st.tapCount == 1) {
+          st.tapSeqStartAt = st.startedAt;
+          st.pentaSeqValid = in.pentaTapEnabled && (held < 300UL);
+        } else {
+          uint32_t gap = (uint32_t)(st.startedAt - st.lastReleaseAt);
+          if (!in.pentaTapEnabled || held >= 300UL || gap < 80UL ||
+              gap > 400UL || (uint32_t)(releaseEdgeAt - st.tapSeqStartAt) > 2200UL) {
+            st.pentaSeqValid = false;
+          }
+        }
         st.lastReleaseAt = releaseEdgeAt;
-        if (st.tapCount >= 4) {
+        if (st.tapCount >= 5) {
+          bool firePenta = st.pentaSeqValid;
           st.tapCount = 0;
-          out.tapCount = 4;
-          emitGestureEvent(out, GESTURE_QUAD_TAP);
+          st.pentaSeqValid = false;
+          if (firePenta) {
+            out.tapCount = 5;
+            emitGestureEvent(out, GESTURE_PENTA_TAP);
+          } else {
+            // H21: broken penta-tap fast sequence resets cleanly without quad fallback
+            out.tapCount = 0;
+            emitGestureEvent(out, GESTURE_RELEASE);
+          }
+          return;
+        }
+        if (st.tapCount == 4 && !st.pentaSeqValid) {
+          st.tapCount = 0;
+          st.pentaSeqValid = false;
+          if (in.pentaTapEnabled) {
+            // H21: broken fast sequence must not fall back to quad-tap action
+            out.tapCount = 0;
+            emitGestureEvent(out, GESTURE_RELEASE);
+          } else {
+            out.tapCount = 4;
+            emitGestureEvent(out, GESTURE_QUAD_TAP);
+          }
           return;
         }
         out.tapCount = st.tapCount;
+        emitGestureEvent(out, GESTURE_RELEASE);
+        return;
+      } else if (wasSleepHoldArmed && !st.powerHandled && !st.holdHandled &&
+                 !st.sleepHandled && !in.isAsleep && !in.isBusyOrOutputting &&
+                 held >= in.sleepHoldMs && held < in.powerOffHoldMs) {
+        // Tap+hold flow is power-off only; releasing early cancels without sleeping.
+        st.tapCount = 0;
+        out.sleepHoldCancelled = true;
+        emitGestureEvent(out, GESTURE_RELEASE);
+        return;
+      } else if (wasSleepHoldArmed && !st.powerHandled && !st.holdHandled &&
+                 !st.sleepHandled && !in.isAsleep && held >= in.powerOffHoldMs) {
+        st.tapCount = 0;
         emitGestureEvent(out, GESTURE_RELEASE);
         return;
       } else if (!wasSleepHoldArmed && !st.holdHandled && !st.sleepHandled &&
@@ -80,7 +126,7 @@ void touchGestureStep(TouchGestureState &st, const TouchGestureInput &in,
         return;
       } else {
         if (wasSleepHoldArmed && !st.sleepHandled && !st.holdHandled &&
-            held >= tapMax) {
+            !st.powerHandled && held >= tapMax && held < in.sleepHoldMs) {
           out.sleepHoldCancelled = true;
         }
         st.tapCount = 0;
@@ -95,6 +141,7 @@ void touchGestureStep(TouchGestureState &st, const TouchGestureInput &in,
     out.heldMs = held;
     if (held >= in.tapCountResetMs) {
       st.tapCount = 0;
+      st.pentaSeqValid = false;
     }
 
     // One hold -> one action: feed marks both holdHandled & sleepHandled
@@ -116,15 +163,29 @@ void touchGestureStep(TouchGestureState &st, const TouchGestureInput &in,
     }
 
     // Waking from sleep via hold is never blocked by isBusyOrOutputting
-    uint32_t sleepHoldRequired =
-        in.isAsleep ? in.sleepWakeHoldMs : in.sleepHoldMs;
-    bool sleepGestureAllowed = in.isAsleep || st.sleepHoldArmed;
-    if (sleepGestureAllowed && held >= sleepHoldRequired && !st.sleepHandled &&
-        !st.holdHandled && (!in.isBusyOrOutputting || in.isAsleep)) {
+    if (in.isAsleep && held >= in.sleepWakeHoldMs && !st.sleepHandled &&
+        !st.holdHandled) {
       st.sleepHandled = true;
       st.holdHandled = true;
       emitGestureEvent(out, GESTURE_HOLD_SLEEP_TOGGLE);
       return;
+    }
+
+    // Awake sleep-armed hold: ready prompt at sleepHoldMs, power off at powerOffHoldMs
+    if (st.sleepHoldArmed && !in.isAsleep && !in.isBusyOrOutputting &&
+        !st.sleepHandled && !st.holdHandled && !st.powerHandled) {
+      if (held >= in.powerOffHoldMs) {
+        st.powerHandled = true;
+        st.sleepHandled = true;
+        st.holdHandled = true;
+        emitGestureEvent(out, GESTURE_HOLD_POWER_OFF);
+        return;
+      }
+      if (held >= in.sleepHoldMs && !st.sleepReadyHandled) {
+        st.sleepReadyHandled = true;
+        emitGestureEvent(out, GESTURE_HOLD_SLEEP_READY);
+        return;
+      }
     }
 
     // Optional hold-repeat event (e.g. for volume step)
@@ -142,9 +203,15 @@ void touchGestureStep(TouchGestureState &st, const TouchGestureInput &in,
       (uint32_t)(in.nowMs - st.changedAt) >= in.debounceMs &&
       (uint32_t)(in.nowMs - st.lastReleaseAt) > in.doubleTapWindowMs) {
     uint8_t taps = st.tapCount;
+    bool wasPenta = st.pentaSeqValid;
     st.tapCount = 0;
+    st.pentaSeqValid = false;
     out.tapCount = taps;
-    if (taps >= 4)
+    if (taps >= 5 && wasPenta)
+      emitGestureEvent(out, GESTURE_PENTA_TAP);
+    else if (taps >= 5)
+      emitGestureEvent(out, GESTURE_RELEASE); // H21: do not fall back to quad on broken penta
+    else if (taps == 4)
       emitGestureEvent(out, GESTURE_QUAD_TAP);
     else if (taps == 3)
       emitGestureEvent(out, GESTURE_TRIPLE_TAP);

@@ -29,7 +29,7 @@ void markCurrentMealFed();
 void saveHungerDays();
 void loadHungerDays();
 void resetHungerForToday();
-void clearHungerState(bool resetFace = true, bool markFed = true);
+void clearHungerState(bool resetFace = true, bool markFed = false);
 bool isNightQuietTime();
 bool reconcileKiwi(bool deferSpeech = true);
 void handleAngryRejection(bool deferSpeech = true);

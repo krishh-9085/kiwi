@@ -1,12 +1,10 @@
 import React from 'react'
-import { Volume2, RotateCcw } from '../Icons'
+import { RotateCcw } from '../Icons'
 
 export default function LastChatCard({
   question,
   answer,
   history,
-  repeatReady,
-  onRepeat,
   onClear,
   extraStyle = {}
 }) {
@@ -36,18 +34,6 @@ export default function LastChatCard({
           Last Chat{history ? ` · ${history} turns` : ''}
         </span>
         <div className="u14 u1 u8">
-          {repeatReady && (
-            <button
-              type="button"
-              className="flux-hit-btn u14 u1 u32 u62 u10 u19 u3 u17 u9"
-              onClick={onRepeat}
-              title="Replay last audio instantly from PSRAM"
-              style={{ border: '1px solid rgba(16, 185, 129, 0.35)', background: 'rgba(16, 185, 129, 0.12)', color: '#059669' }}
-            >
-              <Volume2 size={10} />
-              <span>Repeat</span>
-            </button>
-          )}
           <button
             type="button"
             className="flux-hit-btn u14 u1 u32 u62 u10 u19 u3 u17 u9"

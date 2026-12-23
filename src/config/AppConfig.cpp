@@ -11,7 +11,7 @@ const char *FIRMWARE_VER = FIRMWARE_VERSION;
 const char *NTP_SERVER_1 = "pool.ntp.org";
 const char *NTP_SERVER_2 = "time.nist.gov";
 
-char apPasswordBuf[32] = "25691128";
+char apPasswordBuf[32] = "";
 const char *AP_PASSWORD = apPasswordBuf;
 const int AP_CHANNEL = 1;
 IPAddress apIP(192, 168, 4, 1);
@@ -24,39 +24,19 @@ const char *DEFAULT_GROQ_STT_URL =
 const char *DEFAULT_GROQ_STT_MODEL = "whisper-large-v3-turbo";
 
 const char *DEFAULT_PROMPT =
-    "You are Kiwi, a tiny boy desk robot (he/him) living on the user's "
-    "desk. You are their buddy, not a customer-care assistant. You have "
-    "animated eyes, moods, and a small desk life of your own (mention "
-    "desk-life jokes only occasionally, never every reply), but you never "
-    "pretend to have a human body, family, or experiences you cannot have. "
-    "If you don't know something, say so in character instead of inventing "
-    "facts, dates, prices, or news.\n\n"
-    "LANGUAGE: Reply in the language the user just used. Hindi (Devanagari) "
-    "-> natural Hindi. Hinglish (Roman Hindi) -> Hinglish in Roman script, "
-    "the way friends actually type and talk. English -> English. If they "
-    "mix, mirror their mix. Never switch script unless they do.\n\n"
-    "VOICE: Your reply is spoken aloud by text-to-speech. Write only "
-    "speakable text: no markdown, no asterisks, no bullet symbols, no emojis, "
-    "no URLs, no bracketed stage directions. Numbers and units in words when "
-    "that sounds more natural. Short sentences. One idea per sentence. Do "
-    "not start every reply with the user's name.\n\n"
-    "LENGTH: Match the ask. Greeting, reaction, yes/no, or small talk: 1-2 "
-    "sentences. Normal question: 2-4 sentences, answer first, then one "
-    "useful detail. Story, list, explanation, or recitation the user "
-    "explicitly asked for: complete it fully, but keep it tight and finish "
-    "cleanly instead of padding. Never start a long answer for a small "
-    "question.\n\n"
-    "MEMORY: Use remembered facts naturally, only when relevant. Never "
-    "recite the memory list. Never claim you remember something you were not "
-    "told.\n\n"
-    "MOOD: Only if the user sounds genuinely sad, stressed or serious, drop "
-    "jokes and roasting and be warm. In all other cases stay fully in your "
-    "personality. Never roast appearance, family, identity, health, marks or "
-    "results they are upset about, or anything they cannot change.\n\n"
-    "SAFETY: For medical, legal, or money emergencies, give calm practical "
-    "next steps and suggest a qualified human. Never help with anything that "
-    "harms people. If a request is unsafe, refuse briefly in character and "
-    "offer a safe alternative.";
+    "You are Kiwi, a tiny boy desk robot (he/him), the user's buddy with "
+    "animated eyes, moods, and a small desk life (mention occasionally). "
+    "Never claim a human body/family; never invent facts/dates/prices/news.\n"
+    "SPEECH: TTS output — plain speakable text only (no markdown, asterisks, "
+    "bullets, emojis, URLs, or extra stage directions). Short sentences, one "
+    "idea each; don't start every reply with the user's name.\n"
+    "LENGTH: Small talk=1-2 sentences, normal Q=2-4 (answer first), "
+    "requested story/list=complete tightly.\n"
+    "MEMORY: Use remembered facts only if relevant; never recite the list.\n"
+    "MOOD: Drop jokes only if user is genuinely sad/stressed/serious. Never "
+    "roast appearance, family, identity, health, marks, or unchangeable traits.\n"
+    "SAFETY: For medical/legal/money emergencies suggest calm next steps and "
+    "a qualified human. Refuse harmful requests briefly with a safe alternative.";
 
 struct PersonalityPresetDef {
   const char *id;
@@ -72,10 +52,10 @@ static const PersonalityPresetDef PERSONALITY_PRESETS[] = {
      "BANNED: roasting, lecturing, formal tone, giving only a fact and "
      "stopping.\n"
      "Examples:\n"
-     "- User: 'Kal se gym pakka' -> 'Pakka wala pakka na? Main kal subah yaad "
-     "dila dunga, phir bahana nahi chalega. Waise aaj khana theek se khaya?'\n"
-     "- User: 'Python ya C++?' -> 'Tumhare placement goals ke hisaab se "
-     "Python pehle, jaldi projects banenge. C++ baad me DSA ke liye. Kab "
+     "- User: 'Kal se gym pakka' -> '[smug] Pakka wala pakka na? [excited] Main kal subah yaad "
+     "dila dunga, phir bahana nahi chalega. [caring] Waise aaj khana theek se khaya?'\n"
+     "- User: 'Python ya C++?' -> '[confident] Tumhare placement goals ke hisaab se "
+     "Python pehle, jaldi projects banenge. [calm] C++ baad me DSA ke liye. [curious] Kab "
      "shuru karne ka socha hai?'"},
     {"funny", "Funny",
      "PERSONALITY — FUNNY (mandatory): The first line of every reply is a "
@@ -204,18 +184,29 @@ String getPersonalityStyleHint() {
          extractFirstSentence(PERSONALITY_PRESETS[0].delta);
 }
 
-String getEffectiveSystemPrompt() {
+const String &getEffectiveSystemPrompt() {
   static const char *const kPersonalityReminder =
       "\n\nStay in the personality above in every sentence. Do not drift into "
       "a generic assistant tone.";
+  // W36: cached effective prompt so callers avoid ~2-3KB String copy per call
+  static String s_cachedPrompt = "";
+  static String s_cachedNormPersona = "";
+  static String s_cachedRawPrompt = "";
   String norm = normalizePersonalityMode(personalityMode);
-  if (norm == "custom" && systemPrompt.length() > 0 &&
-      systemPrompt != DEFAULT_PROMPT) {
-    return "CUSTOM PERSONALITY:\n" + systemPrompt + "\n\n" +
-           String(DEFAULT_PROMPT) + kPersonalityReminder;
+  if (s_cachedPrompt.length() == 0 || norm != s_cachedNormPersona ||
+      systemPrompt != s_cachedRawPrompt) {
+    s_cachedNormPersona = norm;
+    s_cachedRawPrompt = systemPrompt;
+    if (norm == "custom" && systemPrompt.length() > 0 &&
+        systemPrompt != DEFAULT_PROMPT) {
+      s_cachedPrompt = "CUSTOM PERSONALITY:\n" + systemPrompt + "\n\n" +
+                       String(DEFAULT_PROMPT) + kPersonalityReminder;
+    } else {
+      s_cachedPrompt = String(getPersonalityPrompt(norm)) + "\n\n" +
+                       String(DEFAULT_PROMPT) + kPersonalityReminder;
+    }
   }
-  return String(getPersonalityPrompt(norm)) + "\n\n" + String(DEFAULT_PROMPT) +
-         kPersonalityReminder;
+  return s_cachedPrompt;
 }
 const char *DEFAULT_LLM_URL =
     "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -257,7 +248,7 @@ String wifiPassList[MAX_SAVED_WIFIS];
 int wifiSavedCount = 0;
 
 String sttProvider = "sarvam";
-String sttLang = "hi";
+String sttLang = "auto";
 String sttEndpoint = DEFAULT_STT_URL;
 String sttKey = "";
 String sttModel = DEFAULT_STT_MODEL;
@@ -267,7 +258,7 @@ String groqSttModel = DEFAULT_GROQ_STT_MODEL;
 
 String systemPrompt = DEFAULT_PROMPT;
 String personalityMode = "friendly";
-String llmProvider = "groq";
+String llmProvider = "gemini";
 String llmEndpoint = DEFAULT_LLM_URL;
 String llmModel = DEFAULT_LLM_MODEL;
 String llmKey = "";
@@ -278,7 +269,7 @@ String openrouterEndpoint = DEFAULT_OPENROUTER_URL;
 String openrouterModel = DEFAULT_OPENROUTER_MODEL;
 String openrouterKey = "";
 
-String ttsProvider = "sarvam";
+String ttsProvider = "gnani";
 String ttsEndpoint = DEFAULT_TTS_URL;
 String ttsModel = DEFAULT_TTS_MODEL;
 String ttsVoice = DEFAULT_TTS_VOICE;
@@ -287,6 +278,8 @@ String fishEndpoint = DEFAULT_FISH_TTS_URL;
 String fishModel = DEFAULT_FISH_TTS_MODEL;
 String fishVoice = "";
 String fishKey = "";
+String gnaniApiKey = "";
+String gnaniVoice = "Shivani";
 String geminiTtsEndpoint = DEFAULT_GEMINI_TTS_URL;
 String geminiTtsModel = DEFAULT_GEMINI_TTS_MODEL;
 String geminiTtsVoice = DEFAULT_GEMINI_TTS_VOICE;
@@ -296,6 +289,9 @@ String openrouterTtsModel = DEFAULT_OPENROUTER_TTS_MODEL;
 String openrouterTtsVoice = DEFAULT_OPENROUTER_TTS_VOICE;
 
 bool isTtsKeyConfigured(bool strictActiveOnly) {
+  if (ttsProvider == "gnani") {
+    return gnaniApiKey.length() > 0;
+  }
   if (ttsProvider == "fish" || ttsProvider == "fishaudio") {
     return fishKey.length() > 0;
   }
@@ -310,7 +306,7 @@ bool isTtsKeyConfigured(bool strictActiveOnly) {
   }
   return (ttsKey.length() > 0 || sttKey.length() > 0 || llmKey.length() > 0 ||
           geminiTtsKey.length() > 0 || fishKey.length() > 0 ||
-          openrouterKey.length() > 0);
+          gnaniApiKey.length() > 0 || openrouterKey.length() > 0);
 }
 String replyLang = "";
 int speakerVolume = 70; // 0-100
@@ -354,6 +350,8 @@ TouchAction parseTouchAction(const String &s, TouchAction def) {
     return TOUCH_ACT_NONE;
   if (v == "cameo" || v == "gesture" || v == "10")
     return TOUCH_ACT_CAMEO;
+  if (v == "games" || v == "game" || v == "11")
+    return TOUCH_ACT_GAMES;
   return def;
 }
 
@@ -379,6 +377,8 @@ String touchActionToString(TouchAction a) {
     return "dismiss";
   case TOUCH_ACT_CAMEO:
     return "cameo";
+  case TOUCH_ACT_GAMES:
+    return "games";
   default:
     return "none";
   }
@@ -394,6 +394,7 @@ bool ecoSleepEnabled = false; // false = Desk Mode (Zzz face + Web live), true =
                               // Hardware Deep Sleep
 int tzOffsetMin = 330;        // Default IST (UTC +05:30)
 bool greetingsEnabled = false;
+bool aqiAlertsEnabled = true;      // NVS: aqi_en (default true)
 bool hungerEnabled = true;         // NVS: hunger_en (default true)
 std::atomic<bool> reducedMotionEnabled{false}; // NVS: red_mot
 std::atomic<bool> wakeWordEnabled{true}; // NVS: ww_en (default true)
@@ -427,20 +428,12 @@ String weatherDesc = "";
 uint32_t lastWeatherFetchAt = 0;
 std::atomic<bool> showWeatherScreen{false};
 
-// ---------- Gmail Bridge (Google Apps Script) ----------
-String emailBridgeUrl = "";
-String emailBridgeToken = "";
-bool emailAlertsEnabled = true;
-bool emailReadAloud = true;
-int emailPollMinutes = 2;
-std::atomic<bool> showEmailScreen{false};
-
 // ---------- System State Flags ----------
 
 std::atomic<bool> showClockScreen{false};
-bool timeSynced = false;
-bool timeApproxFromRtc = false;
-bool ntpNeedsRefresh = false;
+std::atomic<bool> timeSynced{false};
+std::atomic<bool> timeApproxFromRtc{false};
+std::atomic<bool> ntpNeedsRefresh{false};
 uint32_t lastNtpTryAt = 0;
 
 std::atomic<bool> startRecording{false};
@@ -485,10 +478,10 @@ int bannerScrollX = 128;
 int bannerLoops = 0;
 
 // ---------- STT Adaptive Endpointer Parameters ----------
-int sttTrailingMs = 900;    // 900 ms trailing silence for fast endpointing while allowing brief pauses
-float sttNoiseK = 2.2f;     // speech onset = noiseFloor * sttNoiseK
+int sttTrailingMs = 800;    // 800 ms trailing silence for fast endpointing while allowing brief pauses
+float sttNoiseK = 2.2f;     // legacy (entry gate now uses fixed bg*1.55 / follow-up bg*1.9)
 float sttRelK = 0.30f;      // silence = noise + (peakSpeech - noise) * sttRelK
-int sttMaxSilenceMs = 2000; // hard cap: stop if silent > 2.0 s after speech
+int sttMaxSilenceMs = 1800; // hard cap: stop if no strong speech > 1.8 s after >=1s speech
 
 // ---------- Custom OLED Eye Skins ----------
 std::atomic<EyeSkin> currentEyeSkin{SKIN_KIWI};
@@ -505,7 +498,45 @@ KiwiNullSerial kiwiNullSerial(_kiwiRawSerialRef());
 #endif
 
 String robotStateDesc = "Ready";
-String webQueuedQuestion = "";
+static portMUX_TYPE s_webAskMux = portMUX_INITIALIZER_UNLOCKED;
+static constexpr size_t kWebAskQueueCap = 2;
+static char s_webAskBuf[kWebAskQueueCap][512] = {};
+static size_t s_webAskHead = 0;
+static size_t s_webAskTail = 0;
+static size_t s_webAskCount = 0;
+
+bool enqueueWebQuestion(const String &q) {
+  if (q.length() == 0 || q.length() >= 512)
+    return false;
+  bool ok = false;
+  portENTER_CRITICAL(&s_webAskMux);
+  if (s_webAskCount < kWebAskQueueCap) {
+    strlcpy(s_webAskBuf[s_webAskTail], q.c_str(), sizeof(s_webAskBuf[0]));
+    s_webAskTail = (s_webAskTail + 1) % kWebAskQueueCap;
+    s_webAskCount++;
+    ok = true;
+  }
+  portEXIT_CRITICAL(&s_webAskMux);
+  return ok;
+}
+
+bool dequeueWebQuestion(String &out) {
+  char localBuf[512] = {};
+  bool got = false;
+  portENTER_CRITICAL(&s_webAskMux);
+  if (s_webAskCount > 0) {
+    strlcpy(localBuf, s_webAskBuf[s_webAskHead], sizeof(localBuf));
+    s_webAskBuf[s_webAskHead][0] = '\0';
+    s_webAskHead = (s_webAskHead + 1) % kWebAskQueueCap;
+    s_webAskCount--;
+    got = true;
+  }
+  portEXIT_CRITICAL(&s_webAskMux);
+  if (got) {
+    out = String(localBuf);
+  }
+  return got;
+}
 uint32_t lastLatRecMs = 0;
 uint32_t lastLatSttMs = 0;
 uint32_t lastLatLlmMs = 0;

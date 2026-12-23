@@ -294,8 +294,8 @@ void renderMouthBlock(const FaceRenderState &rs, const CameoPose &cameo,
       float hShape = 1.12f - 0.34f * bright + 0.22f * vowelRound;
       float tw = (13.0f + 8.0f * normSpk * nuance) * wShape;
       float th = (4.0f + 8.5f * normSpk) * hShape;
-      speakW = approach(speakW, clampf(tw, 8.0f, 26.0f), 40.0f, dt);
-      speakH = approach(speakH, clampf(th, 3.0f, 12.0f), 56.0f, dt);
+      speakW = approach(speakW, clampf(tw, 8.0f, 26.0f), 60.0f, dt);
+      speakH = approach(speakH, clampf(th, 3.0f, 12.0f), 80.0f, dt);
       int mw = iround(speakW);
       int mh = iround(speakH);
       int myTalk =
@@ -324,11 +324,22 @@ void renderMouthBlock(const FaceRenderState &rs, const CameoPose &cameo,
     // mouthMode == 2 cleanly hides bottom mouth behind open book prop
   } else if (!isSingingMood && rs.showMouth && faceNow.mouthW > 3) {
     float gMorph = clampf(mouthMorphGain, 0.0f, 1.0f);
-    int mwReact = iround(faceNow.mouthW);
+    float holdSmile = getFaceHoldSmileAmount(now);
+    int mwReact = iround(faceNow.mouthW + 4.0f * holdSmile);
     float mhEff = 2.0f + (faceNow.mouthH - 2.0f) * gMorph;
     float curveReact = faceNow.mouthCurve * gMorph;
+    if (holdSmile > 0.01f) {
+      float targetCurve = fmaxf(curveReact, 0.55f);
+      curveReact += (targetCurve - curveReact) * holdSmile;
+    }
+    // HI12: small hysteresis band (0.22..0.34) prevents style chatter around 0.28
+    static bool s_morphStyleActive = false;
+    if (gMorph >= 0.34f)
+      s_morphStyleActive = true;
+    else if (gMorph <= 0.22f)
+      s_morphStyleActive = false;
     uint8_t styleDraw =
-        (gMorph < 0.28f) ? (uint8_t)MOUTH_NORMAL : faceNow.mouthStyle;
+        s_morphStyleActive ? faceNow.mouthStyle : (uint8_t)MOUTH_NORMAL;
     drawMouthShape(mxMouth, myBase + iround(faceNow.mouthY), mwReact,
                    iround(mhEff), curveReact, styleDraw);
   }

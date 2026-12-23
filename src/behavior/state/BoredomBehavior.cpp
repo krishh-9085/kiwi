@@ -13,6 +13,7 @@
 #include "config/NetworkConfig.h"
 #include "config/HardwareConfig.h"
 #include "face/FaceEngine.h"
+#include "games/GamesMenu.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/touch/TouchController.h"
 #include "memory/MemoryService.h"
@@ -50,26 +51,33 @@ static bool s_pendingGiggleHappy = false;
 static uint32_t s_giggleHappyAt = 0;
 
 static uint32_t computeBoredomIntervalMs(uint8_t unansweredCount) {
-  int mins = (boredomMinutes < 1) ? 1 : boredomMinutes;
-  uint32_t baseMs = (uint32_t)mins * 60000UL;
+  // F55: clamp mins BEFORE multiplying to prevent uint32_t overflow
+  int mins = boredomMinutes;
+  if (mins < 1)
+    mins = 1;
+  if (mins > 30)
+    mins = 30;
+  uint64_t baseMs = (uint64_t)mins * 60000ULL;
   // Gently stretch intervals when nobody responds so Kiwi avoids repeating
   // itself or wasting API calls in an empty room (1x -> 1.5x -> 2x -> 3x).
-  uint32_t scaledMs = baseMs;
+  uint64_t scaledMs = baseMs;
   if (unansweredCount == 1) {
-    scaledMs = baseMs + (baseMs / 2);
+    scaledMs = baseMs + (baseMs / 2ULL);
   } else if (unansweredCount == 2) {
-    scaledMs = baseMs * 2UL;
+    scaledMs = baseMs * 2ULL;
   } else if (unansweredCount >= 3) {
-    scaledMs = baseMs * 3UL;
+    scaledMs = baseMs * 3ULL;
   }
   if (scaledMs > MAX_BACKOFF_INTERVAL_MS) {
     scaledMs = MAX_BACKOFF_INTERVAL_MS;
   }
-  uint32_t jitter = scaledMs / 5;
-  if (jitter < 5000) {
-    jitter = 5000;
+  uint32_t jitter = (uint32_t)(scaledMs / 5ULL);
+  if (jitter < 5000U) {
+    jitter = 5000U;
   }
-  uint32_t lo = (scaledMs > jitter / 2) ? (scaledMs - jitter / 2) : scaledMs;
+  uint32_t lo = ((uint32_t)scaledMs > jitter / 2U)
+                    ? ((uint32_t)scaledMs - jitter / 2U)
+                    : (uint32_t)scaledMs;
   uint32_t computed = lo + (uint32_t)random(0, (long)jitter);
   if (computed > MAX_BACKOFF_INTERVAL_MS) {
     computed = MAX_BACKOFF_INTERVAL_MS;
@@ -182,7 +190,7 @@ static String buildDynamicIdlePrompt() {
   friends.trim();
 
   bool hasMemories = (kiwiMemory.memoryCount > 0);
-  bool hasRecentChat = (chatHistoryCount > 0);
+  bool hasRecentChat = (getConversationHistoryCount() > 0);
 
   // Rotating Theme Seed (Grounded, witty, human-like desk companion moments)
   static const char *const THEMES[] = {
@@ -245,9 +253,12 @@ static String buildDynamicIdlePrompt() {
     prompt += '\n';
   }
   if (hasRecentChat && (themeIdx == 0 || random(0, 100) < 35)) {
-    const ChatTurn &lastTurn = chatHistory[chatHistoryCount - 1];
-    String lastQ = String(lastTurn.question.c_str());
-    String lastA = String(lastTurn.answer.c_str());
+    ChatTurnSnapshot lastSnap;
+    String lastQ, lastA;
+    if (snapshotRecentChatHistory(&lastSnap, 1, 1400U, "") > 0) {
+      lastQ = lastSnap.question;
+      lastA = lastSnap.answer;
+    }
     lastQ.trim();
     lastA.trim();
     if (lastQ.length() > 90) lastQ = lastQ.substring(0, 90) + "...";
@@ -320,6 +331,8 @@ static bool finalizeIdleSpeechExit(bool cancelled) {
 // Autonomous Boredom Checker
 // ------------------------------------------------------------
 void checkAutonomousBoredom() {
+  if (gamesIsActive())
+    return;
   uint32_t now = millis();
   if (s_pendingGiggleHappy) {
     if (!boredomEnabled || inCircadianSleep || manualSleep || busyProcessing ||
@@ -380,6 +393,9 @@ void checkAutonomousBoredom() {
   uint32_t dtAccum = (uint32_t)(now - s_lastBoredomAccumAt);
   if (dtAccum >= 1000UL) {
     s_lastBoredomAccumAt = now;
+    // F55: cap single-tick accumulation to 5s so long speech/games never trigger instant boredom
+    if (dtAccum > 5000UL)
+      dtAccum = 5000UL;
     uint32_t iv = (nextBoredomInterval > 1000UL) ? nextBoredomInterval : 60000UL;
     uint32_t step = (uint32_t)(((uint64_t)dtAccum * 65535ULL) / iv);
     if (step == 0)
@@ -402,12 +418,15 @@ void checkAutonomousBoredom() {
 
     // Prioritize pending life follow-up question when online & TTS-ready
     bool ttsReady = isTtsKeyConfigured(false);
+    static uint8_t s_followUpSkipTries = 0;
     if (hasPendingFollowUp()) {
       if (WiFi.status() == WL_CONNECTED && speakerVolume > 0 && ttsReady) {
+        s_followUpSkipTries = 0;
         String q = kiwiMemory.pendingFollowUp;
         q.trim();
         if (q.length() > 0) {
-          Serial.printf("[MEMORY] Triggering pending life follow-up: %s\n", q.c_str());
+          Serial.printf("[MEMORY] Triggering pending life follow-up (len=%u)\n",
+                        (unsigned)q.length());
           busyProcessing = true;
           cancelRequest = false;
           robotStateDesc = "Checking in...";
@@ -428,7 +447,17 @@ void checkAutonomousBoredom() {
           finalizeIdleSpeechExit(wasCancelled);
           return;
         }
+      } else {
+        // Item 0 (F56 gap 1): expire pending follow-up after 3 offline/muted idle intervals
+        s_followUpSkipTries++;
+        if (s_followUpSkipTries >= 3) {
+          s_followUpSkipTries = 0;
+          popPendingFollowUp();
+          Serial.println("[MEMORY] WARN: dropped stale pending follow-up after 3 skipped intervals");
+        }
       }
+    } else {
+      s_followUpSkipTries = 0;
     }
 
     BOREDOM_LOG("[IDLE] Boredom %d mins (unanswered=%u, next ~%.1f min)\n",
@@ -487,20 +516,26 @@ void checkAutonomousBoredom() {
       Serial.printf("[BOREDOM LLM] Kiwi: %s\n", thought.c_str());
       addTerminalLog("[IDLE BANTER] Kiwi: \"" + thought + "\"");
 
-      String cleanThought = stripRobotTags(thought);
-      cleanThought.trim();
-      // Keep boredom remark punchy and complete (1 full sentence, never trailing off)
-      int endPos = -1;
-      for (int i = 0; i < (int)cleanThought.length(); i++) {
-        char c = cleanThought[i];
+      // Item 0 (F56 gap 2): keep tags in the spoken first sentence so actions on it fire,
+      // while unspoken tail tags are excluded before parseAndExecuteActions().
+      int rawEndPos = -1;
+      for (int i = 0; i < (int)thought.length(); i++) {
+        char c = thought[i];
         if ((c == '.' || c == '!' || c == '?') && i >= 12) {
-          endPos = i;
+          // Include any trailing [...] tag immediately attached before punctuation? keep full first sentence
+          rawEndPos = i;
           break;
         }
       }
-      if (endPos > 0 && endPos + 1 < (int)cleanThought.length()) {
-        cleanThought = cleanThought.substring(0, endPos + 1);
-      }
+      String firstThoughtWithTags = (rawEndPos > 0 && rawEndPos + 1 < (int)thought.length())
+                                        ? thought.substring(0, rawEndPos + 1)
+                                        : thought;
+      // Preserve any leading [ACTION:...] right before first sentence (already in firstThoughtWithTags)
+      // Parse actions ONLY on this spoken portion (tags intact), then strip tags for speech.
+      String cleanThought = firstThoughtWithTags;
+      parseAndExecuteActions(cleanThought, true, ACT_SRC_BOREDOM);
+      cleanThought = stripRobotTags(cleanThought);
+      cleanThought.trim();
       struct tm bTi;
       int bHour = (timeSynced && getLocalTime(&bTi, 5)) ? bTi.tm_hour : -1;
       if (cleanThought.length() == 0 ||
@@ -513,8 +548,6 @@ void checkAutonomousBoredom() {
         executePhysicalQuirk(true);
         return;
       }
-
-      parseAndExecuteActions(thought, true, ACT_SRC_BOREDOM);
 
       if (returnIdleAt == 0 || (int32_t)(millis() - returnIdleAt) >= 0 ||
           currentEmotion == EMOTION_THINKING) {

@@ -2,7 +2,7 @@
 #include "core/CoreTypes.h"
 #include <Arduino.h>
 
-String escJson(String s);
+String escJson(const String &s);
 void invalidateStatusCache();
 bool tryParseEyeSkinArg(const String &raw, EyeSkin &outSkin);
 EyeSkin parseEyeSkinArg(const String &raw);

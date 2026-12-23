@@ -11,7 +11,7 @@
 #include "face/core/Noise1D.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/wakeword/SoundLevel.h"
-#include "hardware/touch/TouchController.h"
+#include "ai/stt/AiSttService.h"
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <math.h>
@@ -183,50 +183,6 @@ void drawSleepingFace(uint32_t now) {
 
 // ---------------------------------------------------------------------------
 
-void drawDizzySpiral(int cx, int cy, int maxR, uint32_t now,
-                            bool reverse) {
-  const uint32_t spinPeriod = 449UL;
-  float spin = (float)(now % spinPeriod) / (float)spinPeriod;
-  if (reverse)
-    spin = -spin;
-  int prevX = cx, prevY = cy;
-  const int STEPS = 42;
-  for (int i = 1; i <= STEPS; i++) {
-    float frac = (float)i / (float)STEPS;
-    float turns = frac * 2.15f + spin;
-    float rad = 1.5f + frac * (float)(maxR - 1);
-    int px = cx + iround(fastSinNorm(turns + 0.25f) * rad);
-    int py = cy + iround(fastSinNorm(turns) * rad);
-    display.drawLine(prevX, prevY, px, py, SSD1306_WHITE);
-    display.drawLine(prevX + 1, prevY, px + 1, py, SSD1306_WHITE);
-    display.drawLine(prevX, prevY + 1, px, py + 1, SSD1306_WHITE);
-    prevX = px;
-    prevY = py;
-  }
-}
-
-static void drawThickRoundLine(int x0, int y0, int x1, int y1, int rad) {
-  if (rad <= 0) {
-    display.drawLine(x0, y0, x1, y1, SSD1306_WHITE);
-    return;
-  }
-  const int r2 = rad * rad;
-  for (int dy = -rad; dy <= rad; dy++) {
-    for (int dx = -rad; dx <= rad; dx++) {
-      if (dx * dx + dy * dy <= r2) {
-        display.drawLine(x0 + dx, y0 + dy, x1 + dx, y1 + dy, SSD1306_WHITE);
-      }
-    }
-  }
-}
-
-void drawDeadKoEye(int cx, int cy, int w, int h) {
-  int rx = maxI(4, minI(w / 2 - 1, (w * 42) / 100));
-  int ry = maxI(4, minI(h / 2 - 1, (h * 42) / 100));
-  drawThickRoundLine(cx - rx, cy - ry, cx + rx, cy + ry, 2);
-  drawThickRoundLine(cx - rx, cy + ry, cx + rx, cy - ry, 2);
-}
-
 void drawCoolSunglasses(int cxL, int cyL, int cxR, int cyR, int wL,
                                int wR, int hL, int hR, uint32_t now) {
   int lw = maxI(16, wL);
@@ -297,27 +253,90 @@ void renderEmotionBadges(const FaceRenderState &rs,
                                 int eyeLeftOuter, int eyeRightOuter,
                                 int eyeTopL, int eyeTopR, float cheekL,
                                 float cheekR, float soundLevel, uint32_t now) {
-  if (rs.emotion == EMOTION_LISTENING) {
+  {
     // -----------------------------------------------------------------------
     // MINIMAL & MODERN VOICE DOTS (Google / Siri / ChatGPT style):
-    // 4 smooth rounded glowing capsules reacting to live microphone energy!
+    // 4 smooth rounded capsules anchored to mouth (mx, myBase), calm in
+    // silence, sqrt perceptual curve, continuous dt phase, smooth in/out.
     // -----------------------------------------------------------------------
-    const int centerY = 53;
-    float liveMic = fmaxf(soundLevel, soundLevelGetListening());
-    bool locked = soundLevelIsSpeechLocked();
-    float t = (float)(now % 100000UL) / (locked ? 95.0f : 150.0f);
-    float liveSnd = clampf(liveMic * 12.0f, locked ? 1.5f : 0.0f, 10.0f);
+    static uint32_t s_listenLastAt = 0;
+    static float s_listenPhase = 0.0f;
+    static float s_listenBreathPhase = 0.0f;
+    static float s_listenSpeed = 9.0f;
+    static float s_listenLevel = 0.0f;
+    static float s_listenScale = 0.0f;
 
-    const int dotX[4] = {50, 58, 66, 74};
-    for (int i = 0; i < 4; i++) {
-      float phase = (float)i * 0.85f;
-      float wave = 0.5f + 0.5f * sinf(t * 3.6f - phase);
-      int dotH = 4 + iround(wave * (3.0f + liveSnd));
-      if (dotH > 16)
-        dotH = 16;
-      int rx = dotX[i];
-      int ry = centerY - dotH / 2;
-      display.fillRoundRect(rx, ry, 4, dotH, 2, SSD1306_WHITE);
+    float dt = (s_listenLastAt == 0)
+                   ? 0.016f
+                   : clampf((float)(now - s_listenLastAt) * 0.001f, 0.001f, 0.08f);
+    s_listenLastAt = now;
+
+    bool isListening = (rs.emotion == EMOTION_LISTENING);
+    if (isListening) {
+      // Scale in over ~90ms
+      s_listenScale = clampf(s_listenScale + dt / 0.090f, 0.0f, 1.0f);
+    } else {
+      // Shrink out over ~120ms into mouth before disappearing
+      s_listenScale = clampf(s_listenScale - dt / 0.120f, 0.0f, 1.0f);
+    }
+
+    if (s_listenScale > 0.01f) {
+      bool connecting = isListening && sttConnecting.load();
+      float liveMic = isListening ? fmaxf(soundLevel, soundLevelGetListening()) : 0.0f;
+      bool locked = isListening && soundLevelIsSpeechLocked();
+
+      // Perceptual sqrt curve: normal ~13px, loud reaches 16px cap, quiet clearly moves
+      float targetLvl = 12.0f * sqrtf(clampf(liveMic * 2.2f, 0.0f, 1.0f));
+      if (!locked) {
+        targetLvl *= 0.65f;
+      }
+      // Keep dots visibly travelling during cold STT TLS handshake instead of level 0
+      if (connecting && targetLvl < 4.2f) {
+        targetLvl = 4.2f; // ~0.35 of full (12.0f) connecting wave
+      }
+
+      // Time-based asymmetric smoothing: attack ~35ms, decay ~80ms
+      float tau = (targetLvl > s_listenLevel) ? 0.035f : 0.080f;
+      float alpha = 1.0f - expf(-dt / tau);
+      s_listenLevel += (targetLvl - s_listenLevel) * alpha;
+      if (s_listenLevel < 0.02f) {
+        s_listenLevel = 0.0f;
+      }
+
+      // Continuous phase accumulation (no phase jump on lock toggle)
+      float targetSpeed = locked ? 11.0f : 9.0f;
+      s_listenSpeed += (targetSpeed - s_listenSpeed) * (1.0f - expf(-dt / 0.080f));
+      s_listenPhase += dt * s_listenSpeed;
+      if (s_listenPhase > 628.3185f) {
+        s_listenPhase -= 628.3185f;
+      }
+      // Gentle ~2s breathing phase for calm silence
+      s_listenBreathPhase += dt * 3.1415926f;
+      if (s_listenBreathPhase > 628.3185f) {
+        s_listenBreathPhase -= 628.3185f;
+      }
+
+      static const int kDotOffX[4] = {-14, -6, 2, 10};
+      static const float kDotWeight[4] = {0.75f, 1.00f, 1.00f, 0.75f};
+      const int anchorY = myBase + 3;
+      const float breath = 0.5f + 0.5f * sinf(s_listenBreathPhase); // 0..1 over ~2s
+
+      for (int i = 0; i < 4; i++) {
+        float wave = 0.5f + 0.5f * sinf(s_listenPhase - (float)i * 1.05f);
+        float amp = s_listenLevel * kDotWeight[i];
+        float rawH = 3.5f + (s_listenLevel < 0.35f ? breath * 1.0f : (0.30f + 0.70f * wave) * amp);
+        int dotH = iround(rawH * s_listenScale);
+        if (dotH < 1)
+          continue;
+        if (dotH > 16)
+          dotH = 16;
+        int rx = mx + kDotOffX[i];
+        int ry = anchorY - dotH / 2;
+        display.fillRoundRect(rx, ry, 4, dotH, 2, SSD1306_WHITE);
+      }
+    } else if (!isListening) {
+      s_listenLevel = 0.0f;
+      s_listenSpeed = 9.0f;
     }
   }
 
@@ -346,60 +365,6 @@ void renderEmotionBadges(const FaceRenderState &rs,
     }
     return true;
   };
-
-  if (rs.emotion == EMOTION_THINKING) {
-    auto drawThoughtTrail = [&](bool onLeft, bool brightTip) {
-      float p = (float)(now % 1200UL) / 1200.0f;
-      if (onLeft) {
-        int bx = minI(10, maxI(7, eyeLeftOuter - 3));
-        if (p > 0.15f && bx + 1 < eyeLeftOuter)
-          display.fillCircle(bx, 13, 1, SSD1306_WHITE);
-        if (p > 0.45f)
-          display.fillCircle(maxI(5, bx - 2), 9, 2, SSD1306_WHITE);
-        if (p > 0.72f) {
-          int b3x = maxI(3, bx - 6);
-          display.fillCircle(b3x, 4, 3, SSD1306_WHITE);
-          if (!brightTip)
-            display.drawPixel(b3x + 1, 3, SSD1306_BLACK);
-        }
-      } else {
-        int bx = maxI(117, minI(120, eyeRightOuter + 3));
-        if (p > 0.15f && bx - 1 > eyeRightOuter)
-          display.fillCircle(bx, 13, 1, SSD1306_WHITE);
-        if (p > 0.45f)
-          display.fillCircle(minI(122, bx + 2), 9, 2, SSD1306_WHITE);
-        if (p > 0.72f) {
-          int b3x = minI(124, bx + 6);
-          display.fillCircle(b3x, 4, 3, SSD1306_WHITE);
-          if (!brightTip)
-            display.drawPixel(b3x - 1, 3, SSD1306_BLACK);
-        }
-      }
-    };
-
-    switch (rs.thinkMood) {
-    case THINK_CURIOUS_LEFT:
-    case THINK_PUZZLED_TILT:
-      drawThoughtTrail(true, false);
-      break;
-    case THINK_DEEP_CALCULATE: {
-      int active = (int)((now / 360UL) % 3);
-      for (int i = 0; i < 3; i++) {
-        display.fillCircle(57 + i * 7, 4, (i == active) ? 2 : 1,
-                           SSD1306_WHITE);
-      }
-      break;
-    }
-    case THINK_AHA_BREW:
-      drawThoughtTrail(false, true);
-      break;
-    case THINK_RECALL_SKY:
-    case THINK_QUIZZICAL_RIGHT:
-    default:
-      drawThoughtTrail(false, false);
-      break;
-    }
-  }
 
   if (rs.emotion == EMOTION_EVIL) {
     int baseL = maxI(9, eyeTopL - 1);
@@ -524,13 +489,5 @@ void renderEmotionBadges(const FaceRenderState &rs,
   }
 
   drawFlourishAt(now, rs);
-
-  float holdProg = getTopTouchHoldProgress();
-  if (holdProg > 0.01f) {
-    int bw = maxI(4, iround(60.0f * clampf(holdProg, 0.0f, 1.0f)));
-    display.fillRect(32, 59, 64, 5, SSD1306_BLACK);
-    display.drawRoundRect(33, 60, 62, 4, 1, SSD1306_WHITE);
-    display.fillRect(34, 61, bw, 2, SSD1306_WHITE);
-  }
 }
 

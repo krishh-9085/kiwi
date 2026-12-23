@@ -126,8 +126,6 @@ export default function DesktopHome({
               question={status?.question}
               answer={status?.answer}
               history={status?.history}
-              repeatReady={status?.repeatReady}
-              onRepeat={controls.handleRepeatReply}
               onClear={controls.handleClearConversation}
               extraStyle={{ marginBottom: '12px' }}
             />

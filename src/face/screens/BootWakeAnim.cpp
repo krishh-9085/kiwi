@@ -20,7 +20,103 @@ static EyeSkin wakeSkin = SKIN_KIWI;
 static bool wakeShowMouth = true;
 static bool s_bootShortMode = false;
 static bool s_bootReducedMode = false;
-static bool s_yawnTonePlayed = false;
+static bool s_bootSoundAllowed = true;
+static uint8_t s_bootCueFiredMask = 0;
+
+// 0 = Variant A (default), 1 = Variant B
+static constexpr uint8_t BOOT_SOUND_VARIANT = 0;
+
+struct BootSoundCue {
+  uint32_t tMs;
+  Tone tone;
+  bool isYawn;
+};
+
+// Variant A — repeat boot (3.2s)
+static const BootSoundCue kBootCuesARepeat[] = {
+    {450UL, {523.0f, 200, 0.0f, SHAPE_BELL, 0.0f, 0.0f, 0.28f, 1}, false},
+    {1050UL, {659.0f, 180, 0.0f, SHAPE_BELL, 0.0f, 0.0f, 0.26f, 1}, false},
+    {1500UL, {340.0f, 320, 540.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.26f, 2}, true},
+    {1820UL, {540.0f, 280, 320.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.28f, 1}, true},
+    {2150UL, {523.0f, 300, 784.0f, SHAPE_CHIRP, 0.0f, 0.0f, 0.30f, 1}, false},
+    {2550UL, {880.0f, 140, 0.0f, SHAPE_BELL, 0.0f, 0.0f, 0.30f, 1}, false},
+    {2750UL, {1046.0f, 340, 0.0f, SHAPE_BELL, 0.0f, 0.0f, 0.32f, 1}, false},
+};
+
+// Variant A — full first boot (4.8s)
+static const BootSoundCue kBootCuesAFull[] = {
+    {900UL, {523.0f, 200, 0.0f, SHAPE_BELL, 0.0f, 0.0f, 0.28f, 1}, false},
+    {2050UL, {659.0f, 180, 0.0f, SHAPE_BELL, 0.0f, 0.0f, 0.26f, 1}, false},
+    {2600UL, {340.0f, 420, 540.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.26f, 2}, true},
+    {3020UL, {540.0f, 380, 320.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.28f, 1}, true},
+    {3600UL, {523.0f, 300, 784.0f, SHAPE_CHIRP, 0.0f, 0.0f, 0.30f, 1}, false},
+    {4200UL, {880.0f, 140, 0.0f, SHAPE_BELL, 0.0f, 0.0f, 0.30f, 1}, false},
+    {4420UL, {1046.0f, 340, 0.0f, SHAPE_BELL, 0.0f, 0.0f, 0.32f, 1}, false},
+};
+
+// Variant A — reduced (0.8s)
+static const BootSoundCue kBootCuesAReduced[] = {
+    {100UL, {523.0f, 160, 0.0f, SHAPE_BELL, 0.0f, 0.0f, 0.25f, 1}, false},
+    {340UL, {784.0f, 300, 0.0f, SHAPE_BELL, 0.0f, 0.0f, 0.28f, 1}, false},
+};
+
+#if BOOT_SOUND_VARIANT == 1
+// Variant B — repeat boot (3.2s)
+static const BootSoundCue kBootCuesBRepeat[] = {
+    {350UL, {500.0f, 300, 850.0f, SHAPE_BREATH, 0.0f, 0.0f, 0.18f, 2}, false},
+    {700UL, {392.0f, 350, 466.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.16f, 2}, false},
+    {1150UL, {466.0f, 250, 392.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.14f, 1}, false},
+    {1500UL, {650.0f, 280, 1150.0f, SHAPE_BREATH, 0.0f, 0.0f, 0.28f, 2}, true},
+    {1780UL, {310.0f, 320, 500.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.24f, 2}, true},
+    {2100UL, {500.0f, 380, 280.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.24f, 1}, true},
+    {2550UL, {659.0f, 220, 880.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.20f, 1}, false},
+    {2850UL, {880.0f, 300, 0.0f, SHAPE_BELL, 0.0f, 0.0f, 0.18f, 1}, false},
+};
+
+// Variant B — full first boot (4.8s)
+static const BootSoundCue kBootCuesBFull[] = {
+    {800UL, {500.0f, 300, 850.0f, SHAPE_BREATH, 0.0f, 0.0f, 0.18f, 2}, false},
+    {1500UL, {392.0f, 350, 466.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.16f, 2}, false},
+    {2250UL, {466.0f, 250, 392.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.14f, 1}, false},
+    {2600UL, {650.0f, 280, 1150.0f, SHAPE_BREATH, 0.0f, 0.0f, 0.28f, 2}, true},
+    {2920UL, {310.0f, 320, 500.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.24f, 2}, true},
+    {3350UL, {500.0f, 380, 280.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.24f, 1}, true},
+    {4200UL, {659.0f, 220, 880.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.20f, 1}, false},
+    {4500UL, {880.0f, 300, 0.0f, SHAPE_BELL, 0.0f, 0.0f, 0.18f, 1}, false},
+};
+
+// Variant B — reduced (0.8s)
+static const BootSoundCue kBootCuesBReduced[] = {
+    {80UL, {600.0f, 260, 900.0f, SHAPE_BREATH, 0.0f, 0.0f, 0.14f, 2}, false},
+    {380UL, {440.0f, 320, 587.0f, SHAPE_WARM_VOCAL, 0.0f, 0.0f, 0.18f, 1}, false},
+};
+#endif
+
+static void getActiveBootCues(const BootSoundCue *&outCues, size_t &outCount) {
+#if BOOT_SOUND_VARIANT == 1
+    if (s_bootReducedMode) {
+      outCues = kBootCuesBReduced;
+      outCount = sizeof(kBootCuesBReduced) / sizeof(kBootCuesBReduced[0]);
+    } else if (s_bootShortMode) {
+      outCues = kBootCuesBRepeat;
+      outCount = sizeof(kBootCuesBRepeat) / sizeof(kBootCuesBRepeat[0]);
+    } else {
+      outCues = kBootCuesBFull;
+      outCount = sizeof(kBootCuesBFull) / sizeof(kBootCuesBFull[0]);
+    }
+#else
+    if (s_bootReducedMode) {
+      outCues = kBootCuesAReduced;
+      outCount = sizeof(kBootCuesAReduced) / sizeof(kBootCuesAReduced[0]);
+    } else if (s_bootShortMode) {
+      outCues = kBootCuesARepeat;
+      outCount = sizeof(kBootCuesARepeat) / sizeof(kBootCuesARepeat[0]);
+    } else {
+      outCues = kBootCuesAFull;
+      outCount = sizeof(kBootCuesAFull) / sizeof(kBootCuesAFull[0]);
+    }
+#endif
+}
 
 enum WakeEase : uint8_t { EASE_LINEAR = 0, EASE_IN_OUT = 1, EASE_OUT = 2 };
 
@@ -115,7 +211,11 @@ void bootWakeStart() {
   s_bootReducedMode = reducedMotionEnabled.load();
   s_lastDrawAt = 0;
   s_lastFrameSig = 0;
-  s_yawnTonePlayed = false;
+  s_bootCueFiredMask = 0;
+  extern bool suppressBootGreeting;
+  extern bool wakeFromDeepSleepWakeAnim;
+  s_bootSoundAllowed = !(inCircadianSleep || manualSleep ||
+                         suppressBootGreeting || wakeFromDeepSleepWakeAnim);
 
   // Play full choreography on very first boot, then concise version on subsequent reboots
   Preferences prefs;
@@ -145,6 +245,9 @@ bool bootWakeDone() { return (bootState == BootWakeState::Done); }
 
 void bootWakeForceDone() {
   bootState = BootWakeState::Done;
+  s_bootCueFiredMask = 0xFF;
+  cancelScheduledSounds();
+  toneFadeOut(40);
   rgbLedClearOverride();
 }
 
@@ -167,12 +270,25 @@ static void drawBootFrame(Adafruit_SSD1306 &d, uint32_t t, bool &outSkipped) {
     }
   }
 
-  // Soft low-volume yawn chirp at yawn peak (first boot full mode only)
-  if (!s_bootReducedMode && !s_bootShortMode && !s_yawnTonePlayed && t >= 2650UL) {
-    s_yawnTonePlayed = true;
-    if (yawnSound && speakerVolume > 0 && !isTonePlaying()) {
-      static const Tone kSoftWakeYawn[] = {{420, 90}, {520, 110}, {380, 140}};
-      playToneQueue(kSoftWakeYawn, 3, false, 0.25f);
+  // Animation-synced boot sound cues (fire once on threshold; skip if busy, never queue late)
+  if (s_bootSoundAllowed && speakerVolume > 0 && txHandle != nullptr) {
+    const BootSoundCue *cues = nullptr;
+    size_t cueCount = 0;
+    getActiveBootCues(cues, cueCount);
+    bool nightCap = inCircadianSleep || manualSleep;
+    float gainScale = nightCap ? 0.35f : 0.50f;
+    for (size_t i = 0; i < cueCount && i < 8; i++) {
+      uint8_t bit = (uint8_t)(1U << i);
+      if ((s_bootCueFiredMask & bit) == 0 && t >= cues[i].tMs) {
+        s_bootCueFiredMask |= bit;
+        if (cues[i].isYawn && !yawnSound)
+          continue;
+        if (!isTonePlaying()) {
+          playToneQueue(&cues[i].tone, 1, false, gainScale);
+          Serial.printf("[BOOT_SND] t=%lu cue=%u\n", (unsigned long)t,
+                        (unsigned)i);
+        }
+      }
     }
   }
 

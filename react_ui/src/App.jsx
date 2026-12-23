@@ -11,7 +11,7 @@ import MobileBottomDock from './components/MobileBottomDock'
 import Toast from './components/Toast'
 import KiwiLogo from './components/KiwiLogo'
 import ThemeToggle from './components/ThemeToggle'
-import { RotateCw } from './components/Icons'
+import { Power } from './components/Icons'
 
 class TabErrorBoundary extends React.Component {
   constructor(props) {
@@ -128,20 +128,27 @@ export default function App() {
   const [connected, setConnected] = useState(false)
   const [toastMessage, setToastMessage] = useState(null)
   const [rebooting, setRebooting] = useState(false)
+  const [rebootBootId, setRebootBootId] = useState(null)
+  const [rebootUptimeMs, setRebootUptimeMs] = useState(null)
   const [rebootMessage, setRebootMessage] = useState('')
   const [localRecording, setLocalRecording] = useState(false)
-  const [refreshing, setRefreshing] = useState(false)
+  const [restartConfirm, setRestartConfirm] = useState(false)
   const toastTimerRef = useRef(null)
   const statusInFlightRef = useRef(false)
   const fastPollUntilRef = useRef(0)
   const pollFastRef = useRef(false)
   const triggerNextPollRef = useRef(null)
   const localRecordingTimerRef = useRef(null)
-  const refreshTimerRef = useRef(null)
+  const restartTimerRef = useRef(null)
   const actionSeqRef = useRef(0)
   const prevConnectedRef = useRef(false)
   const csrfTokenRef = useRef('')
   const manualOtaActiveRef = useRef(false)
+  const rebootingRef = useRef(false)
+
+  useEffect(() => {
+    rebootingRef.current = rebooting
+  }, [rebooting])
 
   const isMicRecording = localRecording || Boolean(
     status?.busy && (
@@ -166,7 +173,7 @@ export default function App() {
   useEffect(() => () => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
     if (localRecordingTimerRef.current) clearTimeout(localRecordingTimerRef.current)
-    if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
+    if (restartTimerRef.current) clearTimeout(restartTimerRef.current)
   }, [])
 
   const showToast = useCallback((msg) => {
@@ -305,7 +312,7 @@ export default function App() {
 
     const tickPoll = async () => {
       if (cancelled || document.hidden) return
-      if (!manualOtaActiveRef.current) {
+      if (!manualOtaActiveRef.current && !rebootingRef.current) {
         await fetchStatus()
       }
       scheduleNext()
@@ -645,6 +652,8 @@ export default function App() {
         throw new Error(data.error || 'Settings rejected by device')
       }
       if (data?.reboot) {
+        setRebootBootId(status?.bootId ?? null)
+        setRebootUptimeMs(status?.uptimeMs ?? null)
         setRebootMessage(data.message || 'Settings saved. Kiwi is restarting...')
         setRebooting(true)
       } else {
@@ -654,6 +663,8 @@ export default function App() {
       const isDisconnect =
         err?.name === 'TypeError' || err?.name === 'AbortError' || err?.name === 'TimeoutError'
       if (expectsReboot && isDisconnect) {
+        setRebootBootId(status?.bootId ?? null)
+        setRebootUptimeMs(status?.uptimeMs ?? null)
         setRebootMessage('Network settings sent! Kiwi is restarting to apply changes...')
         setRebooting(true)
         return
@@ -663,17 +674,50 @@ export default function App() {
   }
 
   const handleRefreshTelemetry = async () => {
-    setRefreshing(true)
     try {
       const results = await Promise.allSettled([fetchStatus(), fetchConfig()])
       const okCount = results.filter((r) => r.status === 'fulfilled' && r.value).length
       showToast(okCount> 0 ? 'Telemetry refreshed!' : 'Could not reach Kiwi — device offline')
-    } finally {
-      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
-      refreshTimerRef.current = setTimeout(() => {
-        setRefreshing(false)
-        refreshTimerRef.current = null
-      }, 600)
+    } catch {
+      showToast('Could not reach Kiwi — device offline')
+    }
+  }
+
+  const handleRestartKiwi = async () => {
+    if (!restartConfirm) {
+      setRestartConfirm(true)
+      showToast('Tap again to restart Kiwi')
+      if (restartTimerRef.current) clearTimeout(restartTimerRef.current)
+      restartTimerRef.current = setTimeout(() => {
+        setRestartConfirm(false)
+        restartTimerRef.current = null
+      }, 4500)
+      return
+    }
+    if (restartTimerRef.current) {
+      clearTimeout(restartTimerRef.current)
+      restartTimerRef.current = null
+    }
+    setRestartConfirm(false)
+    // Open RebootOverlay immediately without waiting for response (connection drops during restart)
+    setRebootBootId(status?.bootId ?? null)
+    setRebootUptimeMs(status?.uptimeMs ?? null)
+    setRebootMessage('Kiwi is restarting...')
+    setRebooting(true)
+    try {
+      const res = await triggerAction('/do?restart=1')
+      if (res && res.ok === false && (res.status === 409 || res.status === 429 || res.status === 403)) {
+        setRebooting(false)
+        const errMsg =
+          res.status === 409
+            ? (res.error || 'Restart blocked while OTA update is active')
+            : res.status === 429
+              ? (res.error || 'Rate limited — please try restarting again')
+              : (res.error || 'CSRF check failed — reload portal and retry')
+        showToast(errMsg)
+      }
+    } catch {
+      // Expected disconnect/timeout during restart: keep overlay open
     }
   }
 
@@ -732,7 +776,8 @@ export default function App() {
             connected={connected}
             robotHost={robotHost}
             onSetRobotHost={saveRobotHost}
-            onRefresh={handleRefreshTelemetry}
+            onRestart={handleRestartKiwi}
+            restartConfirm={restartConfirm}
             theme={theme}
             onToggleTheme={toggleTheme}
           />
@@ -761,12 +806,13 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={handleRefreshTelemetry}
+                onClick={handleRestartKiwi}
                 className="mobile-icon-circle-btn"
-                aria-label="Refresh Telemetry"
-                title="Refresh telemetry"
+                aria-label={restartConfirm ? 'Tap again to restart' : 'Restart Kiwi'}
+                title={restartConfirm ? 'Tap again to restart' : 'Restart Kiwi'}
+                style={restartConfirm ? { borderColor: '#EF4444', color: '#EF4444', background: 'rgba(239,68,68,0.12)' } : undefined}
 >
-                <RotateCw size={15} className={refreshing ? 'spin-anim' : ''} />
+                <Power size={15} />
               </button>
             </div>
           </div>
@@ -821,6 +867,8 @@ export default function App() {
                   onUploadActiveChange={handleUploadActiveChange}
                   onRebootTriggered={(msg) => {
                     manualOtaActiveRef.current = false
+                    setRebootBootId(status?.bootId ?? null)
+                    setRebootUptimeMs(status?.uptimeMs ?? null)
                     setRebootMessage(msg || 'Firmware update complete! Kiwi is restarting...')
                     setRebooting(true)
                   }}
@@ -842,6 +890,8 @@ export default function App() {
         open={rebooting}
         message={rebootMessage}
         getBaseUrl={getBaseUrl}
+        initialBootId={rebootBootId}
+        initialUptimeMs={rebootUptimeMs}
         onClose={() => setRebooting(false)}
       />
       <Toast toast={toastMessage} onClose={() => setToastMessage(null)} />

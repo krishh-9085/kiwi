@@ -1,22 +1,28 @@
 #pragma once
 #include <Arduino.h>
+#include "core/PsramUtils.h"
+#include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 
 struct StreamSpeakerState {
-  static constexpr size_t kMaxPendingBytes = 4096;
-  bool firstSpoken = false;
-  bool ttsFailed = false;
-  bool streamActive = false;
-  String pending = "";
+  static constexpr size_t kMaxPendingBytes = 8192;
+  std::atomic<bool> firstSpoken{false};
+  std::atomic<bool> ttsFailed{false};
+  std::atomic<bool> streamActive{false};
+  PsramString pending;
   uint32_t questionStartedAt = 0;
-  bool anySpoken = false;
+  std::atomic<bool> anySpoken{false};
   bool heapDecided = false;
   bool heapOk = false;
-  bool ttsInProgress = false;
+  std::atomic<bool> ttsInProgress{false};
 
   void reset(uint32_t startedAt);
   void appendPending(const String &s);
+  void setPending(const String &s);
+  void clearPending();
+  String takePending();
+  size_t pendingLength() const;
 };
 
 extern StreamSpeakerState streamSpk;

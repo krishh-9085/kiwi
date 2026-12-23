@@ -17,7 +17,7 @@ export function useHomeControls(status, config, connected, isListeningProp, onMi
     : (config?.volume != null ? Math.round(config.volume / 5) * 5 : 70)
   const serverBright = status?.brightness != null
     ? Math.max(5, Math.round(status.brightness / 5) * 5)
-    : (config?.brightness != null ? Math.max(5, Math.round(config.brightness / 5) * 5) : 90)
+    : (config?.brightness != null ? Math.max(5, Math.round(config.brightness / 5) * 5) : 40)
   const serverNightBright = status?.nightBrightness != null
     ? Math.max(5, Math.round(status.nightBrightness / 5) * 5)
     : (config?.nightBrightness != null ? Math.max(5, Math.round(config.nightBrightness / 5) * 5) : 10)
@@ -335,11 +335,6 @@ export function useHomeControls(status, config, connected, isListeningProp, onMi
     handleFeedKiwi, handleApologizeKiwi, handleTriggerSnack,
     handleStartTimer, handleStopTimer, handlePersonalitySelect, handleSnooze,
     handleClearConversation: () => simpleAction('/do?e=clear', 'Device offline — could not clear chat', 'Started a fresh topic!'),
-    handleRepeatReply: async () => {
-      const res = await onTriggerAction('/do?repeat=1')
-      if (!res || res.ok === false) return onToast(res?.reason === 'empty' ? 'No cached reply to repeat yet' : 'Device offline — cannot replay')
-      onToast('Replaying last reply from PSRAM!')
-    },
     handleCircadianToggle: (checked) => simpleAction(`/do?circ_en=${checked ? '1' : '0'}`, 'Device offline — Sleep Schedule not changed', `Sleep Schedule ${checked ? 'Enabled' : 'Disabled'}`),
     handleCircStartChange: (val) => simpleAction(`/do?circ_start=${encodeURIComponent(val)}`, 'Device offline — Sleep time not updated', `Sleep time set to ${formatTime24To12(val)}`),
     handleCircEndChange: (val) => simpleAction(`/do?circ_end=${encodeURIComponent(val)}`, 'Device offline — Wake time not updated', `Wake time set to ${formatTime24To12(val)}`),

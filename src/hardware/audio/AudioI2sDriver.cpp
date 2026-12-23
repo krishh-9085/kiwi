@@ -3,7 +3,6 @@
 #include "config/HardwareConfig.h"
 #include "core/Timing.h"
 #include "hardware/wakeword/WakeWordEngine.h"
-#include "hardware/audio/shinchan_dance_audio.h"
 #include "power/PowerManager.h"
 #include <Preferences.h>
 #include <atomic>
@@ -212,11 +211,11 @@ static inline float levelAndLimitSpeechSample(float dspSample, float volGain) {
   // Smooth downward noise gate suppresses low-level cloud TTS compression hiss
   const bool whisperMode = s_spkWhisperMode.load(std::memory_order_relaxed);
   float noiseGateMul = 1.0f;
-  if (!whisperMode && s_inAgcEnv < 0.012f) {
+  if (!whisperMode && s_inAgcEnv < 0.008f) {
     if (s_inAgcEnv <= 0.003f) {
-      noiseGateMul = 0.15f;
+      noiseGateMul = 0.35f;
     } else {
-      noiseGateMul = 0.15f + 0.85f * ((s_inAgcEnv - 0.003f) / 0.009f);
+      noiseGateMul = 0.35f + 0.65f * ((s_inAgcEnv - 0.003f) / 0.005f);
     }
   }
 
@@ -260,27 +259,30 @@ static inline float levelAndLimitSpeechSample(float dspSample, float volGain) {
 #endif
 
 // Perceptual volume curve: speakerVolume 0..100 -> gain 0..SPEAKER_MAX_GAIN.
-// Cached so 16kHz speech/tone loops never recompute powf()/sqrtf() per sample.
+// Cached atomically so 16kHz speech/tone loops never race across tasks.
 float audioVolumeGain() {
-  static int s_lastVol = -1;
-  static float s_cachedGain = 0.0f;
+  static std::atomic<int> s_lastVol{-1};
+  static std::atomic<float> s_cachedGain{0.0f};
   int vol = speakerVolume;
-  if (vol != s_lastVol) {
-    s_lastVol = vol;
+  if (vol != s_lastVol.load(std::memory_order_acquire)) {
+    float g = 0.0f;
     if (vol <= 0) {
-      s_cachedGain = 0.0f;
+      g = 0.0f;
     } else if (vol >= 100) {
-      s_cachedGain = SPEAKER_MAX_GAIN;
+      g = SPEAKER_MAX_GAIN;
     } else {
       float v = (float)vol * 0.01f;
 #if SPEAKER_COIN_8OHM_1W
-      s_cachedGain = powf(v, 1.10f) * SPEAKER_MAX_GAIN;
+      g = powf(v, 1.10f) * SPEAKER_MAX_GAIN;
 #else
-      s_cachedGain = (v * sqrtf(v)) * SPEAKER_MAX_GAIN;
+      g = (v * sqrtf(v)) * SPEAKER_MAX_GAIN;
 #endif
     }
+    s_cachedGain.store(g, std::memory_order_release);
+    s_lastVol.store(vol, std::memory_order_release);
+    return g;
   }
-  return s_cachedGain;
+  return s_cachedGain.load(std::memory_order_acquire);
 }
 
 // ----------
@@ -409,7 +411,7 @@ bool startAudio() {
   ensureRxMutex();
   i2s_chan_config_t chan =
       I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-  chan.dma_desc_num = 6;   // 6 * 256 frames = 96 ms DMA ring (saves 40KB internal DMA SRAM vs 8x512)
+  chan.dma_desc_num = 8;   // 8 * 256 frames = 128 ms DMA ring (reduces mid-word drop risk)
   chan.dma_frame_num = 256;
   chan.auto_clear = true;
   if (i2s_new_channel(&chan, &txHandle, &rxHandle) != ESP_OK)
@@ -549,19 +551,22 @@ void detectMicSlot() {
 
   const size_t tmpSamples = AUDIO_FRAMES * 2;
   int32_t *tmp = (int32_t *)malloc(tmpSamples * sizeof(int32_t));
-  if (!tmp)
+  if (!tmp) {
+    Serial.println("[MIC] WARN: detectMicSlot malloc failed, keeping current slot");
     return;
+  }
   float pL = 0, pR = 0, oL = 0, oR = 0;
   double sumL = 0, sumR = 0;
   uint32_t seen = 0, counted = 0;
   uint32_t t0 = millis();
 
-  while (counted < SAMPLE_RATE / 4 && millis() - t0 < 900) {
+  // H5: bounded 450ms detection with short 60ms RX lock so wakeword/STT are not starved
+  while (counted < SAMPLE_RATE / 8 && (uint32_t)(millis() - t0) < 450UL) {
     size_t br = 0;
     esp_err_t readErr = ESP_FAIL;
-    if (audioRxLock(200)) {
+    if (audioRxLock(60)) {
       readErr = i2s_channel_read(rxHandle, tmp, tmpSamples * sizeof(int32_t),
-                                 &br, 200);
+                                 &br, 60);
       audioRxUnlock();
     }
     if (readErr != ESP_OK || br == 0)
@@ -597,17 +602,16 @@ void detectMicSlot() {
   float aR = (float)(sumR / counted);
   Serial.printf("[MIC] slot energy L=%.1f R=%.1f\n", aL, aR);
 
-  if (aL > 1.2f && aL > 1.5f * aR) {
+  // H5: symmetric thresholds so right-slot INMP441 mics lock cleanly too
+  if (aL > 2.0f && aL > 2.0f * aR) {
     setMicSlot(0, true, true);
     Serial.println("[MIC] Using LEFT slot 0 (locked & saved to NVS)");
-  } else if (aR > 5.0f && aR > 2.5f * aL) {
+  } else if (aR > 2.0f && aR > 2.0f * aL) {
     setMicSlot(1, true, true);
     Serial.println("[MIC] Using RIGHT slot 1 (locked & saved to NVS)");
   } else {
-    // INMP441 standard is GND -> Left channel (slot 0)
     setMicSlot(0, false, true);
-    Serial.println("[MIC] Ambiguous slot, defaulting to LEFT slot 0 (standard "
-                   "INMP441 GND)");
+    Serial.println("[MIC] WARN: Ambiguous mic slot; defaulting to LEFT slot 0 without locking");
   }
 }
 
@@ -622,11 +626,24 @@ constexpr uint16_t SPEECH_TAIL_ZERO_SAMPLES = 128; // 8 ms silence tail @ 16 kHz
 static uint16_t s_speechFadeInIdx = 0;
 static float s_lastSpeechOut = 0.0f;
 // Compress only excessive leading/runaway silence while keeping natural comma/sentence pauses intact
-constexpr int32_t TTS_SILENCE_THRESH = 64;          // ~ -54 dBFS
+constexpr int32_t TTS_SILENCE_THRESH = 40;          // ~ -58 dBFS
 constexpr uint32_t TTS_LEADING_KEEP_SAMPLES = 640;  // 40 ms @ 16 kHz
-constexpr uint32_t TTS_PAUSE_KEEP_SAMPLES = 8000;   // 500 ms @ 16 kHz
+constexpr uint32_t TTS_PAUSE_KEEP_SAMPLES = 9600;   // 600 ms @ 16 kHz
 static bool s_ttsSpeechStarted = false;
 static uint32_t s_ttsSilentRun = 0;
+static std::atomic<uint32_t> s_spkDroppedBytes{0};
+static std::atomic<uint32_t> s_ttsSilenceDroppedSamples{0};
+static std::atomic<uint32_t> s_ttsMaxSilentRunSamples{0};
+
+uint32_t spkGetDroppedBytes() {
+  return s_spkDroppedBytes.load(std::memory_order_relaxed);
+}
+uint32_t spkGetSilenceDroppedSamples() {
+  return s_ttsSilenceDroppedSamples.load(std::memory_order_relaxed);
+}
+uint32_t spkGetMaxSilentRunMs() {
+  return (uint32_t)(((uint64_t)s_ttsMaxSilentRunSamples.load(std::memory_order_relaxed) * 1000ULL) / 16000ULL);
+}
 
 static void spkWriteRampToZero() {
   float startVal = s_lastSpeechOut;
@@ -672,15 +689,26 @@ bool spkWriteAll(const void *data, size_t bytes) {
   int stalls = 0;
 
   while (off < bytes) {
-    if (cancelRequest && spkOwner.load() == SPK_SPEECH)
+    // H6: cancel applies to all owners (speech + tones); bounded stall (20ms * 5 = 100ms)
+    if (cancelRequest)
       return false;
     size_t w = 0;
-    esp_err_t e = i2s_channel_write(txHandle, p + off, bytes - off, &w, 50);
-    if (e != ESP_OK && e != ESP_ERR_TIMEOUT)
+    esp_err_t e = i2s_channel_write(txHandle, p + off, bytes - off, &w, 20);
+    if (e != ESP_OK && e != ESP_ERR_TIMEOUT) {
+      size_t dropped = bytes - off;
+      s_spkDroppedBytes.fetch_add((uint32_t)dropped, std::memory_order_relaxed);
+      Serial.printf("[AUDIO] WARN: speaker write dropped %u bytes\n",
+                    (unsigned)dropped);
       return false;
+    }
     off += w;
-    if (w == 0 && ++stalls > 8)
+    if (w == 0 && ++stalls > 5) {
+      size_t dropped = bytes - off;
+      s_spkDroppedBytes.fetch_add((uint32_t)dropped, std::memory_order_relaxed);
+      Serial.printf("[AUDIO] WARN: speaker write dropped %u bytes\n",
+                    (unsigned)dropped);
       return false;
+    }
   }
   return true;
 }
@@ -689,6 +717,7 @@ bool spkFlush() {
   if (txPos > 0) {
     size_t bytes = (size_t)txPos * 2 * sizeof(int32_t);
     txPos = 0;
+    s_lastSpeechPushAt.store(millis(), std::memory_order_relaxed);
     return spkWriteAll(txBuf, bytes);
   }
   return true;
@@ -707,6 +736,9 @@ void spkBeginSpeech() {
     s_lastSpeechOut = 0.0f;
     s_ttsSpeechStarted = false;
     s_ttsSilentRun = 0;
+    s_spkDroppedBytes.store(0, std::memory_order_relaxed);
+    s_ttsSilenceDroppedSamples.store(0, std::memory_order_relaxed);
+    s_ttsMaxSilentRunSamples.store(0, std::memory_order_relaxed);
     txPos = 0;
     s_lastSpeechPushAt.store(millis());
     spkOwner.store(SPK_SPEECH);
@@ -726,6 +758,13 @@ void toneStop() {
 }
 
 float getSpeechAmplitude() { return s_speechAmplitude.load(); }
+
+void decaySpeechAmplitude(float factor) {
+  float a = s_speechAmplitude.load(std::memory_order_relaxed) * factor;
+  if (a < 0.001f)
+    a = 0.0f;
+  s_speechAmplitude.store(a, std::memory_order_relaxed);
+}
 
 float getSpeechBrightness() { return s_speechBrightness.load(); }
 
@@ -789,7 +828,7 @@ void spkEndSpeech() {
     spkOwner.store(SPK_NONE);
   }
   if (hadSpeech) {
-    wakeWordSuppressUntil(millis() + 1200UL);
+    wakeWordSuppressUntil(millis() + 400UL);
   }
 }
 
@@ -810,7 +849,7 @@ void spkAbortSpeech() {
   s_spkWhisperMode.store(false, std::memory_order_relaxed);
   spkOwner.store(SPK_NONE);
   if (hadSpeech) {
-    wakeWordSuppressUntil(millis() + 900UL);
+    wakeWordSuppressUntil(millis() + 400UL);
   }
 }
 
@@ -864,25 +903,34 @@ void audioSleepWake() {
   wakeWordReleaseMic();
 }
 
+extern bool ttsIsAsyncActive();
+
 void spkPushSample(int16_t s) {
   if (cancelRequest)
     return;
-  s_lastSpeechPushAt.store(millis());
+  // H2: block-level timing updated in spkFlush(), not per-sample millis()
   if (spkOwner.load() != SPK_SPEECH)
     spkBeginSpeech();
 
+  // Silence trimming is performed on the producer side (ttsRingPushSample) when
+  // async ring streaming is active so ring_ms always equals real playable time.
   const bool musicMode = s_spkMusicMode.load(std::memory_order_relaxed);
-  if (!musicMode) {
+  if (!musicMode && !ttsIsAsyncActive()) {
     int32_t absRaw = (s < 0) ? -(int32_t)s : (int32_t)s;
     if (!s_ttsSpeechStarted) {
       if (absRaw > TTS_SILENCE_THRESH) {
         s_ttsSpeechStarted = true;
         s_ttsSilentRun = 0;
       } else if (++s_ttsSilentRun > TTS_LEADING_KEEP_SAMPLES) {
+        s_ttsSilenceDroppedSamples.fetch_add(1, std::memory_order_relaxed);
         return;
       }
     } else if (absRaw <= TTS_SILENCE_THRESH) {
-      if (++s_ttsSilentRun > TTS_PAUSE_KEEP_SAMPLES) {
+      if (++s_ttsSilentRun > s_ttsMaxSilentRunSamples.load(std::memory_order_relaxed)) {
+        s_ttsMaxSilentRunSamples.store(s_ttsSilentRun, std::memory_order_relaxed);
+      }
+      if (s_ttsSilentRun > TTS_PAUSE_KEEP_SAMPLES) {
+        s_ttsSilenceDroppedSamples.fetch_add(1, std::memory_order_relaxed);
         return;
       }
     } else {
@@ -921,7 +969,7 @@ void spkPushSample(int16_t s) {
     if (blkEnv > s_envAmp) {
       s_envAmp = s_envAmp * 0.30f + blkEnv * 0.70f;
     } else {
-      s_envAmp = s_envAmp * 0.65f + blkEnv * 0.35f;
+      s_envAmp = s_envAmp * 0.45f + blkEnv * 0.55f;
     }
     s_envBright = s_envBright * 0.60f + rawBright * 0.40f;
 
@@ -945,7 +993,9 @@ void spkPushSample(int16_t s) {
     if (s_lipCount < kLipRingSize)
       s_lipCount++;
 
-    int delaySlots = 5; // Matches 96 ms (6x256) TX DMA latency without excessive 240 ms delay
+    // HI3: DMA ring = 8 * 256 / 16000Hz = 128ms; each lip slot = 256 samples = 16ms.
+    // delaySlots = 7 -> 112ms (matches 128ms DMA cushion within <1 face frame).
+    int delaySlots = 7;
     if (delaySlots >= s_lipCount)
       delaySlots = s_lipCount - 1;
     s_lipDelayActive.store(delaySlots, std::memory_order_relaxed);
@@ -998,6 +1048,8 @@ void spkPushSample(int16_t s) {
 
 // ============================================================
 // WAV HEADER
+bool spkIsOwnerNone() { return spkOwner.load() == SPK_NONE; }
+
 // ============================================================
 void makeWavHeader(uint8_t *h, uint32_t dataSize) {
   memset(h, 0, 44);

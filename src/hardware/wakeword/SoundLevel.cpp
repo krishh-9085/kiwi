@@ -20,9 +20,9 @@ void soundLevelUpdateListening(float batchMeanAbs, bool speechLocked) {
 
   float cur = s_listenLevel.load(std::memory_order_relaxed);
   if (raw > cur) {
-    cur += 0.55f * (raw - cur);
+    cur += 0.85f * (raw - cur);
   } else {
-    cur += 0.18f * (raw - cur);
+    cur += 0.35f * (raw - cur);
   }
   if (cur < 0.005f)
     cur = 0.0f;

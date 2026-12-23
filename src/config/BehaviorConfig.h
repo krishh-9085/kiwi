@@ -7,6 +7,7 @@
 extern bool circadianSleepEnabled;
 extern bool ecoSleepEnabled;
 extern bool greetingsEnabled;
+extern bool aqiAlertsEnabled;
 extern bool hungerEnabled;
 extern std::atomic<bool> reducedMotionEnabled;
 

@@ -105,9 +105,35 @@ String jsonTextField(const String &json, const char *key) {
   const size_t n = json.length();
   size_t i = 0;
   int valueStart = -1;
+  // F16: track nesting depth and skip error/thought/reasoning subtrees
+  int depth = 0;
+  int excludedDepth = -1;
+  String lastObjKey = "";
 
   while (i < n) {
     char c = json[i];
+    if (c == '{' || c == '[') {
+      depth++;
+      // F16-gap: skip BOTH object ({...}) and array ([...]) subtrees for excluded keys
+      if (excludedDepth < 0 &&
+          (lastObjKey == "error" || lastObjKey == "thought" ||
+           lastObjKey == "reasoning" || lastObjKey == "reasoning_details")) {
+        excludedDepth = depth;
+      }
+      lastObjKey = "";
+      i++;
+      continue;
+    }
+    if (c == '}' || c == ']') {
+      if (excludedDepth >= 0 && depth == excludedDepth) {
+        excludedDepth = -1;
+      }
+      if (depth > 0)
+        depth--;
+      lastObjKey = "";
+      i++;
+      continue;
+    }
     if (c != '"') {
       i++;
       continue;
@@ -119,6 +145,7 @@ String jsonTextField(const String &json, const char *key) {
     size_t j = 0;
     bool escaped = false;
     bool matchPossible = true;
+    String curKey;
     while (i < n) {
       char ch = json[i++];
       if (escaped) {
@@ -137,6 +164,9 @@ String jsonTextField(const String &json, const char *key) {
         }
         break;
       }
+      if (curKey.length() < 24) {
+        curKey += ch;
+      }
       if (matchPossible) {
         if (j < keyLen && ch == key[j]) {
           j++;
@@ -146,8 +176,6 @@ String jsonTextField(const String &json, const char *key) {
       }
     }
     (void)strStart;
-    if (!matchedKey)
-      continue;
 
     size_t k = i;
     while (k < n && (json[k] == ' ' || json[k] == '\t' || json[k] == '\r' ||
@@ -155,6 +183,10 @@ String jsonTextField(const String &json, const char *key) {
       k++;
     }
     if (k < n && json[k] == ':') {
+      lastObjKey = curKey;
+      if (excludedDepth >= 0 || !matchedKey) {
+        continue;
+      }
       k++;
       while (k < n && (json[k] == ' ' || json[k] == '\t' || json[k] == '\r' ||
                        json[k] == '\n')) {
@@ -180,13 +212,29 @@ String jsonTextField(const String &json, const char *key) {
       if (esc == 'u' && e + 5 < (int)n) {
         const char *p = json.c_str() + e;
         long cp = parseHex4Inline(p + 2);
-        if (cp >= 0xD800 && cp <= 0xDBFF && e + 11 < (int)n &&
-            p[6] == '\\' && p[7] == 'u') {
-          long lo = parseHex4Inline(p + 8);
-          if (lo >= 0xDC00 && lo <= 0xDFFF) {
-            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-            e += 6;
+        // F17: handle invalid hex escapes and lone surrogates safely (no NUL or CESU-8)
+        if (cp < 0) {
+          out += "\xEF\xBF\xBD"; // U+FFFD replacement char
+          e += 6;
+          continue;
+        }
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+          if (e + 11 < (int)n && p[6] == '\\' && p[7] == 'u') {
+            long lo = parseHex4Inline(p + 8);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+              cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+              e += 6;
+            } else {
+              cp = 0xFFFD;
+            }
+          } else {
+            cp = 0xFFFD;
           }
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+          cp = 0xFFFD;
+        } else if (cp == 0) {
+          e += 6;
+          continue;
         }
         if (cp < 0x80)
           out += (char)cp;
@@ -310,6 +358,19 @@ String stripAudioCues(const String &text) {
     // Preserve action and memory tags for robot command parser
     if (tagUpper.startsWith("ACTION:") || tagUpper.startsWith("MEM:") ||
         tagUpper.startsWith("FOLLOWUP:") || tagUpper.startsWith("MOOD:")) {
+      i = b2 + 1;
+      continue;
+    }
+    // F18: preserve numeric/citation brackets (e.g. [2026], [1]); strip only audio cue tags
+    bool hasAlpha = false;
+    bool looksLikeCitation = (tag.length() > 0 && isdigit((unsigned char)tag[0]));
+    for (size_t k = 0; k < tag.length(); k++) {
+      unsigned char tc = (unsigned char)tag[k];
+      if ((tc >= 'a' && tc <= 'z') || (tc >= 'A' && tc <= 'Z')) {
+        hasAlpha = true;
+      }
+    }
+    if (!hasAlpha || looksLikeCitation) {
       i = b2 + 1;
       continue;
     }
@@ -443,7 +504,10 @@ static const char *mapFishAlias(const String &rawLower) {
       {"hesitant", "nervous"},       {"gentle", "soft tone"},
       {"peaceful", "calm"},          {"relieved", "relaxed"},
       {"assertive", "confident"},    {"exhausted", "sighing"},
-      {"puzzled", "confused"},       {"inquisitive", "curious"}};
+      {"puzzled", "confused"},       {"inquisitive", "curious"},
+      {"shiver", "shivering"},       {"shivering", "shivering"},
+      {"chattering", "shivering"},   {"tremble", "shivering"},
+      {"trembling", "shivering"}};
   for (size_t i = 0; i < sizeof(kAliases) / sizeof(kAliases[0]); i++) {
     if (rawLower == kAliases[i].alias)
       return kAliases[i].target;
@@ -623,7 +687,7 @@ static String processFishScopedTags(const String &s, bool keepForFish) {
     bool isClose;
     bool valid;
   };
-  static constexpr int MAX_SPANS = 32;
+  static constexpr int MAX_SPANS = 128; // F18: handle long recitations without raw pass-through
   TagSpan spans[MAX_SPANS];
   int spanCount = 0;
   int stack[8];
@@ -684,6 +748,7 @@ static String processFishScopedTags(const String &s, bool keepForFish) {
   }
 
   int spIdx = 0;
+  int overflowFrom = (spanCount >= MAX_SPANS) ? (spans[spanCount - 1].end + 1) : n;
   for (int i = 0; i < n; i++) {
     if (spIdx < spanCount && i == spans[spIdx].start) {
       const TagSpan &sp = spans[spIdx++];
@@ -694,6 +759,15 @@ static String processFishScopedTags(const String &s, bool keepForFish) {
       }
       i = sp.end;
       continue;
+    }
+    // F18-gap: never pass raw <tag> through after MAX_SPANS is reached
+    if (i >= overflowFrom && s[i] == '<') {
+      int closePos = s.indexOf('>', i + 1);
+      if (closePos > i && (closePos - i) <= 24 &&
+          isTagNameShape(s.substring(i + 1, closePos))) {
+        i = closePos;
+        continue;
+      }
     }
     out += s[i];
   }
@@ -785,6 +859,30 @@ String stripFishScopedTags(const String &text) {
   return processFishScopedTags(text, false);
 }
 
+String cleanForSpeechForGnani(const String &in, int maxChars) {
+  String s = in;
+  int t1 = s.indexOf("<think>");
+  while (t1 >= 0) {
+    int t2 = s.indexOf("</think>", t1);
+    if (t2 >= 0) {
+      s.remove(t1, (t2 + 8) - t1);
+    } else {
+      s = s.substring(0, t1);
+      break;
+    }
+    t1 = s.indexOf("<think>");
+  }
+  s.trim();
+  // Keep [bracket] emotion/citation tags and raw <...> tags so
+  // mapFishTagsToGnani() converts/strips them cleanly without Fish normalization.
+  s = stripRobotTags(s);
+  if (maxChars > 0) {
+    s = utf8Truncate(s, maxChars);
+  }
+  s.trim();
+  return s;
+}
+
 String cleanForSpeechForProvider(const String &in, bool keepAudioCues,
                                  bool forFishAudio, int maxChars) {
   String s = in;
@@ -859,8 +957,15 @@ String cleanForSpeechForProvider(const String &in, bool keepAudioCues,
       lastSpace = false;
       continue;
     }
-    if (c == '*' || c == '#' || c == '`' || c == '_' || c == '~')
+    // F83: strip markdown punctuation, but preserve '_' inside identifiers/model names/URLs
+    if (c == '*' || c == '#' || c == '`' || c == '~')
       continue;
+    if (c == '_') {
+      bool prevAlnum = (i > 0 && isalnum((unsigned char)s[i - 1]));
+      bool nextAlnum = (i + 1 < s.length() && isalnum((unsigned char)s[i + 1]));
+      if (!(prevAlnum && nextAlnum))
+        continue;
+    }
     // Collapse ASCII ellipses (".." / "...") and double-hyphens ("--")
     if (c == '.' && i + 1 < s.length() && s[i + 1] == '.') {
       while (i + 1 < s.length() && s[i + 1] == '.')
@@ -906,6 +1011,9 @@ String cleanForSpeechForProvider(const String &in, bool keepAudioCues,
 
 bool nextSpeechChunk(const String &s, size_t &offset, int maxChars,
                      String &outChunk) {
+  if (maxChars <= 0) {
+    maxChars = KIWI_TTS_CHUNK_CHARS; // universal default chunk cap
+  }
   const size_t len = s.length();
   while (offset < len &&
          (s[offset] == ' ' || s[offset] == '\n' || s[offset] == '\r' ||
@@ -1020,6 +1128,133 @@ bool nextSpeechChunk(const String &s, size_t &offset, int maxChars,
   return outChunk.length() > 0 || offset < len;
 }
 
+bool nextSentenceSpeechChunk(const String &s, size_t &offset,
+                             bool isFirstChunk, String &outChunk) {
+  static constexpr int kTtsHardCapChars = 300;
+  static constexpr int kFirstChunkMaxChars = 180;
+  static constexpr int kNormChunkMaxChars = 260;
+  static constexpr int kTinySentenceChars = 30;
+  static constexpr int kTinyMergeMaxChars = 240;
+
+  const size_t len = s.length();
+  while (offset < len &&
+         (s[offset] == ' ' || s[offset] == '\n' || s[offset] == '\r' ||
+          s[offset] == '\t')) {
+    offset++;
+  }
+  if (offset >= len) {
+    outChunk = "";
+    return false;
+  }
+
+  const int maxChars =
+      isFirstChunk ? kFirstChunkMaxChars : kNormChunkMaxChars;
+  const int safeMax = (maxChars > kTtsHardCapChars) ? kTtsHardCapChars : maxChars;
+
+  auto findFirstSentenceEnd = [&](size_t from, int limitChars,
+                                  size_t &outEnd) -> bool {
+    size_t i = from;
+    int chars = 0;
+    int scopedDepth = 0;
+    int openBr = -1, closeBr = -1;
+    int openAng = -1, closeAng = -1;
+    while (i < len && chars < limitChars) {
+      unsigned char c = (unsigned char)s[i];
+      size_t step = (size_t)utf8CharLen(c);
+      if (i + step > len)
+        step = len - i;
+      size_t nextI = i + step;
+
+      if (c == '[')
+        openBr = (int)i;
+      else if (c == ']')
+        closeBr = (int)i;
+      else if (c == '<') {
+        openAng = (int)i;
+        int gt = s.indexOf('>', (int)i + 1);
+        if (gt > (int)i && (gt - (int)i) <= 24) {
+          String tag = s.substring((int)i + 1, gt);
+          tag.trim();
+          bool isClose = tag.startsWith("/");
+          if (isClose) {
+            tag.remove(0, 1);
+            tag.trim();
+          }
+          tag.toLowerCase();
+          if (findFishScopedTagId(tag) >= 0) {
+            if (!isClose)
+              scopedDepth++;
+            else if (scopedDepth > 0)
+              scopedDepth--;
+          }
+        }
+      } else if (c == '>')
+        closeAng = (int)i;
+
+      bool insideTag =
+          (openBr > closeBr) || (openAng > closeAng) || (scopedDepth > 0);
+      bool isDanda =
+          (step == 3 && c == 0xE0 && (uint8_t)s[i + 1] == 0xA5 &&
+           ((uint8_t)s[i + 2] == 0xA4 || (uint8_t)s[i + 2] == 0xA5));
+      bool isAsciiEnd = (c == '.' || c == '!' || c == '?' || c == '\n');
+      if (!insideTag && (isAsciiEnd || isDanda)) {
+        bool decimalDot = (c == '.' && i > from &&
+                           isdigit((unsigned char)s[i - 1]) &&
+                           nextI < len && isdigit((unsigned char)s[nextI]));
+        bool numListDot = (c == '.' && i > from &&
+                           isdigit((unsigned char)s[i - 1]) && chars < 5);
+        if (!decimalDot && !numListDot) {
+          outEnd = nextI;
+          return true;
+        }
+      }
+      i = nextI;
+      chars++;
+    }
+    return false;
+  };
+
+  size_t start = offset;
+  size_t sentEnd = 0;
+  if (findFirstSentenceEnd(start, safeMax, sentEnd)) {
+    // Merge very short sentences (< 30 chars) with the following sentence up to 240 chars.
+    String cand = s.substring(start, sentEnd);
+    cand.trim();
+    while ((int)cand.length() < kTinySentenceChars && sentEnd < len) {
+      size_t nextStart = sentEnd;
+      while (nextStart < len &&
+             (s[nextStart] == ' ' || s[nextStart] == '\n' ||
+              s[nextStart] == '\r' || s[nextStart] == '\t')) {
+        nextStart++;
+      }
+      if (nextStart >= len)
+        break;
+      size_t nextEnd = 0;
+      if (!findFirstSentenceEnd(nextStart, kTinyMergeMaxChars, nextEnd)) {
+        break;
+      }
+      if ((int)(nextEnd - start) > kTinyMergeMaxChars) {
+        break;
+      }
+      sentEnd = nextEnd;
+      cand = s.substring(start, sentEnd);
+      cand.trim();
+    }
+    outChunk = cand;
+    offset = sentEnd;
+    if ((int)outChunk.length() > kTtsHardCapChars) {
+      size_t tmpOff = start;
+      return nextSpeechChunk(s, tmpOff, kTtsHardCapChars, outChunk) &&
+             ((offset = tmpOff), true);
+    }
+    return outChunk.length() > 0 || offset < len;
+  }
+
+  // Long sentence (> safeMax) or trailing text without terminal punctuation:
+  // reuse nextSpeechChunk() for clause-, word-, and tag-safe splitting.
+  return nextSpeechChunk(s, offset, safeMax, outChunk);
+}
+
 String cleanForSpeech(const String &in, bool keepAudioCues) {
   bool isFish = (ttsProvider == "fish" || ttsProvider == "fishaudio");
   return cleanForSpeechForProvider(in, keepAudioCues, isFish, 0);
@@ -1030,11 +1265,33 @@ bool parseUrl(const String &url, String &host, String &path) {
   if (p < 0)
     return false;
   String rest = url.substring(p + 3);
-  int sl = rest.indexOf('/');
-  String hostPort = (sl < 0) ? rest : rest.substring(0, sl);
-  path = (sl < 0) ? "/" : rest.substring(sl);
-  int colon = hostPort.indexOf(':');
-  host = (colon < 0) ? hostPort : hostPort.substring(0, colon);
+  int authEnd = rest.length();
+  for (int i = 0; i < (int)rest.length(); i++) {
+    char c = rest[i];
+    if (c == '/' || c == '?' || c == '#') {
+      authEnd = i;
+      break;
+    }
+  }
+  String authority = rest.substring(0, authEnd);
+  path = (authEnd >= (int)rest.length() || rest[authEnd] != '/')
+             ? "/"
+             : rest.substring(authEnd);
+  // F20: strip optional userinfo (user:pass@) and handle IPv6 literals [::1]:port
+  int atIdx = authority.lastIndexOf('@');
+  if (atIdx >= 0) {
+    authority = authority.substring(atIdx + 1);
+  }
+  if (authority.startsWith("[")) {
+    int rb = authority.indexOf(']');
+    if (rb <= 1)
+      return false;
+    host = authority.substring(1, rb);
+  } else {
+    int colon = authority.indexOf(':');
+    host = (colon < 0) ? authority : authority.substring(0, colon);
+  }
+  host.trim();
   return host.length() > 0;
 }
 
@@ -1177,6 +1434,9 @@ String cleanTranscribedQuestion(const String &rawQ) {
   lowerQ.toLowerCase();
   bool isAskingAboutRobot =
       lowerQ.startsWith("who is ") || lowerQ.startsWith("what is ") ||
+      lowerQ.startsWith("kiwi fruit") || lowerQ.startsWith("kiwi bird") ||
+      lowerQ.startsWith("kiwi benefits") || lowerQ.startsWith("kiwi ke ") ||
+      lowerQ.indexOf("kiwi fruit") >= 0 || lowerQ.indexOf("kiwi bird") >= 0 ||
       lowerQ.indexOf("kaun hai") >= 0 || lowerQ.indexOf("kya hai") >= 0 ||
       lowerQ.indexOf("naam kya") >= 0 || lowerQ.indexOf("कौन है") >= 0 ||
       lowerQ.indexOf("क्या है") >= 0 || lowerQ.indexOf("नाम क्या") >= 0;
@@ -1273,27 +1533,6 @@ String cleanTranscribedQuestion(const String &rawQ) {
     }
   }
 
-  String ffLower = getFriendsFamily();
-  ffLower.toLowerCase();
-  if (ffLower.indexOf("yunay") >= 0) {
-    q.replace("यू न ", "युनय ");
-    q.replace("यू न,", "युनय,");
-    q.replace("यू न?", "युनय?");
-    q.replace("यू न!", "युनय!");
-    q.replace("यू न।", "युनय।");
-    q.replace("यून ", "युनय ");
-    q.replace("यून,", "युनय,");
-    q.replace("यून?", "युनय?");
-    q.replace("युनै ", "युनय ");
-    q.replace("युने ", "युनय ");
-    q.replace("युनै", "युनय");
-    q.replace("युने", "युनय");
-    q.replace("you na ", "Yunay ");
-    q.replace("you na,", "Yunay,");
-    q.replace("you na?", "Yunay?");
-    q.replace("you na!", "Yunay!");
-  }
-
   q.trim();
 
   // Safety-net dedupe: if the exact same >=3-word sentence is repeated twice
@@ -1343,30 +1582,35 @@ String cleanTranscribedQuestion(const String &rawQ) {
       }
       return w;
     };
+    // F83: single normalized comparison pass instead of O(n^2) substring allocations
+    size_t splitEnd = 0;
+    size_t splitCount = 0;
     for (size_t i = 0; i < q.length(); i++) {
       char c = q[i];
-      size_t endPos = 0;
       if (c == '.' || c == '?' || c == '!') {
-        endPos = i + 1;
+        splitEnd = i + 1;
+        splitCount++;
       } else if (i + 2 < q.length() && (uint8_t)q[i] == 0xE0 &&
                  (uint8_t)q[i + 1] == 0xA5 && (uint8_t)q[i + 2] == 0xA4) {
-        endPos = i + 3;
+        splitEnd = i + 3;
         i += 2;
+        splitCount++;
       }
-      if (endPos == 0 || endPos >= q.length())
-        continue;
-      String leftRaw = q.substring(0, endPos);
-      String rightRaw = q.substring(endPos);
-      leftRaw.trim();
-      rightRaw.trim();
-      if (!leftRaw.length() || !rightRaw.length())
-        continue;
-      String leftNorm = normRepeatHalf(leftRaw);
-      String rightNorm = normRepeatHalf(rightRaw);
-      if (leftNorm == rightNorm && countWords(leftNorm) >= 3) {
-        q = leftRaw;
-        Serial.println("[STT] deduped repeated transcript");
-        break;
+      if (splitCount == 1 && splitEnd > 0 && splitEnd < q.length()) {
+        String leftRaw = q.substring(0, splitEnd);
+        String rightRaw = q.substring(splitEnd);
+        leftRaw.trim();
+        rightRaw.trim();
+        if (leftRaw.length() > 0 && rightRaw.length() > 0) {
+          String leftNorm = normRepeatHalf(leftRaw);
+          String rightNorm = normRepeatHalf(rightRaw);
+          if (leftNorm == rightNorm && countWords(leftNorm) >= 3) {
+            q = leftRaw;
+            Serial.println("[STT] deduped repeated transcript");
+            break;
+          }
+        }
+        splitCount = 0;
       }
     }
   }

@@ -19,7 +19,7 @@
 
 FaceState faceNow, faceTgt;
 std::atomic<uint32_t> emotionStartedAt{0};
-std::atomic<ThinkMood> thinkMood{THINK_QUIZZICAL_RIGHT};
+std::atomic<ThinkMood> thinkMood{THINK_RECALL};
 static std::atomic<uint32_t> s_holdFaceDeadline{0};
 static std::atomic<uint32_t> s_emotionGen{1};
 static std::atomic<uint8_t> s_activePrio{EMO_PRIO_IDLE_MOOD};
@@ -31,11 +31,83 @@ static EmotionHistoryEntry s_emotionHistory[kEmotionHistoryCap] = {};
 static size_t s_emotionHistHead = 0;
 static size_t s_emotionHistCount = 0;
 
+// Shuffle bag for thinking variants (8 different faces, no repeat within 8 episodes)
+static ThinkMood s_thinkBag[THINK_MOOD_COUNT] = {};
+static uint8_t s_thinkBagIdx = THINK_MOOD_COUNT;
+static uint8_t s_lastThinkDealt = 0xFF;
+static uint32_t s_thinkMorphAt = 0;
+
+const char *thinkMoodName(ThinkMood m) {
+  switch (m) {
+  case THINK_RECALL:
+    return "RECALL";
+  case THINK_IMAGINE:
+    return "IMAGINE";
+  case THINK_CALCULATE:
+    return "CALCULATE";
+  case THINK_DEEP_SQUEEZE:
+    return "DEEP_SQUEEZE";
+  case THINK_HMM:
+    return "HMM";
+  case THINK_HMM_MIRROR:
+    return "HMM_MIRROR";
+  case THINK_SMUG_IDEA:
+    return "SMUG_IDEA";
+  case THINK_PUZZLED:
+    return "PUZZLED";
+  default:
+    return "UNKNOWN";
+  }
+}
+
+static void reshuffleThinkBagUnlocked() {
+  for (uint8_t i = 0; i < THINK_MOOD_COUNT; i++) {
+    s_thinkBag[i] = (ThinkMood)i;
+  }
+  for (int i = THINK_MOOD_COUNT - 1; i > 0; i--) {
+    int j = (int)random(0, i + 1);
+    ThinkMood tmp = s_thinkBag[i];
+    s_thinkBag[i] = s_thinkBag[j];
+    s_thinkBag[j] = tmp;
+  }
+  // Ensure the last-dealt variant is not first of the new bag
+  if (s_lastThinkDealt < THINK_MOOD_COUNT &&
+      (uint8_t)s_thinkBag[0] == s_lastThinkDealt) {
+    int swapIdx = 1 + (int)random(0, THINK_MOOD_COUNT - 1);
+    ThinkMood tmp = s_thinkBag[0];
+    s_thinkBag[0] = s_thinkBag[swapIdx];
+    s_thinkBag[swapIdx] = tmp;
+  }
+  s_thinkBagIdx = 0;
+}
+
 static ThinkMood pickNextThinkMoodUnlocked() {
-  uint8_t cur = (uint8_t)thinkMood.load();
-  uint8_t pick = (uint8_t)((cur + 1 + (uint8_t)random(0, THINK_MOOD_COUNT - 1)) %
-                           THINK_MOOD_COUNT);
-  return (ThinkMood)pick;
+  if (s_thinkBagIdx >= THINK_MOOD_COUNT) {
+    reshuffleThinkBagUnlocked();
+  }
+  ThinkMood picked = s_thinkBag[s_thinkBagIdx++];
+  s_lastThinkDealt = (uint8_t)picked;
+  Serial.printf("[FACE] think=%s\n", thinkMoodName(picked));
+  return picked;
+}
+
+void maybeMorphThinkMood(uint32_t now) {
+  if (currentEmotion.load() != EMOTION_THINKING) {
+    s_thinkMorphAt = 0;
+    return;
+  }
+  if (s_thinkMorphAt == 0) {
+    s_thinkMorphAt = now + 2600UL;
+    return;
+  }
+  if ((int32_t)(now - s_thinkMorphAt) >= 0) {
+    FaceStateGuard guard;
+    if (currentEmotion.load() == EMOTION_THINKING) {
+      thinkMood = pickNextThinkMoodUnlocked();
+      faceTargetsForEmotionUnlocked(EMOTION_THINKING, petMood.load());
+      s_thinkMorphAt = now + 2600UL + (uint32_t)random(0, 800);
+    }
+  }
 }
 extern volatile int8_t pendingSound;
 
@@ -56,7 +128,9 @@ static inline SemaphoreHandle_t getFaceMutex() {
 
 void faceStateLock() {
   if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
-    xSemaphoreTakeRecursive(getFaceMutex(), portMAX_DELAY);
+    if (xSemaphoreTakeRecursive(getFaceMutex(), pdMS_TO_TICKS(50)) != pdTRUE) {
+      Serial.println("[FACE] WARN: faceStateLock timed out after 50ms");
+    }
   }
 }
 
@@ -134,7 +208,8 @@ void setFace(float w, float h, float gap, float y, float r, float lidIn,
 // Emotions whose entrance should "pop" instead of being hidden by a blink
 static bool emotionSkipsTransitionBlink(Emotion e) {
   return e == EMOTION_SLEEPING || e == EMOTION_ERROR ||
-         e == EMOTION_SURPRISED || e == EMOTION_SCARED || e == EMOTION_DEAD;
+         e == EMOTION_SURPRISED || e == EMOTION_SCARED || e == EMOTION_DEAD ||
+         e == EMOTION_LISTENING;
 }
 
 bool requestEmotion(const EmotionRequest &reqIn) {
@@ -169,7 +244,7 @@ bool requestEmotion(const EmotionRequest &reqIn) {
   // Same emotion + same intensity early-return (avoids resetting springs/moods)
   float prevIntensity = s_lastAppliedIntensity.load();
   if (e == prev && fabsf(intensity - prevIntensity) < 0.01f &&
-      e != EMOTION_THINKING && e != EMOTION_PETTED) {
+      e != EMOTION_THINKING) {
     if (reqIn.durationMs > 0 && e != EMOTION_IDLE && e != EMOTION_SLEEPING) {
       uint32_t dl = makeDeadline(now, reqIn.durationMs);
       s_holdFaceDeadline.store(dl);
@@ -207,6 +282,9 @@ bool requestEmotion(const EmotionRequest &reqIn) {
       lastEmotionChangeAt = now;
       if (e == EMOTION_THINKING) {
         thinkMood = pickNextThinkMoodUnlocked();
+        s_thinkMorphAt = now + 2600UL;
+      } else {
+        s_thinkMorphAt = 0;
       }
       recordEmotionHistoryUnlocked(e, reqIn.source, now);
     }
@@ -451,6 +529,46 @@ void showPetMood(PetMood m, uint32_t ms) {
   }
 }
 
+EmotionSoundFn emotionSoundFn(Emotion e) {
+  switch (e) {
+  case EMOTION_LISTENING: return soundListening;
+  case EMOTION_THINKING: return soundThinking;
+  case EMOTION_HAPPY: return soundHappy;
+  case EMOTION_EXCITED: return soundExcited;
+  case EMOTION_SAD: return soundSad;
+  case EMOTION_CONFUSED: return soundConfused;
+  case EMOTION_ANGRY: return soundAngry;
+  case EMOTION_SLEEPING: return soundSleeping;
+  case EMOTION_ERROR: return soundError;
+  case EMOTION_SURPRISED: return soundSurprised;
+  case EMOTION_WINK: return soundWink;
+  case EMOTION_SMUG: return soundSmug;
+  case EMOTION_CURIOUS: return soundCurious;
+  case EMOTION_BORED: return soundBored;
+  case EMOTION_LAUGHING: return soundLaughing;
+  case EMOTION_SCARED: return soundScared;
+  case EMOTION_SUSPICIOUS: return soundSuspicious;
+  case EMOTION_PROUD: return soundPetProud;
+  case EMOTION_DIZZY: return soundDizzy;
+  case EMOTION_HEARTS: return soundHearts;
+  case EMOTION_EVIL: return soundEvil;
+  case EMOTION_CRYING: return soundCrying;
+  case EMOTION_DEAD: return soundDead;
+  case EMOTION_COOL: return soundCool;
+  case EMOTION_SINGING: return soundSinging;
+  case EMOTION_PARTY: return soundParty;
+  case EMOTION_NERVOUS: return soundNervous;
+  case EMOTION_CUTE: return soundCute;
+  case EMOTION_WHISPER: return soundWhisper;
+  case EMOTION_CALM: return soundCalm;
+  case EMOTION_TIRED: return soundTired;
+  case EMOTION_SHY: return soundShy;
+  case EMOTION_CARING: return soundCaring;
+  case EMOTION_SHIVER: return soundShiver;
+  default: return nullptr;
+  }
+}
+
 bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
                           bool withSound) {
   char parsedName[32];
@@ -468,53 +586,58 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
     SoundFn soundFn;
   } emotes[] = {
       {"idle", EMOTION_IDLE, 0, nullptr},
-      {"listening", EMOTION_LISTENING, 4000, nullptr},
-      {"thinking", EMOTION_THINKING, 4000, nullptr},
+      {"listening", EMOTION_LISTENING, 4000, soundListening},
+      {"thinking", EMOTION_THINKING, 4000, soundThinking},
       {"speaking", EMOTION_SPEAKING, 4000, nullptr},
-      {"happy", EMOTION_HAPPY, 4000, soundPetPlayful},
-      {"excited", EMOTION_EXCITED, 4000, soundPetSparkle},
-      {"sad", EMOTION_SAD, 4000, soundPetShy},
-      {"confused", EMOTION_CONFUSED, 4000, nullptr},
-      {"angry", EMOTION_ANGRY, 4000, nullptr},
-      {"sleeping", EMOTION_SLEEPING, 0, nullptr},
+      {"happy", EMOTION_HAPPY, 4000, soundHappy},
+      {"excited", EMOTION_EXCITED, 4000, soundExcited},
+      {"sad", EMOTION_SAD, 4000, soundSad},
+      {"confused", EMOTION_CONFUSED, 4000, soundConfused},
+      {"angry", EMOTION_ANGRY, 4000, soundAngry},
+      {"sleeping", EMOTION_SLEEPING, 0, soundSleeping},
       {"error", EMOTION_ERROR, 4000, soundError},
-      {"surprised", EMOTION_SURPRISED, 4000, soundPetSparkle},
-      {"wink", EMOTION_WINK, 4000, nullptr},
-      {"smug", EMOTION_SMUG, 4000, nullptr},
-      {"curious", EMOTION_CURIOUS, 4000, nullptr},
-      {"bored", EMOTION_BORED, 4000, nullptr},
+      {"surprised", EMOTION_SURPRISED, 4000, soundSurprised},
+      {"wink", EMOTION_WINK, 4000, soundWink},
+      {"smug", EMOTION_SMUG, 4000, soundSmug},
+      {"curious", EMOTION_CURIOUS, 4000, soundCurious},
+      {"bored", EMOTION_BORED, 4000, soundBored},
       {"laughing", EMOTION_LAUGHING, 5000, soundLaughing},
-      {"scared", EMOTION_SCARED, 4000, nullptr},
-      {"suspicious", EMOTION_SUSPICIOUS, 4000, nullptr},
-      {"relieved", EMOTION_HAPPY, 4000, soundPetPlayful},
+      {"scared", EMOTION_SCARED, 4000, soundScared},
+      {"suspicious", EMOTION_SUSPICIOUS, 4000, soundSuspicious},
+      {"relieved", EMOTION_CALM, 4000, soundHappy},
       {"proud", EMOTION_PROUD, 4000, soundPetProud},
-      {"dizzy", EMOTION_DIZZY, 4000, nullptr},
-      {"lovestruck", EMOTION_HEARTS, 4000, soundPetLove},
-      {"love", EMOTION_HEARTS, 4000, soundPetLove},
-      {"evil", EMOTION_EVIL, 4000, nullptr},
-      {"devil", EMOTION_EVIL, 4000, nullptr},
+      {"dizzy", EMOTION_DIZZY, 4000, soundDizzy},
+      {"lovestruck", EMOTION_HEARTS, 4000, soundHearts},
+      {"love", EMOTION_HEARTS, 4000, soundHearts},
+      {"evil", EMOTION_EVIL, 4000, soundEvil},
+      {"devil", EMOTION_EVIL, 4000, soundEvil},
       {"crying", EMOTION_CRYING, 5000, soundCrying},
       {"cry", EMOTION_CRYING, 5000, soundCrying},
-      {"hearts", EMOTION_HEARTS, 4000, soundPetLove},
-      {"heart", EMOTION_HEARTS, 4000, soundPetLove},
-      {"dead", EMOTION_DEAD, 4000, soundError},
-      {"ko", EMOTION_DEAD, 4000, soundError},
-      {"cool", EMOTION_COOL, 4000, soundPetProud},
-      {"shades", EMOTION_COOL, 4000, soundPetProud},
-      {"shocked", EMOTION_SURPRISED, 4000, soundPetSparkle},
-      {"gasp", EMOTION_SURPRISED, 4000, soundPetSparkle},
-      {"singing", EMOTION_SINGING, 4000, soundPetGiggle},
-      {"music", EMOTION_SINGING, 4000, soundPetGiggle},
-      {"party", EMOTION_PARTY, 4000, soundPetPlayful},
-      {"celebrate", EMOTION_PARTY, 4000, soundPetPlayful},
-      {"nervous", EMOTION_NERVOUS, 4000, nullptr},
-      {"cute", EMOTION_CUTE, 4000, soundPetKiss},
-      {"puppy", EMOTION_CUTE, 4000, soundPetKiss},
-      {"whisper", EMOTION_WHISPER, 4000, nullptr},
-      {"calm", EMOTION_CALM, 4000, nullptr},
-      {"tired", EMOTION_TIRED, 4000, soundPetSleepy},
-      {"shy", EMOTION_SHY, 4000, soundPetKiss},
-      {"caring", EMOTION_CARING, 4000, soundPetLove},
+      {"hearts", EMOTION_HEARTS, 4000, soundHearts},
+      {"heart", EMOTION_HEARTS, 4000, soundHearts},
+      {"dead", EMOTION_DEAD, 4000, soundDead},
+      {"ko", EMOTION_DEAD, 4000, soundDead},
+      {"cool", EMOTION_COOL, 4000, soundCool},
+      {"shades", EMOTION_COOL, 4000, soundCool},
+      {"shocked", EMOTION_SURPRISED, 4000, soundSurprised},
+      {"gasp", EMOTION_SURPRISED, 4000, soundSurprised},
+      {"singing", EMOTION_SINGING, 4000, soundSinging},
+      {"music", EMOTION_SINGING, 4000, soundSinging},
+      {"party", EMOTION_PARTY, 4000, soundParty},
+      {"celebrate", EMOTION_PARTY, 4000, soundParty},
+      {"nervous", EMOTION_NERVOUS, 4000, soundNervous},
+      {"cute", EMOTION_CUTE, 4000, soundCute},
+      {"puppy", EMOTION_CUTE, 4000, soundCute},
+      {"sleepy", EMOTION_TIRED, 4000, soundPetSleepy},
+      {"petted", EMOTION_CUTE, 4000, soundCute},
+      {"pet", EMOTION_CUTE, 4000, soundCute},
+      {"whisper", EMOTION_WHISPER, 4000, soundWhisper},
+      {"calm", EMOTION_CALM, 4000, soundCalm},
+      {"tired", EMOTION_TIRED, 4000, soundTired},
+      {"shy", EMOTION_SHY, 4000, soundShy},
+      {"caring", EMOTION_CARING, 4000, soundCaring},
+      {"shiver", EMOTION_SHIVER, 4000, soundShiver},
+      {"shivering", EMOTION_SHIVER, 4000, soundShiver},
   };
   for (const auto &m : emotes) {
     if (e == m.n) {
@@ -535,12 +658,80 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
         FaceStateGuard guard;
         thinkMood = pickNextThinkMoodUnlocked();
       }
+      uint32_t soundHoldMs = m.defaultMs;
+      uint32_t soundOffsetMs = 120UL;
+      switch (m.e) {
+      case EMOTION_HAPPY:
+        soundHoldMs = 1600UL;
+        soundOffsetMs = 140UL;
+        break;
+      case EMOTION_EXCITED:
+        soundHoldMs = 1700UL;
+        soundOffsetMs = 120UL;
+        break;
+      case EMOTION_PARTY:
+        soundHoldMs = 1900UL;
+        soundOffsetMs = 120UL;
+        break;
+      case EMOTION_SAD:
+        soundHoldMs = 2000UL;
+        soundOffsetMs = 220UL;
+        break;
+      case EMOTION_SURPRISED:
+      case EMOTION_SCARED:
+        soundHoldMs = 1500UL;
+        soundOffsetMs = 60UL;
+        break;
+      case EMOTION_ANGRY:
+        soundHoldMs = 1700UL;
+        soundOffsetMs = 100UL;
+        break;
+      case EMOTION_LAUGHING:
+        soundHoldMs = 1900UL;
+        soundOffsetMs = 120UL;
+        break;
+      case EMOTION_CRYING:
+        soundHoldMs = 5000UL;
+        soundOffsetMs = 200UL;
+        break;
+      case EMOTION_HEARTS:
+        soundHoldMs = 1800UL;
+        soundOffsetMs = 160UL;
+        break;
+      case EMOTION_CUTE:
+        soundHoldMs = 1500UL;
+        soundOffsetMs = 160UL;
+        break;
+      case EMOTION_SHY:
+        soundHoldMs = 1600UL;
+        soundOffsetMs = 160UL;
+        break;
+      case EMOTION_CARING:
+        soundHoldMs = 1800UL;
+        soundOffsetMs = 160UL;
+        break;
+      case EMOTION_SHIVER:
+        soundHoldMs = 1700UL;
+        soundOffsetMs = 80UL;
+        break;
+      case EMOTION_WHISPER:
+        soundHoldMs = 2000UL;
+        soundOffsetMs = 180UL;
+        break;
+      case EMOTION_CALM:
+      case EMOTION_TIRED:
+        soundHoldMs = 2100UL;
+        soundOffsetMs = 220UL;
+        break;
+      default:
+        break;
+      }
       EmotionRequest req;
       req.emotion = m.e;
       req.intensity = intensity;
       req.durationMs = (m.e == EMOTION_IDLE)
                            ? 0
-                           : (holdMs > 0 ? holdMs : m.defaultMs);
+                           : (holdMs > 0 ? holdMs : (withSound ? soundHoldMs : m.defaultMs));
       req.priority = EMO_PRIO_LLM;
       req.source = EMO_SRC_LLM;
       bool accepted = requestEmotion(req);
@@ -548,7 +739,7 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
         updateDisplayBrightnessMode();
       }
       if (accepted && withSound && m.soundFn != nullptr) {
-        m.soundFn();
+        scheduleSoundAt(millis() + soundOffsetMs, m.soundFn, m.n, 1);
       }
       return true;
     }

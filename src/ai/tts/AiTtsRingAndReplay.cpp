@@ -1,4 +1,5 @@
 #include "ai/tts/AiTtsService.h"
+#include "core/KiwiLog.h"
 #include "ai/shared/AiTransport.h"
 #include "ai/shared/AiTextTools.h"
 #include "config/AiConfig.h"
@@ -27,12 +28,6 @@ int16_t *ttsPrebuf = nullptr;
 uint8_t *ttsRbuf = nullptr;
 size_t ttsPrebufMax = 0;
 size_t ttsRbufMax = 0;
-
-// PSRAM 0ms Last-Reply Audio Replay
-int16_t *s_replayPcm = nullptr;
-static std::atomic<size_t> s_replaySamples{0};
-std::atomic<size_t> s_replayWrite{0};
-std::atomic<bool> s_replayCapturing{false};
 
 // PSRAM Async PCM Ring Buffer + Keep-Alive TLS Session (0ms inter-chunk gap)
 static constexpr size_t kPcmRingSamples = 229376; // ~14.3s @ 16kHz = 448 KB PSRAM
@@ -128,28 +123,77 @@ TtsProsody ttsGetCurrentProsody() {
   return ttsComputeProsodyForMood(currentEmotion.load(), m.valence, m.arousal);
 }
 
+static std::atomic<uint32_t> s_emoDroppedCount{0};
+static uint32_t s_lastEmoDropLogAt = 0;
+
 void ttsQueueTurnEmotionAt(size_t atSample, Emotion emo) {
+  bool dropped = false;
+  uint32_t totalDropped = 0;
   taskENTER_CRITICAL(&s_emoMux);
-  size_t nextHead = (s_emoHead + 1) % kEmoQueueCap;
-  if (nextHead != s_emoTail) {
-    s_emoQueue[s_emoHead] = {atSample, emo};
-    s_emoHead = nextHead;
+  size_t count = (s_emoHead >= s_emoTail)
+                     ? (s_emoHead - s_emoTail)
+                     : (kEmoQueueCap - s_emoTail + s_emoHead);
+  if (count >= kEmoQueueCap - 1) {
+    // F85: queue full — drop the furthest-future cue if new cue is earlier, else drop new cue
+    size_t lastIdx = (s_emoHead == 0) ? (kEmoQueueCap - 1) : (s_emoHead - 1);
+    if (atSample < s_emoQueue[lastIdx].atSample) {
+      s_emoQueue[lastIdx] = {atSample, emo};
+      // Bubble new entry into sorted order by atSample
+      size_t cur = lastIdx;
+      while (cur != s_emoTail) {
+        size_t prev = (cur == 0) ? (kEmoQueueCap - 1) : (cur - 1);
+        if (s_emoQueue[prev].atSample <= s_emoQueue[cur].atSample)
+          break;
+        TurnEmotionCue tmp = s_emoQueue[prev];
+        s_emoQueue[prev] = s_emoQueue[cur];
+        s_emoQueue[cur] = tmp;
+        cur = prev;
+      }
+    }
+    dropped = true;
+    totalDropped = s_emoDroppedCount.fetch_add(1, std::memory_order_relaxed) + 1;
+  } else {
+    // Insert sorted by atSample so an out-of-order future cue never blocks due cues
+    size_t cur = s_emoHead;
+    s_emoQueue[cur] = {atSample, emo};
+    s_emoHead = (s_emoHead + 1) % kEmoQueueCap;
+    while (cur != s_emoTail) {
+      size_t prev = (cur == 0) ? (kEmoQueueCap - 1) : (cur - 1);
+      if (s_emoQueue[prev].atSample <= s_emoQueue[cur].atSample)
+        break;
+      TurnEmotionCue tmp = s_emoQueue[prev];
+      s_emoQueue[prev] = s_emoQueue[cur];
+      s_emoQueue[cur] = tmp;
+      cur = prev;
+    }
   }
   taskEXIT_CRITICAL(&s_emoMux);
+  if (dropped) {
+    uint32_t now = millis();
+    if (s_lastEmoDropLogAt == 0 || (uint32_t)(now - s_lastEmoDropLogAt) >= 2000UL) {
+      s_lastEmoDropLogAt = now;
+      Serial.printf("[TTS] WARN: emotion cue queue full (dropped=%lu)\n",
+                    (unsigned long)totalDropped);
+    }
+  }
 }
 
 static void flushDueTurnEmotions(size_t playedSamples) {
-  bool haveDue = false;
+  uint32_t dueCount = 0;
   Emotion dueEmo = EMOTION_SPEAKING;
   taskENTER_CRITICAL(&s_emoMux);
   while (s_emoTail != s_emoHead &&
          s_emoQueue[s_emoTail].atSample <= playedSamples) {
     dueEmo = s_emoQueue[s_emoTail].emo;
     s_emoTail = (s_emoTail + 1) % kEmoQueueCap;
-    haveDue = true;
+    dueCount++;
   }
   taskEXIT_CRITICAL(&s_emoMux);
-  if (haveDue) {
+  if (dueCount > 1) {
+    Serial.printf("[TTS] WARN: %lu emotion cues due at once; applied latest (%lu skipped)\n",
+                  (unsigned long)dueCount, (unsigned long)(dueCount - 1));
+  }
+  if (dueCount > 0) {
     setEmotion(dueEmo);
   }
 }
@@ -164,7 +208,79 @@ bool ttsIsAsyncActive() {
   return s_asyncActive.load(std::memory_order_acquire);
 }
 
-void ttsRingPushSample(int16_t s) {
+// Producer-side silence trimming so ring_ms always reflects real playable audio.
+static constexpr int32_t kProdSilenceThresh = 40;          // ~ -58 dBFS
+static constexpr uint32_t kProdLeadingKeepSamples = 640;   // 40 ms @ 16 kHz
+static constexpr uint32_t kProdPauseKeepSamples = 9600;    // 600 ms @ 16 kHz
+static bool s_prodSpeechStarted = false;
+static uint32_t s_prodSilentRun = 0;
+static std::atomic<uint32_t> s_prodSilenceDropped{0};
+static std::atomic<uint32_t> s_prodMaxSilentRun{0};
+static std::atomic<uint32_t> s_chunkDroppedSamples{0};
+static std::atomic<uint32_t> s_turnDroppedSamples{0};
+static std::atomic<int> s_activeSpeakProducers{0};
+static std::atomic<bool> s_turnFirstChunkDispatched{false};
+static std::atomic<bool> s_turnFirstPcmLogged{false};
+static std::atomic<uint32_t> s_turnQuestionStartedAt{0};
+
+void ttsMarkQuestionStartedAt(uint32_t startedAt) {
+  s_turnQuestionStartedAt.store(startedAt, std::memory_order_release);
+  s_turnFirstPcmLogged.store(false, std::memory_order_release);
+}
+
+void ttsProducerEnter() {
+  s_activeSpeakProducers.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void ttsProducerExit() {
+  int prev = s_activeSpeakProducers.fetch_sub(1, std::memory_order_acq_rel);
+  if (prev <= 0) {
+    s_activeSpeakProducers.store(0, std::memory_order_release);
+  }
+}
+
+int ttsGetActiveSpeakProducers() {
+  return s_activeSpeakProducers.load(std::memory_order_acquire);
+}
+
+bool ttsTakeTurnFirstChunkFlag() {
+  return !s_turnFirstChunkDispatched.exchange(true, std::memory_order_acq_rel);
+}
+
+void ttsRingResetChunkDropped() {
+  s_chunkDroppedSamples.store(0, std::memory_order_relaxed);
+}
+
+uint32_t ttsRingTakeChunkDropped() {
+  return s_chunkDroppedSamples.exchange(0, std::memory_order_relaxed);
+}
+
+uint32_t ttsRingGetTotalDropped() {
+  return s_turnDroppedSamples.load(std::memory_order_acquire);
+}
+
+bool ttsRingPushSample(int16_t s) {
+  int32_t absRaw = (s < 0) ? -(int32_t)s : (int32_t)s;
+  if (!s_prodSpeechStarted) {
+    if (absRaw > kProdSilenceThresh) {
+      s_prodSpeechStarted = true;
+      s_prodSilentRun = 0;
+    } else if (++s_prodSilentRun > kProdLeadingKeepSamples) {
+      s_prodSilenceDropped.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+  } else if (absRaw <= kProdSilenceThresh) {
+    if (++s_prodSilentRun > s_prodMaxSilentRun.load(std::memory_order_relaxed)) {
+      s_prodMaxSilentRun.store(s_prodSilentRun, std::memory_order_relaxed);
+    }
+    if (s_prodSilentRun > kProdPauseKeepSamples) {
+      s_prodSilenceDropped.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+  } else {
+    s_prodSilentRun = 0;
+  }
+
   while (!cancelRequest && s_asyncActive.load(std::memory_order_acquire)) {
     size_t h = s_ringHead.load(std::memory_order_relaxed);
     size_t nextH = (h + 1 == kPcmRingSamples) ? 0 : (h + 1);
@@ -173,27 +289,91 @@ void ttsRingPushSample(int16_t s) {
       s_pcmRing[h] = s;
       s_ringHead.store(nextH, std::memory_order_release);
       s_ringTotalPushed.fetch_add(1, std::memory_order_release);
-      return;
+      if (!s_turnFirstPcmLogged.exchange(true, std::memory_order_acq_rel)) {
+        uint32_t qStart =
+            s_turnQuestionStartedAt.load(std::memory_order_acquire);
+        if (qStart != 0) {
+          Serial.printf("[LATENCY] question->first_audio=%lu ms\n",
+                        (unsigned long)(millis() - qStart));
+        }
+      }
+      return true;
     }
-    serviceUi();
+    static uint32_t s_lastRingFullUiPump = 0;
+    uint32_t nowPump = millis();
+    if (nowPump - s_lastRingFullUiPump >= 100UL) {
+      serviceUi();
+      s_lastRingFullUiPump = nowPump;
+    }
     vTaskDelay(pdMS_TO_TICKS(2));
   }
+  if (!cancelRequest && !s_asyncActive.load(std::memory_order_acquire)) {
+    static uint32_t s_lastInactivePushWarnAt = 0;
+    uint32_t now = millis();
+    if (s_lastInactivePushWarnAt == 0 ||
+        (uint32_t)(now - s_lastInactivePushWarnAt) >= 2000UL) {
+      s_lastInactivePushWarnAt = now;
+      Serial.println("[TTS] WARN: ring push with inactive session");
+    }
+    spkPushSample(s);
+    return true;
+  }
+  s_chunkDroppedSamples.fetch_add(1, std::memory_order_relaxed);
+  s_turnDroppedSamples.fetch_add(1, std::memory_order_relaxed);
+  return false;
+}
+
+extern uint32_t spkGetDroppedBytes();
+extern uint32_t spkGetSilenceDroppedSamples();
+extern uint32_t spkGetMaxSilentRunMs();
+
+static std::atomic<bool> s_pendingSpeakingDesc{false};
+static std::atomic<uint32_t> s_lastTurnUnderruns{0};
+
+uint32_t ttsGetLastTurnUnderruns() {
+  return s_lastTurnUnderruns.load(std::memory_order_acquire);
 }
 
 static void pcmRingPlayerTask(void *) {
-  static constexpr size_t kMinStartSamples = 1600; // 100ms @ 16kHz fast start cushion
+  static constexpr size_t kMinStartSamples = 24000; // 1500ms @ 16kHz initial cushion against startup underruns
+  static constexpr size_t kRebufferResumeSamples = 8000; // 500ms @ 16kHz rebuffer hysteresis (avoids 2s dead silence)
+  static constexpr uint32_t kPlayerWatchdogMs = 30000UL;
+  uint32_t lastActivityMs = millis();
+  size_t lastSeenPushed = s_ringTotalPushed.load(std::memory_order_acquire);
+  bool watchdogFired = false;
+
   while (!cancelRequest) {
-    if (ttsRingUsed() >= kMinStartSamples ||
+    size_t used = ttsRingUsed();
+    size_t curPushed = s_ringTotalPushed.load(std::memory_order_acquire);
+    if (curPushed != lastSeenPushed || ttsIsFetchWorkerActive()) {
+      lastSeenPushed = curPushed;
+      lastActivityMs = millis();
+    }
+    if (used >= kMinStartSamples ||
         s_ringEof.load(std::memory_order_acquire)) {
+      break;
+    }
+    if ((uint32_t)(millis() - lastActivityMs) >= kPlayerWatchdogMs) {
+      Serial.println("[TTS] WARN: player watchdog exit, no data/EOF for 30s");
+      watchdogFired = true;
       break;
     }
     vTaskDelay(pdMS_TO_TICKS(2));
   }
 
   bool didPlay = false;
-  if (!cancelRequest && ttsRingUsed() > 0) {
+  bool rebuffering = false;
+  uint32_t perfMinBufMs = 0xFFFFFFFFUL;
+  uint32_t perfUnderruns = 0;
+  uint32_t perfUnderrunMs = 0;
+  uint32_t perfUnderrunStart = 0;
+  uint32_t lastBatchAt = 0;
+  uint32_t maxBatchGapMs = 0;
+  // F45: defer String global robotStateDesc write from Core 0 player task to main task
+  if (!cancelRequest && !watchdogFired && ttsRingUsed() > 0) {
     didPlay = true;
-    robotStateDesc = "Speaking...";
+    lastActivityMs = millis();
+    s_pendingSpeakingDesc.store(true, std::memory_order_release);
     flushDueTurnEmotions(0);
     if (currentEmotion == EMOTION_IDLE || currentEmotion == EMOTION_THINKING) {
       setEmotion(EMOTION_SPEAKING);
@@ -202,22 +382,55 @@ static void pcmRingPlayerTask(void *) {
     while (!cancelRequest) {
       size_t t = s_ringTail.load(std::memory_order_relaxed);
       size_t h = s_ringHead.load(std::memory_order_acquire);
+      size_t used = (h >= t) ? (h - t) : (kPcmRingSamples - t + h);
       if (t == h) {
         if (s_ringEof.load(std::memory_order_acquire))
           break;
+        if (ttsIsFetchWorkerActive()) {
+          lastActivityMs = millis();
+        } else if ((uint32_t)(millis() - lastActivityMs) >= kPlayerWatchdogMs) {
+          Serial.println("[TTS] WARN: player watchdog exit, no data/EOF for 30s");
+          watchdogFired = true;
+          break;
+        }
+        if (perfUnderrunStart == 0) {
+          perfUnderrunStart = millis();
+          perfUnderruns++;
+          s_lastTurnUnderruns.store(perfUnderruns, std::memory_order_release);
+        }
+        rebuffering = true;
+        decaySpeechAmplitude(0.85f);
         vTaskDelay(pdMS_TO_TICKS(2));
         continue;
       }
-      size_t batch = 0;
-      while (t != h && batch < 256 && !cancelRequest) {
-        int16_t sample = s_pcmRing[t];
-        if (s_replayCapturing.load(std::memory_order_acquire) && s_replayPcm) {
-          size_t rw = s_replayWrite.load(std::memory_order_relaxed);
-          if (rw < kMaxReplaySamples) {
-            s_replayPcm[rw] = sample;
-            s_replayWrite.store(rw + 1, std::memory_order_relaxed);
+      if (rebuffering) {
+        if (used < kRebufferResumeSamples &&
+            !s_ringEof.load(std::memory_order_acquire)) {
+          size_t curPushed = s_ringTotalPushed.load(std::memory_order_acquire);
+          if (curPushed != lastSeenPushed || ttsIsFetchWorkerActive()) {
+            lastSeenPushed = curPushed;
+            lastActivityMs = millis();
+          } else if ((uint32_t)(millis() - lastActivityMs) >= kPlayerWatchdogMs) {
+            Serial.println("[TTS] WARN: player watchdog exit, no data/EOF for 30s");
+            watchdogFired = true;
+            break;
           }
+          decaySpeechAmplitude(0.85f);
+          vTaskDelay(pdMS_TO_TICKS(2));
+          continue;
         }
+        rebuffering = false;
+      }
+      if (perfUnderrunStart != 0) {
+        perfUnderrunMs += (uint32_t)(millis() - perfUnderrunStart);
+        perfUnderrunStart = 0;
+      }
+      uint32_t bufMs = (uint32_t)((used * 1000UL) / 16000UL);
+      if (bufMs < perfMinBufMs)
+        perfMinBufMs = bufMs;
+      size_t batch = 0;
+      while (t != h && batch < 512 && !cancelRequest) {
+        int16_t sample = s_pcmRing[t];
         spkPushSample(sample);
         t = (t + 1 == kPcmRingSamples) ? 0 : (t + 1);
         batch++;
@@ -225,7 +438,21 @@ static void pcmRingPlayerTask(void *) {
       s_ringTail.store(t, std::memory_order_release);
       size_t popped = s_ringTotalPopped.fetch_add(batch, std::memory_order_acq_rel) + batch;
       flushDueTurnEmotions(popped);
-      lastProgressAt = millis();
+      lastActivityMs = millis();
+      if (lastBatchAt != 0) {
+        uint32_t batchGap = (uint32_t)(lastActivityMs - lastBatchAt);
+        if (batchGap > maxBatchGapMs)
+          maxBatchGapMs = batchGap;
+        if (batchGap > 128UL) {
+          // DMA cushion is ~128ms; longer gaps are audible underruns.
+          perfUnderruns++;
+          perfUnderrunMs += batchGap;
+          s_lastTurnUnderruns.store(perfUnderruns, std::memory_order_release);
+        }
+      }
+      lastBatchAt = lastActivityMs;
+      lastSeenPushed = s_ringTotalPushed.load(std::memory_order_acquire);
+      lastProgressAt = lastActivityMs;
     }
   }
 
@@ -235,17 +462,49 @@ static void pcmRingPlayerTask(void *) {
     } else {
       spkEndSpeech();
     }
+    if (perfUnderrunStart != 0)
+      perfUnderrunMs += (uint32_t)(millis() - perfUnderrunStart);
+    uint32_t minRingMs = (perfMinBufMs == 0xFFFFFFFFUL ? 0 : perfMinBufMs);
+    uint32_t prodSilDropped = s_prodSilenceDropped.load(std::memory_order_relaxed);
+    uint32_t prodMaxSilMs = (uint32_t)(((uint64_t)s_prodMaxSilentRun.load(std::memory_order_relaxed) * 1000ULL) / 16000ULL);
+    Serial.printf("[TTS] stats min_ring_ms=%lu max_batch_gap_ms=%lu dropped_bytes=%lu sil_dropped=%lu max_sil_ms=%lu underruns=%lu underrun_ms=%lu\n",
+                  (unsigned long)minRingMs,
+                  (unsigned long)maxBatchGapMs,
+                  (unsigned long)spkGetDroppedBytes(),
+                  (unsigned long)(prodSilDropped + spkGetSilenceDroppedSamples()),
+                  (unsigned long)(prodMaxSilMs > spkGetMaxSilentRunMs() ? prodMaxSilMs : spkGetMaxSilentRunMs()),
+                  (unsigned long)perfUnderruns,
+                  (unsigned long)perfUnderrunMs);
+    kiwiLogSpeaking(gPerfSpeakFirstAudioMs, (int)gPerfSpeakChunks,
+                    perfUnderruns, perfUnderrunMs);
+    gPerfSpeakFirstAudioMs = 0;
+    gPerfSpeakChunks = 0;
+  } else if (watchdogFired && isSpeechPlaying()) {
+    spkEndSpeech();
+  }
+  if (watchdogFired && currentEmotion == EMOTION_SPEAKING) {
+    setEmotion(EMOTION_IDLE);
   }
   s_asyncTask = nullptr;
   s_asyncActive.store(false, std::memory_order_release);
-  vTaskDelete(nullptr);
+  vTaskDeleteWithCaps(nullptr);
 }
 
 bool ttsAsyncBeginSession() {
   if (!psramFound())
     return false;
-  if (ttsIsAsyncActive())
-    return true;
+  if (s_asyncTask != nullptr || s_asyncActive.load(std::memory_order_acquire)) {
+    uint32_t waitStart = millis();
+    while ((s_asyncTask != nullptr || s_asyncActive.load(std::memory_order_acquire)) &&
+           (uint32_t)(millis() - waitStart) < 2000UL) {
+      serviceUi();
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (s_asyncTask != nullptr || s_asyncActive.load(std::memory_order_acquire)) {
+      Serial.println("[TTS] WARN: refusing new async session while old player is alive");
+      return false;
+    }
+  }
   if (!s_pcmRing) {
     size_t needBytes = kPcmRingSamples * sizeof(int16_t);
     if (ESP.getFreePsram() < needBytes + 96000)
@@ -259,6 +518,15 @@ bool ttsAsyncBeginSession() {
   s_ringEof.store(false, std::memory_order_relaxed);
   s_ringTotalPushed.store(0, std::memory_order_relaxed);
   s_ringTotalPopped.store(0, std::memory_order_relaxed);
+  s_chunkDroppedSamples.store(0, std::memory_order_relaxed);
+  s_turnDroppedSamples.store(0, std::memory_order_relaxed);
+  s_turnFirstChunkDispatched.store(false, std::memory_order_release);
+  s_turnFirstPcmLogged.store(false, std::memory_order_release);
+  s_lastTurnUnderruns.store(0, std::memory_order_relaxed);
+  s_prodSpeechStarted = false;
+  s_prodSilentRun = 0;
+  s_prodSilenceDropped.store(0, std::memory_order_relaxed);
+  s_prodMaxSilentRun.store(0, std::memory_order_relaxed);
   taskENTER_CRITICAL(&s_emoMux);
   s_emoHead = 0;
   s_emoTail = 0;
@@ -268,9 +536,12 @@ bool ttsAsyncBeginSession() {
   s_asyncPrevFaceMs = gFaceFrameMs.load();
   gFaceFrameMs = FACE_FRAME_MS_ACTIVE;
   powerNotifyActivity();
-  BaseType_t ok = xTaskCreatePinnedToCore(pcmRingPlayerTask, "tts_pcm", 4096,
-                                          nullptr, 3, &s_asyncTask, 0);
+  // Verified: pcmRingPlayerTask does not touch NVS, flash, OTA, or DMA-direct stack buffers.
+  BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
+      pcmRingPlayerTask, "tts_pcm", 4096, nullptr, 5, &s_asyncTask, 0,
+      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (ok != pdPASS) {
+    Serial.println("[HEAP] WARN: PSRAM alloc failed, tts_pcm stack, 4096");
     gFaceFrameMs = s_asyncPrevFaceMs;
     s_asyncTask = nullptr;
     s_asyncActive.store(false, std::memory_order_release);
@@ -280,18 +551,82 @@ bool ttsAsyncBeginSession() {
 }
 
 void ttsAsyncWaitPrefetchWindow() {
-  while (ttsIsAsyncActive() && ttsRingUsed() > 128000 && !cancelRequest) {
-    lastProgressAt = millis();
+  uint32_t t0 = millis();
+  // Prefetch next sentence once buffered playable audio is at or below 11000ms (176000 samples).
+  while (ttsIsAsyncActive() && ttsRingUsed() > 176000 && !cancelRequest) {
+    if (s_pendingSpeakingDesc.exchange(false, std::memory_order_acq_rel)) {
+      robotStateDesc = "Speaking...";
+    }
+    uint32_t now = millis();
+    if ((uint32_t)(now - t0) >= 30000UL) {
+      Serial.println("[TTS] WARN: ttsAsyncWaitPrefetchWindow timeout (30s)");
+      break;
+    }
+    lastProgressAt = now;
     serviceUi();
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 
 void ttsAsyncEndSession() {
-  if (!ttsIsAsyncActive())
+  if (!ttsIsAsyncActive() && s_asyncTask == nullptr)
     return;
-  s_ringEof.store(true, std::memory_order_release);
-  while (s_asyncActive.load(std::memory_order_acquire)) {
+
+  static constexpr uint32_t kStallAbortMs = 10000UL;
+  size_t lastPushed = s_ringTotalPushed.load(std::memory_order_acquire);
+  size_t lastPopped = s_ringTotalPopped.load(std::memory_order_acquire);
+  uint32_t lastAdvanceMs = millis();
+
+  // Never set EOF while the fetch worker or any speakText producer is still active.
+  while (ttsIsFetchWorkerActive() || ttsGetActiveSpeakProducers() > 0) {
+    if (s_pendingSpeakingDesc.exchange(false, std::memory_order_acq_rel)) {
+      robotStateDesc = "Speaking...";
+    }
+    size_t curPushed = s_ringTotalPushed.load(std::memory_order_acquire);
+    size_t curPopped = s_ringTotalPopped.load(std::memory_order_acquire);
+    uint32_t now = millis();
+    if (curPushed != lastPushed || curPopped != lastPopped) {
+      lastPushed = curPushed;
+      lastPopped = curPopped;
+      lastAdvanceMs = now;
+    } else if (!cancelRequest && (uint32_t)(now - lastAdvanceMs) >= kStallAbortMs) {
+      Serial.println("[TTS] WARN: fetch worker stalled 10s without progress; cancelling");
+      cancelRequest = true;
+      break;
+    }
+    lastProgressAt = now;
+    serviceUi();
+    vTaskDelay(pdMS_TO_TICKS(8));
+  }
+
+  if (!ttsIsFetchWorkerActive() && ttsGetActiveSpeakProducers() == 0) {
+    s_ringEof.store(true, std::memory_order_release);
+  }
+
+  // Wait for player drain using progress-based stall detection (never force-clear flags).
+  lastAdvanceMs = millis();
+  lastPushed = s_ringTotalPushed.load(std::memory_order_acquire);
+  lastPopped = s_ringTotalPopped.load(std::memory_order_acquire);
+  while (s_asyncActive.load(std::memory_order_acquire) || s_asyncTask != nullptr) {
+    if (s_pendingSpeakingDesc.exchange(false, std::memory_order_acq_rel)) {
+      robotStateDesc = "Speaking...";
+    }
+    size_t curPushed = s_ringTotalPushed.load(std::memory_order_acquire);
+    size_t curPopped = s_ringTotalPopped.load(std::memory_order_acquire);
+    uint32_t now = millis();
+    if (curPushed != lastPushed || curPopped != lastPopped) {
+      lastPushed = curPushed;
+      lastPopped = curPopped;
+      lastAdvanceMs = now;
+    } else if (!cancelRequest && (uint32_t)(now - lastAdvanceMs) >= kStallAbortMs) {
+      Serial.println("[TTS] WARN: async player stalled 10s without progress; cancelling");
+      cancelRequest = true;
+      lastAdvanceMs = now;
+    } else if (cancelRequest && (uint32_t)(now - lastAdvanceMs) >= kStallAbortMs) {
+      Serial.println("[TTS] WARN: async player still exiting after cancel; returning without force-clear");
+      break;
+    }
+    lastProgressAt = now;
     serviceUi();
     vTaskDelay(pdMS_TO_TICKS(8));
   }
@@ -315,7 +650,7 @@ void ttsTurnStreamEnd() {
   ttsAsyncEndSession();
   if (!cancelRequest) {
     audioDrainRxDmaOnly();
-    wakeWordSuppressUntil(millis() + 2000UL);
+    wakeWordSuppressUntil(millis() + 400UL);
   }
   if (currentEmotion == EMOTION_SPEAKING) {
     setEmotion(EMOTION_IDLE);
@@ -374,83 +709,6 @@ void initTtsBuffers() {
   }
 }
 
-// ============================================================
-// PSRAM 0MS AUDIO REPLAY ENGINE
-// ============================================================
-void ttsReplayBeginTurn() {
-  if (!psramFound()) {
-    s_replayCapturing.store(false, std::memory_order_release);
-    return;
-  }
-  if (!s_replayPcm) {
-    s_replayPcm = (int16_t *)kiwiPsramAlloc(kMaxReplaySamples * sizeof(int16_t));
-  }
-  if (s_replayPcm) {
-    s_replayWrite.store(0, std::memory_order_relaxed);
-    s_replaySamples.store(0, std::memory_order_relaxed);
-    s_replayCapturing.store(true, std::memory_order_release);
-  } else {
-    s_replayCapturing.store(false, std::memory_order_release);
-  }
-}
 
-void ttsReplayEndTurn() {
-  size_t rw = s_replayWrite.load(std::memory_order_acquire);
-  if (s_replayCapturing.load(std::memory_order_acquire) && rw >= 1600) {
-    s_replaySamples.store(rw, std::memory_order_release);
-  }
-  s_replayCapturing.store(false, std::memory_order_release);
-}
-
-bool hasLastTtsReplay() {
-  return s_replayPcm != nullptr && s_replaySamples.load() >= 1600;
-}
-
-bool playLastTtsReplay() {
-  size_t total = s_replaySamples.load();
-  if (!txHandle || !s_replayPcm || total < 1600)
-    return false;
-
-  bool prevCapture = s_replayCapturing.exchange(false, std::memory_order_acq_rel);
-
-  if (currentEmotion == EMOTION_IDLE || currentEmotion == EMOTION_THINKING) {
-    setEmotion(EMOTION_SPEAKING);
-  }
-  uint32_t prevFaceMs = gFaceFrameMs.load();
-  gFaceFrameMs = FACE_FRAME_MS_ACTIVE;
-  uint32_t lastUiPump = 0;
-
-  spkBeginSpeech();
-  for (size_t i = 0; i < total; i++) {
-    if (cancelRequest || startRecording)
-      break;
-    spkPushSample(s_replayPcm[i]);
-    if ((i & 255U) == 0) {
-      lastProgressAt = millis();
-      serviceUi();
-      uint32_t now = millis();
-      if (now - lastUiPump >= 25UL) {
-        pumpUI();
-        lastUiPump = now;
-      }
-      yield();
-    }
-  }
-  if (cancelRequest || startRecording) {
-    spkAbortSpeech();
-  } else {
-    spkEndSpeech();
-  }
-  gFaceFrameMs = prevFaceMs;
-  if (!cancelRequest) {
-    audioDrainRxDmaOnly();
-    wakeWordSuppressUntil(millis() + 2000UL);
-  }
-  if (currentEmotion == EMOTION_SPEAKING) {
-    setEmotion(EMOTION_IDLE);
-  }
-  s_replayCapturing.store(prevCapture, std::memory_order_release);
-  return !cancelRequest && !startRecording;
-}
 
 // ============================================================

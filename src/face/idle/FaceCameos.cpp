@@ -222,24 +222,6 @@ void drawSlantedRectBar(int cx, int cy, int w, int thick, int innerDropPx,
 
 static void drawOneFlourishGlyph(Flourish fl, int x, int y, bool smallOnly);
 
-
-static void playCameoSoundOnce(uint32_t t0, uint8_t tag, const Tone *tones,
-                               int count) {
-  static uint32_t s_lastT0 = 0;
-  static uint8_t s_firedMask = 0;
-  if (t0 != s_lastT0) {
-    s_lastT0 = t0;
-    s_firedMask = 0;
-  }
-  if (tag >= 8 || (s_firedMask & (1U << tag)))
-    return;
-  s_firedMask |= (1U << tag);
-  if (speakerVolume > 0 && !busyProcessing && !isSpeechPlaying() &&
-      !isTonePlaying()) {
-    playToneQueue(tones, count, false, 0.22f);
-  }
-}
-
 CameoPose computeCameoPose(Emotion em, uint32_t now) {
   CameoPose cp;
   if (em != EMOTION_IDLE || idleCameoWeight <= 0.05f ||
@@ -305,11 +287,7 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
       else if (u >= winLen - dnMs)
         lift = 0.5f + 0.5f * cosf(((float)(u - (winLen - dnMs)) / (float)dnMs) * PI_F);
       if (u >= upMs) {
-        static const Tone kSip[] = {
-            {1150.0f, 220, 2050.0f, SHAPE_BREATH, 0, 0},
-            {340.0f, 140, 440.0f, SHAPE_WARM_VOCAL, 12, 6},
-        };
-        playCameoSoundOnce(t0, sipTag, kSip, 2);
+        // soundChaiSip preset already plays once when cameo starts
       }
       cp.propLift = fmaxf(cp.propLift, lift);
       float closeK = 0.0f;
@@ -353,8 +331,7 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
     if (t >= msAt(0.67f)) cp.bitesTaken = 3;
 
     if (cp.bitesTaken >= 1) {
-      static const Tone kCrunch[] = {{280, 35}, {190, 40}};
-      playCameoSoundOnce(t0, cp.bitesTaken, kCrunch, 2);
+      // soundCookieMunch preset already plays once when cameo starts
     }
 
     bool isChompOpen = false;
@@ -446,8 +423,7 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
       cp.mouthH = 3;
       cp.mouthCurve = -0.55f;
     } else if (t < tSettle) {
-      static const Tone kAchoo[] = {{520, 55}, {780, 75}, {340, 110}};
-      playCameoSoundOnce(t0, 0, kAchoo, 3);
+      // soundSneeze preset already plays once when cameo starts
 
       uint32_t dtS = t - tStrike;
       float strikeDur = (float)(tSettle - tStrike);
@@ -514,8 +490,7 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
       cp.mouthH = 3;
       cp.mouthCurve = 0.0f;
     } else if (t < tWink) {
-      static const Tone kPop[] = {{920, 45}, {620, 35}};
-      playCameoSoundOnce(t0, 0, kPop, 2);
+      // soundBubblePop preset already plays once when cameo starts
 
       float snap = 1.0f - (float)(t - tPop) / (float)(tWink - tPop);
       cp.wideShockEyes = true;
@@ -651,7 +626,7 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
     break;
   }
 
-  // Apply common 300ms ease-in / 300ms ease-out envelope across pose offsets
+  // H39: apply common 300ms ease-in / 300ms ease-out envelope across pose, prop & mouth
   cp.gazeX *= env;
   cp.gazeY *= env;
   cp.tilt *= env;
@@ -660,13 +635,22 @@ CameoPose computeCameoPose(Emotion em, uint32_t now) {
   cp.extraLidIn *= env;
   cp.extraLidOut *= env;
   cp.blush *= env;
+  cp.closeAmtL *= env;
+  cp.closeAmtR *= env;
+  cp.eyePerk *= env;
+  cp.propLift *= env;
+  cp.slideY = iround((float)cp.slideY * env + 18.0f * (1.0f - env));
+  cp.mouthW = iround((float)cp.mouthW * env);
+  cp.mouthH = iround((float)cp.mouthH * env);
+  cp.mouthCurve *= env;
+  cp.scale = 1.0f + (cp.scale - 1.0f) * env;
   return cp;
 }
 
 void drawCameoProps(const CameoPose &cp, int mx, int myBase, int eyeLeftOuter,
                            int eyeRightOuter, int eyeTopL, int eyeTopR,
                            int eyeBotR, bool showMouth, uint32_t now) {
-  if (!cp.active)
+  if (!cp.active || (cp.propLift <= 0.01f && cp.slideY >= 18))
     return;
 
   switch (cp.type) {
@@ -685,8 +669,10 @@ void drawCameoProps(const CameoPose &cp, int mx, int myBase, int eyeLeftOuter,
   }
 
   case CAMEO_SNEEZE: {
-    if (cp.t >= 1450UL && cp.t < 2050UL) {
-      int sp = (int)((cp.t - 1450UL) / 40UL);
+    uint32_t tStrike = (uint32_t)(0.345f * (float)cp.dur);
+    uint32_t tSprayEnd = (uint32_t)(0.488f * (float)cp.dur);
+    if (cp.t >= tStrike && cp.t < tSprayEnd) {
+      int sp = (int)((cp.t - tStrike) / 40UL);
       int dx = mx + 8 + sp;
       int dy = myBase - 2 + (sp / 2);
       if (dx < SCREEN_WIDTH - 2 && dy < SCREEN_HEIGHT - 1) {
@@ -717,8 +703,10 @@ void drawCameoProps(const CameoPose &cp, int mx, int myBase, int eyeLeftOuter,
   case CAMEO_BUBBLE: {
     if (!showMouth)
       break;
-    if (cp.t < 3950UL) {
-      float frac = (float)cp.t / 3950.0f;
+    uint32_t tPop = (uint32_t)(0.617f * (float)cp.dur);
+    uint32_t tPopEnd = (uint32_t)(0.695f * (float)cp.dur);
+    if (cp.t < tPop && tPop > 0) {
+      float frac = (float)cp.t / (float)tPop;
       int br = 2 + iround(frac * 6.0f);
       int bx = mx + iround(swing(now, 450.0f) * 0.7f);
       int by = maxI(eyeBotR + br + 1, minI(SCREEN_HEIGHT - br - 2, myBase + 2 - br / 2));
@@ -727,8 +715,8 @@ void drawCameoProps(const CameoPose &cp, int mx, int myBase, int eyeLeftOuter,
       if (br >= 4) {
         display.drawPixel(bx - br / 2, by - br / 2 + 1, SSD1306_WHITE);
       }
-    } else if (cp.t < 4450UL) {
-      int sp = 3 + (int)((cp.t - 3950UL) / 45UL);
+    } else if (cp.t >= tPop && cp.t < tPopEnd) {
+      int sp = 3 + (int)((cp.t - tPop) / 45UL);
       int cxP = mx;
       int cyP = myBase;
       display.drawPixel(cxP - sp, cyP - sp / 2, SSD1306_WHITE);
@@ -743,8 +731,10 @@ void drawCameoProps(const CameoPose &cp, int mx, int myBase, int eyeLeftOuter,
 
   case CAMEO_BOOK: {
     float flipProg = 0.0f;
-    if (cp.t >= 3750UL && cp.t < 4250UL) {
-      flipProg = (float)(cp.t - 3750UL) / 500.0f;
+    uint32_t tTurn0 = (uint32_t)(0.469f * (float)cp.dur);
+    uint32_t tTurn1 = (uint32_t)(0.531f * (float)cp.dur);
+    if (cp.t >= tTurn0 && cp.t < tTurn1 && tTurn1 > tTurn0) {
+      flipProg = (float)(cp.t - tTurn0) / (float)(tTurn1 - tTurn0);
     }
     drawOpenBookSprite(mx, 50 + cp.slideY, flipProg);
     break;

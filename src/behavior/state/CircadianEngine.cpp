@@ -1,4 +1,7 @@
 #include "behavior/state/CircadianEngine.h"
+#include "ai/llm/AiLlmService.h"
+#include "ai/tts/AiTtsService.h"
+#include "games/GamesMenu.h"
 #include "commands/actions/ActionExecutor.h"
 #include "commands/actions/ReminderService.h"
 #include "config/BehaviorConfig.h"
@@ -9,18 +12,108 @@
 #include "face/emotions/MoodState.h"
 #include "face/screens/SleepyWakeAnim.h"
 #include "hardware/audio/AudioEngine.h"
+#include <atomic>
+
+static std::atomic<bool> s_sleepLightActive{false};
+static std::atomic<bool> s_pendingSleepSocketClose{false};
+static std::atomic<uint32_t> s_sleepLightExitAt{0};
+
+bool isSleepLightActive() {
+  return s_sleepLightActive.load(std::memory_order_acquire);
+}
+
+uint32_t getSleepLightExitAt() {
+  return s_sleepLightExitAt.load(std::memory_order_acquire);
+}
+
+static void closeIdleVoiceSocketsForSleep() {
+  closeIdleGeminiTls();
+  closeIdleTtsTls();
+}
+
+void sleepLightModeEnter(const char *reason) {
+  bool expected = false;
+  if (!s_sleepLightActive.compare_exchange_strong(expected, true,
+                                                  std::memory_order_acq_rel)) {
+    return;
+  }
+  Serial.printf("[SLEEP] Light mode on (reason=%s)\n", reason ? reason : "unknown");
+  if (!busyProcessing && !isSpeechPlaying() && !ttsIsAsyncActive()) {
+    s_pendingSleepSocketClose.store(false, std::memory_order_release);
+    closeIdleVoiceSocketsForSleep();
+  } else {
+    s_pendingSleepSocketClose.store(true, std::memory_order_release);
+  }
+}
+
+void sleepLightModeExit(const char *reason) {
+  bool expected = true;
+  if (!s_sleepLightActive.compare_exchange_strong(expected, false,
+                                                  std::memory_order_acq_rel)) {
+    return;
+  }
+  s_pendingSleepSocketClose.store(false, std::memory_order_release);
+  s_sleepLightExitAt.store(millis(), std::memory_order_release);
+  Serial.printf("[SLEEP] Light mode off (reason=%s)\n", reason ? reason : "unknown");
+  prewarmVoiceTlsSequentialAsync();
+}
+
+void sleepLightServicePendingClose() {
+  if (!s_pendingSleepSocketClose.load(std::memory_order_acquire))
+    return;
+  if (!isSleepLightActive()) {
+    s_pendingSleepSocketClose.store(false, std::memory_order_release);
+    return;
+  }
+  if (!busyProcessing && !isSpeechPlaying() && !ttsIsAsyncActive()) {
+    s_pendingSleepSocketClose.store(false, std::memory_order_release);
+    closeIdleVoiceSocketsForSleep();
+  }
+}
 
 static bool s_prevInWindow = false;
 static bool s_prevInWindowValid = false;
 static time_t s_lastScheduleEpoch = 0;
 static time_t s_manualWakeEpoch = 0;
 
+// Item 0 (F58 gap): identify the active sleep window by its wake-end epoch
+// so skip-tonight stays valid across midnight (23:00 -> 00:30) and expires at
+// the morning edge or if the window/schedule changes.
+static time_t s_skipTonightWakeEpoch = 0;
+
+static int computeRawSecondsUntilScheduleWake();
+
+static time_t computeCurrentSkipWakeEpoch() {
+  if (!timeSynced)
+    return 0;
+  time_t nowEp = time(nullptr);
+  if (nowEp <= 1700000000L)
+    return 0;
+  int secToWake = computeRawSecondsUntilScheduleWake();
+  return (secToWake > 0) ? (nowEp + (time_t)secToWake) : 0;
+}
+
 static int startTotalMinutes() {
-  return circadianSleepStart * 60 + circadianSleepStartMin;
+  // F57: validate schedule bounds inside CircadianEngine (never trust external config blindly)
+  int h = circadianSleepStart;
+  int m = circadianSleepStartMin;
+  if (h < 0 || h > 23 || m < 0 || m > 59) {
+    Serial.printf("[CIRCADIAN] WARN: invalid start time %d:%d -> clamping to 23:00\n", h, m);
+    h = 23;
+    m = 0;
+  }
+  return h * 60 + m;
 }
 
 static int endTotalMinutes() {
-  return circadianSleepEnd * 60 + circadianSleepEndMin;
+  int h = circadianSleepEnd;
+  int m = circadianSleepEndMin;
+  if (h < 0 || h > 23 || m < 0 || m > 59) {
+    Serial.printf("[CIRCADIAN] WARN: invalid end time %d:%d -> clamping to 07:00\n", h, m);
+    h = 7;
+    m = 0;
+  }
+  return h * 60 + m;
 }
 
 bool isCircadianTempWakeActive() {
@@ -104,15 +197,21 @@ void startManualSleep() {
   returnIdleAt = 0;
   sleepyWakeCancel();
   sleepyFallAsleepStart();
+  if (!isReminderRinging()) {
+    scheduleSoundAt(millis() + 300UL, soundSleeping, "sleep_enter", 2);
+  }
+  sleepLightModeEnter("manual");
 }
 
 void wakeKiwiFromSleep(bool skipScheduleTonight, uint32_t tempWakeMs,
                        bool playWakeAnim) {
+  sleepLightModeExit("wake");
   manualSleep = false;
   inCircadianSleep = false;
   s_manualWakeEpoch = 0;
   if (skipScheduleTonight && isCircadianScheduleActiveNow()) {
     circadianSkipTonight = true;
+    s_skipTonightWakeEpoch = computeCurrentSkipWakeEpoch();
   }
   if (tempWakeMs > 0) {
     uint32_t newUntil = millis() + tempWakeMs;
@@ -167,7 +266,8 @@ bool parseScheduleTimeString(const String &raw, int &outHour, int &outMin) {
     return false;
 
   auto isAllDigits = [](const String &s) -> bool {
-    if (s.length() == 0) return false;
+    // F57: reject empty or overly long digit strings to prevent integer overflow
+    if (s.length() == 0 || s.length() > 4) return false;
     for (size_t i = 0; i < s.length(); i++) {
       if (s[i] < '0' || s[i] > '9') return false;
     }
@@ -249,8 +349,8 @@ void checkCircadianSleep() {
     updateDisplayBrightnessMode();
   }
 
-  // Protect active conversation, TTS, or ringing alarms BEFORE any morning-wake edge.
-  if (busyProcessing || isRobotTimerRinging())
+  // Protect active conversation, TTS, games, or ringing alarms BEFORE any morning-wake edge.
+  if (busyProcessing || gamesIsActive() || isRobotTimerRinging())
     return;
 
   // Detect backward NTP clock corrections so crossing bedtime backwards doesn't
@@ -283,10 +383,19 @@ void checkCircadianSleep() {
     }
   }
 
+  if (circadianSkipTonight && s_skipTonightWakeEpoch > 0 && timeSynced) {
+    time_t nowEpCheck = time(nullptr);
+    if (nowEpCheck > 1700000000L && nowEpCheck >= s_skipTonightWakeEpoch) {
+      circadianSkipTonight = false;
+      s_skipTonightWakeEpoch = 0;
+      Serial.println("[CIRCADIAN] Expired skip-tonight flag after sleep window ended");
+    }
+  }
   if (!ntpJumpedBack && s_prevInWindowValid && s_prevInWindow && !isSleepTime) {
     // Exited sleep window (Good morning edge): reset tonight-override and also
     // let an overnight manual sleep wake up cleanly on schedule.
     circadianSkipTonight = false;
+    s_skipTonightWakeEpoch = 0;
     if (manualSleep) {
       Serial.println("[CIRCADIAN] Wake At time reached during manual sleep -> Morning wake!");
       wakeKiwiFromSleep(false, 0, true);
@@ -347,11 +456,15 @@ void checkCircadianSleep() {
       bannerActive = false;
       sleepyWakeCancel();
       sleepyFallAsleepStart();
+      if (!isReminderRinging()) {
+        scheduleSoundAt(millis() + 300UL, soundSleeping, "sleep_circadian", 2);
+      }
       struct tm timeinfo;
       if (getLocalTime(&timeinfo, 5)) {
         Serial.printf("[CIRCADIAN] Bedtime reached (%02d:%02d). Entering sleep mode.\n",
                       timeinfo.tm_hour, timeinfo.tm_min);
       }
+      sleepLightModeEnter("circadian");
     } else if (currentEmotion != EMOTION_SLEEPING && returnIdleAt == 0 &&
                emotionAutoReturnAt == 0 && !showClockScreen &&
                !showWeatherScreen && !showReminderScreen &&
@@ -364,6 +477,7 @@ void checkCircadianSleep() {
   } else {
     circadianSkipTonight = false;
     if (inCircadianSleep) {
+      sleepLightModeExit("circadian_morning");
       inCircadianSleep = false;
       sleepyFallAsleepCancel();
       updateDisplayBrightnessMode();

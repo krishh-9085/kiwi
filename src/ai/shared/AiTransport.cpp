@@ -1,4 +1,6 @@
 #include "ai/shared/AiTransport.h"
+#include <atomic>
+#include "core/KiwiLog.h"
 #include "config/AiConfig.h"
 #include "core/Timing.h"
 #include "behavior/interaction/InteractionManager.h"
@@ -32,17 +34,36 @@ void initMbedTlsPsram() {
 
 // ============================================================
 bool hasTlsFetchHeap(uint32_t minNoPsramHeap) {
-  if (psramFound() && ESP.getFreePsram() >= 65536) {
-    return ESP.getFreeHeap() >= 24000;
+  uint32_t freeH = ESP.getFreeHeap();
+  uint32_t maxBlk = ESP.getMaxAllocHeap();
+  // F82: check contiguous max block alongside free heap so fragmented RAM skips TLS cleanly
+  if (maxBlk < KIWI_BG_FETCH_MIN_MAXBLK) {
+    static uint32_t s_lastFragLogAt = 0;
+    uint32_t now = millis();
+    if (s_lastFragLogAt == 0 || (uint32_t)(now - s_lastFragLogAt) >= 15000UL) {
+      s_lastFragLogAt = now;
+      Serial.printf("[TLS] Heap fragmented: free=%u maxblk=%u < %lu\n",
+                    (unsigned)freeH, (unsigned)maxBlk,
+                    (unsigned long)KIWI_BG_FETCH_MIN_MAXBLK);
+    }
+    return false;
   }
-  return ESP.getFreeHeap() >= minNoPsramHeap;
+  if (psramFound() && ESP.getFreePsram() >= 65536) {
+    return freeH >= 24000;
+  }
+  return freeH >= minNoPsramHeap;
 }
 
-bool httpReadLine(WiFiClient &c, String &line, uint32_t timeoutMs) {
+bool httpReadLine(WiFiClient &c, String &line, uint32_t timeoutMs,
+                  bool *outTruncated) {
   line = "";
   line.reserve(128);
+  if (outTruncated)
+    *outTruncated = false;
+  bool truncated = false;
   char chunk[64];
   size_t chunkPos = 0;
+  // F13: start tracks total line deadline; idleT0 tracks idle gap between bytes.
   uint32_t start = millis();
   uint32_t idleT0 = start;
   while ((uint32_t)(millis() - start) < timeoutMs) {
@@ -59,6 +80,14 @@ bool httpReadLine(WiFiClient &c, String &line, uint32_t timeoutMs) {
           if (chunkPos > 0 && line.length() < 4096) {
             size_t room = 4096 - line.length();
             line.concat(chunk, (unsigned int)(chunkPos < room ? chunkPos : room));
+            if (chunkPos > room)
+              truncated = true;
+          }
+          if (truncated) {
+            if (outTruncated)
+              *outTruncated = true;
+            Serial.println("[NET] WARN: httpReadLine truncated at 4096 bytes");
+            return false;
           }
           line.trim();
           return true;
@@ -69,6 +98,8 @@ bool httpReadLine(WiFiClient &c, String &line, uint32_t timeoutMs) {
             line.concat(chunk, (unsigned int)chunkPos);
             chunkPos = 0;
           }
+        } else {
+          truncated = true;
         }
       }
       if (chunkPos > 0) {
@@ -81,14 +112,18 @@ bool httpReadLine(WiFiClient &c, String &line, uint32_t timeoutMs) {
         if (chunkPos > 0) {
           line.concat(chunk, (unsigned int)chunkPos);
         }
+        if (truncated && outTruncated)
+          *outTruncated = true;
         return false;
       }
       if ((uint32_t)(millis() - idleT0) > timeoutMs)
-        return false; // Idle gap limit aligned with caller timeout (prevents premature TTS stream cutoff)
+        return false; // Idle gap limit aligned with caller timeout
       serviceUi();
       vTaskDelay(pdMS_TO_TICKS(1));
     }
   }
+  if (truncated && outTruncated)
+    *outTruncated = true;
   return false;
 }
 
@@ -103,11 +138,23 @@ int httpReadBlock(HttpStream &s, uint8_t *buf, size_t maxLen) {
         return -1;
       }
     } while (line.length() == 0);
-    s.chunkLeft = strtol(line.c_str(), NULL, 16);
-    if (s.chunkLeft <= 0) {
+    // F14: validate hex chunk size strictly; malformed chunk size is an error, not clean EOF
+    char *endPtr = nullptr;
+    long parsedLen = strtol(line.c_str(), &endPtr, 16);
+    while (endPtr && (*endPtr == ' ' || *endPtr == '\t')) {
+      endPtr++;
+    }
+    if (!endPtr || endPtr == line.c_str() ||
+        (*endPtr != '\0' && *endPtr != ';') || parsedLen < 0) {
+      Serial.println("[NET] WARN: Malformed HTTP chunk size; aborting stream");
+      s.finished = true;
+      return -2;
+    }
+    s.chunkLeft = parsedLen;
+    if (s.chunkLeft == 0) {
       // Drain trailing CRLF / optional trailers after "0\r\n" for clean keep-alive reuse
       String trailer;
-      while (httpReadLine(*s.c, trailer, 60) && trailer.length() > 0) {
+      for (int t = 0; t < 16 && httpReadLine(*s.c, trailer, 80) && trailer.length() > 0; t++) {
       }
       s.finished = true;
       return -1;
@@ -152,46 +199,79 @@ bool ensureDns(const String &host) {
   };
   static DnsCacheSlot cache[4];
   static IPAddress s_lastLocalIp(0, 0, 0, 0);
+  static portMUX_TYPE s_dnsInitMux = portMUX_INITIALIZER_UNLOCKED;
+  static SemaphoreHandle_t s_dnsMux = nullptr;
+  if (!s_dnsMux) {
+    SemaphoreHandle_t created = xSemaphoreCreateMutex();
+    if (created) {
+      bool adopted = false;
+      portENTER_CRITICAL(&s_dnsInitMux);
+      if (!s_dnsMux) {
+        s_dnsMux = created;
+        adopted = true;
+      }
+      portEXIT_CRITICAL(&s_dnsInitMux);
+      if (!adopted) {
+        vSemaphoreDelete(created);
+      }
+    }
+  }
+  auto lockDns = [&]() -> bool {
+    return s_dnsMux && xSemaphoreTake(s_dnsMux, pdMS_TO_TICKS(500)) == pdTRUE;
+  };
+  auto unlockDns = [&]() {
+    if (s_dnsMux)
+      xSemaphoreGive(s_dnsMux);
+  };
 
   if (!host.length() || WiFi.status() != WL_CONNECTED) {
-    for (int i = 0; i < 4; i++)
-      cache[i].valid = false;
-    s_lastLocalIp = IPAddress(0, 0, 0, 0);
+    if (lockDns()) {
+      for (int i = 0; i < 4; i++)
+        cache[i].valid = false;
+      s_lastLocalIp = IPAddress(0, 0, 0, 0);
+      unlockDns();
+    }
     return false;
   }
 
   IPAddress curIp = WiFi.localIP();
-  if (curIp != s_lastLocalIp) {
-    for (int i = 0; i < 4; i++)
-      cache[i].valid = false;
-    s_lastLocalIp = curIp;
-  }
-
   uint32_t now = millis();
-  for (int i = 0; i < 4; i++) {
-    if (cache[i].valid && cache[i].host == host &&
-        (now - cache[i].cachedAt) < 300000UL) {
-      return true;
+  if (lockDns()) {
+    if (curIp != s_lastLocalIp) {
+      for (int i = 0; i < 4; i++)
+        cache[i].valid = false;
+      s_lastLocalIp = curIp;
     }
+    for (int i = 0; i < 4; i++) {
+      if (cache[i].valid && cache[i].host == host &&
+          (now - cache[i].cachedAt) < 300000UL) {
+        unlockDns();
+        return true;
+      }
+    }
+    unlockDns();
   }
 
   IPAddress ip;
   if (WiFi.hostByName(host.c_str(), ip) == 1) {
-    Serial.printf("[DNS] %s -> %s\n", host.c_str(), ip.toString().c_str());
-    int slot = 0;
-    uint32_t oldestAge = 0;
-    for (int i = 0; i < 4; i++) {
-      if (!cache[i].valid || cache[i].host == host) {
-        slot = i;
-        break;
+    KLOG_DEBUG("[DNS] %s -> %s\n", host.c_str(), ip.toString().c_str());
+    if (lockDns()) {
+      int slot = 0;
+      uint32_t oldestAge = 0;
+      for (int i = 0; i < 4; i++) {
+        if (!cache[i].valid || cache[i].host == host) {
+          slot = i;
+          break;
+        }
+        uint32_t age = now - cache[i].cachedAt;
+        if (age >= oldestAge) {
+          oldestAge = age;
+          slot = i;
+        }
       }
-      uint32_t age = now - cache[i].cachedAt;
-      if (age >= oldestAge) {
-        oldestAge = age;
-        slot = i;
-      }
+      cache[slot] = {host, ip, now, true};
+      unlockDns();
     }
-    cache[slot] = {host, ip, now, true};
     return true;
   }
 
@@ -216,7 +296,10 @@ bool ensureDns(const String &host) {
   if (WiFi.hostByName(host.c_str(), ip) == 1) {
     Serial.printf("[DNS] %s -> %s (fallback)\n", host.c_str(),
                   ip.toString().c_str());
-    cache[0] = {host, ip, millis(), true};
+    if (lockDns()) {
+      cache[0] = {host, ip, millis(), true};
+      unlockDns();
+    }
     return true;
   }
   Serial.println("[DNS] Still failing");
@@ -251,26 +334,47 @@ bool tlsConnect(WiFiClientSecure &c, const String &host, const char *tag) {
   return false;
 }
 
+// W10: Non-blocking shared background TLS fetch gate (prevents concurrent
+// Weather/AQI TLS handshakes without ever blocking caller tasks).
+static std::atomic<bool> s_bgTlsFetchActive{false};
+
+bool tryAcquireBgFetchSlot() {
+  bool expected = false;
+  return s_bgTlsFetchActive.compare_exchange_strong(expected, true,
+                                                    std::memory_order_acq_rel);
+}
+
+void releaseBgFetchSlot() {
+  s_bgTlsFetchActive.store(false, std::memory_order_release);
+}
+
 bool clientWriteAll(WiFiClient &c, const uint8_t *p, size_t n) {
   size_t off = 0;
-  uint32_t t0 = millis();
+  uint32_t tIdle = millis();
+  uint32_t tStart = tIdle;
+  // F15: enforce both idle stall timeout (8s) and total deadline (25s) against slow-drip
   while (off < n) {
     if (cancelRequest || !c.connected())
       return false;
+    uint32_t now = millis();
+    if ((uint32_t)(now - tStart) > 25000UL) {
+      Serial.println("[NET] Socket write total deadline exceeded (25s); aborting");
+      return false;
+    }
     int w = c.write(p + off, n - off);
     if (w < 0) {
       Serial.printf("[NET] Socket write error (%d); aborting upload\n", w);
       return false;
     }
     if (w == 0) {
-      if (millis() - t0 > 8000)
+      if ((uint32_t)(now - tIdle) > 8000UL)
         return false;
       serviceUi();
       vTaskDelay(2 / portTICK_PERIOD_MS);
       continue;
     }
     off += w;
-    t0 = millis();
+    tIdle = now;
   }
   return true;
 }

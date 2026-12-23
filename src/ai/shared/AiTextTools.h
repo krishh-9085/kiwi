@@ -12,8 +12,11 @@ void trimToFirstSentence(String &res, int minLen = 15);
 String cleanForSpeech(const String &s, bool keepAudioCues = false);
 String cleanForSpeechForProvider(const String &s, bool keepAudioCues,
                                  bool forFishAudio, int maxChars = 0);
+String cleanForSpeechForGnani(const String &s, int maxChars = 0);
 bool nextSpeechChunk(const String &s, size_t &offset, int maxChars,
                      String &outChunk);
+bool nextSentenceSpeechChunk(const String &s, size_t &offset,
+                             bool isFirstChunk, String &outChunk);
 String stripAudioCues(const String &text);
 String stripRobotTags(const String &text);
 String normalizeFishAudioTags(const String &text);

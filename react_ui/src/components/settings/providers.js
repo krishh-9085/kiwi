@@ -164,6 +164,25 @@ export const PROVIDERS = {
       endpointFor: (m) =>
         `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`
     },
+    gnani: {
+      label: 'Gnani',
+      keyField: 'gnaniApiKey',
+      modelField: 'gnanimodel',
+      voiceField: 'gnanivoice',
+      urlField: 'gnaniurl',
+      models: [
+        { val: 'timbre-v3.0', lbl: 'timbre-v3.0 (Emotion tags)' }
+      ],
+      voices: [
+        { val: 'Shivani', lbl: 'Shivani (Default)' },
+        { val: 'Avinash', lbl: 'Avinash' },
+        { val: 'Lakshmi', lbl: 'Lakshmi' },
+        { val: 'Shubham', lbl: 'Shubham' },
+        { val: 'Prakash', lbl: 'Prakash' },
+        { val: 'Riyaa', lbl: 'Riyaa' }
+      ],
+      endpointFor: () => 'https://api.vachana.ai/api/v1/tts/inference'
+    },
     fish: {
       label: 'Fish Audio',
       keyField: 'fishkey',
@@ -220,6 +239,7 @@ export const API_KEY_FIELDS = [
   { name: 'orkey', label: 'OPENROUTER API', placeholder: 'sk-or-v1-...' },
   { name: 'groqsttkey', label: 'GROQ STT API (OPTIONAL)', placeholder: 'Shares Groq Cloud key if blank' },
   { name: 'fishkey', label: 'FISH AUDIO API', placeholder: 'fa_...' },
+  { name: 'gnaniApiKey', label: 'Gnani API Key', placeholder: 'Gnani Vachana API key...' },
   { name: 'geminittskey', label: 'GEMINI TTS API (OPTIONAL)', placeholder: 'Shares Google Gemini key if blank' }
 ]
 
@@ -227,7 +247,7 @@ export const VAD_FIELDS = [
   { name: 'stt_trail_ms', label: 'Trailing Silence Cutoff', min: 100, max: 4000, step: 50, unit: 'ms', decimals: 0, hint: 'Default 800 ms wait after speech finishes.' },
   { name: 'stt_noise_k', label: 'Noise Floor Multiplier (K_noise)', min: 1.1, max: 10.0, step: 0.1, unit: 'x', decimals: 1, hint: 'Default 2.2x. Speech gate = noiseFloor * K.' },
   { name: 'stt_rel_k', label: 'Relative Peak Multiplier (K_rel)', min: 0.05, max: 1.0, step: 0.05, unit: '', decimals: 2, hint: 'Default 0.30 silence threshold (fraction of peak above noise).' },
-  { name: 'stt_max_sil', label: 'Max Silence Hard-Cap', min: 300, max: 6000, step: 100, unit: 'ms', decimals: 0, hint: 'Default 2600 ms hard cutoff.' }
+  { name: 'stt_max_sil', label: 'Max Silence Hard-Cap', min: 300, max: 6000, step: 100, unit: 'ms', decimals: 0, hint: 'Default 1800 ms hard cutoff.' }
 ]
 
 export const MIC_MODE_OPTIONS = [
@@ -264,6 +284,7 @@ export const TOUCH_ACTION_OPTIONS = [
   { val: 'weather', lbl: 'Show Weather Screen' },
   { val: 'skin', lbl: 'Cycle OLED Eye Skin' },
   { val: 'cameo', lbl: 'Play Fun Gesture (Chai/Cookie/Sneeze...)' },
+  { val: 'games', lbl: 'Games Menu (5-Tap)' },
   { val: 'pet', lbl: 'Pet Reaction / Cuddle' },
   { val: 'tickle', lbl: 'Tickle Laugh Mode' },
   { val: 'vol_up', lbl: 'Volume Up (+10%)' },
@@ -283,15 +304,6 @@ export const STT_LANG_OPTIONS = [
   { val: 'auto', lbl: 'Auto (Hindi + English)' },
   { val: 'hi', lbl: 'Force Hindi' },
   { val: 'en', lbl: 'Force English' }
-]
-
-export const MAIL_INTERVAL_OPTIONS = [
-  { val: '1', lbl: 'Every 1 min' },
-  { val: '2', lbl: 'Every 2 min (Default)' },
-  { val: '3', lbl: 'Every 3 min' },
-  { val: '5', lbl: 'Every 5 min' },
-  { val: '10', lbl: 'Every 10 min' },
-  { val: '15', lbl: 'Every 15 min' }
 ]
 
 export const providerOptions = (kind) =>

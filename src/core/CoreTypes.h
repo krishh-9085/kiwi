@@ -30,6 +30,8 @@ struct Tone {
   float vibDepth = 0.0f; // Vibrato / FM modulation depth in Hz
   float vibRate =
       0.0f; // Vibrato / FM modulation rate in Hz (e.g. 15.0f - 35.0f)
+  float gain = 1.0f; // Per-note volume (0..1)
+  uint8_t env = 0;   // Envelope: 0=flat (default), 1=exp decay, 2=swell
 };
 
 enum MouthStyle : uint8_t {
@@ -89,10 +91,11 @@ enum TouchAction {
   TOUCH_ACT_VOL_DOWN,
   TOUCH_ACT_DISMISS,
   TOUCH_ACT_NONE,
-  TOUCH_ACT_CAMEO
+  TOUCH_ACT_CAMEO,
+  TOUCH_ACT_GAMES
 };
-#define TOUCH_ACTION_COUNT 11
-static_assert((int)TOUCH_ACT_CAMEO + 1 == TOUCH_ACTION_COUNT,
+#define TOUCH_ACTION_COUNT 12
+static_assert((int)TOUCH_ACT_GAMES + 1 == TOUCH_ACTION_COUNT,
               "TOUCH_ACTION_COUNT mismatch");
 
 enum Emotion {
@@ -107,7 +110,6 @@ enum Emotion {
   EMOTION_ANGRY,
   EMOTION_SLEEPING,
   EMOTION_ERROR,
-  EMOTION_PETTED,
   EMOTION_SURPRISED,
   EMOTION_WINK,
   EMOTION_SMUG,
@@ -132,10 +134,11 @@ enum Emotion {
   EMOTION_CALM,
   EMOTION_TIRED,
   EMOTION_SHY,
-  EMOTION_CARING
+  EMOTION_CARING,
+  EMOTION_SHIVER
 };
 #define EMOTION_COUNT 36
-static_assert((int)EMOTION_CARING + 1 == EMOTION_COUNT,
+static_assert((int)EMOTION_SHIVER + 1 == EMOTION_COUNT,
               "EMOTION_COUNT mismatch");
 
 enum PetMood {
@@ -155,15 +158,17 @@ static_assert((int)PET_SURPRISED + 1 == PET_MOOD_COUNT,
               "PET_MOOD_COUNT mismatch");
 
 enum ThinkMood : uint8_t {
-  THINK_QUIZZICAL_RIGHT = 0, // Wide left, squinted right, upward-right thought bubbles
-  THINK_CURIOUS_LEFT,        // Mirrored squint left, wide right, top-left '?' spark
-  THINK_DEEP_CALCULATE,      // Focused half-lids scanning left-right, flat mouth, '...' dots
-  THINK_RECALL_SKY,          // Wide eyes looking up recalling memory, cat mouth, star recall
-  THINK_PUZZLED_TILT,        // Head tilted wonder, asymmetric lids, wavy mouth, '?' badge
-  THINK_AHA_BREW             // Sly focused half-lids, cheeky smirk, twinkling idea star
+  THINK_RECALL = 0,     // Left ~78%, right ~38%, gaze up-left, mouth left, slight left tilt
+  THINK_IMAGINE,        // Left ~38%, right ~78%, gaze up-right, soft smile, slight right tilt
+  THINK_CALCULATE,      // Left ~52%, right ~42%, gaze up L-R scan, flat tight mouth
+  THINK_DEEP_SQUEEZE,   // Left ~34%, right ~46%, gaze up-center, small 'o' mouth, squeeze pulse
+  THINK_HMM,            // Left ~88%, right ~28% slit, gaze up-left, lip-bite, strong left tilt
+  THINK_HMM_MIRROR,     // Left ~28% slit, right ~88%, gaze up-right, mouth right, strong right tilt
+  THINK_SMUG_IDEA,      // Left ~62%, right ~45%, gaze side-up right, smirk, slight right tilt
+  THINK_PUZZLED         // Left ~45%, right ~82%, gaze up-left -> center, wavy mouth, strongest tilt
 };
-#define THINK_MOOD_COUNT 6
-static_assert((int)THINK_AHA_BREW + 1 == THINK_MOOD_COUNT,
+#define THINK_MOOD_COUNT 8
+static_assert((int)THINK_PUZZLED + 1 == THINK_MOOD_COUNT,
               "THINK_MOOD_COUNT mismatch");
 
 enum Flourish { FL_NONE, FL_HEART, FL_SPARKLE, FL_NOTE, FL_MOON, FL_STAR };

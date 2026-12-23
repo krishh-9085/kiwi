@@ -1,3 +1,6 @@
+# NOTE: Local UI development mock server only (NO portal PIN auth; uses mock per-boot CSRF token).
+# The ESP32-S3 firmware (src/web/server/WebPortal.cpp) is the source of truth;
+# whenever adding or changing firmware endpoints, mirror them here as well.
 import os
 import sys
 

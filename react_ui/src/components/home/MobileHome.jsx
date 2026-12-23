@@ -282,8 +282,6 @@ export default function MobileHome({
           question={status?.question}
           answer={status?.answer}
           history={status?.history}
-          repeatReady={status?.repeatReady}
-          onRepeat={controls.handleRepeatReply}
           onClear={controls.handleClearConversation}
         />
       </div>

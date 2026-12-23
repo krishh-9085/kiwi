@@ -17,7 +17,6 @@
 #include "face/screens/SleepyWakeAnim.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/wakeword/SoundLevel.h"
-#include "integrations/EmailService.h"
 #include <math.h>
 #include <time.h>
 
@@ -78,10 +77,7 @@ static const uint32_t BLINK_OPEN = 160;
 bool emotionSuppressesBlink(Emotion e) {
   return e == EMOTION_SLEEPING || e == EMOTION_DEAD || e == EMOTION_COOL ||
          e == EMOTION_DIZZY || e == EMOTION_LAUGHING || e == EMOTION_HEARTS ||
-         e == EMOTION_WINK || e == EMOTION_CRYING || e == EMOTION_SINGING ||
-         (e == EMOTION_PETTED &&
-          (petMood == PET_LOVE || petMood == PET_GIGGLE ||
-           petMood == PET_KISS || petMood == PET_PLAYFUL));
+         e == EMOTION_WINK || e == EMOTION_CRYING || e == EMOTION_SINGING;
 }
 
 static bool isNightFatigueActive() {
@@ -94,13 +90,16 @@ static bool isNightFatigueActive() {
 }
 
 static uint16_t blinkIntervalScalePct(Emotion e) {
-  if (idleSleepyDroop > 0.5f || (e == EMOTION_PETTED && petMood == PET_SLEEPY))
+  if (idleSleepyDroop > 0.5f)
     return 167U;
 
   uint32_t pct = 100U;
   if (isSpeechPlaying() || e == EMOTION_SPEAKING) {
     pct = 155U;
-  } else if (e == EMOTION_THINKING || e == EMOTION_LISTENING) {
+  } else if (e == EMOTION_THINKING) {
+    // Humans blink less while concentrating (longer interval)
+    pct = 155U;
+  } else if (e == EMOTION_LISTENING) {
     pct = 78U;
   } else {
     switch (e) {
@@ -286,11 +285,15 @@ void eyesUpdateAnim(uint32_t now) {
     }
 
     if (eyeBlinking) {
-      uint32_t blinkCloseMs = s_isSlowLoveBlink ? 90UL : BLINK_CLOSE;
-      uint32_t blinkHoldMs = s_isSlowLoveBlink ? 65UL : BLINK_HOLD;
+      extern std::atomic<ThinkMood> thinkMood;
+      bool isDeepThinkBlink = (curEm == EMOTION_THINKING &&
+                               (thinkMood.load() == THINK_DEEP_SQUEEZE ||
+                                ((eyeBlinkT0 % 3UL) == 0UL)));
+      uint32_t blinkCloseMs = s_isSlowLoveBlink ? 90UL : (isDeepThinkBlink ? 85UL : BLINK_CLOSE);
+      uint32_t blinkHoldMs = s_isSlowLoveBlink ? 65UL : (isDeepThinkBlink ? 200UL : BLINK_HOLD);
       uint32_t blinkOpenMs = s_isSlowLoveBlink
                                  ? 280UL
-                                 : ((idleSleepyDroop > 0.5f || isNightFatigueActive())
+                                 : ((idleSleepyDroop > 0.5f || isNightFatigueActive() || isDeepThinkBlink)
                                         ? 215UL
                                         : BLINK_OPEN);
       int32_t elapsed = (int32_t)(now - eyeBlinkT0);
@@ -433,13 +436,10 @@ void eyesUpdateAnim(uint32_t now) {
       float newX = 0.0f;
       float newY = 0.0f;
 
-      // Context-aware gaze cues (reminders, email badge, OTA/power)
+      // Context-aware gaze cues (reminders, OTA/power)
       if (isRobotTimerActive() || isReminderRinging()) {
         newX = 4.0f;
         newY = -2.5f;
-      } else if (getLastEmailUnreadCount() > 0) {
-        newX = -5.0f;
-        newY = -1.5f;
       } else {
         int gMode = random(0, 6);
         if (gMode == 1) newX = -2.5f;

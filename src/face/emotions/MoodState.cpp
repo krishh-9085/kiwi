@@ -104,7 +104,6 @@ Mood moodForEmotion(Emotion e, float intensity) {
     base = {0.80f, 0.35f};
     break;
   case EMOTION_HEARTS:
-  case EMOTION_PETTED:
     base = {0.88f, 0.62f};
     break;
   case EMOTION_WINK:
@@ -299,9 +298,7 @@ Emotion emotionForMood(const Mood &m, MoodBucket bucket, Emotion prevEmotion) {
   }
   case MOOD_CALM:
   default: {
-    bool sleepHold = (prevEmotion == EMOTION_SLEEPING);
-    if (a < (sleepHold ? 0.12f + kHyst : 0.12f - kHyst))
-      return EMOTION_SLEEPING;
+    // HI15: never return EMOTION_SLEEPING from awake MOOD_CALM; circadian/manual sleep owns sleeping face
     bool boredHold = (prevEmotion == EMOTION_BORED);
     if (a < (boredHold ? 0.22f + kHyst : 0.22f - kHyst) &&
         v < (boredHold ? -0.10f + kHyst : -0.10f - kHyst))
@@ -622,9 +619,7 @@ void moodSetTargetForEmotion(Emotion e, float intensity) {
     float pull = 0.55f + 0.30f * clamp01(intensity);
     s_tgtMood.valence += (tgt.valence - s_tgtMood.valence) * pull;
     s_tgtMood.arousal += (tgt.arousal - s_tgtMood.arousal) * pull;
-    setLastMoodReasonUnlocked(
-        (e == EMOTION_PETTED) ? "petted"
-                              : (e == EMOTION_HAPPY ? "happy_emotion" : "emotion"));
+    setLastMoodReasonUnlocked(e == EMOTION_HAPPY ? "happy_emotion" : "emotion");
   }
   s_tgtMood.clamp();
   MOOD_UNLOCK();

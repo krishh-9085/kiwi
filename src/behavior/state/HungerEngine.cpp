@@ -28,8 +28,8 @@ static const uint32_t ANGRY_COOLDOWN_MS = 5UL * 60000UL; // Auto-calm after 5 mi
 enum HungerEvent {
   H_EVENT_NONE = 0,
   H_EVENT_TRIGGER,      // Initial hunger notification (breakfast/lunch/dinner/snack)
-  H_EVENT_REMINDER,     // 45s reminder whine/plea
-  H_EVENT_ANGRY,        // 2-min deadline missed, throws tantrum / gets angry
+  H_EVENT_REMINDER,     // 90s reminder whine/plea (HUNGER_REMINDER_MS)
+  H_EVENT_ANGRY,        // 5-min deadline missed (HUNGER_DEADLINE_MS), throws tantrum / gets angry
   H_EVENT_FED,          // Successfully fed! Full belly, happy, thanking owner
   H_EVENT_ANGRY_FEED,   // Tried feeding while angry: sassy refusal
   H_EVENT_ANGRY_REJECT, // Petted/touched while angry: sulking / refusal to talk
@@ -44,6 +44,14 @@ static uint32_t s_lastReminderAt = 0;
 static uint32_t s_angryAt = 0;
 static HungerEvent s_pendingEvent = H_EVENT_NONE;
 static MealType s_pendingMeal = MEAL_GENERIC;
+// F60: small FIFO queue so back-to-back hunger events are never silently overwritten
+static constexpr int kMaxHungerQueue = 4;
+struct HungerQueueItem {
+  HungerEvent event;
+  MealType meal;
+};
+static HungerQueueItem s_hungerQ[kMaxHungerQueue];
+static int s_hungerQCount = 0;
 
 // Daily meal tracking (year-qualified day = (tm_year + 1900) * 400 + tm_yday)
 static int s_lastBreakfastDay = -1;
@@ -160,6 +168,7 @@ void clearHungerState(bool resetFace, bool markFed) {
   s_angryAt = 0;
   s_pendingEvent = H_EVENT_NONE;
   s_pendingMeal = MEAL_GENERIC;
+  s_hungerQCount = 0;
   if (s_nvsState != HUNGER_SATISFIED || s_nvsMeal != MEAL_GENERIC) {
     saveHungerActiveStateToNvs(HUNGER_SATISFIED, MEAL_GENERIC, -1, 0, 0);
   }
@@ -496,10 +505,30 @@ static void deliverHungerSpeech(HungerEvent event, MealType meal, bool alreadyBu
 static void queueOrDeliverHungerSpeech(HungerEvent event, MealType meal,
                                        bool deferSpeech) {
   if (deferSpeech) {
-    s_pendingEvent = event;
-    s_pendingMeal = meal;
+    bool isStateResolve = (event == H_EVENT_FED || event == H_EVENT_RECONCILE);
+    if (isStateResolve) {
+      // F60: fed/reconcile cancels stale pending hunger/reminder/angry lines
+      s_hungerQCount = 0;
+      s_pendingEvent = event;
+      s_pendingMeal = meal;
+      return;
+    }
+    if (s_pendingEvent == H_EVENT_NONE) {
+      s_pendingEvent = event;
+      s_pendingMeal = meal;
+    } else if (s_hungerQCount < kMaxHungerQueue) {
+      s_hungerQ[s_hungerQCount++] = {event, meal};
+    } else {
+      Serial.printf("[HUNGER] WARN: event queue full, dropping oldest event %d\n",
+                    (int)s_hungerQ[0].event);
+      for (int i = 1; i < kMaxHungerQueue; i++) {
+        s_hungerQ[i - 1] = s_hungerQ[i];
+      }
+      s_hungerQ[kMaxHungerQueue - 1] = {event, meal};
+    }
   } else {
     s_pendingEvent = H_EVENT_NONE;
+    s_hungerQCount = 0;
     deliverHungerSpeech(event, meal, true);
   }
 }
@@ -563,6 +592,11 @@ int32_t getHungerRemainingSec() {
 void triggerHunger(MealType meal) {
   if (!hungerEnabled)
     return;
+  // F61: do not wake Kiwi from sleep only to be immediately cleared by night-quiet
+  if (isNightQuietTime()) {
+    Serial.println("[HUNGER] Skipped trigger during night quiet hours");
+    return;
+  }
 
   if (manualSleep || inCircadianSleep || sleepyFallAsleepIsActive()) {
     wakeKiwiFromSleep(false, CIRCADIAN_TEMP_WAKE_MS, false);
@@ -725,12 +759,21 @@ void checkHungerBehavior() {
   // Async Speech Pump (runs safely in loop with busyProcessing lock + banner fallback)
   if (s_pendingEvent != H_EVENT_NONE && !busyProcessing && !startRecording &&
       !kiwiIsOutputting() && !bannerActive && !inCircadianSleep &&
-      !manualSleep && !sleepyWakeIsActive() &&
+      !manualSleep && !isSleepLightActive() && !sleepyWakeIsActive() &&
       !sleepyFallAsleepIsActive()) {
     HungerEvent evt = s_pendingEvent;
     MealType meal = s_pendingMeal;
-    s_pendingEvent = H_EVENT_NONE;
-    s_pendingMeal = MEAL_GENERIC;
+    if (s_hungerQCount > 0) {
+      s_pendingEvent = s_hungerQ[0].event;
+      s_pendingMeal = s_hungerQ[0].meal;
+      for (int i = 1; i < s_hungerQCount; i++) {
+        s_hungerQ[i - 1] = s_hungerQ[i];
+      }
+      s_hungerQCount--;
+    } else {
+      s_pendingEvent = H_EVENT_NONE;
+      s_pendingMeal = MEAL_GENERIC;
+    }
     deliverHungerSpeech(evt, meal, false);
   }
 
@@ -805,12 +848,9 @@ void checkHungerBehavior() {
     }
   }
 
-  // Night Quiet Hours: 10:00 PM (22:00) to 7:00 AM (07:00) or active sleep
-  // Only clear active hunger states; never wipe user-triggered Angry/Cute!
+  // F61: during Night Quiet Hours, pause active hunger checks without wiping
+  // a meal the user was NOT yet fed (saved NVS state resumes in morning).
   if (isNightQuietTime()) {
-    if (s_hungerState != HUNGER_SATISFIED || s_pendingEvent != H_EVENT_NONE) {
-      clearHungerState(false, false);
-    }
     return;
   }
 

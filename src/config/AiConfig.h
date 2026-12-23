@@ -4,15 +4,32 @@
 // ============================================================
 // AI STREAMING, BATCHING & DEFAULT ENDPOINTS
 // ============================================================
-#define UPLOAD_BATCH 1024
+#define UPLOAD_BATCH 512
 #define LLM_MAX_TOKENS 3072
+#define LLM_MAX_TOKENS_LONG 8192
 #define TTS_MAX_CHARS 1200
+
+#ifndef KIWI_VOICE_MIN_MAXBLK
+#define KIWI_VOICE_MIN_MAXBLK 12000UL    // voice path heap floor
+#endif
+#ifndef KIWI_KEEP_WARM_MIN_FREE
+#define KIWI_KEEP_WARM_MIN_FREE 20000UL  // keep-warm free-heap floor
+#endif
+#ifndef KIWI_BG_FETCH_MIN_MAXBLK
+#define KIWI_BG_FETCH_MIN_MAXBLK 14000UL // background fetch only, unchanged value
+#endif
+#ifndef KIWI_TTS_FIRST_CHUNK_CHARS
+#define KIWI_TTS_FIRST_CHUNK_CHARS 100
+#endif
+#ifndef KIWI_TTS_CHUNK_CHARS
+#define KIWI_TTS_CHUNK_CHARS 150
+#endif
 
 #ifndef LLM_STREAM_TTS
 #define LLM_STREAM_TTS 1
 #endif
 #ifndef STREAM_TTS_MIN_MAX_ALLOC
-#define STREAM_TTS_MIN_MAX_ALLOC 16000
+#define STREAM_TTS_MIN_MAX_ALLOC KIWI_VOICE_MIN_MAXBLK
 #endif
 
 extern const char *DEFAULT_STT_URL;
@@ -68,7 +85,7 @@ String normalizePersonalityMode(const String &v);
 const char *getPersonalityPrompt(const String &mode);
 const char *getPersonalityLabel(const String &mode);
 String getPersonalityStyleHint();
-String getEffectiveSystemPrompt();
+const String &getEffectiveSystemPrompt();
 
 extern String llmEndpoint;
 extern String llmModel;
@@ -89,6 +106,8 @@ extern String fishEndpoint;
 extern String fishModel;
 extern String fishVoice;
 extern String fishKey;
+extern String gnaniApiKey;
+extern String gnaniVoice;
 extern String geminiTtsEndpoint;
 extern String geminiTtsModel;
 extern String geminiTtsVoice;
@@ -108,7 +127,8 @@ extern bool followUpOnQuestion;
 extern String lastTranscribedQuestion;
 extern String lastLlmAnswer;
 extern String robotStateDesc;
-extern String webQueuedQuestion;
+bool enqueueWebQuestion(const String &q);
+bool dequeueWebQuestion(String &out);
 extern uint32_t lastLatRecMs;
 extern uint32_t lastLatSttMs;
 extern uint32_t lastLatLlmMs;

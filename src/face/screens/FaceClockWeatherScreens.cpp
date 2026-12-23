@@ -12,8 +12,8 @@
 #include "face/emotions/FaceExpressions.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/touch/TouchController.h"
-#include "integrations/EmailService.h"
 #include "integrations/WeatherService.h"
+#include "integrations/AqiService.h"
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <WiFi.h>
@@ -74,20 +74,8 @@ void drawClockScreen() {
     return;
   }
 
-  // Check if current time falls in Night Schedule or late-night hours (22:00..05:59)
-  bool isNightTime =
-      (isCircadianScheduleActiveNow() && !isCircadianTempWakeActive()) ||
-      (timeinfo.tm_hour >= 22 || timeinfo.tm_hour < 6);
-
-  // Apply night dim to clock screen (keep display ON when clock was requested)
-  if (isNightTime) {
-    setDisplayPower(true);
-    int clkNight = (nightBrightness > 0) ? min((int)nightBrightness, 20) : 10;
-    setDisplayBrightness((uint8_t)clkNight);
-  } else {
-    setDisplayPower(true);
-    setDisplayBrightness((uint8_t)displayBrightness);
-  }
+  // H44: power/brightness are managed on clock open/close by updateDisplayBrightnessMode(),
+  // never rewritten inside drawClockScreen().
 
   // Anti Burn-in pixel shifting: subtle +-1 px drift every minute
   int8_t shiftX = (timeinfo.tm_min % 3) - 1;       // -1, 0, +1 px
@@ -106,7 +94,10 @@ void drawClockScreen() {
   const int dh = 42;
   const int gap = 4;
   const int colonW = 10;
-  int totalW = (twoDigitHr ? (dw * 2 + gap) : dw) + colonW + (dw * 2 + gap);
+  const int ampmGap = 4;
+  const int ampmW = 12; // 2 chars * 6px default font
+  int digitsW = (twoDigitHr ? (dw * 2 + gap) : dw) + colonW + (dw * 2 + gap);
+  int totalW = digitsW + ampmGap + ampmW;
   int curX = (SCREEN_WIDTH - totalW) / 2 + shiftX;
   int topY = 3 + shiftY;
 
@@ -130,11 +121,10 @@ void drawClockScreen() {
   drawRoundedClockDigit(curX, topY, dw, dh, (uint8_t)(timeinfo.tm_min % 10));
   curX += dw;
 
-  // Compact AM / PM indicator
+  // Compact AM / PM indicator (always clear of the last digit)
   const char *ampm = (timeinfo.tm_hour >= 12) ? "PM" : "AM";
   display.setTextSize(1);
-  int ampmX = (curX + 14 <= SCREEN_WIDTH) ? (curX + 2) : (SCREEN_WIDTH - 13);
-  display.setCursor(ampmX, topY + 2);
+  display.setCursor(curX + ampmGap, topY + 2);
   display.print(ampm);
 
   // Symmetric divider & centered footer strip (Date | Live Temp)
@@ -310,6 +300,24 @@ void drawWeatherScreen() {
     display.setTextSize(1);
     printCentered(fitText(weatherCity, 124), 8);
     display.drawFastHLine(14, 20, SCREEN_WIDTH - 28, SSD1306_WHITE);
+    if (hasValidAqiData()) {
+      int aqiVal = getAqiValue();
+      char aqiLine[32];
+      snprintf(aqiLine, sizeof(aqiLine), "AQI %d (%s)", aqiVal,
+               getAqiCategoryShort(aqiVal));
+      printCentered(aqiLine, 28);
+      int ageMin = getAqiCacheAgeMinutes();
+      if (ageMin >= 30) {
+        char ageBuf[20];
+        snprintf(ageBuf, sizeof(ageBuf), "OLD %dh%02dm", ageMin / 60,
+                 ageMin % 60);
+        printCentered(ageBuf, 44);
+      } else {
+        printCentered("Fetching weather...", 44);
+      }
+      presentDisplay();
+      return;
+    }
     const char *statusMsg = "Fetching live weather...";
     if (WiFi.status() != WL_CONNECTED) {
       statusMsg = "Waiting for Wi-Fi...";
@@ -406,36 +414,44 @@ void drawWeatherScreen() {
     display.drawRoundRect(2, 13, 42, 36, 5, SSD1306_WHITE);
   }
 
-  // Bottom Telemetry Pills (Humidity + Mini Bar | Animated Wind + Speed)
-  // Left Pill: Humidity (x=2..61, y=51..62)
-  display.drawRoundRect(2, 51, 60, 12, 3, SSD1306_WHITE);
-  // Tiny water droplet icon at (7, 54..59)
-  display.drawPixel(7, 53, SSD1306_WHITE);
-  display.drawFastHLine(6, 55, 3, SSD1306_WHITE);
-  display.drawFastHLine(5, 56, 5, SSD1306_WHITE);
-  display.drawFastHLine(5, 57, 5, SSD1306_WHITE);
-  display.drawFastHLine(6, 58, 3, SSD1306_WHITE);
+  // Bottom Telemetry 3-Pill Layout: Humidity | Wind | AQI
+  // Pill 1: Humidity (x=2..35, w=34, y=51..62)
+  display.drawRoundRect(2, 51, 34, 12, 3, SSD1306_WHITE);
+  display.drawPixel(6, 53, SSD1306_WHITE);
+  display.drawFastHLine(5, 55, 3, SSD1306_WHITE);
+  display.drawFastHLine(4, 56, 5, SSD1306_WHITE);
+  display.drawFastHLine(4, 57, 5, SSD1306_WHITE);
+  display.drawFastHLine(5, 58, 3, SSD1306_WHITE);
   char humStr[8];
   snprintf(humStr, sizeof(humStr), "%d%%", constrain(weatherHumidity, 0, 100));
-  display.setCursor(13, 53);
+  display.setCursor(11, 53);
   display.print(humStr);
-  // Mini dynamic humidity bar (x=37..57, y=55..58)
-  display.drawRect(37, 55, 21, 4, SSD1306_WHITE);
-  int humFill = (constrain(weatherHumidity, 0, 100) * 19) / 100;
-  if (humFill > 0) {
-    display.fillRect(38, 56, humFill, 2, SSD1306_WHITE);
-  }
 
-  // Right Pill: Wind (x=65..125, y=51..62)
-  display.drawRoundRect(65, 51, 61, 12, 3, SSD1306_WHITE);
+  // Pill 2: Wind (x=38..77, w=40, y=51..62)
+  display.drawRoundRect(38, 51, 40, 12, 3, SSD1306_WHITE);
   int wShift = (int)((now / 180UL) % 3UL);
-  display.drawFastHLine(69 + wShift, 54, 6, SSD1306_WHITE);
-  display.drawFastHLine(68 + ((wShift + 1) % 3), 57, 7, SSD1306_WHITE);
-  display.drawFastHLine(70 + ((wShift + 2) % 3), 59, 5, SSD1306_WHITE);
+  display.drawFastHLine(41 + wShift, 54, 4, SSD1306_WHITE);
+  display.drawFastHLine(41 + ((wShift + 1) % 3), 57, 5, SSD1306_WHITE);
+  display.drawFastHLine(42 + ((wShift + 2) % 3), 59, 4, SSD1306_WHITE);
   char windStr[12];
-  snprintf(windStr, sizeof(windStr), "%.0fkm/h", weatherWind);
-  display.setCursor(81, 53);
-  display.print(fitText(String(windStr), 42));
+  snprintf(windStr, sizeof(windStr), "%.0fkm", weatherWind);
+  display.setCursor(49, 53);
+  display.print(fitText(String(windStr), 28));
+
+  // Pill 3: AQI (x=80..125, w=46, y=51..62)
+  display.drawRoundRect(80, 51, 46, 12, 3, SSD1306_WHITE);
+  char aqiStr[12];
+  if (hasValidAqiData()) {
+    snprintf(aqiStr, sizeof(aqiStr), "AQI %d", getAqiValue());
+  } else {
+    snprintf(aqiStr, sizeof(aqiStr), "AQI --");
+  }
+  int16_t ax1, ay1;
+  uint16_t atw, ath;
+  display.getTextBounds(aqiStr, 0, 0, &ax1, &ay1, &atw, &ath);
+  int aqiX = 80 + ((46 - (int)atw) > 0 ? (46 - (int)atw) / 2 : 2);
+  display.setCursor(aqiX, 53);
+  display.print(aqiStr);
 
   presentDisplay();
 }

@@ -1,6 +1,9 @@
 #pragma once
 #include <Arduino.h>
+#include <atomic>
 #include <ESP_TF.h>
+
+extern std::atomic<uint32_t> wakeLastDetectAt;
 
 // ============================================================
 // MICRO-WAKE-WORD ENGINE ("Hey Jarvis" / Offline Hotword)
@@ -40,6 +43,9 @@ float wakeWordGetCachedCutoffForModel(uint8_t modelIndex);
 // Check if currently actively listening on mic
 bool wakeWordIsListening();
 
+// Current ambient noise level scaled to STT post-gain units
+float wakeAmbientSttLevel();
+
 // Reset audio priming & probability buffers
 void wakeWordReset();
 
@@ -71,4 +77,5 @@ bool preWakeWaitBridgeStop(uint32_t maxWaitMs = 60);
 bool preWakeHasData();
 void preWakeReset();
 size_t preWakeDrain(int16_t *dest, size_t maxSamples);
+uint32_t preWakeGetBridgeDroppedMs();
 

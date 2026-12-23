@@ -1,5 +1,7 @@
 /**
  * stt_vad_sim.cpp — Host-side unit test for the STT adaptive endpointer.
+ * NOTE: Mirrors endpointer logic from src/ai/stt/AiSttService.cpp (copied for
+ * standalone host execution without ESP32/I2S dependencies — check for drift).
  *
  * Build (Linux/macOS/Windows with MSVC or MinGW):
  *   g++ -std=c++14 -O2 -o stt_vad_sim stt_vad_sim.cpp && ./stt_vad_sim

@@ -35,8 +35,7 @@ static float organicBreathNorm(uint32_t now, Emotion em, PetMood pm) {
     dtMs = 120UL;
 
   uint16_t speedPct = 100U;
-  if (idleSleepyDroop > 0.5f || em == EMOTION_BORED ||
-      (em == EMOTION_PETTED && pm == PET_SLEEPY)) {
+  if (idleSleepyDroop > 0.5f || em == EMOTION_BORED) {
     speedPct = 68U; // slow sleepy breath
   } else if (em == EMOTION_CURIOUS || em == EMOTION_EXCITED ||
              em == EMOTION_NERVOUS) {
@@ -298,7 +297,7 @@ static void stepFace(const FaceRenderState &rs, float dt) {
   s_faceSprings.y.stepClamped(dt, 10.0f, 48.0f);
   s_faceSprings.r.stepClamped(dt, 0.0f, 14.0f);
   s_faceSprings.wR.stepClamped(dt, 0.2f, 2.0f);
-  s_faceSprings.hR.stepClamped(dt, 0.1f, 2.0f);
+  s_faceSprings.hR.stepClamped(dt, 0.1f, 3.5f);
   s_faceSprings.lidIn.stepClamped(dt, 0.0f, 24.0f);
   s_faceSprings.lidOut.stepClamped(dt, 0.0f, 24.0f);
   s_faceSprings.lidInR.stepClamped(dt, 0.0f, 24.0f);
@@ -475,27 +474,13 @@ void computeEmotionBodyOffset(const FaceRenderState &rs, uint32_t now,
     break;
   case EMOTION_THINKING:
     if (!redMot) {
-      switch (rs.thinkMood) {
-      case THINK_DEEP_CALCULATE:
-        offX = swing(now, 900.0f) * 1.1f;
-        sc = 1.0f + 0.015f * swing(now, 500.0f);
-        break;
-      case THINK_RECALL_SKY:
-        offY = -1.0f + swing(now, 1600.0f) * 0.9f;
-        break;
-      case THINK_PUZZLED_TILT:
-        offX = swing(now, 1100.0f) * 1.4f;
-        offY = swing(now, 1400.0f) * 0.6f;
-        break;
-      case THINK_AHA_BREW:
-        offY = swing(now, 700.0f) * 0.8f;
-        sc = 1.0f + 0.02f * fabsf(swing(now, 700.0f));
-        break;
-      case THINK_CURIOUS_LEFT:
-      case THINK_QUIZZICAL_RIGHT:
-      default:
-        offY = swing(now, 1400.0f) * 0.7f;
-        break;
+      // Non-periodic breathing sway (<= 1px noise, NO sine loop)
+      float tTh = (float)(now % 600000UL) * 0.001f;
+      offX = noise1D(tTh * 0.22f + 3.1f) * 0.65f;
+      offY = noise1D(tTh * 0.19f + 17.7f) * 0.85f;
+      if (rs.thinkMood == THINK_DEEP_SQUEEZE) {
+        // Subtle slow squeeze pulse on DEEP_SQUEEZE
+        sc = 1.0f + 0.03f * noise1D(tTh * 0.45f + 41.0f);
       }
     }
     break;
@@ -512,38 +497,6 @@ void computeEmotionBodyOffset(const FaceRenderState &rs, uint32_t now,
     if (t < 800) {
       float damp = 1.0f - (float)t / 800.0f; // shake decays smoothly
       offX = sinf((float)t * 0.11f) * 3.0f * damp;
-    }
-    break;
-  }
-  case EMOTION_PETTED: {
-    uint32_t t = now - rs.petMoodT0;
-    switch (rs.petMood) {
-    case PET_LOVE:
-      offX = swing(t, 230.0f) * 2.5f;
-      break;
-    case PET_GIGGLE:
-      offY = swing(t, 65.0f) * 2.0f;
-      break;
-    case PET_SPARKLE:
-      sc = 1.0f + 0.05f * swing(t, 90.0f);
-      break;
-    case PET_CUDDLE:
-      sc = 1.0f + 0.02f * swing(t, 500.0f);
-      break;
-    case PET_PLAYFUL:
-      offX = swing(t, 180.0f) * 3.0f;
-      break;
-    case PET_SLEEPY:
-      offY = swing(t, 900.0f) * 1.2f;
-      break;
-    case PET_PROUD:
-      offY = -1 + swing(t, 700.0f) * 0.5f;
-      break;
-    case PET_SURPRISED:
-      sc = 1.0f + 0.03f * swing(t, 150.0f);
-      break;
-    default:
-      break;
     }
     break;
   }
@@ -612,7 +565,7 @@ void computeEmotionBodyOffset(const FaceRenderState &rs, uint32_t now,
     offY = -fabsf(swing(now, 120.0f)) * 3.5f;
     break;
   case EMOTION_NERVOUS:
-    offX = ((now / 40) & 1) ? 1.5f : -1.5f;
+    // High-frequency jitter applied post-smoothing in FaceRenderer.cpp
     break;
   case EMOTION_COOL:
     offY = -1;
@@ -637,6 +590,9 @@ void computeEmotionBodyOffset(const FaceRenderState &rs, uint32_t now,
   case EMOTION_CARING:
     sc = 1.0f + 0.025f * swing(now, 650.0f);
     break;
+  case EMOTION_SHIVER:
+    // High-frequency ~10Hz tremble applied post-smoothing in FaceRenderer.cpp
+    break;
   default:
     break;
   }
@@ -649,7 +605,7 @@ void computeEmotionBodyOffset(const FaceRenderState &rs, uint32_t now,
 
   bool hasLivelyBounce =
       (rs.emotion == EMOTION_HAPPY || rs.emotion == EMOTION_EXCITED ||
-       rs.emotion == EMOTION_PETTED || rs.emotion == EMOTION_PARTY ||
+       rs.emotion == EMOTION_PARTY ||
        rs.emotion == EMOTION_SINGING || rs.emotion == EMOTION_LAUGHING ||
        rs.emotion == EMOTION_CUTE || rs.emotion == EMOTION_HEARTS ||
        rs.emotion == EMOTION_PROUD || rs.emotion == EMOTION_CURIOUS ||

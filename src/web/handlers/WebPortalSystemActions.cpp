@@ -10,12 +10,10 @@
 #include "face/screens/SleepyWakeAnim.h"
 #include "behavior/state/CircadianEngine.h"
 #include "hardware/audio/AudioEngine.h"
-#include "hardware/peripherals/KiwiUsbHid.h"
 #include "hardware/peripherals/RgbLed.h"
 #include "hardware/wakeword/WakeWordEngine.h"
 #include "ai/shared/AiService.h"
 #include "memory/MemoryService.h"
-#include "integrations/EmailService.h"
 #include "integrations/WeatherService.h"
 #include "net/WifiManager.h"
 #include "web/server/WebPortal.h"
@@ -205,8 +203,8 @@ bool handleWebSystemAndSettingsAction() {
       }
     }
     if (server.hasArg("circ_smin")) {
-      int sm = server.arg("circ_smin").toInt();
-      if (sm >= 0 && sm <= 59) {
+      int sm = 0;
+      if (parseStrictInt(server.arg("circ_smin"), sm) && sm >= 0 && sm <= 59) {
         circadianSleepStartMin = sm;
         changed = true;
       }
@@ -221,8 +219,8 @@ bool handleWebSystemAndSettingsAction() {
       }
     }
     if (server.hasArg("circ_emin")) {
-      int em = server.arg("circ_emin").toInt();
-      if (em >= 0 && em <= 59) {
+      int em = 0;
+      if (parseStrictInt(server.arg("circ_emin"), em) && em >= 0 && em <= 59) {
         circadianSleepEndMin = em;
         changed = true;
       }
@@ -379,22 +377,42 @@ bool handleWebSystemAndSettingsAction() {
   if (server.hasArg("stt_trail_ms") || server.hasArg("stt_noise_k") ||
       server.hasArg("stt_rel_k") || server.hasArg("stt_max_sil")) {
     if (server.hasArg("stt_trail_ms")) {
-      int v = server.arg("stt_trail_ms").toInt();
+      int v = 0;
+      if (!parseStrictInt(server.arg("stt_trail_ms"), v)) {
+        server.send(400, "application/json",
+                    "{\"ok\":false,\"error\":\"Invalid stt_trail_ms\"}");
+        return true;
+      }
       if (v >= 100 && v <= 3000)
         sttTrailingMs = v;
     }
     if (server.hasArg("stt_noise_k")) {
-      float v = server.arg("stt_noise_k").toFloat();
+      float v = 0.0f;
+      if (!parseStrictFloat(server.arg("stt_noise_k"), v)) {
+        server.send(400, "application/json",
+                    "{\"ok\":false,\"error\":\"Invalid stt_noise_k\"}");
+        return true;
+      }
       if (v >= 1.1f && v <= 10.0f)
         sttNoiseK = v;
     }
     if (server.hasArg("stt_rel_k")) {
-      float v = server.arg("stt_rel_k").toFloat();
+      float v = 0.0f;
+      if (!parseStrictFloat(server.arg("stt_rel_k"), v)) {
+        server.send(400, "application/json",
+                    "{\"ok\":false,\"error\":\"Invalid stt_rel_k\"}");
+        return true;
+      }
       if (v >= 0.0f && v <= 1.0f)
         sttRelK = v;
     }
     if (server.hasArg("stt_max_sil")) {
-      int v = server.arg("stt_max_sil").toInt();
+      int v = 0;
+      if (!parseStrictInt(server.arg("stt_max_sil"), v)) {
+        server.send(400, "application/json",
+                    "{\"ok\":false,\"error\":\"Invalid stt_max_sil\"}");
+        return true;
+      }
       if (v >= 300 && v <= 5000)
         sttMaxSilenceMs = v;
     }
@@ -405,8 +423,13 @@ bool handleWebSystemAndSettingsAction() {
 
   // Live Microphone Slot Selection (0=Left, 1=Right, -1=Auto)
   if (server.hasArg("micslot")) {
-    int s = server.arg("micslot").toInt();
-    if (s < 0) {
+    int s = -99;
+    if (!parseStrictInt(server.arg("micslot"), s) || (s != -1 && s != 0 && s != 1)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Invalid mic slot (expected -1, 0, or 1)\"}");
+      return true;
+    }
+    if (s == -1) {
       setMicSlotLocked(false);
     } else {
       setMicSlot(s, false, true);
@@ -449,16 +472,26 @@ bool handleWebSystemAndSettingsAction() {
 
   // Live RGB LED (Pin 48) Brightness (0-100%)
   if (server.hasArg("rgb_bright")) {
-    int bPct = server.arg("rgb_bright").toInt();
+    int bPct = 0;
+    if (!parseStrictInt(server.arg("rgb_bright"), bPct)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Invalid rgb_bright\"}");
+      return true;
+    }
     if (bPct < 0)
       bPct = 0;
     if (bPct > 100)
       bPct = 100;
     rgbLedBrightness = (uint8_t)((bPct * 255) / 100);
     rgbLedSetBrightness(rgbLedBrightness);
-    saveConfig();
-    Serial.printf("[PORTAL] Pin 48 RGB LED brightness set to: %d%% (%d/255)\n",
-                  bPct, (int)rgbLedBrightness.load());
+    bool isDrag = server.hasArg("drag") && server.arg("drag") == "1";
+    // W17: defer NVS dirty mark during slider drag; commit on release
+    if (!isDrag) {
+      saveConfig();
+    }
+    Serial.printf("[PORTAL] Pin 48 RGB LED brightness set to: %d%% (%d/255, %s)\n",
+                  bPct, (int)rgbLedBrightness.load(),
+                  isDrag ? "drag-debounced" : "saved");
     server.send(200, "application/json",
                 "{\"ok\":true,\"rgb_bright\":" + String(bPct) + "}");
     return true;
@@ -530,17 +563,26 @@ bool handleWebSystemAndSettingsAction() {
 
   // Live Display Day Brightness Action
   if (server.hasArg("brightness")) {
-    int b = server.arg("brightness").toInt();
+    int b = 0;
+    if (!parseStrictInt(server.arg("brightness"), b)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Invalid brightness\"}");
+      return true;
+    }
     if (b < 0)
       b = 0;
     if (b > 100)
       b = 100;
     displayBrightness = b;
     lastUserInteractionAt = millis();
-    saveConfig();
+    bool isDrag = server.hasArg("drag") && server.arg("drag") == "1";
+    // W17: defer NVS dirty mark during slider drag; commit on release
+    if (!isDrag) {
+      saveConfig();
+    }
     updateDisplayBrightnessMode();
-    Serial.printf("[PORTAL] Day Brightness live set to: %d%%\n",
-                  displayBrightness);
+    Serial.printf("[PORTAL] Day Brightness live set to: %d%% (%s)\n",
+                  displayBrightness, isDrag ? "drag-debounced" : "saved");
     server.send(200, "application/json",
                 "{\"ok\":true,\"brightness\":" + String(displayBrightness) +
                     "}");
@@ -549,16 +591,25 @@ bool handleWebSystemAndSettingsAction() {
 
   // Live Display Night Brightness Action
   if (server.hasArg("night_bright")) {
-    int nb = server.arg("night_bright").toInt();
+    int nb = 0;
+    if (!parseStrictInt(server.arg("night_bright"), nb)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Invalid night_bright\"}");
+      return true;
+    }
     if (nb < 0)
       nb = 0;
     if (nb > 100)
       nb = 100;
     nightBrightness = nb;
-    saveConfig();
+    bool isDrag = server.hasArg("drag") && server.arg("drag") == "1";
+    // W17: defer NVS dirty mark during slider drag; commit on release
+    if (!isDrag) {
+      saveConfig();
+    }
     updateDisplayBrightnessMode();
-    Serial.printf("[PORTAL] Night Brightness live set to: %d%%\n",
-                  nightBrightness);
+    Serial.printf("[PORTAL] Night Brightness live set to: %d%% (%s)\n",
+                  nightBrightness, isDrag ? "drag-debounced" : "saved");
     server.send(200, "application/json",
                 "{\"ok\":true,\"night_bright\":" + String(nightBrightness) +
                     "}");
@@ -567,16 +618,19 @@ bool handleWebSystemAndSettingsAction() {
 
   // Live Night Mode Action (0: Same as day, 1: Dim, 2: Screen off)
   if (server.hasArg("night_mode")) {
-    int nm = server.arg("night_mode").toInt();
-    if (nm >= 0 && nm <= 2) {
-      nightMode = nm;
-      saveConfig();
-      updateDisplayBrightnessMode();
-      Serial.printf("[PORTAL] Night Mode live set to: %d\n", nightMode);
-      server.send(200, "application/json",
-                  "{\"ok\":true,\"night_mode\":" + String(nightMode) + "}");
+    int nm = -1;
+    if (!parseStrictInt(server.arg("night_mode"), nm) || nm < 0 || nm > 2) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Invalid night_mode (expected 0, 1, or 2)\"}");
       return true;
     }
+    nightMode = nm;
+    saveConfig();
+    updateDisplayBrightnessMode();
+    Serial.printf("[PORTAL] Night Mode live set to: %d\n", nightMode);
+    server.send(200, "application/json",
+                "{\"ok\":true,\"night_mode\":" + String(nightMode) + "}");
+    return true;
   }
 
   // Live Idle OLED Auto-Dim Toggle (60s idle dimming)
@@ -595,8 +649,14 @@ bool handleWebSystemAndSettingsAction() {
 
   // Live Speaker Volume Action
   if (server.hasArg("vol") || server.hasArg("volume")) {
-    int v = server.hasArg("vol") ? server.arg("vol").toInt()
-                                 : server.arg("volume").toInt();
+    int v = 0;
+    const String &volRaw =
+        server.hasArg("vol") ? server.arg("vol") : server.arg("volume");
+    if (!parseStrictInt(volRaw, v)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Invalid volume\"}");
+      return true;
+    }
     if (v < 0)
       v = 0;
     if (v > 100)
@@ -616,9 +676,19 @@ bool handleWebSystemAndSettingsAction() {
 
   // Live Face Tween Duration (0 to 1000 ms)
   if (server.hasArg("face_tween")) {
-    int ft = constrain(server.arg("face_tween").toInt(), 0, 1000);
+    int rawFt = 0;
+    if (!parseStrictInt(server.arg("face_tween"), rawFt)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Invalid face_tween\"}");
+      return true;
+    }
+    int ft = constrain(rawFt, 0, 1000);
     faceTweenMs = ft;
-    saveConfig();
+    bool isDrag = server.hasArg("drag") && server.arg("drag") == "1";
+    // W17: defer NVS dirty mark during slider drag; commit on release
+    if (!isDrag) {
+      saveConfig();
+    }
     invalidateStatusCache();
     server.send(200, "application/json",
                 "{\"ok\":true,\"face_tween\":" + String(faceTweenMs.load()) + "}");
@@ -662,7 +732,12 @@ bool handleWebSystemAndSettingsAction() {
 
   // Live Sarvam TTS Speech Speed ("pace", 0.75 - 1.35)
   if (server.hasArg("tts_pace")) {
-    float sp = server.arg("tts_pace").toFloat();
+    float sp = 0.0f;
+    if (!parseStrictFloat(server.arg("tts_pace"), sp)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"Invalid tts_pace\"}");
+      return true;
+    }
     if (sp < 0.75f)
       sp = 0.75f;
     if (sp > 1.35f)
@@ -677,9 +752,14 @@ bool handleWebSystemAndSettingsAction() {
 
   // Memory & Diary Actions
   if (server.hasArg("clearmem")) {
-    clearAllMemory();
+    bool ok = clearAllMemory();
     invalidateStatusCache();
-    server.send(200, "application/json", "{\"ok\":true,\"cleared\":true}");
+    if (ok) {
+      server.send(200, "application/json", "{\"ok\":true,\"cleared\":true}");
+    } else {
+      server.send(500, "application/json",
+                  "{\"ok\":false,\"cleared\":false,\"error\":\"Failed to clear memory in NVS\"}");
+    }
     return true;
   }
   if (server.hasArg("delmem")) {
@@ -709,7 +789,13 @@ bool handleWebSystemAndSettingsAction() {
       return true;
     }
     if (!addMemoryFactNoSave(fact, true)) {
-      server.send(200, "application/json", "{\"ok\":false,\"duplicate\":true}");
+      if (kiwiMemory.memoryCount >= MAX_PERSISTENT_MEMORIES) {
+        server.send(409, "application/json",
+                    "{\"ok\":false,\"full\":true,\"error\":\"Memory is full (max 16 facts)\"}");
+      } else {
+        server.send(409, "application/json",
+                    "{\"ok\":false,\"duplicate\":true,\"error\":\"Memory fact already exists\"}");
+      }
       return true;
     }
     bool saved = saveMemory();

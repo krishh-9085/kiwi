@@ -27,3 +27,7 @@ void drawCrispZ(int x, int y, int size);
 void drawBootMouth(int cx, int cy, int w, int h, float curve);
 
 void drawFace(float soundLevel = 0.0f);
+float getFaceHoldScale();
+float getFaceHoldDip();
+float getFaceHoldGrow();
+float getFaceHoldSmileAmount(uint32_t now);

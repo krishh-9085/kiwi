@@ -24,6 +24,7 @@ bool sttWriteChunk(WiFiClient &c, const uint8_t *p, size_t n);
 SttCfg resolveStt();
 bool sttResolveAlternate(const SttCfg &primary, SttCfg &altOut,
                          String &altHost, String &altPath);
+String sttMakeBoundary();
 void sttBuildMultipartParts(const SttCfg &cfg, const String &boundary,
                             String &part1, String &part2, String &ending);
 int sttReadHttpResponse(WiFiClientSecure &client, const char *logTag,

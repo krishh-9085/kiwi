@@ -21,6 +21,8 @@ extern int s_pendingTimelineCount;
 
 void ttsQueueTurnEmotionAt(size_t atSample, Emotion emo);
 bool ttsRingPushSample(int16_t s);
+size_t ttsRingPushBlock(const int16_t *samples, size_t count,
+                        uint32_t *outBlockedMs = nullptr);
 void ttsRingResetChunkDropped();
 uint32_t ttsRingTakeChunkDropped();
 uint32_t ttsRingGetTotalDropped();
@@ -30,6 +32,7 @@ int ttsGetActiveSpeakProducers();
 bool ttsTakeTurnFirstChunkFlag();
 void ttsMarkQuestionStartedAt(uint32_t startedAt);
 bool ttsIsFetchWorkerActive();
+void ttsAsyncSetLongMode(bool longMode);
 bool ttsAsyncBeginSession();
 void ttsAsyncWaitPrefetchWindow();
 void ttsAsyncEndSession();

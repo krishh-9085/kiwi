@@ -8,21 +8,30 @@ const formatMemKb = (kb) => {
 }
 
 export default function VitalMeters({ vitals, flashUsedBytes, flashTotalBytes, isDark }) {
-  const ramUsedKb = vitals.hasLiveHeap ? Math.max(0, (vitals.totalKb ?? 0) - (vitals.freeKb ?? 0)) : 0
+  const sramUsedKb = vitals.hasLiveSram
+    ? (vitals.sramUsedKb ?? 0)
+    : (vitals.hasLiveHeap ? Math.max(0, (vitals.totalKb ?? 0) - (vitals.freeKb ?? 0)) : 0)
+  const sramTotalKb = vitals.hasLiveSram ? (vitals.sramTotalKb ?? 366) : (vitals.totalKb ?? 0)
+  const heapDetail = vitals.hasLiveHeap
+    ? `Heap ${vitals.freeKb ?? '--'}K free${vitals.heapMaxBlockKb != null ? ` · max ${vitals.heapMaxBlockKb}K` : ''}`
+    : '--'
   const psramUsedKb = vitals.hasPsram ? vitals.psramUsedKb : 0
   const flashUsedKb = vitals.hasLiveFlash ? Math.round((flashUsedBytes ?? 0) / 1024) : 0
-  const flashTotalKb = vitals.hasLiveFlash ? Math.round((flashTotalBytes ?? 0) / 1024) : 0
-  const totalBudgetKb = (vitals.totalKb ?? 0) + (vitals.hasPsram ? vitals.psramTotalKb : 0) + flashTotalKb
+  const sramLimitKb = sramTotalKb || 1
 
   const items = [
     {
       key: 'sram',
-      label: isDark ? 'SRAM (Heap)' : 'SRAM',
-      tokens: ramUsedKb,
+      label: 'SRAM',
+      tokens: sramUsedKb,
       barPct: vitals.ramUsedPct,
-      freeLabel: vitals.freeKb != null ? `${vitals.freeKb}K free` : '--',
-      ratioLabel: vitals.hasLiveHeap ? `${vitals.ramUsedPct}% · ${ramUsedKb}/${vitals.totalKb}K used` : '--',
-      sublabel: `${vitals.ramUsedPct}% · ${ramUsedKb}/${vitals.totalKb ?? 0} KB`,
+      freeLabel: heapDetail,
+      ratioLabel: vitals.hasLiveSram
+        ? `${vitals.ramUsedPct}% · ${sramUsedKb}/${sramTotalKb}K`
+        : (vitals.hasLiveHeap ? `${vitals.ramUsedPct}% · ${sramUsedKb}/${sramTotalKb}K` : '--'),
+      sublabel: vitals.hasLiveSram
+        ? `${vitals.ramUsedPct}% · ${sramUsedKb}/${sramTotalKb} KB`
+        : '--',
       color: vitals.ramUsedPct > 85 ? (isDark ? '#F43F5E' : '#EF4444') : (isDark ? '#38BDF8' : '#0EA5E9')
     },
     ...(vitals.hasPsram ? [{
@@ -31,8 +40,8 @@ export default function VitalMeters({ vitals, flashUsedBytes, flashTotalBytes, i
       tokens: psramUsedKb,
       barPct: vitals.psramPct,
       freeLabel: `${formatMemKb(vitals.psramFreeKb)} free`,
-      ratioLabel: `${vitals.psramPct}% · ${formatMemKb(psramUsedKb)}/${vitals.psramTotalMb}M used`,
-      sublabel: `${vitals.psramPct}% · ${formatMemKb(psramUsedKb)}/${vitals.psramTotalMb}M`,
+      ratioLabel: `${vitals.psramPct}% · ${formatMemKb(psramUsedKb)}/${vitals.psramTotalMb ?? '--'}M used`,
+      sublabel: `${vitals.psramPct}% · ${formatMemKb(psramUsedKb)}/${vitals.psramTotalMb ?? '--'}M`,
       color: isDark ? '#34D399' : '#10B981'
     }] : []),
     {
@@ -42,7 +51,7 @@ export default function VitalMeters({ vitals, flashUsedBytes, flashTotalBytes, i
       barPct: vitals.flashPct,
       freeLabel: vitals.flashFreeKb != null ? `${formatMemKb(vitals.flashFreeKb)} free` : '--',
       ratioLabel: vitals.hasLiveFlash ? `${vitals.flashPct}% · ${vitals.flashUsedMb}/${vitals.flashTotalMb}M used` : '--',
-      sublabel: `${vitals.flashPct}% · ${vitals.flashUsedMb ?? 0}/${vitals.flashTotalMb ?? 0}M`,
+      sublabel: vitals.hasLiveFlash ? `${vitals.flashPct}% · ${vitals.flashUsedMb}/${vitals.flashTotalMb}M` : '--',
       color: vitals.flashPct > 90 ? (isDark ? '#F43F5E' : '#EF4444') : (isDark ? '#A78BFA' : '#8B5CF6')
     }
   ]
@@ -50,7 +59,8 @@ export default function VitalMeters({ vitals, flashUsedBytes, flashTotalBytes, i
   return (
     <ContextMeter
       title="Memory"
-      limit={totalBudgetKb || 1}
+      independent
+      limit={sramLimitKb}
       segments={48}
       defaultOpen={isDark}
       showRemaining={false}

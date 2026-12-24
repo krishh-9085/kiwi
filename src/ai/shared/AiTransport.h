@@ -3,6 +3,7 @@
 #include <Stream.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include "core/PsramUtils.h"
 
 struct HttpStream {
   WiFiClient *c = nullptr;
@@ -44,7 +45,54 @@ private:
   bool overflowed_ = false;
 };
 
+class BoundedPsramStream final : public Stream {
+public:
+  BoundedPsramStream(size_t maxBytes, const char *tag) : maxBytes_(maxBytes) {
+    buf_ = (char *)kiwiPsramAllocStrict(maxBytes_ + 1, tag);
+    if (buf_) {
+      buf_[0] = '\0';
+    }
+  }
+  ~BoundedPsramStream() override { kiwiPsramFree(buf_); }
+
+  BoundedPsramStream(const BoundedPsramStream &) = delete;
+  BoundedPsramStream &operator=(const BoundedPsramStream &) = delete;
+
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override {}
+
+  size_t write(uint8_t b) override { return write(&b, 1); }
+
+  size_t write(const uint8_t *buf, size_t size) override {
+    if (!buf_ || !buf || size == 0)
+      return 0;
+    if (len_ + size > maxBytes_) {
+      overflowed_ = true;
+      setWriteError(1);
+      return 0;
+    }
+    memcpy(buf_ + len_, buf, size);
+    len_ += size;
+    buf_[len_] = '\0';
+    return size;
+  }
+
+  bool ok() const { return buf_ != nullptr; }
+  const char *data() const { return buf_ ? buf_ : ""; }
+  size_t length() const { return len_; }
+  bool overflowed() const { return overflowed_; }
+
+private:
+  char *buf_ = nullptr;
+  size_t maxBytes_ = 0;
+  size_t len_ = 0;
+  bool overflowed_ = false;
+};
+
 bool hasTlsFetchHeap(uint32_t minNoPsramHeap = 28000);
+bool hasBgFetchHeap(uint32_t minNoPsramHeap = 32000);
 bool httpReadLine(WiFiClient &c, String &line, uint32_t timeoutMs = 5000,
                   bool *outTruncated = nullptr);
 int httpReadBlock(HttpStream &s, uint8_t *dst, size_t maxLen);

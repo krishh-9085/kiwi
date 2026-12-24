@@ -104,6 +104,25 @@ export default function AiModelsSection({
           )}
           <Select id="cfg-replang" name="replang" label="REPLY LANGUAGE" value={form.replang} onChange={handleChange} options={REPLY_LANG_OPTIONS} />
           <Select id="cfg-chat-hist" name="chat_hist" label="CONVERSATION MEMORY" value={String(form.chat_hist)} onChange={handleChange} options={CHAT_HIST_OPTIONS} />
+          {form.llmprovider === 'gnani' && (
+            <div style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <label
+                htmlFor="cfg-gnanithinking"
+                style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '12px', fontWeight: 600 }}
+              >
+                <input
+                  id="cfg-gnanithinking"
+                  type="checkbox"
+                  checked={String(form.gnanithinking) === '1' || form.gnanithinking === true}
+                  onChange={(e) => setField('gnanithinking', e.target.checked ? '1' : '0')}
+                />
+                <span>Thinking (slow, gehra jawab)</span>
+              </label>
+              <div style={{ fontSize: '11px', opacity: 0.72 }}>
+                Uses the same Gnani API key configured in TTS settings. Turning Thinking ON gives deeper answers but responds slower.
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

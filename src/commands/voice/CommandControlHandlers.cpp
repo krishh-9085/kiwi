@@ -6,6 +6,7 @@
 #include "config/ConfigManager.h"
 #include "core/Timing.h"
 #include "face/FaceEngine.h"
+#include "face/core/FaceDisplay.h"
 #include "face/idle/FaceIdle.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/touch/TouchController.h"
@@ -32,6 +33,94 @@ static inline bool isBoundaryChar(char c) {
   return false;
 }
 
+
+bool handleBrightnessCommand(const String &qIn) {
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
+
+  if (hasNegationIntent(q) || isQuestionFormQuery(qIn, q)) {
+    return false;
+  }
+
+  // Defer RGB LED brightness requests ("light brightness", "led", "rgb", "batti", "roshni")
+  if (hasWord(q, {"light", "led", "rgb", "batti", "roshni", "lamp", "bulb",
+                  "red", "green", "blue", "yellow", "pink", "purple", "orange",
+                  "cyan", "white"}) ||
+      hasAny(q, {"लाइट", "बत्ती", "रोशनी", "एलईडी"})) {
+    return false;
+  }
+
+  bool hasBrightWord =
+      hasWord(q, {"brightness", "bright", "dim"}) ||
+      hasAny(q, {"brightness", "screen tez", "screen dim", "screen bright",
+                 "screen kam", "screen badha", "display bright", "display dim",
+                 "ब्राइटनेस", "स्क्रीन तेज", "स्क्रीन डिम", "स्क्रीन कम"});
+  if (!hasBrightWord)
+    return false;
+
+  int explicitNum = -1;
+  bool isRelativeDelta =
+      hasAny(q, {"se kam", "aur kam", "se badha", "aur badha", "se zyada",
+                 "aur zyada", "se ghata", "by "});
+  for (int i = 0; i < (int)q.length(); i++) {
+    if (isdigit(q[i])) {
+      int val = 0;
+      while (i < (int)q.length() && isdigit(q[i])) {
+        val = val * 10 + (q[i] - '0');
+        i++;
+      }
+      if (val >= 0 && val <= 100) {
+        explicitNum = val;
+        break;
+      }
+    }
+  }
+
+  int target = -1;
+  if (hasWord(q, {"max", "full", "maximum"}) ||
+      hasAny(q, {"poori brightness", "puri brightness", "full kar", "100%",
+                 "100 percent", "पूरी ब्राइटनेस", "फुल"})) {
+    target = 100;
+  } else if (hasWord(q, {"min", "minimum", "lowest"}) ||
+             hasAny(q, {"sabse kam", "bilkul kam", "सबसे कम", "मिनिमम"})) {
+    target = 10;
+  } else if (explicitNum >= 0 && !isRelativeDelta) {
+    target = explicitNum;
+  } else if (hasWord(q, {"up", "increase", "brighter", "high", "higher"}) ||
+             hasAny(q, {"badhao", "badha", "badha do", "tez", "zyada",
+                        "बढ़ा", "बढ़ाओ", "तेज़", "तेज", "ज्यादा"})) {
+    int delta = (explicitNum > 0 && isRelativeDelta) ? explicitNum : 20;
+    target = displayBrightness + delta;
+  } else if (hasWord(q, {"down", "decrease", "dim", "dimmer", "low", "lower"}) ||
+             hasAny(q, {"kam", "ghatao", "ghata", "कम", "घटा", "घटाओ", "डिम"})) {
+    int delta = (explicitNum > 0 && isRelativeDelta) ? explicitNum : 20;
+    target = displayBrightness - delta;
+  }
+
+  if (target < 0)
+    return false;
+
+  // Never allow 0 (black screen); clamp safely to 5..100
+  if (target < 5)
+    target = 5;
+  if (target > 100)
+    target = 100;
+
+  displayBrightness = target;
+  // Apply immediately even if currently in night mode (daytime value saved to NVS)
+  setDisplayBrightness((uint8_t)target);
+  saveConfig();
+
+  Serial.printf("[CMD] Display brightness set to %d percent\n", target);
+  soundTouchBlip();
+
+  String msg = isGnaniTtsSelected()
+                   ? ("ब्राइटनेस " + String(target) + " प्रतिशत कर दी!")
+                   : ((replyLang == "en")
+                          ? ("Brightness set to " + String(target) + " percent!")
+                          : ("Brightness " + String(target) + " percent kar di!"));
+  speakText(msg);
+  return true;
+}
 
 bool handleVolumeCommand(const String &qIn) {
   KIWI_NORMALIZE_CMD_QUERY(qIn, q)

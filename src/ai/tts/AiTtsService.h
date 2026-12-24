@@ -20,6 +20,7 @@ void closeFishTlsIfLowHeap();
 bool isFishTlsWarm();
 void ttsMarkEndOfSpeech(uint32_t ms);
 void clearDeadTtsModels();
+void clearTtsProviderCooldowns();
 bool speakText(const String &text, bool alreadyCleaned = false,
                size_t *outSpokenOffset = nullptr);
 int ttsSarvam(const String &text);

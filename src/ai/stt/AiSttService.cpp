@@ -1,6 +1,7 @@
 #include "ai/stt/AiSttUpload.h"
 #include "core/KiwiLog.h"
 #include "ai/stt/AiSttService.h"
+#include "behavior/state/CircadianEngine.h"
 #include "ai/llm/AiLlmService.h"
 #include "ai/tts/AiTtsService.h"
 #include "ai/shared/AiTextTools.h"
@@ -26,7 +27,7 @@ static std::atomic<bool> s_sttPrewarmInFlight{false};
 static SemaphoreHandle_t s_sttTlsMux = nullptr;
 static portMUX_TYPE s_sttTlsInitMux = portMUX_INITIALIZER_UNLOCKED;
 
-static SemaphoreHandle_t getSttTlsMux() {
+SemaphoreHandle_t getSttTlsMux() {
   if (!s_sttTlsMux) {
     SemaphoreHandle_t created = xSemaphoreCreateMutex();
     if (!created)
@@ -45,19 +46,56 @@ static SemaphoreHandle_t getSttTlsMux() {
   return s_sttTlsMux;
 }
 
+static constexpr uint32_t kSttTlsReuseWindowMs = 45000UL;
+static std::atomic<bool> s_sttPrewarmSkipLogged{false};
+
+void resetSttPrewarmSkipLog() {
+  s_sttPrewarmSkipLogged.store(false, std::memory_order_release);
+}
+
+bool isSttTlsWarm() {
+  SemaphoreHandle_t mux = getSttTlsMux();
+  if (!mux || xSemaphoreTake(mux, 0) != pdTRUE)
+    return false;
+  bool warm = (s_sttTls.host == "api.vachana.ai" &&
+               s_sttTls.client.connected() &&
+               (uint32_t)(millis() - s_sttTls.lastUsedAt) < kSttTlsReuseWindowMs);
+  xSemaphoreGive(mux);
+  return warm;
+}
+
+bool closeIdleSttTls() {
+  if (sttConnecting.load(std::memory_order_acquire))
+    return false;
+  SemaphoreHandle_t mux = getSttTlsMux();
+  if (!mux || xSemaphoreTake(mux, pdMS_TO_TICKS(50)) != pdTRUE)
+    return false;
+  bool wasOpen = s_sttTls.client.connected() || s_sttTls.host.length() > 0;
+  if (wasOpen) {
+    s_sttTls.reset();
+    Serial.println("[STT] Closed idle TLS socket");
+  }
+  xSemaphoreGive(mux);
+  return wasOpen;
+}
+
 static void prewarmSttTlsTask(void *param) {
   (void)param;
-  if (WiFi.status() == WL_CONNECTED) {
+  if (WiFi.status() == WL_CONNECTED && !isSleepLightActive()) {
     SttCfg cfg = resolveStt();
-    if (cfg.key.length() > 0) {
+    if (cfg.isGnani() && cfg.key.length() > 0) {
       String host;
       String dummyPath;
       if (!parseUrl(cfg.url, host, dummyPath) || host.length() == 0) {
-        host = cfg.sarvam ? "api.sarvam.ai" : "api.groq.com";
+        host = "api.vachana.ai";
       }
       SemaphoreHandle_t mux = getSttTlsMux();
       if (mux && xSemaphoreTake(mux, pdMS_TO_TICKS(100)) == pdTRUE) {
-        if (!s_sttTls.client.connected()) {
+        uint32_t now = millis();
+        bool fresh = (s_sttTls.host == host && s_sttTls.client.connected() &&
+                      (uint32_t)(now - s_sttTls.lastUsedAt) < kSttTlsReuseWindowMs);
+        if (!fresh) {
+          s_sttTls.reset();
           if (ensureDns(host)) {
             s_sttTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
             s_sttTls.client.setHandshakeTimeout(8);
@@ -66,8 +104,9 @@ static void prewarmSttTlsTask(void *param) {
             if (tlsConnect(s_sttTls.client, host, "STT-PRE")) {
               s_sttTls.host = host;
               s_sttTls.lastUsedAt = millis();
-              KLOG_DEBUG("[STT] Pre-warm TLS ok in %lums (%s)\n",
-                            (unsigned long)(millis() - tc0), host.c_str());
+              s_sttPrewarmSkipLogged.store(false, std::memory_order_release);
+              Serial.printf("[STT] Pre-warm selected provider=gnani host=%s ok in %lums\n",
+                            host.c_str(), (unsigned long)(millis() - tc0));
             } else {
               s_sttTls.reset();
               Serial.println("[STT] Pre-warm TLS failed (non-fatal)");
@@ -83,18 +122,33 @@ static void prewarmSttTlsTask(void *param) {
 }
 
 void prewarmSttTlsAsync() {
-  if (WiFi.status() != WL_CONNECTED)
+  if (WiFi.status() != WL_CONNECTED || isSleepLightActive())
     return;
-  if (!psramFound() || ESP.getFreePsram() < 80000 || ESP.getFreeHeap() < 36000)
+  if (busyProcessing || isSpeechPlaying() || startRecording)
     return;
+  SttCfg cfg = resolveStt();
+  if (!cfg.isGnani() || cfg.key.length() == 0)
+    return;
+  uint32_t freeH = ESP.getFreeHeap();
+  uint32_t maxBlk = ESP.getMaxAllocHeap();
+  if (!psramFound() || ESP.getFreePsram() < 80000 ||
+      freeH < 26000 || maxBlk < KIWI_VOICE_MIN_MAXBLK) {
+    bool expectedLog = false;
+    if (s_sttPrewarmSkipLogged.compare_exchange_strong(expectedLog, true,
+                                                       std::memory_order_acq_rel)) {
+      Serial.printf("[STT] Pre-warm skipped (heap free=%u maxblk=%u)\n",
+                    (unsigned)freeH, (unsigned)maxBlk);
+    }
+    return;
+  }
   SemaphoreHandle_t mux = getSttTlsMux();
-  if (!mux)
+  if (!mux || xSemaphoreTake(mux, 0) != pdTRUE)
     return;
-  if (xSemaphoreTake(mux, 0) != pdTRUE)
-    return;
-  bool alreadyConnected = s_sttTls.client.connected();
+  bool alreadyFresh = (s_sttTls.host == "api.vachana.ai" &&
+                       s_sttTls.client.connected() &&
+                       (uint32_t)(millis() - s_sttTls.lastUsedAt) < kSttTlsReuseWindowMs);
   xSemaphoreGive(mux);
-  if (alreadyConnected)
+  if (alreadyFresh)
     return;
   bool expected = false;
   if (!s_sttPrewarmInFlight.compare_exchange_strong(expected, true,
@@ -213,7 +267,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     }
   }
   KLOG_DEBUG("[STT] Provider=%s lang=%s model=%s\n",
-                cfg.sarvam ? "sarvam" : "groq", sttLang.c_str(),
+                cfg.provider.c_str(), sttLang.c_str(),
                 cfg.model.c_str());
   KLOG_DEBUG("[STT] Free heap: %u  max block: %u\n",
                 (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
@@ -392,8 +446,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
                (unsigned long)sttIdleMs);
     if (!connectedOk && altAvailable) {
       Serial.printf("[STT] Primary %s unreachable -> falling back to %s\n",
-                    cfg.sarvam ? "sarvam" : "groq",
-                    altCfg.sarvam ? "sarvam" : "groq");
+                    cfg.provider.c_str(), altCfg.provider.c_str());
       s_sttTls.reset();
       reusedPrimary = false;
       cfg = altCfg;
@@ -416,10 +469,13 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     sttBuildMultipartParts(cfg, boundary, part1, part2, ending);
     String reqHdr;
     reqHdr.reserve(320);
+    String authHdr = cfg.isGnani()
+                         ? ("X-API-Key-ID: " + cfg.key + "\r\n")
+                         : (cfg.sarvam ? ("api-subscription-key: " + cfg.key + "\r\n")
+                                       : ("Authorization: Bearer " + cfg.key + "\r\n"));
     reqHdr = "POST " + path + " HTTP/1.1\r\n" +
              "Host: " + host + "\r\n" +
-             (cfg.sarvam ? ("api-subscription-key: " + cfg.key + "\r\n")
-                         : ("Authorization: Bearer " + cfg.key + "\r\n")) +
+             authHdr +
              "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n" +
              "Transfer-Encoding: chunked\r\n" +
              "Connection: " + String(useKeepAlive ? "keep-alive" : "close") +
@@ -1035,6 +1091,8 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     esp_err_t e = i2s_channel_read(rxHandle, raw, RAW_BYTES, &bytesRead, 1000);
     if (e != ESP_OK)
       return bail("mic read failed");
+    if (bytesRead > 0)
+      lastProgressAt = millis();
     int frames = bytesRead / (2 * sizeof(int32_t));
     float chunkAbsSum = 0.0f;
     int chunkFrames = 0;
@@ -1156,7 +1214,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   kiwiLogHeard((float)capturedSamples / SAMPLE_RATE, noiseFloor,
                speechActivityGate);
   Serial.printf("[STT] Turn stats: provider=%s lang=%s seed_noise=%.0f final_noise=%.0f peak=%.0f max_blk=%.0f clipped=%lu\n",
-                cfg.sarvam ? "sarvam" : "groq", sttLang.c_str(),
+                cfg.provider.c_str(), sttLang.c_str(),
                 seedNoiseFloor, noiseFloor, peakSpeechEnergy, maxBlkAvg,
                 (unsigned long)clippedSamples);
   if (followUpWeakAbort) {
@@ -1264,7 +1322,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   bool keptAlive = false;
   int statusCode = 0;
   if (uploadBroken) {
-    if (sttMux && xSemaphoreTake(sttMux, pdMS_TO_TICKS(50)) == pdTRUE) {
+    if (!captureFirst && sttMux && xSemaphoreTake(sttMux, pdMS_TO_TICKS(50)) == pdTRUE) {
       s_sttTls.reset();
       xSemaphoreGive(sttMux);
     }
@@ -1280,9 +1338,16 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   }
   uint32_t sttPostFree = ESP.getFreeHeap();
   uint32_t sttPostMax = ESP.getMaxAllocHeap();
-  Serial.printf("[HEAP] STT TLS closed after upload free=%lu maxblk=%lu ratio=%lu%%\n",
-                (unsigned long)sttPostFree, (unsigned long)sttPostMax,
-                (unsigned long)(sttPostFree > 0 ? (sttPostMax * 100UL) / sttPostFree : 0));
+  if (captureFirst && cfg.isGnani() && isSttTlsWarm()) {
+    Serial.printf("[HEAP] STT TLS kept warm after upload free=%lu maxblk=%lu ratio=%lu%%\n",
+                  (unsigned long)sttPostFree, (unsigned long)sttPostMax,
+                  (unsigned long)(sttPostFree > 0 ? (sttPostMax * 100UL) / sttPostFree : 0));
+  } else {
+    Serial.printf("[HEAP] STT TLS closed after upload free=%lu maxblk=%lu ratio=%lu%%\n",
+                  (unsigned long)sttPostFree, (unsigned long)sttPostMax,
+                  (unsigned long)(sttPostFree > 0 ? (sttPostMax * 100UL) / sttPostFree : 0));
+  }
+  s_sttPrewarmSkipLogged.store(false, std::memory_order_release);
   if (statusCode == -2 || cancelRequest) {
     return bail("cancelled");
   }
@@ -1298,14 +1363,20 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     }
   }
 
+  if (cfg.isGnani()) {
+    if (statusCode == 403) {
+      Serial.println("[STT] Gnani key has no STT access (403)");
+    } else if (statusCode == 402) {
+      Serial.println("[STT] Gnani credits exhausted (402)");
+    }
+  }
   if ((statusCode == 0 || statusCode == 401 || statusCode == 403 ||
        statusCode == 429 || statusCode >= 500) &&
       !triedFallback && altAvailable && replayBuf.count > 0) {
     Serial.printf("[STT] Primary HTTP %d -> falling back to %s\n", statusCode,
-                  altCfg.sarvam ? "sarvam" : "groq");
+                  altCfg.provider.c_str());
     addTerminalLog("[STT] Primary failed (HTTP " + String(statusCode) +
-                   ") -> fallback to " +
-                   String(altCfg.sarvam ? "Sarvam" : "Groq"));
+                   ") -> fallback to " + altCfg.provider);
     triedFallback = true;
     String fbResp, fbRetry;
     int fbStatus = sttUploadReplay(altCfg, altHost, altPath, replayBuf.pcm,
@@ -1324,6 +1395,13 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   lastLatSttMs = millis() - sttWaitStartAt;
 
   if (statusCode != 200) {
+    if (cfg.isGnani()) {
+      if (statusCode == 403) {
+        Serial.println("[STT] Gnani key has no STT access (403)");
+      } else if (statusCode == 402) {
+        Serial.println("[STT] Gnani credits exhausted (402)");
+      }
+    }
     Serial.print("[STT] Error body: ");
     Serial.println(response.substring(0, 300));
     if (statusCode == 429) {
@@ -1456,7 +1534,28 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     return (total > 0) ? ((float)matched / (float)total) : 0.0f;
   };
 
+  if (cfg.isGnani()) {
+    String detLang = jsonTextField(response, "detected_language_code");
+    if (detLang.length()) {
+      Serial.printf("[STT/Gnani] detected_language_code=%s\n", detLang.c_str());
+    }
+    if (response.indexOf("\"success\":false") >= 0 ||
+        response.indexOf("\"success\": false") >= 0) {
+      String errType = jsonTextField(response, "type");
+      String errMsg = jsonTextField(response, "message");
+      Serial.printf("[STT/Gnani] error type=%s msg=%s\n",
+                    errType.c_str(), errMsg.c_str());
+      restoreWebAndAP(apWasUp);
+      return "";
+    }
+  }
   String text = jsonTextField(response, "transcript");
+  if (!text.length() && cfg.isGnani()) {
+    int outIdx = response.indexOf("\"output\"");
+    if (outIdx >= 0) {
+      text = jsonTextField(response.substring(outIdx), "transcript");
+    }
+  }
   if (!text.length())
     text = jsonTextField(response, "text");
   text.trim();

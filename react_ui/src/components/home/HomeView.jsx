@@ -31,7 +31,7 @@ export default function HomeView({
     return () => mq.removeEventListener?.('change', onMq)
   }, [])
 
-  const controls = useHomeControls(status, config, connected, isListeningProp, onMicToggle, onTriggerAction, onToast)
+  const controls = useHomeControls(status, config, connected, isListeningProp, onMicToggle, onTriggerAction, onToast, onRefresh)
   const composer = useReminderComposer(onTriggerAction, onToast)
 
   const ownerName = status?.owner || config?.memory?.name || config?.ownerName || config?.mem_name || 'Friend'

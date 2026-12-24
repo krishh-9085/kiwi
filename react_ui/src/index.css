@@ -1862,6 +1862,10 @@ input[type="range"]::-webkit-slider-thumb:hover {
   align-items: center;
   gap: 6px;
   overflow-x: auto;
+  overflow-y: hidden;
+  flex-shrink: 0;
+  touch-action: pan-x;
+  overscroll-behavior-x: contain;
   scrollbar-width: none;
   -ms-overflow-style: none;
 }

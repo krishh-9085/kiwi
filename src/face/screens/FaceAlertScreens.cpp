@@ -1,4 +1,5 @@
 #include "face/screens/FaceScreens.h"
+#include "hardware/audio/AudioEngine.h"
 #include "behavior/state/CircadianEngine.h"
 #include "behavior/interaction/InteractionManager.h"
 #include "commands/actions/ActionExecutor.h"
@@ -10,6 +11,7 @@
 #include "core/Timing.h"
 #include "face/core/FaceDisplay.h"
 #include "face/emotions/FaceExpressions.h"
+#include "face/screens/FaceScreens.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/touch/TouchController.h"
 #include "integrations/WeatherService.h"
@@ -23,6 +25,9 @@
 
 void drawReminderScreen() {
   if (!oledOK)
+    return;
+  DisplayLockGuard lock;
+  if (!lock.locked())
     return;
   display.clearDisplay();
   display.setTextWrap(false);
@@ -140,6 +145,9 @@ void drawReminderScreen() {
 void drawTimerRingingScreen() {
   if (!oledOK)
     return;
+  DisplayLockGuard lock;
+  if (!lock.locked())
+    return;
   display.clearDisplay();
   display.setTextWrap(false);
   display.setTextColor(SSD1306_WHITE);
@@ -245,6 +253,9 @@ void drawTimerRingingScreen() {
 void drawBannerScreen() {
   if (!oledOK || !bannerActive || bannerText.length() == 0)
     return;
+  DisplayLockGuard lock;
+  if (!lock.locked())
+    return;
 
   // Time-based scrolling: constant speed no matter how long a frame took
   static float posF = 0.0f;
@@ -319,8 +330,136 @@ static void drawStatusHeader(const char *badge, bool inverted, int badgeX,
   display.drawFastHLine(0, 12, 128, SSD1306_WHITE);
 }
 
+// ---------------------------------------------------------------------------
+// Volume +/- compact bar overlay (face eyes stay live, auto-hides after 1.2s)
+// ---------------------------------------------------------------------------
+static volatile uint32_t s_volOverlayUntil = 0;
+static volatile int s_volOverlayLevel = 0;
+static volatile int s_volOverlayDelta = 0; // -1 decreasing, +1 increasing
+static float s_volAnimLevel = -1.0f;
+
+void triggerVolumeOverlay(int volPercent, int delta) {
+  if (volPercent < 0)
+    volPercent = 0;
+  if (volPercent > 100)
+    volPercent = 100;
+  if (s_volAnimLevel < 0.0f) {
+    s_volAnimLevel = (float)volPercent;
+  }
+  s_volOverlayLevel = volPercent;
+  s_volOverlayDelta = delta;
+  s_volOverlayUntil = millis() + 1200UL;
+}
+
+bool isVolumeOverlayActive() {
+  uint32_t until = s_volOverlayUntil;
+  if (until == 0)
+    return false;
+  if ((int32_t)(until - millis()) > 0)
+    return true;
+  s_volOverlayUntil = 0;
+  return false;
+}
+
+void drawVolumeOverlay() {
+  if (!oledOK)
+    return;
+
+  // Persistent tiny mute badge in top-right corner whenever muted
+  const bool isMuted = audioIsMuted();
+  if (!isVolumeOverlayActive()) {
+    if (isMuted) {
+      const int ix = 115;
+      const int iy = 4;
+      display.fillRect(ix - 2, iy - 2, 13, 11, SSD1306_BLACK);
+      display.fillRect(ix, iy + 2, 2, 3, SSD1306_WHITE);
+      display.drawLine(ix + 2, iy + 2, ix + 4, iy, SSD1306_WHITE);
+      display.drawLine(ix + 2, iy + 4, ix + 4, iy + 6, SSD1306_WHITE);
+      display.drawFastVLine(ix + 4, iy, 7, SSD1306_WHITE);
+      display.drawLine(ix + 6, iy + 1, ix + 10, iy + 5, SSD1306_WHITE);
+      display.drawLine(ix + 6, iy + 5, ix + 10, iy + 1, SSD1306_WHITE);
+    }
+    return;
+  }
+
+  // Caller (FaceRenderer) already holds the display lock and clears/presents the frame.
+  const float target = isMuted ? 0.0f : (float)s_volOverlayLevel;
+  if (s_volAnimLevel < 0.0f)
+    s_volAnimLevel = target;
+  // Smooth glide toward target level each frame
+  s_volAnimLevel += (target - s_volAnimLevel) * 0.35f;
+  if (fabsf(target - s_volAnimLevel) < 0.6f)
+    s_volAnimLevel = target;
+
+  const int vol = isMuted ? 0 : s_volOverlayLevel;
+  const bool muted = (vol <= 0) || isMuted;
+
+  // Sleek Windows 11-style full-capsule pill along bottom (eyes stay 100% live)
+  const int cardX = 4;
+  const int cardY = 48;
+  const int cardW = 120;
+  const int cardH = 16;
+  const int midY = cardY + cardH / 2; // 56
+
+  // Solid black capsule halo + thin white capsule outline
+  display.fillRoundRect(cardX, cardY, cardW, cardH, 8, SSD1306_BLACK);
+  display.drawRoundRect(cardX, cardY, cardW, cardH, 8, SSD1306_WHITE);
+
+  // Left: compact speaker icon (x=12..21)
+  const int spkX = cardX + 8; // 12
+  display.fillRect(spkX, midY - 1, 2, 3, SSD1306_WHITE);
+  display.drawLine(spkX + 2, midY - 1, spkX + 4, midY - 3, SSD1306_WHITE);
+  display.drawLine(spkX + 2, midY + 1, spkX + 4, midY + 3, SSD1306_WHITE);
+  display.drawFastVLine(spkX + 4, midY - 3, 7, SSD1306_WHITE);
+  display.drawFastVLine(spkX + 3, midY - 2, 5, SSD1306_WHITE);
+  if (muted) {
+    display.drawLine(spkX + 6, midY - 2, spkX + 9, midY + 1, SSD1306_WHITE);
+    display.drawLine(spkX + 6, midY + 1, spkX + 9, midY - 2, SSD1306_WHITE);
+  } else {
+    display.drawFastVLine(spkX + 6, midY - 1, 3, SSD1306_WHITE);
+    if (vol >= 40) {
+      display.drawPixel(spkX + 8, midY - 2, SSD1306_WHITE);
+      display.drawFastVLine(spkX + 9, midY - 1, 3, SSD1306_WHITE);
+      display.drawPixel(spkX + 8, midY + 2, SSD1306_WHITE);
+    }
+  }
+
+  // Center: sleek thin track line (unfilled) + bold white rounded filled bar
+  const int barX = cardX + 23; // 27
+  const int barW = 70;         // ends at x = 97
+  // Subtle dotted grey-feel track line across full width
+  for (int x = barX; x < barX + barW; x += 2) {
+    display.drawPixel(x, midY, SSD1306_WHITE);
+  }
+  int fillW = (int)lroundf((s_volAnimLevel / 100.0f) * (float)barW);
+  if (fillW < 0)
+    fillW = 0;
+  if (fillW > barW)
+    fillW = barW;
+  if (fillW > 0) {
+    display.fillRoundRect(barX, midY - 1, fillW, 3, 1, SSD1306_WHITE);
+  }
+
+  // Right: plain crisp number ("0", "30", "100") centered in right slot
+  char numBuf[6];
+  snprintf(numBuf, sizeof(numBuf), "%d", vol);
+  display.setTextSize(1);
+  display.setTextWrap(false);
+  display.setTextColor(SSD1306_WHITE);
+  int16_t tx = 0, ty = 0;
+  uint16_t tw = 0, th = 0;
+  display.getTextBounds(numBuf, 0, 0, &tx, &ty, &tw, &th);
+  int numX = (cardX + cardW - 7) - (int)tw; // right-aligned inside capsule
+  display.setCursor(numX, midY - 3);
+  display.print(numBuf);
+  display.setTextWrap(true);
+}
+
 void drawMessage(const char *l1, const char *l2) {
   if (!oledOK)
+    return;
+  DisplayLockGuard lock;
+  if (!lock.locked())
     return;
   bootInfoUntil = 0;
   display.clearDisplay();
@@ -399,6 +538,9 @@ void showPowerHoldScreen(PowerUiMode mode, const char *subLine, uint32_t ms) {
 void showBootInfo(uint32_t holdMs) {
   if (!oledOK)
     return;
+  DisplayLockGuard lock;
+  if (!lock.locked())
+    return;
   display.clearDisplay();
   display.setTextSize(1);
 
@@ -473,6 +615,6 @@ void showBootInfo(uint32_t holdMs) {
   // Heartbeat ready indicator dot
   display.fillCircle(123, 57, 2, SSD1306_WHITE);
 
-  presentDisplay(true);
   bootInfoUntil = millis() + holdMs;
+  presentDisplay(true);
 }

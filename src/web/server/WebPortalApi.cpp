@@ -175,13 +175,9 @@ void handleStatus() {
   j += "\"sleeping\":";
   j += (inCircadianSleep || manualSleep) ? "true," : "false,";
   j += "\"history\":" + String(getConversationHistoryCount());
-  const char *skinNames[SKIN_COUNT] = {"kiwi", "emo"};
-  int skIdx = (int)currentEyeSkin;
-  if (skIdx < 0 || skIdx >= SKIN_COUNT)
-    skIdx = 0;
   j += ",\"boredom\":" + String(boredomEnabled ? "true" : "false");
   j += ",\"boredom_mins\":" + String(boredomMinutes);
-  j += ",\"skin\":\"" + String(skinNames[skIdx]) + "\"";
+  j += ",\"skin\":\"" + String(eyeSkinId(currentEyeSkin.load())) + "\"";
   j += ",\"mouth\":" + String(showMouth ? "true" : "false");
   j += ",\"reducedMotion\":" + String(reducedMotionEnabled ? "true" : "false");
   {
@@ -285,43 +281,70 @@ void handleStatus() {
        escJson(startRecording ? String("Listening...") : robotStateDesc) + "\"";
   j += ",\"question\":\"" + escJson(lastTranscribedQuestion) + "\"";
   j += ",\"answer\":\"" + escJson(lastLlmAnswer) + "\"";
+  bool latMeasured = (lastLatTotalMs > 0 || lastLatSttMs > 0 || lastLatLlmMs > 0 || lastLatTtsMs > 0);
   j += ",\"latency\":{\"rec\":" + String(lastLatRecMs) +
        ",\"stt\":" + String(lastLatSttMs) +
        ",\"llm\":" + String(lastLatLlmMs) +
        ",\"tts\":" + String(lastLatTtsMs) +
-       ",\"total\":" + String(lastLatTotalMs) + "}";
+       ",\"total\":" + String(lastLatTotalMs) +
+       ",\"measured\":" + String(latMeasured ? "true" : "false") + "}";
   j += ",\"version\":\"" + String(FIRMWARE_VER) + "\"";
   bool wifiUp = (WiFi.status() == WL_CONNECTED);
-  int wifiRssi = wifiUp ? WiFi.RSSI() : -100;
-  int wifiPct = wifiUp ? constrain(2 * (wifiRssi + 100), 0, 100) : 0;
-  j += ",\"wifi\":{\"connected\":" + String(wifiUp ? "true" : "false") +
-       ",\"rssi\":" + String(wifiRssi) + ",\"pct\":" + String(wifiPct) + "}";
+  if (wifiUp) {
+    int wifiRssi = WiFi.RSSI();
+    int wifiPctApprox = constrain(2 * (wifiRssi + 100), 0, 100);
+    j += ",\"wifi\":{\"connected\":true,\"rssi\":" + String(wifiRssi) +
+         ",\"pctApprox\":" + String(wifiPctApprox) + "}";
+  } else {
+    j += ",\"wifi\":{\"connected\":false}";
+  }
 
-  // Real-time hardware telemetry: Heap RAM & On-chip CPU Temperature
-  uint32_t freeHeap = ESP.getFreeHeap();
-  uint32_t totalHeap = ESP.getHeapSize();
-  uint32_t usedHeap = totalHeap > freeHeap ? totalHeap - freeHeap : 0;
-  int heapPct = totalHeap > 0 ? (int)((usedHeap * 100) / totalHeap) : 0;
+  // Real-time hardware telemetry: real SRAM (366KB total), internal Heap, PSRAM, and chip temp
+  // ESP32-S3 usable internal SRAM (memory.ld DRAM/IRAM pool verified from build map): 374,528 B (366 KB).
+  static constexpr uint32_t kSramTotalBytes = 374528U;
+  uint32_t heapTotal = heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  uint32_t heapFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  uint32_t heapMaxBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  uint32_t heapMinFree = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  uint32_t heapUsed = (heapTotal > heapFree) ? (heapTotal - heapFree) : 0;
+  int heapPct = (heapTotal > 0) ? (int)(((uint64_t)heapUsed * 100ULL) / heapTotal) : 0;
+
+  uint32_t sramTotal = (kSramTotalBytes > heapTotal) ? kSramTotalBytes : heapTotal;
+  uint32_t sramStaticUsed = (sramTotal > heapTotal) ? (sramTotal - heapTotal) : 0;
+  uint32_t sramUsed = sramStaticUsed + heapUsed;
+  int sramPct = (sramTotal > 0) ? (int)(((uint64_t)sramUsed * 100ULL) / sramTotal) : 0;
+
+  j += ",\"sram\":{\"total\":" + String(sramTotal) +
+       ",\"staticUsed\":" + String(sramStaticUsed) +
+       ",\"used\":" + String(sramUsed) +
+       ",\"pct\":" + String(sramPct) + "}";
+  j += ",\"heap\":{\"free\":" + String(heapFree) +
+       ",\"total\":" + String(heapTotal) +
+       ",\"used\":" + String(heapUsed) +
+       ",\"pct\":" + String(heapPct) +
+       ",\"maxBlock\":" + String(heapMaxBlock) +
+       ",\"minFree\":" + String(heapMinFree) + "}";
+
   static uint32_t s_lastTempReadAt = 0;
   static float s_cachedCpuTemp = 0.0f;
   if (s_lastTempReadAt == 0 || (now - s_lastTempReadAt >= 2000UL)) {
     s_cachedCpuTemp = temperatureRead();
     s_lastTempReadAt = now;
   }
-  float cpuTemp = s_cachedCpuTemp;
-  j += ",\"heap\":{\"free\":" + String(freeHeap) +
-       ",\"total\":" + String(totalHeap) + ",\"used\":" + String(usedHeap) +
-       ",\"pct\":" + String(heapPct) + "}";
-  j += ",\"temp\":" + String(cpuTemp, 1);
-  if (ESP.getPsramSize() > 0) {
-    uint32_t freePsram = ESP.getFreePsram();
-    uint32_t totalPsram = ESP.getPsramSize();
-    uint32_t usedPsram = totalPsram > freePsram ? totalPsram - freePsram : 0;
-    int psramPct =
-        totalPsram > 0 ? (int)(((uint64_t)usedPsram * 100) / totalPsram) : 0;
-    j += ",\"psram\":{\"free\":" + String(freePsram) +
-         ",\"total\":" + String(totalPsram) + ",\"used\":" + String(usedPsram) +
-         ",\"pct\":" + String(psramPct) + "}";
+  if (isfinite(s_cachedCpuTemp) && s_cachedCpuTemp > -40.0f && s_cachedCpuTemp < 150.0f) {
+    j += ",\"chipTempC\":" + String(s_cachedCpuTemp, 1);
+  }
+  uint32_t psramTotal = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+  if (psramTotal > 0) {
+    uint32_t psramFree = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    uint32_t psramMaxBlock = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+    uint32_t psramUsed = (psramTotal > psramFree) ? (psramTotal - psramFree) : 0;
+    int psramPct = (int)(((uint64_t)psramUsed * 100ULL) / psramTotal);
+    j += ",\"psram\":{\"free\":" + String(psramFree) +
+         ",\"total\":" + String(psramTotal) +
+         ",\"used\":" + String(psramUsed) +
+         ",\"pct\":" + String(psramPct) +
+         ",\"maxBlock\":" + String(psramMaxBlock) + "}";
   }
   // Real-time flash storage telemetry (active OTA app partition slot)
   static uint32_t s_cachedSketchSize = 0;
@@ -346,9 +369,14 @@ void handleStatus() {
       esp_ota_get_state_partition(runningPart, &otaImgState) == ESP_OK) {
     pendingVerify = (otaImgState == ESP_OTA_IMG_PENDING_VERIFY);
   }
-  j += ",\"flash\":{\"used\":" + String(sketchSize) +
-       ",\"free\":" + String(freeSketch) + ",\"total\":" + String(totalSketch) +
-       ",\"chip\":" + String(flashChip) + ",\"pct\":" + String(flashPct) +
+  j += ",\"flash\":{\"partitionUsed\":" + String(sketchSize) +
+       ",\"partitionTotal\":" + String(totalSketch) +
+       ",\"chipTotal\":" + String(flashChip) +
+       ",\"used\":" + String(sketchSize) +
+       ",\"free\":" + String(freeSketch) +
+       ",\"total\":" + String(totalSketch) +
+       ",\"chip\":" + String(flashChip) +
+       ",\"pct\":" + String(flashPct) +
        ",\"slot\":\"" + escJson(String(slotLabel)) +
        "\",\"hasOtaSlot\":" + String(hasOtaSlot ? "true" : "false") +
        ",\"canRollback\":" + String(canRollback ? "true" : "false") +
@@ -449,7 +477,8 @@ void handleConfigApi() {
        escJson(groqModel) + "\",";
   j += "\"openrouterUrl\":\"" + escJson(openrouterEndpoint) +
        "\",\"openrouterKey\":\"" + escJson(maskSecret(openrouterKey)) +
-       "\",\"openrouterModel\":\"" + escJson(openrouterModel) + "\"},";
+       "\",\"openrouterModel\":\"" + escJson(openrouterModel) +
+       "\",\"gnaniThinking\":" + (gnaniThinking ? "true" : "false") + "},";
   j += "\"tts\":{\"provider\":\"" + escJson(ttsProvider) + "\",\"url\":\"" +
        escJson(ttsEndpoint) + "\",\"key\":\"" + escJson(maskSecret(ttsKey)) +
        "\",\"model\":\"" + escJson(ttsModel) + "\",\"voice\":\"" +
@@ -529,14 +558,23 @@ void handleConfigApi() {
        "\",\"topDbl\":\"" + touchActionToString(touchActTopDbl) +
        "\",\"topTpl\":\"" + touchActionToString(touchActTopTpl) +
        "\",\"topHld\":\"" + touchActionToString(touchActTopHold) +
+       "\",\"leftTap\":\"" + touchActionToString(touchActLeftTap) +
+       "\",\"leftDbl\":\"" + touchActionToString(touchActLeftDbl) +
+       "\",\"leftTpl\":\"" + touchActionToString(touchActLeftTpl) +
+       "\",\"leftHld\":\"" + touchActionToString(touchActLeftHold) +
+       "\",\"rightTap\":\"" + touchActionToString(touchActRightTap) +
+       "\",\"rightDbl\":\"" + touchActionToString(touchActRightDbl) +
+       "\",\"rightTpl\":\"" + touchActionToString(touchActRightTpl) +
+       "\",\"rightHld\":\"" + touchActionToString(touchActRightHold) +
        "\",\"sound\":" + String(touchFeedbackSound ? "true" : "false") +
        ",\"deb\":" + String(touchDebounceMs) +
+       ",\"debL\":" + String(touchLeftDebounceMs) +
+       ",\"debR\":" + String(touchRightDebounceMs) +
+       ",\"enL\":" + String(touchLeftEnabled ? "true" : "false") +
+       ",\"enC\":" + String(touchTopEnabled ? "true" : "false") +
+       ",\"enR\":" + String(touchRightEnabled ? "true" : "false") +
        ",\"tapWin\":" + String(touchDoubleTapWindowMs) + "},";
-  const char *skinNames[SKIN_COUNT] = {"kiwi", "emo"};
-  int skinIndex = (int)currentEyeSkin;
-  if (skinIndex < 0 || skinIndex >= SKIN_COUNT)
-    skinIndex = 0;
-  j += "\"skin\":\"" + String(skinNames[skinIndex]) +
+  j += "\"skin\":\"" + String(eyeSkinId(currentEyeSkin.load())) +
        "\",\"showMouth\":" + String(showMouth ? "true" : "false") +
        ",\"memory\":{\"name\":\"" + escJson(getOwnerName()) +
        "\",\"friends\":\"" + escJson(getFriendsFamily()) + "\",\"facts\":[";

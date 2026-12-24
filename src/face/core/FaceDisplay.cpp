@@ -205,8 +205,6 @@ std::atomic<uint32_t> gPerfWakeConnectMaxTickMs{0};
 static bool pushSh1106Frame(const uint8_t *buf, bool forceFull) {
   if (!buf)
     return false;
-  const uint8_t colLo = (uint8_t)(SH1106_COL_OFFSET & 0x0F);
-  const uint8_t colHi = (uint8_t)(0x10 | ((SH1106_COL_OFFSET >> 4) & 0x0F));
   const uint8_t pages = (uint8_t)((SCREEN_HEIGHT + 7) / 8);
   bool anchored = false;
   uint8_t dirtyPages = 0;
@@ -564,46 +562,43 @@ void oledServiceDeferredRecovery() {
       (uint32_t)(now - s_lastI2cRecoveryAt) < 5000UL)
     return;
 
+  if (!displayLock(200)) {
+    kiwiLogPrint(LOG_LEVEL_WARN, "!", "OLED", "\x1b[33m",
+                 "I2C recovery deferred, display lock busy");
+    return;
+  }
+
   s_pendingI2cRecovery.store(false, std::memory_order_release);
   s_lastI2cRecoveryAt = now;
-  // Single-owner I2C bus discipline (H28): block presentDisplay() for the entire recovery sequence.
   s_i2cRecoveryActive.store(true, std::memory_order_release);
   kiwiLogPrint(LOG_LEVEL_WARN, "!", "OLED", "\x1b[33m",
                "Recovering I2C bus (deferred)");
 
-  // Bit-bang SCL and clear panel GDRAM while presentDisplay() is gated by s_i2cRecoveryActive
   recoverI2cBus();
   Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
   Wire.setTimeOut(12);
   Wire.setClock(s_activeI2cClockHz);
 #if OLED_DRIVER_SH1106
   clearSh1106Gdram();
+  const uint8_t initCmds[] = {
+      0xAE, 0xD5, (uint8_t)FACE_OLED_OSC, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
+      0xAD, 0x8B, 0x33, 0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF,
+      0xD9, (uint8_t)FACE_OLED_PRECHARGE, 0xDB, (uint8_t)FACE_OLED_VCOMH,
+      0xA4, 0xA6, 0xAF,
+  };
+  sh1106WriteCmdList(initCmds, sizeof(initCmds));
+  s_sh1106ShadowValid = false;
 #endif
-
-  // Brief locked slice (<10ms) only for final panel init commands and state reset
-  if (displayLock(10)) {
-#if OLED_DRIVER_SH1106
-    const uint8_t initCmds[] = {
-        0xAE, 0xD5, (uint8_t)FACE_OLED_OSC, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
-        0xAD, 0x8B, 0x33, 0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF,
-        0xD9, (uint8_t)FACE_OLED_PRECHARGE, 0xDB, (uint8_t)FACE_OLED_VCOMH,
-        0xA4, 0xA6, 0xAF,
-    };
-    sh1106WriteCmdList(initCmds, sizeof(initCmds));
-    s_sh1106ShadowValid = false;
-#endif
-    s_i2cFailCount = 0;
-    s_i2cErrStreak.store(0, std::memory_order_relaxed);
-    powerKnown = false;
-    brightnessKnown = false;
-    frameHashValid = false;
-    // H29: immediately reapply desired power/brightness inside displayLock so night/dim mode holds
-    updateDisplayBrightnessModeLocked();
-    markDisplayDirty();
-    displayUnlock();
-    Serial.println("[OLED] I2C recovery done, brightness restored");
-  }
+  s_i2cFailCount = 0;
+  s_i2cErrStreak.store(0, std::memory_order_relaxed);
+  powerKnown = false;
+  brightnessKnown = false;
+  frameHashValid = false;
+  updateDisplayBrightnessModeLocked();
+  markDisplayDirty();
+  Serial.println("[OLED] I2C recovery done, brightness restored");
   s_i2cRecoveryActive.store(false, std::memory_order_release);
+  displayUnlock();
 }
 
 // ---- Brightness and power --------------------------------------------------

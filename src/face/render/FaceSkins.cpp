@@ -56,7 +56,7 @@ static void drawKiwiStyleEye(Emotion emotion, int cx, int cy, int x0, int x1, in
   if (rBottom * 2 > h)
     rBottom = h / 2;
 
-  // Outer sclera: flat top edge, rounded lower edge (byte-identical Classic)
+  // Outer sclera: flat top edge, rounded lower edge (Classic)
   display.fillRect(x0, top, w, h - rBottom, SSD1306_WHITE);
   display.fillRoundRect(x0, bot - rBottom * 2, w, rBottom * 2, rBottom,
                         SSD1306_WHITE);
@@ -98,8 +98,10 @@ static void drawKiwiStyleEye(Emotion emotion, int cx, int cy, int x0, int x1, in
     if (py + ph > maxBot)
       py = maxI(top, maxBot - ph);
 
-    display.fillRect(px, py, pw, ph - pr, SSD1306_BLACK);
-    display.fillRoundRect(px, py + ph - pr * 2, pw, pr * 2, pr, SSD1306_BLACK);
+    int pupilR = minI(pr, minI(pw, ph) / 2);
+    if (pupilR < 1)
+      pupilR = 1;
+    display.fillRoundRect(px, py, pw, ph, pupilR, SSD1306_BLACK);
 
     // Specular catchlight / glint dot in upper-right corner of pupil
     int dotSize = (pw >= 12 && ph >= 12) ? 3 : 2;
@@ -110,8 +112,9 @@ static void drawKiwiStyleEye(Emotion emotion, int cx, int cy, int x0, int x1, in
         dotSize = 3;
     }
     int dotX = px + pw - dotSize - 2;
-    int dotY = py + 2;
-    if (h > 12 && dotX >= px + 1 && dotY + dotSize <= py + ph - 1) {
+    int dotY = py + pupilR;
+    if (h > 12 && dotX >= px + 1 && dotY >= py + 1 &&
+        dotX + dotSize <= px + pw - 1 && dotY + dotSize <= py + ph - 1) {
       display.fillRect(dotX, dotY, dotSize, dotSize, SSD1306_WHITE);
       if ((glint || pScale > 1.20f) && dotSize >= 3 && dotX - 1 >= px + 1) {
         display.drawPixel(dotX - 1, dotY + dotSize, SSD1306_WHITE);

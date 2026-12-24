@@ -17,7 +17,6 @@ void serviceUi() {
   powerApplyPendingCpuFreq();
 
   uint32_t now = millis();
-  lastProgressAt = now;
 
   if (loopTaskWDTEnabled && (now - lastWdtAt >= 200)) {
     lastWdtAt = now;

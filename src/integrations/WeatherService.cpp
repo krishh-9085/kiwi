@@ -183,11 +183,6 @@ void loadWeatherCacheFromNvs() {
       temp < -60.0f || temp > 70.0f || hum < 0 || hum > 100) {
     return;
   }
-  time_t nowSec = 0;
-  if (isWeatherTimeSynced(nowSec) && ep > 0 &&
-      ((int64_t)nowSec - (int64_t)ep) > kWeatherMaxAgeSec) {
-    return;
-  }
   if (!weatherStateLock(50))
     return;
   weatherTemp = temp;
@@ -200,11 +195,14 @@ void loadWeatherCacheFromNvs() {
   if (isfinite(dmax)) s_dailyMax.store(dmax);
   if (rain >= 0 && rain <= 100) s_rainChance.store(rain);
   s_weatherEpoch.store((int64_t)ep);
-  s_weatherNvsValid.store(true);
-  // Do NOT set lastWeatherFetchAt = millis() so unsynced/provisional cache refreshes promptly.
+  time_t nowSec = 0;
+  bool stale = isWeatherTimeSynced(nowSec) && ep > 0 &&
+               ((int64_t)nowSec - (int64_t)ep) > kWeatherMaxAgeSec;
+  s_weatherNvsValid.store(!stale);
+  // Do NOT set lastWeatherFetchAt = millis() so unsynced/stale cache refreshes promptly.
   weatherStateUnlock();
-  Serial.printf("[WEATHER] Restored cached weather (epoch=%lu, %.1f C, code=%ld)\n",
-                (unsigned long)ep, temp, (long)code);
+  Serial.printf("[WEATHER] Restored cached weather (epoch=%lu, %.1f C, code=%ld%s)\n",
+                (unsigned long)ep, temp, (long)code, stale ? ", stale" : "");
 }
 
 int getWeatherCacheAgeMinutes() {
@@ -223,6 +221,14 @@ int getWeatherCacheAgeMinutes() {
 void resetWeatherRetryState() {
   s_nextRetryAt.store(0);
   s_consecutiveFailures.store(0);
+}
+
+bool hasDisplayWeatherData() {
+  if (!weatherStateLock(20))
+    return weatherCode >= 0;
+  bool ok = (weatherCode >= 0 && weatherDesc.length() > 0);
+  weatherStateUnlock();
+  return ok;
 }
 
 bool hasValidWeatherData() {
@@ -281,38 +287,40 @@ void invalidateWeatherCache() {
   eraseWeatherCacheNvs();
 }
 
-static bool extractJsonSection(const String &payload, const char *sectionKey,
-                               String &outObj) {
-  const char *p = payload.c_str();
+static bool extractJsonSection(const char *p, size_t len, const char *sectionKey,
+                               const char *&outPtr, size_t &outLen) {
+  if (!p || !sectionKey || !sectionKey[0] || len == 0)
+    return false;
+  const char *endAll = p + len;
   size_t klen = strlen(sectionKey);
   const char *pos = strstr(p, sectionKey);
-  while (pos) {
+  while (pos && pos < endAll) {
     const char *q = pos + klen;
-    while (*q && isspace((unsigned char)*q)) {
+    while (q < endAll && isspace((unsigned char)*q)) {
       q++;
     }
-    if (*q == ':') {
+    if (q < endAll && *q == ':') {
       q++;
-      while (*q && isspace((unsigned char)*q)) {
+      while (q < endAll && isspace((unsigned char)*q)) {
         q++;
       }
-      if (*q == '{') {
-        int start = (int)(q - p);
+      if (q < endAll && *q == '{') {
+        const char *start = q;
         int depth = 0;
-        int end = -1;
-        for (int idx = start; idx < (int)payload.length(); idx++) {
-          char c = payload[idx];
-          if (c == '{') depth++;
-          else if (c == '}') {
+        const char *end = nullptr;
+        for (const char *cur = start; cur < endAll; cur++) {
+          if (*cur == '{') depth++;
+          else if (*cur == '}') {
             depth--;
             if (depth == 0) {
-              end = idx;
+              end = cur;
               break;
             }
           }
         }
-        if (end > start) {
-          outObj = payload.substring(start, end + 1);
+        if (end && end > start) {
+          outPtr = start;
+          outLen = (size_t)(end - start + 1);
           return true;
         }
       }
@@ -322,34 +330,37 @@ static bool extractJsonSection(const String &payload, const char *sectionKey,
   return false;
 }
 
-static bool extractJsonNumber(const String &obj, const char *key, double &outVal) {
-  if (!key || !key[0])
+static bool extractJsonNumber(const char *p, size_t len, const char *key,
+                              double &outVal) {
+  if (!p || !key || !key[0] || len == 0)
     return false;
-  const char *p = obj.c_str();
+  const char *endAll = p + len;
   size_t klen = strlen(key);
   const char *scan = p;
-  while ((scan = strstr(scan, key)) != nullptr) {
-    if (scan > p && scan[-1] == '"' && scan[klen] == '"') {
+  while (scan < endAll && (scan = strstr(scan, key)) != nullptr && scan < endAll) {
+    if (scan > p && scan[-1] == '"' && (scan + klen) < endAll && scan[klen] == '"') {
       const char *q = scan + klen + 1;
-      while (*q && isspace((unsigned char)*q)) {
+      while (q < endAll && isspace((unsigned char)*q)) {
         q++;
       }
-      if (*q == ':') {
+      if (q < endAll && *q == ':') {
         q++;
-        while (*q && isspace((unsigned char)*q)) {
+        while (q < endAll && isspace((unsigned char)*q)) {
           q++;
         }
-        if (*q == '[') {
+        if (q < endAll && *q == '[') {
           q++;
-          while (*q && isspace((unsigned char)*q)) {
+          while (q < endAll && isspace((unsigned char)*q)) {
             q++;
           }
         }
-        char *endPtr = nullptr;
-        double v = strtod(q, &endPtr);
-        if (endPtr != q && isfinite(v)) {
-          outVal = v;
-          return true;
+        if (q < endAll) {
+          char *endPtr = nullptr;
+          double v = strtod(q, &endPtr);
+          if (endPtr != q && endPtr <= endAll && isfinite(v)) {
+            outVal = v;
+            return true;
+          }
         }
       }
     }
@@ -495,11 +506,18 @@ static bool fetchWeatherImpl() {
     return false;
   }
 
-  if (!hasTlsFetchHeap(26000)) {
-    Serial.printf("[WEATHER] Low heap (%u B), aborting HTTPS fetch\n",
-                  (unsigned)ESP.getFreeHeap());
+  if (!hasBgFetchHeap(26000)) {
+    uint32_t backoffMs = showWeatherScreen ? 30000UL : 60000UL;
+    uint32_t nextAt = millis() + backoffMs;
+    s_nextRetryAt.store(nextAt == 0 ? 1 : nextAt);
+    Serial.printf("[WEATHER] Low heap free=%u maxblk=%u, skipping HTTPS fetch (backoff %lus)\n",
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+                  (unsigned long)(backoffMs / 1000UL));
     return false;
   }
+
+  Serial.printf("[WEATHER] Fetch attempt free=%u maxblk=%u payload=psram\n",
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
 
   if (!ensureDns("api.open-meteo.com")) {
     Serial.println("[WEATHER] DNS lookup failed for api.open-meteo.com");
@@ -555,24 +573,29 @@ static bool fetchWeatherImpl() {
     return false;
   }
 
-  String payload;
-  payload.reserve(contentLen > 0
-                      ? min(contentLen + 1, (int)kMaxWeatherPayloadBytes + 1)
-                      : 1024);
-  BoundedStringStream sink(payload, kMaxWeatherPayloadBytes);
+  BoundedPsramStream sink(kMaxWeatherPayloadBytes, "weather_payload");
+  if (!sink.ok()) {
+    http.end();
+    client.stop();
+    Serial.println("[WEATHER] PSRAM payload alloc failed; aborting fetch");
+    return false;
+  }
   int written = http.writeToStream(&sink);
   http.end();
   client.stop();
 
-  if (written <= 0 || sink.overflowed() || payload.length() == 0) {
+  if (written <= 0 || sink.overflowed() || sink.length() == 0) {
     Serial.printf("[WEATHER] Body read failed: written=%d (%s), len=%u, overflow=%d\n",
                   written, HTTPClient::errorToString(written).c_str(),
-                  (unsigned)payload.length(), sink.overflowed() ? 1 : 0);
+                  (unsigned)sink.length(), sink.overflowed() ? 1 : 0);
     return false;
   }
 
-  String cur;
-  if (!extractJsonSection(payload, "\"current\"", cur)) {
+  const char *bodyPtr = sink.data();
+  size_t bodyLen = sink.length();
+  const char *curPtr = nullptr;
+  size_t curLen = 0;
+  if (!extractJsonSection(bodyPtr, bodyLen, "\"current\"", curPtr, curLen)) {
     Serial.println("[WEATHER] Current block missing");
     return false;
   }
@@ -595,44 +618,45 @@ static bool fetchWeatherImpl() {
   int newRainChance = -1;
   bool gotRainChance = false;
 
-  if (extractJsonNumber(cur, "temperature_2m", num) &&
+  if (extractJsonNumber(curPtr, curLen, "temperature_2m", num) &&
       num >= -60.0 && num <= 65.0) {
     newTemp = (float)num;
     gotTemp = true;
   }
-  if (extractJsonNumber(cur, "relative_humidity_2m", num) &&
+  if (extractJsonNumber(curPtr, curLen, "relative_humidity_2m", num) &&
       num >= 0.0 && num <= 100.0) {
     newHumidity = (int)lround(num);
   }
-  if (extractJsonNumber(cur, "apparent_temperature", num) &&
+  if (extractJsonNumber(curPtr, curLen, "apparent_temperature", num) &&
       num >= -70.0 && num <= 75.0) {
     newFeelsLike = (float)num;
     gotFeelsLike = true;
   }
-  if (extractJsonNumber(cur, "weather_code", num) &&
+  if (extractJsonNumber(curPtr, curLen, "weather_code", num) &&
       num >= 0.0 && num <= 99.0) {
     newCode = (int)lround(num);
     newDesc = getWeatherCodeDescription(newCode);
     gotCode = true;
   }
-  if (extractJsonNumber(cur, "wind_speed_10m", num) &&
+  if (extractJsonNumber(curPtr, curLen, "wind_speed_10m", num) &&
       num >= 0.0 && num <= 250.0) {
     newWind = (float)num;
   }
 
-  String daily;
-  if (extractJsonSection(payload, "\"daily\"", daily)) {
-    if (extractJsonNumber(daily, "temperature_2m_max", num) &&
+  const char *dailyPtr = nullptr;
+  size_t dailyLen = 0;
+  if (extractJsonSection(bodyPtr, bodyLen, "\"daily\"", dailyPtr, dailyLen)) {
+    if (extractJsonNumber(dailyPtr, dailyLen, "temperature_2m_max", num) &&
         num >= -60.0 && num <= 65.0) {
       newDailyMax = (float)num;
       gotDailyMax = true;
     }
-    if (extractJsonNumber(daily, "temperature_2m_min", num) &&
+    if (extractJsonNumber(dailyPtr, dailyLen, "temperature_2m_min", num) &&
         num >= -60.0 && num <= 65.0) {
       newDailyMin = (float)num;
       gotDailyMin = true;
     }
-    if (extractJsonNumber(daily, "precipitation_probability_max", num) &&
+    if (extractJsonNumber(dailyPtr, dailyLen, "precipitation_probability_max", num) &&
         num >= 0.0 && num <= 100.0) {
       newRainChance = (int)lround(num);
       gotRainChance = true;
@@ -747,6 +771,9 @@ static void weatherFetchTask(void *param) {
   vTaskDelete(NULL);
 }
 
+static constexpr uint32_t kWeatherLowHeapBackoffMs = 60UL * 1000UL;
+static constexpr uint32_t kWeatherLowHeapScreenBackoffMs = 30UL * 1000UL;
+
 bool fetchWeatherAsync() {
   if (WiFi.status() != WL_CONNECTED)
     return false;
@@ -756,9 +783,14 @@ bool fetchWeatherAsync() {
   if (retryAt != 0 && (int32_t)(millis() - retryAt) < 0) {
     return false;
   }
-  if (!hasTlsFetchHeap(32000)) {
-    Serial.printf("[WEATHER] Low heap (%u B), skipping async fetch\n",
-                  (unsigned)ESP.getFreeHeap());
+  if (!hasBgFetchHeap(32000)) {
+    uint32_t backoffMs = showWeatherScreen ? kWeatherLowHeapScreenBackoffMs
+                                           : kWeatherLowHeapBackoffMs;
+    uint32_t nextAt = millis() + backoffMs;
+    s_nextRetryAt.store(nextAt == 0 ? 1 : nextAt);
+    Serial.printf("[WEATHER] Low heap free=%u maxblk=%u, skipping async fetch (backoff %lus)\n",
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+                  (unsigned long)(backoffMs / 1000UL));
     return false;
   }
   bool expected = false;

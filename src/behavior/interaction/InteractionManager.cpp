@@ -104,6 +104,8 @@ void triggerPetReaction() {
 
   {
     FaceStateGuard guard;
+    if (!guard.locked())
+      return;
     petMood = pm;
     petMoodT0 = now;
     flourishT0 = now;
@@ -435,6 +437,8 @@ void handleQuestion(const String &qIn) {
     return;
   if (handleVolumeCommand(qCmd))
     return;
+  if (handleBrightnessCommand(qCmd))
+    return;
   if (handleLightCommand(qCmd))
     return;
   if (handleSkinCommand(qCmd))
@@ -465,9 +469,11 @@ void handleQuestion(const String &qIn) {
   lastLatTotalMs = 0;
   robotStateDesc = "Thinking...";
   const String &activeModel =
-      (llmProvider == "openrouter")
-          ? openrouterModel
-          : (llmProvider == "groq" ? groqModel : llmModel);
+      (llmProvider == "gnani")
+          ? String("evon-v3.5")
+          : ((llmProvider == "openrouter")
+                 ? openrouterModel
+                 : (llmProvider == "groq" ? groqModel : llmModel));
   addTerminalLog("[LLM] Sending to " + activeModel + ": \"" + q + "\"");
 
 #if LLM_STREAM_TTS

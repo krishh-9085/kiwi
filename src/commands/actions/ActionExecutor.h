@@ -21,6 +21,10 @@ void queuePendingSleepAction();
 void clearPendingSleepAction();
 void triggerPendingSleepAction(bool requirePending = true);
 
+// Returns true if the bracket tag at [tagStart..tagEnd] is immediately wrapped
+// in ASCII or curly quotes (ignoring intervening spaces).
+bool isQuotedActionTag(const String &text, int tagStart, int tagEnd);
+
 // Scans text for [ACTION: ...] tags, executes all requested robot actions,
 // and removes the tags so speech/TTS and chat logs remain clean and natural.
 // Returns count of executed actions.

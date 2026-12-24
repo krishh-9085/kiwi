@@ -226,7 +226,7 @@ static inline float levelAndLimitSpeechSample(float dspSample, float volGain) {
     float gate = (s_inAgcEnv - 0.015f) * 50.0f;
     if (gate > 1.0f)
       gate = 1.0f;
-    float maxGain = volGain * 1.85f;
+    float maxGain = volGain * 1.40f;
     if (desiredGain > maxGain)
       desiredGain = maxGain;
     if (desiredGain > volGain) {
@@ -237,8 +237,8 @@ static inline float levelAndLimitSpeechSample(float dspSample, float volGain) {
   float boosted = dspSample * (effectiveGain * noiseGateMul);
   // Instant sample-by-sample soft-knee limiter (zero AGC volume-ducking or
   // transient overshoot clipping)
-  constexpr float kSoftKnee = 26870.0f; // 0.82 * 32768
-  constexpr float kSoftCap = 31785.0f;  // 0.97 * 32768
+  constexpr float kSoftKnee = 23593.0f; // 0.72 * 32768
+  constexpr float kSoftCap = 27853.0f;  // 0.85 * 32768
   constexpr float kSoftSpan = kSoftCap - kSoftKnee;
   if (boosted > kSoftKnee) {
     float diff = boosted - kSoftKnee;
@@ -258,14 +258,35 @@ static inline float levelAndLimitSpeechSample(float dspSample, float volGain) {
 }
 #endif
 
+static std::atomic<bool> s_brownoutGainCap{false};
+static std::atomic<bool> s_audioMuted{false};
+
+void audioSetBrownoutGainCap(bool enabled) {
+  s_brownoutGainCap.store(enabled, std::memory_order_release);
+}
+
+bool audioIsMuted() { return s_audioMuted.load(std::memory_order_acquire); }
+
+void audioSetMuted(bool muted) {
+  s_audioMuted.store(muted, std::memory_order_release);
+}
+
+bool audioToggleMute() {
+  bool next = !s_audioMuted.load(std::memory_order_acquire);
+  s_audioMuted.store(next, std::memory_order_release);
+  return next;
+}
+
 // Perceptual volume curve: speakerVolume 0..100 -> gain 0..SPEAKER_MAX_GAIN.
 // Cached atomically so 16kHz speech/tone loops never race across tasks.
 float audioVolumeGain() {
+  if (s_audioMuted.load(std::memory_order_acquire))
+    return 0.0f;
   static std::atomic<int> s_lastVol{-1};
   static std::atomic<float> s_cachedGain{0.0f};
   int vol = speakerVolume;
+  float g = 0.0f;
   if (vol != s_lastVol.load(std::memory_order_acquire)) {
-    float g = 0.0f;
     if (vol <= 0) {
       g = 0.0f;
     } else if (vol >= 100) {
@@ -280,9 +301,10 @@ float audioVolumeGain() {
     }
     s_cachedGain.store(g, std::memory_order_release);
     s_lastVol.store(vol, std::memory_order_release);
-    return g;
+  } else {
+    g = s_cachedGain.load(std::memory_order_acquire);
   }
-  return s_cachedGain.load(std::memory_order_acquire);
+  return s_brownoutGainCap.load(std::memory_order_acquire) ? (g * 0.60f) : g;
 }
 
 // ----------
@@ -411,7 +433,7 @@ bool startAudio() {
   ensureRxMutex();
   i2s_chan_config_t chan =
       I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-  chan.dma_desc_num = 8;   // 8 * 256 frames = 128 ms DMA ring (reduces mid-word drop risk)
+  chan.dma_desc_num = 12;  // 12 * 256 frames = 192 ms DMA ring (~4 KB extra internal DMA RAM)
   chan.dma_frame_num = 256;
   chan.auto_clear = true;
   if (i2s_new_channel(&chan, &txHandle, &rxHandle) != ESP_OK)
@@ -620,7 +642,7 @@ void detectMicSlot() {
 // ============================================================
 // Gentle TTS amplitude envelope & zero-ramp state (prevents pops on
 // start/abort)
-constexpr uint16_t SPEECH_FADE_IN_SAMPLES = 240;   // 15 ms @ 16 kHz
+constexpr uint16_t SPEECH_FADE_IN_SAMPLES = 4000;  // 250 ms @ 16 kHz
 constexpr uint16_t SPEECH_FADE_OUT_SAMPLES = 192;  // 12 ms @ 16 kHz
 constexpr uint16_t SPEECH_TAIL_ZERO_SAMPLES = 128; // 8 ms silence tail @ 16 kHz
 static uint16_t s_speechFadeInIdx = 0;
@@ -680,6 +702,11 @@ static void spkWriteRampToZero() {
   txPos = 0;
 }
 
+static std::atomic<bool> s_audioSleepQuiesced{false};
+static std::atomic<bool> s_sleepTxDisabled{false};
+static std::atomic<bool> s_sleepRxDisabled{false};
+static std::atomic<bool> s_sleepMicYieldOwned{false};
+
 bool spkWriteAll(const void *data, size_t bytes) {
   if (!txHandle)
     return false;
@@ -690,7 +717,7 @@ bool spkWriteAll(const void *data, size_t bytes) {
 
   while (off < bytes) {
     // H6: cancel applies to all owners (speech + tones); bounded stall (20ms * 5 = 100ms)
-    if (cancelRequest)
+    if (cancelRequest || s_audioSleepQuiesced.load(std::memory_order_acquire))
       return false;
     size_t w = 0;
     esp_err_t e = i2s_channel_write(txHandle, p + off, bytes - off, &w, 20);
@@ -725,6 +752,8 @@ bool spkFlush() {
 
 // Call once before a speech stream starts. Speech takes priority over tones.
 void spkBeginSpeech() {
+  if (s_audioSleepQuiesced.load(std::memory_order_acquire))
+    return;
   powerNotifyActivity();
   s_spkMusicMode.store(false, std::memory_order_relaxed);
   if (spkOwner.load() != SPK_SPEECH) {
@@ -853,60 +882,120 @@ void spkAbortSpeech() {
   }
 }
 
-// Prepares audio hardware for light or deep sleep: stops speech/tones,
-// clears queues and disables I2S TX and RX DMA channels.
-void audioSleepPrepare() {
+static void audioSleepRollback(const char *reason) {
+  if (s_sleepRxDisabled.load(std::memory_order_acquire) && rxHandle) {
+    esp_err_t e = i2s_channel_enable(rxHandle);
+    if (e == ESP_OK) {
+      s_sleepRxDisabled.store(false, std::memory_order_release);
+    } else {
+      Serial.printf("[AUDIO] rollback i2s_channel_enable(rx) err=0x%x\n", e);
+    }
+  }
+  if (s_sleepTxDisabled.load(std::memory_order_acquire) && txHandle) {
+    esp_err_t e = i2s_channel_enable(txHandle);
+    if (e == ESP_OK) {
+      s_sleepTxDisabled.store(false, std::memory_order_release);
+    } else {
+      Serial.printf("[AUDIO] rollback i2s_channel_enable(tx) err=0x%x\n", e);
+    }
+  }
+  if (s_sleepMicYieldOwned.exchange(false, std::memory_order_acq_rel)) {
+    wakeWordReleaseMic();
+  }
+  cancelRequest = false;
+  s_audioSleepQuiesced.store(false, std::memory_order_release);
+  Serial.printf("[AUDIO] audioSleepPrepare rolled back: %s\n", reason);
+}
+
+// Prepares audio hardware for light or deep sleep: quiesces speech/tones,
+// waits for the TX owner to go idle, and disables I2S TX and RX DMA channels.
+bool audioSleepPrepare() {
+  s_audioSleepQuiesced.store(true, std::memory_order_release);
+  cancelRequest = true;
   spkEndSpeech();
   clearTonePlayerState();
   resetLipSyncState();
-  spkOwner.store(SPK_NONE);
-  cancelRequest = false;
-  if (txHandle) {
+
+  uint32_t waitStart = millis();
+  while ((spkOwner.load(std::memory_order_acquire) != SPK_NONE ||
+          isTonePlaying()) &&
+         (uint32_t)(millis() - waitStart) < 100UL) {
+    delay(2);
+  }
+  if (spkOwner.load(std::memory_order_acquire) != SPK_NONE || isTonePlaying()) {
+    audioSleepRollback("tx owner busy timeout");
+    return false;
+  }
+
+  if (txHandle && !s_sleepTxDisabled.load(std::memory_order_acquire)) {
     esp_err_t txErr = i2s_channel_disable(txHandle);
     if (txErr != ESP_OK) {
       Serial.printf("[AUDIO] i2s_channel_disable(tx) err=0x%x\n", txErr);
+      audioSleepRollback("tx disable failed");
+      return false;
     }
+    s_sleepTxDisabled.store(true, std::memory_order_release);
   }
-  if (rxHandle) {
-    bool yielded = wakeWordAcquireMic(150);
-    if (!yielded) {
-      Serial.println("[AUDIO] wakeWordAcquireMic timeout in audioSleepPrepare");
+
+  if (rxHandle && !s_sleepRxDisabled.load(std::memory_order_acquire)) {
+    if (!wakeWordAcquireMic(150)) {
+      // wakeWordAcquireMic sets the yield flag even on timeout; undo our own attempt.
+      wakeWordReleaseMic();
+      audioSleepRollback("wakeWordAcquireMic timeout");
+      return false;
     }
-    bool locked = audioRxLock(150);
-    if (locked) {
-      esp_err_t rxErr = i2s_channel_disable(rxHandle);
-      if (rxErr != ESP_OK) {
-        Serial.printf("[AUDIO] i2s_channel_disable(rx) err=0x%x\n", rxErr);
-      }
-      audioRxUnlock();
-    } else {
-      Serial.println("[AUDIO] audioRxLock timeout in audioSleepPrepare");
+    s_sleepMicYieldOwned.store(true, std::memory_order_release);
+    if (!audioRxLock(150)) {
+      audioSleepRollback("audioRxLock timeout");
+      return false;
     }
-    wakeWordReleaseMic();
+    esp_err_t rxErr = i2s_channel_disable(rxHandle);
+    audioRxUnlock();
+    if (rxErr != ESP_OK) {
+      Serial.printf("[AUDIO] i2s_channel_disable(rx) err=0x%x\n", rxErr);
+      audioSleepRollback("rx disable failed");
+      return false;
+    }
+    s_sleepRxDisabled.store(true, std::memory_order_release);
   }
+  return true;
 }
 
-// Re-enables I2S TX and RX channels after waking from light sleep.
+// Re-enables only the I2S channels that audioSleepPrepare() disabled.
 void audioSleepWake() {
-  if (txHandle) {
+  bool txOk = true;
+  bool rxOk = true;
+  if (s_sleepTxDisabled.load(std::memory_order_acquire) && txHandle) {
     esp_err_t txErr = i2s_channel_enable(txHandle);
-    if (txErr != ESP_OK) {
+    if (txErr == ESP_OK) {
+      s_sleepTxDisabled.store(false, std::memory_order_release);
+    } else {
+      txOk = false;
       Serial.printf("[AUDIO] i2s_channel_enable(tx) err=0x%x\n", txErr);
     }
   }
-  if (rxHandle) {
+  if (s_sleepRxDisabled.load(std::memory_order_acquire) && rxHandle) {
     esp_err_t rxErr = i2s_channel_enable(rxHandle);
-    if (rxErr != ESP_OK) {
+    if (rxErr == ESP_OK) {
+      s_sleepRxDisabled.store(false, std::memory_order_release);
+    } else {
+      rxOk = false;
       Serial.printf("[AUDIO] i2s_channel_enable(rx) err=0x%x\n", rxErr);
     }
   }
-  wakeWordReleaseMic();
+  if (s_sleepMicYieldOwned.exchange(false, std::memory_order_acq_rel)) {
+    wakeWordReleaseMic();
+  }
+  if (txOk && rxOk) {
+    cancelRequest = false;
+    s_audioSleepQuiesced.store(false, std::memory_order_release);
+  }
 }
 
 extern bool ttsIsAsyncActive();
 
 void spkPushSample(int16_t s) {
-  if (cancelRequest)
+  if (cancelRequest || s_audioSleepQuiesced.load(std::memory_order_acquire))
     return;
   // H2: block-level timing updated in spkFlush(), not per-sample millis()
   if (spkOwner.load() != SPK_SPEECH)
@@ -994,8 +1083,8 @@ void spkPushSample(int16_t s) {
       s_lipCount++;
 
     // HI3: DMA ring = 8 * 256 / 16000Hz = 128ms; each lip slot = 256 samples = 16ms.
-    // delaySlots = 7 -> 112ms (matches 128ms DMA cushion within <1 face frame).
-    int delaySlots = 7;
+    // delaySlots = 11 -> 176ms (matches 192ms DMA cushion within 1 face frame).
+    int delaySlots = 11;
     if (delaySlots >= s_lipCount)
       delaySlots = s_lipCount - 1;
     s_lipDelayActive.store(delaySlots, std::memory_order_relaxed);
@@ -1021,8 +1110,8 @@ void spkPushSample(int16_t s) {
   float outSample;
   if (musicMode) {
     outSample = (float)s * gain;
-    constexpr float kMusicKnee = 26870.0f;
-    constexpr float kMusicCap = 31785.0f;
+    constexpr float kMusicKnee = 23593.0f; // 0.72 * 32768
+    constexpr float kMusicCap = 27853.0f;  // 0.85 * 32768
     constexpr float kMusicSpan = kMusicCap - kMusicKnee;
     if (outSample > kMusicKnee) {
       float diff = outSample - kMusicKnee;

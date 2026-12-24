@@ -11,6 +11,7 @@
 #include "face/idle/FaceIdle.h"
 #include "face/core/FaceMath.h"
 #include "face/render/FaceSkins.h"
+#include "face/screens/FaceScreens.h"
 #include "face/emotions/MoodState.h"
 #include "face/core/Noise1D.h"
 #include "hardware/audio/AudioEngine.h"
@@ -79,7 +80,8 @@ void drawFace(float soundLevel) {
     soundLevel = 0.0f;
 
   FaceRenderState rs;
-  faceStateSnapshot(rs);
+  if (!faceStateSnapshot(rs))
+    return;
 
   bool speechActive = isSpeechPlaying();
   float eyeOffset = 0.0f;
@@ -663,7 +665,11 @@ void drawFace(float soundLevel) {
     spkCheekBump = clampf((s_spkAmpEye - 0.14f) * 6.0f, 0.0f, 1.8f);
   }
   float singCheekAdd = isSingingMood ? (singCloseAmt * 11.0f) : 0.0f;
-  float yawnCheekAdd = (rs.emotion == EMOTION_IDLE) ? idleYawnCheek : 0.0f;
+  float yawnCheekAdd =
+      (triggeredYawnActive.load(std::memory_order_relaxed) ||
+       rs.emotion == EMOTION_IDLE)
+          ? idleYawnCheek
+          : 0.0f;
   float cheekL = (cameo.active && cameo.closeAmtL > 0.01f)
                      ? 0.0f
                      : (faceNow.cheek * speechCheekScale + spkCheekBump +
@@ -848,6 +854,7 @@ void drawFace(float soundLevel) {
                       cyL, cyR, hL, hR, wL, wR, eyeLeftOuter, eyeRightOuter,
                       eyeTopL, eyeTopR, cheekL, cheekR, soundLevel, now);
 
+  drawVolumeOverlay();
   presentDisplay(false);
 }
 

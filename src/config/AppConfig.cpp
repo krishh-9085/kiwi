@@ -268,6 +268,7 @@ String groqKey = "";
 String openrouterEndpoint = DEFAULT_OPENROUTER_URL;
 String openrouterModel = DEFAULT_OPENROUTER_MODEL;
 String openrouterKey = "";
+bool gnaniThinking = false;
 
 String ttsProvider = "gnani";
 String ttsEndpoint = DEFAULT_TTS_URL;
@@ -313,7 +314,12 @@ int speakerVolume = 70; // 0-100
 float ttsPace = 1.0f;   // Sarvam TTS speech speed (0.75 - 1.35)
 
 // ---------- Touch Accessibility & Sensitivity ----------
-int touchDebounceMs = (int)TOUCH_TOP_MIN_DEBOUNCE_MS; // Clamped to [TOUCH_TOP_MIN_DEBOUNCE_MS..TOUCH_DEBOUNCE_MAX_MS]
+int touchDebounceMs = (int)TOUCH_TOP_MIN_DEBOUNCE_MS; // Centre debounce (30..200ms)
+int touchLeftDebounceMs = (int)TOUCH_LEFT_DEFAULT_DEBOUNCE_MS;
+int touchRightDebounceMs = (int)TOUCH_RIGHT_DEFAULT_DEBOUNCE_MS;
+bool touchTopEnabled = true;   // Required for sleep wake & power-off safety
+bool touchLeftEnabled = true;
+bool touchRightEnabled = true;
 int touchDoubleTapWindowMs = (int)DEFAULT_DOUBLE_TAP_WINDOW_MS;
 bool touchFeedbackSound = true; // Instant audio/visual feedback on touch
 bool yawnSound = true;          // Soft vocal yawn sound during night yawns
@@ -323,6 +329,14 @@ TouchAction touchActTopTap = TOUCH_ACT_PET;
 TouchAction touchActTopDbl = TOUCH_ACT_CLOCK;
 TouchAction touchActTopTpl = TOUCH_ACT_CYCLE_SKIN;
 TouchAction touchActTopHold = TOUCH_ACT_LISTEN;
+TouchAction touchActLeftTap = TOUCH_ACT_VOL_DOWN;
+TouchAction touchActLeftDbl = TOUCH_ACT_NONE;
+TouchAction touchActLeftTpl = TOUCH_ACT_NONE;
+TouchAction touchActLeftHold = TOUCH_ACT_VOL_DOWN;
+TouchAction touchActRightTap = TOUCH_ACT_VOL_UP;
+TouchAction touchActRightDbl = TOUCH_ACT_NONE;
+TouchAction touchActRightTpl = TOUCH_ACT_NONE;
+TouchAction touchActRightHold = TOUCH_ACT_VOL_UP;
 
 TouchAction parseTouchAction(const String &s, TouchAction def) {
   String v = s;
@@ -352,6 +366,10 @@ TouchAction parseTouchAction(const String &s, TouchAction def) {
     return TOUCH_ACT_CAMEO;
   if (v == "games" || v == "game" || v == "11")
     return TOUCH_ACT_GAMES;
+  if (v == "look_left" || v == "left" || v == "12")
+    return TOUCH_ACT_LOOK_LEFT;
+  if (v == "look_right" || v == "right" || v == "13")
+    return TOUCH_ACT_LOOK_RIGHT;
   return def;
 }
 
@@ -379,6 +397,10 @@ String touchActionToString(TouchAction a) {
     return "cameo";
   case TOUCH_ACT_GAMES:
     return "games";
+  case TOUCH_ACT_LOOK_LEFT:
+    return "look_left";
+  case TOUCH_ACT_LOOK_RIGHT:
+    return "look_right";
   default:
     return "none";
   }

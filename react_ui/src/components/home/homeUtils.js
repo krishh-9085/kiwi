@@ -15,14 +15,26 @@ export function formatTimerMmSs(sec) {
 }
 
 export function computeVitals(status) {
+  const hasLiveSram = Boolean(status?.sram?.total > 0)
   const hasLiveHeap = Boolean(status?.heap?.total > 0)
-  const hasLiveTemp = status?.temp != null
+  const rawTemp = status?.chipTempC ?? status?.temp
+  const hasLiveTemp = rawTemp != null && Number.isFinite(Number(rawTemp))
+
+  const sramTotalKb = hasLiveSram ? Math.round(status.sram.total / 1024) : null
+  const sramUsedKb = hasLiveSram ? Math.round((status.sram.used ?? 0) / 1024) : null
+  const sramStaticKb = hasLiveSram ? Math.round((status.sram.staticUsed ?? 0) / 1024) : null
+  const sramPct = hasLiveSram ? (status.sram.pct ?? 0) : 0
+
   const freeKb = hasLiveHeap ? Math.round(status.heap.free / 1024) : null
   const totalKb = hasLiveHeap ? Math.round(status.heap.total / 1024) : null
-  const ramUsedPct = hasLiveHeap
-    ? (status.heap.pct ?? Math.round(((totalKb - freeKb) / totalKb) * 100))
-    : 0
-  const cpuTemp = hasLiveTemp ? Math.round(status.temp) : null
+  const heapMaxBlockKb = hasLiveHeap && status.heap.maxBlock != null
+    ? Math.round(status.heap.maxBlock / 1024)
+    : null
+  const ramUsedPct = hasLiveSram
+    ? sramPct
+    : (hasLiveHeap ? (status.heap.pct ?? 0) : 0)
+
+  const cpuTemp = hasLiveTemp ? Math.round(Number(rawTemp)) : null
   const cpuMhz = status?.power?.cpuMhz ?? null
   const tempColor = cpuTemp == null
     ? 'var(--text-muted)'
@@ -32,25 +44,29 @@ export function computeVitals(status) {
   const hasPsram = Boolean(psramSrc && psramSrc.total > 0)
   const psramTotalKb = hasPsram ? Math.round(psramSrc.total / 1024) : 0
   const psramFreeKb = hasPsram ? Math.round(psramSrc.free / 1024) : 0
-  const psramUsedKb = hasPsram ? Math.max(0, psramTotalKb - psramFreeKb) : 0
-  const psramPct = hasPsram && psramTotalKb > 0 ? Math.round((psramUsedKb / psramTotalKb) * 100) : 0
-  const psramFreeMb = hasPsram ? (psramFreeKb / 1024).toFixed(2) : '0'
-  const psramTotalMb = hasPsram ? (psramTotalKb / 1024).toFixed(0) : '0'
+  const psramUsedKb = hasPsram ? Math.round((psramSrc.used ?? (psramSrc.total - psramSrc.free)) / 1024) : 0
+  const psramPct = hasPsram ? (psramSrc.pct ?? 0) : 0
+  const psramFreeMb = hasPsram ? (psramFreeKb / 1024).toFixed(2) : null
+  const psramTotalMb = hasPsram ? (psramTotalKb / 1024).toFixed(0) : null
 
-  const hasLiveFlash = Boolean(status?.flash?.total > 0)
-  const flashUsed = hasLiveFlash ? (status.flash.used ?? 0) : null
-  const flashFree = hasLiveFlash ? (status.flash.free ?? 0) : null
-  const flashTotal = hasLiveFlash ? status.flash.total : null
-  const flashPct = hasLiveFlash ? (status.flash.pct ?? Math.round((flashUsed / flashTotal) * 100)) : 0
+  const flashPartTotal = status?.flash?.partitionTotal ?? status?.flash?.total ?? 0
+  const flashPartUsed = status?.flash?.partitionUsed ?? status?.flash?.used ?? 0
+  const hasLiveFlash = Boolean(flashPartTotal > 0)
+  const flashUsed = hasLiveFlash ? flashPartUsed : null
+  const flashFree = hasLiveFlash ? Math.max(0, flashPartTotal - flashPartUsed) : null
+  const flashTotal = hasLiveFlash ? flashPartTotal : null
+  const flashPct = hasLiveFlash ? (status.flash.pct ?? 0) : 0
   const flashFreeKb = hasLiveFlash ? Math.round(flashFree / 1024) : null
   const flashFreeMb = hasLiveFlash ? (flashFree / (1024 * 1024)).toFixed(2) : null
   const flashUsedMb = hasLiveFlash ? (flashUsed / (1024 * 1024)).toFixed(2) : null
   const flashTotalMb = hasLiveFlash ? (flashTotal / (1024 * 1024)).toFixed(2) : null
-  const flashChipMb = status?.flash?.chip ? Math.round(status.flash.chip / (1024 * 1024)) : null
+  const flashChipBytes = status?.flash?.chipTotal ?? status?.flash?.chip ?? 0
+  const flashChipMb = flashChipBytes > 0 ? Math.round(flashChipBytes / (1024 * 1024)) : null
 
   return {
-    hasLiveHeap, hasLiveFlash,
-    freeKb, totalKb, ramUsedPct, cpuTemp, cpuMhz, tempColor,
+    hasLiveSram, hasLiveHeap, hasLiveFlash,
+    sramTotalKb, sramUsedKb, sramStaticKb, sramPct,
+    freeKb, totalKb, heapMaxBlockKb, ramUsedPct, cpuTemp, cpuMhz, tempColor,
     hasPsram, psramTotalKb, psramFreeKb, psramUsedKb, psramPct, psramFreeMb, psramTotalMb,
     flashPct, flashFreeKb, flashFreeMb, flashUsedMb, flashTotalMb, flashChipMb
   }

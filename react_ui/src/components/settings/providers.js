@@ -39,6 +39,16 @@ export const PROVIDERS = {
         { val: '__custom__', lbl: 'Custom Model ID...' }
       ],
       endpointFor: () => 'https://openrouter.ai/api/v1/chat/completions'
+    },
+    gnani: {
+      label: 'Gnani Evon',
+      keyField: 'gnaniApiKey',
+      modelField: 'gnanillmmodel',
+      urlField: 'gnanillmurl',
+      models: [
+        { val: 'evon-v3.5', lbl: 'evon-v3.5' }
+      ],
+      endpointFor: () => 'https://api.vachana.ai/v1/chat/completions'
     }
   },
   stt: {
@@ -64,6 +74,16 @@ export const PROVIDERS = {
         { val: 'whisper-large-v3', lbl: 'whisper-large-v3 (accurate)' }
       ],
       endpointFor: () => 'https://api.groq.com/openai/v1/audio/transcriptions'
+    },
+    gnani: {
+      label: 'Gnani Prisma',
+      keyField: 'gnaniApiKey',
+      modelField: 'gnanisttmodel',
+      urlField: 'gnanistturl',
+      models: [
+        { val: 'prisma-v3.0', lbl: 'prisma-v3.0 (Hinglish)' }
+      ],
+      endpointFor: () => 'https://api.vachana.ai/stt/v3'
     }
   },
   tts: {
@@ -173,13 +193,42 @@ export const PROVIDERS = {
       models: [
         { val: 'timbre-v3.0', lbl: 'timbre-v3.0 (Emotion tags)' }
       ],
+      // Must match kGnaniVoices in src/config/ConfigManager.cpp (Gnani Timbre v3.0, 34 voices)
       voices: [
-        { val: 'Shivani', lbl: 'Shivani (Default)' },
+        { val: 'Anitasingh', lbl: 'Anitasingh' },
+        { val: 'Arko', lbl: 'Arko' },
         { val: 'Avinash', lbl: 'Avinash' },
+        { val: 'Chetana', lbl: 'Chetana' },
+        { val: 'Devansh', lbl: 'Devansh' },
+        { val: 'Harshad', lbl: 'Harshad' },
+        { val: 'Kalpana', lbl: 'Kalpana' },
         { val: 'Lakshmi', lbl: 'Lakshmi' },
-        { val: 'Shubham', lbl: 'Shubham' },
+        { val: 'Lakshmidevi', lbl: 'Lakshmidevi' },
+        { val: 'Mahendra', lbl: 'Mahendra' },
+        { val: 'Manjunath', lbl: 'Manjunath' },
+        { val: 'Neelam', lbl: 'Neelam' },
+        { val: 'Nitin', lbl: 'Nitin' },
         { val: 'Prakash', lbl: 'Prakash' },
-        { val: 'Riyaa', lbl: 'Riyaa' }
+        { val: 'Priyasharm', lbl: 'Priyasharm' },
+        { val: 'Rahulmehta', lbl: 'Rahulmehta' },
+        { val: 'Rajeev', lbl: 'Rajeev' },
+        { val: 'Rajni', lbl: 'Rajni' },
+        { val: 'Rakesh', lbl: 'Rakesh' },
+        { val: 'Rekha', lbl: 'Rekha' },
+        { val: 'Riyaa', lbl: 'Riyaa' },
+        { val: 'Santosh', lbl: 'Santosh' },
+        { val: 'Shivani', lbl: 'Shivani (Default)' },
+        { val: 'Shruthi', lbl: 'Shruthi' },
+        { val: 'Shubham', lbl: 'Shubham' },
+        { val: 'Sneha', lbl: 'Sneha' },
+        { val: 'Sohini', lbl: 'Sohini' },
+        { val: 'Sunaina', lbl: 'Sunaina' },
+        { val: 'Swathi', lbl: 'Swathi' },
+        { val: 'Tarika', lbl: 'Tarika' },
+        { val: 'Vasudha', lbl: 'Vasudha' },
+        { val: 'Vikramdasu', lbl: 'Vikramdasu' },
+        { val: 'Vinod', lbl: 'Vinod' },
+        { val: 'Yashraj', lbl: 'Yashraj' }
       ],
       endpointFor: () => 'https://api.vachana.ai/api/v1/tts/inference'
     },
@@ -289,6 +338,8 @@ export const TOUCH_ACTION_OPTIONS = [
   { val: 'tickle', lbl: 'Tickle Laugh Mode' },
   { val: 'vol_up', lbl: 'Volume Up (+10%)' },
   { val: 'vol_dn', lbl: 'Volume Down (-10%)' },
+  { val: 'look_left', lbl: 'Look Left (Eyes Left)' },
+  { val: 'look_right', lbl: 'Look Right (Eyes Right)' },
   { val: 'dismiss', lbl: 'Look Around / Dismiss' },
   { val: 'none', lbl: 'Disabled' }
 ]
@@ -298,6 +349,20 @@ export const TOP_TOUCH_FIELDS = [
   { name: 'act_top_dbl', label: 'Double Tap (2×)' },
   { name: 'act_top_tpl', label: 'Triple Tap (3×)' },
   { name: 'act_top_hld', label: 'Hold 1.5s' }
+]
+
+export const LEFT_TOUCH_FIELDS = [
+  { name: 'act_left_tap', label: 'Single Tap (1×)' },
+  { name: 'act_left_dbl', label: 'Double Tap (2×)' },
+  { name: 'act_left_tpl', label: 'Triple Tap (3×)' },
+  { name: 'act_left_hld', label: 'Hold (Vol Ramp)' }
+]
+
+export const RIGHT_TOUCH_FIELDS = [
+  { name: 'act_right_tap', label: 'Single Tap (1×)' },
+  { name: 'act_right_dbl', label: 'Double Tap (2×)' },
+  { name: 'act_right_tpl', label: 'Triple Tap (3×)' },
+  { name: 'act_right_hld', label: 'Hold (Vol Ramp)' }
 ]
 
 export const STT_LANG_OPTIONS = [

@@ -47,6 +47,45 @@ static bool s_holdConfirmed = false;
 static uint32_t s_lastInputAt = 0;
 static uint32_t s_menuLedUntil = 0;
 
+// Pending-event queue (multiple producers -> UI-task single consumer, zero heap)
+enum GamesEventType : uint8_t {
+  GAME_EVT_OPEN_MENU = 0,
+  GAME_EVT_LAUNCH_DINO,
+  GAME_EVT_EXIT_GAME,
+  GAME_EVT_CLOSE_ALL,
+  GAME_EVT_PRESS,
+  GAME_EVT_RELEASE,
+  GAME_EVT_MENU_UP,
+  GAME_EVT_MENU_DOWN
+};
+struct GamesEvent {
+  GamesEventType type;
+  uint32_t nowMs;
+  bool arg;
+};
+static constexpr size_t kGamesEventQueueCap = 8;
+static GamesEvent s_evtQueue[kGamesEventQueueCap];
+static size_t s_evtHead = 0;
+static size_t s_evtTail = 0;
+static size_t s_evtCount = 0;
+static portMUX_TYPE s_evtMux = portMUX_INITIALIZER_UNLOCKED;
+
+static void postGamesEvent(GamesEventType type, uint32_t nowMs, bool arg = false) {
+  bool dropped = false;
+  portENTER_CRITICAL(&s_evtMux);
+  if (s_evtCount >= kGamesEventQueueCap) {
+    dropped = true;
+  } else {
+    s_evtQueue[s_evtTail] = {type, nowMs, arg};
+    s_evtTail = (s_evtTail + 1) % kGamesEventQueueCap;
+    s_evtCount++;
+  }
+  portEXIT_CRITICAL(&s_evtMux);
+  if (dropped) {
+    Serial.println("[GAME] event queue full, event dropped");
+  }
+}
+
 bool gamesIsActive() { return s_mode.load(std::memory_order_relaxed) != GAME_UI_NONE; }
 bool gamesMenuIsOpen() { return s_mode.load(std::memory_order_relaxed) == GAME_UI_MENU; }
 bool gamesIsPlaying() { return s_mode.load(std::memory_order_relaxed) == GAME_UI_PLAYING; }
@@ -71,8 +110,28 @@ static int nextSelectableIndex(int cur) {
   return kBackIndex;
 }
 
-void gamesOpenMenu() {
-  uint32_t now = millis();
+static int prevSelectableIndex(int cur) {
+  const int total = kGameCount + 1;
+  for (int step = 1; step <= total; step++) {
+    int idx = (cur - step + total) % total;
+    if (idx == kBackIndex || GAMES[idx].enabled)
+      return idx;
+  }
+  return kBackIndex;
+}
+
+static void gamesCloseAllUi() {
+  s_holding = false;
+  s_pressAt = 0;
+  s_holdConfirmed = false;
+  s_paused.store(false, std::memory_order_relaxed);
+  s_mode.store(GAME_UI_NONE, std::memory_order_release);
+  rgbLedClearOverride();
+  resyncTouch();
+  Serial.println("[GAME] closed -> face");
+}
+
+static void gamesOpenMenuUi(uint32_t now) {
   s_selected = firstSelectableIndex();
   s_holding = false;
   s_pressAt = 0;
@@ -88,7 +147,7 @@ void gamesOpenMenu() {
   Serial.println("[GAME] menu open");
 }
 
-void gamesLaunchDino(bool fromMenu) {
+static void gamesLaunchDinoUi(bool fromMenu) {
   s_holding = false;
   s_pressAt = 0;
   s_holdConfirmed = false;
@@ -98,36 +157,25 @@ void gamesLaunchDino(bool fromMenu) {
   dinoGameStart(fromMenu);
 }
 
-void gamesOnExitGame(bool returnToMenu) {
+static void gamesOnExitGameUi(bool returnToMenu, uint32_t now) {
   s_holding = false;
   s_pressAt = 0;
   s_holdConfirmed = false;
   s_paused.store(false, std::memory_order_relaxed);
   if (returnToMenu) {
     s_selected = firstSelectableIndex();
-    s_lastInputAt = millis();
+    s_lastInputAt = now;
     s_mode.store(GAME_UI_MENU, std::memory_order_release);
     resyncTouch();
     Serial.println("[GAME] back to menu");
   } else {
-    gamesCloseAll();
+    gamesCloseAllUi();
   }
-}
-
-void gamesCloseAll() {
-  s_holding = false;
-  s_pressAt = 0;
-  s_holdConfirmed = false;
-  s_paused.store(false, std::memory_order_relaxed);
-  s_mode.store(GAME_UI_NONE, std::memory_order_release);
-  rgbLedClearOverride();
-  resyncTouch();
-  Serial.println("[GAME] closed -> face");
 }
 
 static void confirmMenuSelection() {
   if (s_selected == kBackIndex) {
-    gamesCloseAll();
+    gamesCloseAllUi();
     return;
   }
   if (s_selected >= 0 && s_selected < kGameCount && GAMES[s_selected].enabled &&
@@ -140,7 +188,7 @@ static void confirmMenuSelection() {
   }
 }
 
-void gamesHandlePress(uint32_t nowMs) {
+static void gamesHandlePressUi(uint32_t nowMs) {
   GameUiMode m = gamesGetMode();
   if (m == GAME_UI_MENU) {
     s_holding = true;
@@ -154,7 +202,7 @@ void gamesHandlePress(uint32_t nowMs) {
   }
 }
 
-void gamesHandleRelease(uint32_t nowMs) {
+static void gamesHandleReleaseUi(uint32_t nowMs) {
   GameUiMode m = gamesGetMode();
   if (m == GAME_UI_MENU) {
     if (!s_holding)
@@ -168,14 +216,73 @@ void gamesHandleRelease(uint32_t nowMs) {
       return;
     }
     if (!alreadyConfirmed && held < 400UL) {
-      s_selected = nextSelectableIndex(s_selected);
-      soundTouchBlip();
+      confirmMenuSelection();
     }
     s_holdConfirmed = false;
     return;
   }
   if (m == GAME_UI_PLAYING) {
     dinoGameHandleRelease(nowMs);
+  }
+}
+
+void gamesOpenMenu() { postGamesEvent(GAME_EVT_OPEN_MENU, millis()); }
+void gamesLaunchDino(bool fromMenu) { postGamesEvent(GAME_EVT_LAUNCH_DINO, millis(), fromMenu); }
+void gamesOnExitGame(bool returnToMenu) { postGamesEvent(GAME_EVT_EXIT_GAME, millis(), returnToMenu); }
+void gamesCloseAll() { postGamesEvent(GAME_EVT_CLOSE_ALL, millis()); }
+void gamesHandlePress(uint32_t nowMs) { postGamesEvent(GAME_EVT_PRESS, nowMs); }
+void gamesHandleRelease(uint32_t nowMs) { postGamesEvent(GAME_EVT_RELEASE, nowMs); }
+void gamesMenuMoveUp(uint32_t nowMs) { postGamesEvent(GAME_EVT_MENU_UP, nowMs); }
+void gamesMenuMoveDown(uint32_t nowMs) { postGamesEvent(GAME_EVT_MENU_DOWN, nowMs); }
+
+void gamesDrainPendingEvents(uint32_t /*nowMs*/) {
+  for (;;) {
+    GamesEvent evt;
+    bool have = false;
+    portENTER_CRITICAL(&s_evtMux);
+    if (s_evtCount > 0) {
+      evt = s_evtQueue[s_evtHead];
+      s_evtHead = (s_evtHead + 1) % kGamesEventQueueCap;
+      s_evtCount--;
+      have = true;
+    }
+    portEXIT_CRITICAL(&s_evtMux);
+    if (!have)
+      break;
+    switch (evt.type) {
+    case GAME_EVT_OPEN_MENU:
+      gamesOpenMenuUi(evt.nowMs);
+      break;
+    case GAME_EVT_LAUNCH_DINO:
+      gamesLaunchDinoUi(evt.arg);
+      break;
+    case GAME_EVT_EXIT_GAME:
+      gamesOnExitGameUi(evt.arg, evt.nowMs);
+      break;
+    case GAME_EVT_CLOSE_ALL:
+      gamesCloseAllUi();
+      break;
+    case GAME_EVT_PRESS:
+      gamesHandlePressUi(evt.nowMs);
+      break;
+    case GAME_EVT_RELEASE:
+      gamesHandleReleaseUi(evt.nowMs);
+      break;
+    case GAME_EVT_MENU_UP:
+      if (gamesGetMode() == GAME_UI_MENU) {
+        s_selected = prevSelectableIndex(s_selected);
+        s_lastInputAt = evt.nowMs;
+        soundTouchBlip();
+      }
+      break;
+    case GAME_EVT_MENU_DOWN:
+      if (gamesGetMode() == GAME_UI_MENU) {
+        s_selected = nextSelectableIndex(s_selected);
+        s_lastInputAt = evt.nowMs;
+        soundTouchBlip();
+      }
+      break;
+    }
   }
 }
 
@@ -194,7 +301,7 @@ void gamesTick(uint32_t nowMs) {
     }
     if (!s_holding && (uint32_t)(nowMs - s_lastInputAt) >= kMenuIdleTimeoutMs) {
       Serial.println("[GAME] menu idle timeout -> face");
-      gamesCloseAll();
+      gamesCloseAllUi();
     }
     return;
   }

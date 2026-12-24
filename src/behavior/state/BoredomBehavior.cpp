@@ -472,10 +472,12 @@ void checkAutonomousBoredom() {
 
     // Offline or missing LLM/TTS keys -> instant physical desk buddy quirks
     String activeLlmKey =
-        (llmProvider == "openrouter")
-            ? openrouterKey
-            : ((llmProvider == "groq" && groqKey.length() > 0) ? groqKey
-                                                               : llmKey);
+        (llmProvider == "gnani")
+            ? gnaniApiKey
+            : ((llmProvider == "openrouter")
+                   ? openrouterKey
+                   : ((llmProvider == "groq" && groqKey.length() > 0) ? groqKey
+                                                                      : llmKey));
     if (WiFi.status() != WL_CONNECTED || activeLlmKey.length() == 0 || !ttsReady) {
       executePhysicalQuirk(true);
       return;

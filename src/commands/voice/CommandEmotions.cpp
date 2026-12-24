@@ -221,6 +221,16 @@ bool handleEmotionCommand(const String &qIn) {
     return false;
   }
 
+  bool isYawnReq =
+      hasAny(q, {"yawn karo", "yawn kar", "do a yawn", "ubasi lo", "ubaasi lo",
+                 "ubasi le", "उबासी लो", "उबासी ले", "जम्हाई लो"}) ||
+      hasWord(q, {"yawn", "yawning", "ubasi", "ubaasi", "jamhai", "उबासी", "जम्हाई"});
+  if (isYawnReq) {
+    setEmotion(EMOTION_TIRED);
+    triggerYawnAnimation("command", true);
+    return true;
+  }
+
   bool isCryReq =
       hasAny(q, {"ro kr",       "ro kar",      "ro ke",      "ro k ",
                  "rokar",       "roke dikha",  "ro ke dikha","ro kar dikha",
@@ -617,12 +627,10 @@ bool handleSkinCommand(const String &qIn) {
   // If user asked to cycle or change eyes without specifying a theme name:
   if (name.length() == 0 && isCycleCommand) {
     FaceStateGuard guard;
-    targetSkin = (EyeSkin)(((uint8_t)currentEyeSkin.load() + 1) % SKIN_COUNT);
-    static const char *const skinNames[] = {"Kiwi", "EMO Style"};
-    static_assert((sizeof(skinNames) / sizeof(skinNames[0])) == SKIN_COUNT,
-                  "skinNames count must match SKIN_COUNT");
-    int skIdx = (int)targetSkin;
-    name = (skIdx >= 0 && skIdx < SKIN_COUNT) ? skinNames[skIdx] : "Kiwi";
+    if (!guard.locked())
+      return false;
+    targetSkin = nextEyeSkin(currentEyeSkin.load());
+    name = eyeSkinLabel(targetSkin);
   }
 
   if (name.length() == 0)

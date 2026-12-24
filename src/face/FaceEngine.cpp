@@ -146,6 +146,7 @@ void tickFace() {
       !sleepBreathingOnly) {
     updateIdleVariety();
   }
+  gamesDrainPendingEvents(now);
   if (!displayLock(8)) {
     gPerfDisplayLockFails.fetch_add(1, std::memory_order_relaxed);
     return;

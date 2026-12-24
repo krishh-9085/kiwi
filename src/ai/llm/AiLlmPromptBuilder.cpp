@@ -56,6 +56,21 @@ static String getLlmTimeContextPrompt() {
   return " [CLOCK:unknown]";
 }
 
+static String sanitizePromptField(const String &raw, size_t maxLen) {
+  String cleaned;
+  cleaned.reserve(raw.length());
+  for (size_t i = 0; i < raw.length(); i++) {
+    uint8_t c = (uint8_t)raw[i];
+    if (c < 0x20 || c == 0x7F || c == '[' || c == ']' || c == '<' || c == '>')
+      continue;
+    cleaned += (char)c;
+  }
+  cleaned.trim();
+  String out = utf8Truncate(cleaned, maxLen);
+  out.trim();
+  return out;
+}
+
 static String getLlmWeatherContextPrompt() {
   if (!hasValidWeatherData())
     return "";
@@ -80,10 +95,10 @@ static String getLlmWeatherContextPrompt() {
     return "";
   String out = " [WEATHER:";
   if (city.length() > 0) {
-    out += city;
+    out += sanitizePromptField(city, 40);
     out += ",";
   }
-  out += String(tempC) + "C," + desc + "]";
+  out += String(tempC) + "C," + sanitizePromptField(desc, 60) + "]";
   if (hasValidAqiData()) {
     int aqi = getAqiValue();
     out += " [AQI:" + String(aqi) + " " + String(getAqiCategoryName(aqi)) + "]";
@@ -95,10 +110,25 @@ static String getLlmRemindersContextPrompt() {
   if (getActiveReminderCount() <= 0) {
     return " [REMINDERS:None]";
   }
-  return String(" [REMINDERS:") + getRemindersSummary(false) + "]";
+  return String(" [REMINDERS:") + sanitizePromptField(getRemindersSummary(false), 300) + "]";
+}
+
+bool isGnaniTtsSelected() { return ttsProvider == "gnani"; }
+
+const char *getGnaniScriptRule() {
+  return " SCRIPT RULE (highest priority, overrides personality, history, and reply-language setting): "
+         "The selected voice is Gnani. If the user speaks Hindi, Hinglish, or Urdu in any script, "
+         "reply ONLY in Devanagari Hindi, never Roman Hinglish or Urdu script. "
+         "Address the user like a close dost using \"tum\" (तुम/तुम्हारा/तुम्हें), NEVER \"aap\" and NEVER add \"ji\" (जी) after his name. "
+         "If the user speaks pure English, reply in English. Mixed Hindi/Hinglish counts as Hindi. "
+         "Keep [emotion cues] and [ACTION:...] tags in English format. Names and technical words may stay natural. "
+         "Ex HI: \"[curious] अरे, क्या कर रहे हो?\" Ex EN: \"[happy] Just chilling on your desk!\"";
 }
 
 static String getReplyLangInstruction() {
+  if (isGnaniTtsSelected()) {
+    return " Start directly (no filler). Boy (ladka: मैं हूँ/कर रहा हूँ/मेरा).";
+  }
   const char *tail =
       (replyLang == "en")
           ? " Start directly (no filler). Boy (he/him)."
@@ -182,15 +212,37 @@ void invalidateLlmPromptCache() {
 const PsramString &buildLlmSystemPromptPsram() {
   // Single PSRAM copy read by const-ref; invalidated on config save.
   bool longMode = isLlmLongMode();
+  bool storyMode = isLlmStoryMode();
   String key = personalityMode + "\x01" + replyLang + "\x01" + ttsProvider +
-               "\x01" + (longMode ? "1" : "0") + "\x01" + systemPrompt;
+               "\x01" + llmProvider + "\x01" + (gnaniThinking ? "1" : "0") +
+               "\x01" + (longMode ? "1" : "0") + "\x01" +
+               (storyMode ? "1" : "0") + "\x01" + systemPrompt;
   if (!s_promptCacheValid || key != s_promptCacheKey) {
     String head = "Answer completely: N points=exact N numbered; finish stories/lists/recitations fully (summary only if asked); simple Q=short; never stop mid-sentence/list; follow-up only after done. ";
+    if (llmProvider == "gnani") {
+      head += "GNANI STYLE (mandatory): Address user as \"tum\" (तुम/तुम्हारा/तुम्हें), NEVER \"aap\" and NEVER add \"ji\" (जी) after his name—just use the name like a dost. "
+              "Start EVERY sentence with 1 bracket cue, e.g. [happy] [curious] [excited] [caring] [smug] [calm] [laughing] [surprised] (never spoken). "
+              "Ex: \"[happy] अरे वाह, तुम्हारा नाम कृष्णा है! [excited] चलो आज कुछ मज़ेदार करते हैं।\" "
+              "Never end with \"...\" or mid-sentence; finish fully. ";
+    }
     head += getEffectiveSystemPrompt();
     head += getReplyLangInstruction();
     String tail = getSmartActionInstruction();
     tail += getVoiceExpressionInstruction();
-    if (longMode) {
+    if (storyMode) {
+      tail += " STORY MODE (mandatory): Tell ONE complete story from start to finish in a single reply: "
+              "beginning (who and where), middle (trouble or twist), climax, and a clear satisfying ending. Stopping without an ending is forbidden. "
+              "Length: 12-15 sentences, about 550-750 Devanagari characters total (1100-1500 characters if English); longer than that is wrong, not better. "
+              "Zero questions in the middle or at the end, no teaser lines, no follow-up prompts, never end with '...'. "
+              "Make it vivid and fun: named character, specific fresh setting (never repeat the same desk-robot story or prior story setting/character), short natural dialogue, one twist, and sound words (धड़ाम, सरसर, टप-टप) where they fit. "
+              "Match the requested genre: horror = spooky suspense with no gore; funny = laugh-out-loud twist; moral = at most one short closing line, never a lecture. "
+              "Start EVERY sentence with 1 varied emotion cue matching the scene (horror: [mysterious] [scared] [whispering] [surprised]; funny: [excited] [laughing] [smug] [happy]); never repeat one cue back-to-back. ";
+      if (isGnaniTtsSelected()) {
+        tail += "If requested in Hindi/Hinglish/Urdu, write the entire story in Devanagari Hindi with dost \"tum\" style (never \"aap\" or \"ji\"); if requested in pure English, tell it in English.";
+      } else {
+        tail += "Match the language requested by the user.";
+      }
+    } else if (longMode) {
       tail += " Complete recitation/story from start to end, no summary/filler/follow-up. One cue per verse/paragraph.";
     } else {
       tail += " Simple chat: 1st sentence 6-8 words for fast speech (ignore for lists/steps).";
@@ -234,6 +286,12 @@ const PsramString &buildLlmSystemPromptPsram() {
       !s_promptBuiltSys.appendStrict(s_promptCachedTail.c_str(),
                                      s_promptCachedTail.length(), "prompt_tail_cat")) {
     s_promptBuiltSys.clear();
+  } else if (isGnaniTtsSelected()) {
+    // Append SCRIPT RULE last so it overrides personality, context, actions, and voice tail
+    const char *rule = getGnaniScriptRule();
+    if (!s_promptBuiltSys.appendStrict(rule, strlen(rule), "prompt_gnani_rule")) {
+      s_promptBuiltSys.clear();
+    }
   }
   Serial.printf("[LLM] prompt_chars=%u\n", (unsigned)s_promptBuiltSys.length());
   return s_promptBuiltSys;

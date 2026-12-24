@@ -31,6 +31,9 @@ void touchGestureStep(TouchGestureState &st, const TouchGestureInput &in,
       st.sleepReadyHandled = false;
       st.powerHandled = false;
       st.holdCuePlayed = false;
+      st.pressStartedBusy = in.isBusyOrOutputting;
+      st.pressStartedAlarmRinging = in.isAlarmRinging;
+      st.busyDismissFired = false;
       st.sleepHoldArmed =
           (!in.isAsleep && st.tapCount == 1 &&
            (uint32_t)(pressEdgeAt - st.lastReleaseAt) <=
@@ -46,14 +49,39 @@ void touchGestureStep(TouchGestureState &st, const TouchGestureInput &in,
           st.hasStarted ? (uint32_t)(releaseEdgeAt - st.startedAt) : 0;
       st.hasStarted = false;
       bool wasSleepHoldArmed = st.sleepHoldArmed;
+      bool wasBusyPress = st.pressStartedBusy;
+      bool wasAlarmPress = st.pressStartedAlarmRinging;
+      bool wasBusyDismissFired = st.busyDismissFired;
       st.sleepHoldArmed = false;
+      st.pressStartedBusy = false;
+      st.pressStartedAlarmRinging = false;
+      st.busyDismissFired = false;
       out.heldMs = held;
+
+      // Trailing release after busy 300ms dismiss already fired -> no further event.
+      if (wasBusyDismissFired) {
+        st.tapCount = 0;
+        return;
+      }
+
+      // Busy voice-turn short press (< busyDismissMinMs) -> ignore completely (no tap, no dismiss).
+      if (wasBusyPress && !wasAlarmPress && !in.isAsleep &&
+          !st.holdHandled && !st.sleepHandled && held < in.busyDismissMinMs) {
+        st.tapCount = 0;
+        out.ignoredBusyShortPress = true;
+        return;
+      }
 
       uint32_t tapMax = in.isAsleep ? in.sleepWakeHoldMs : in.holdTopMs;
       if (!st.holdHandled && !st.sleepHandled && held < tapMax) {
         if (in.isAsleep) {
           st.tapCount = 0;
           emitGestureEvent(out, GESTURE_ASLEEP_TAP);
+          return;
+        }
+        if (wasAlarmPress) {
+          st.tapCount = 0;
+          emitGestureEvent(out, GESTURE_BARGE_IN_OR_BUSY_TAP);
           return;
         }
         if (in.isBusyOrOutputting) {
@@ -142,6 +170,17 @@ void touchGestureStep(TouchGestureState &st, const TouchGestureInput &in,
     if (held >= in.tapCountResetMs) {
       st.tapCount = 0;
       st.pentaSeqValid = false;
+    }
+
+    // Busy voice-turn dismiss fires once as soon as hold crosses busyDismissMinMs (300ms).
+    if (st.pressStartedBusy && !st.pressStartedAlarmRinging && !in.isAsleep &&
+        !st.busyDismissFired && !st.holdHandled && !st.sleepHandled &&
+        held >= in.busyDismissMinMs) {
+      st.busyDismissFired = true;
+      st.holdHandled = true;
+      st.tapCount = 0;
+      emitGestureEvent(out, GESTURE_BARGE_IN_OR_BUSY_TAP);
+      return;
     }
 
     // One hold -> one action: feed marks both holdHandled & sleepHandled

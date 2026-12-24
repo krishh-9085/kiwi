@@ -203,7 +203,13 @@ static void enterLightSleep(uint64_t wakeUs, const char *reason) {
   powerSetCpuFreq(160);
   setDisplayPower(false);
   rgbLedShow(0, 0, 0);
-  audioSleepPrepare();
+  if (!audioSleepPrepare()) {
+    audioSleepWake();
+    updateDisplayBrightnessMode();
+    s_inHardwareSleep = false;
+    Serial.println("[POWER] Light sleep aborted, audio prepare failed");
+    return;
+  }
 
   bool apWasActive = apMode;
   if (apWasActive) {
@@ -375,7 +381,12 @@ static void enterDeepSleep(uint8_t mode, uint64_t wakeUs, const char *reason) {
   powerSetCpuFreq(160);
   setDisplayPower(false);
   rgbLedShow(0, 0, 0);
-  audioSleepPrepare();
+  if (!audioSleepPrepare()) {
+    delay(50);
+    if (!audioSleepPrepare()) {
+      Serial.println("[POWER] Deep sleep continuing despite audio prepare failure");
+    }
+  }
 
   // HI18: explicitly pass eraseap=false so stored STA credentials are never erased
   WiFi.disconnect(true, false);

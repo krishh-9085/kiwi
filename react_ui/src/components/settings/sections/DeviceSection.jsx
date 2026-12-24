@@ -5,7 +5,9 @@ import {
   WAKE_WORD_MODEL_OPTIONS,
   MIC_MODE_OPTIONS,
   TOUCH_ACTION_OPTIONS,
-  TOP_TOUCH_FIELDS
+  TOP_TOUCH_FIELDS,
+  LEFT_TOUCH_FIELDS,
+  RIGHT_TOUCH_FIELDS
 } from '../providers'
 import { fieldLabelStyle, subPanelStyle, Select, Toggle } from '../fields'
 
@@ -139,28 +141,7 @@ export default function DeviceSection({ form, setField, handleChange }) {
           <Toggle name="tch_snd" checked={form.tch_snd === '1'} onChange={handleChange} label="Touch Sound" sm />
         </div>
 
-        <div className="flux-grid-2 u84 u53">
-          <div>
-            <div className="u0 u5 u11 u38">
-              <span className="u13 u2">Debounce Sensitivity: <strong className="u4">{form.tch_deb} ms</strong></span>
-            </div>
-            <WakeSlider
-              value={Number(form.tch_deb || 65)}
-              min={65}
-              max={200}
-              step={5}
-              bars={34}
-              height={46}
-              restHeight={10}
-              gap={4}
-              fillColor="var(--slider-fill)"
-              trackColor="var(--slider-track)"
-              crestColor="var(--accent-lime)"
-              onChange={(v) => setField('tch_deb', v)}
-              ariaLabel="Touch Debounce Filter"
-            />
-          </div>
-
+        <div className="u84 u53">
           <div>
             <div className="u0 u5 u11 u38">
               <span className="u13 u2">
@@ -185,25 +166,291 @@ export default function DeviceSection({ form, setField, handleChange }) {
           </div>
         </div>
 
-        <div style={{ ...subPanelStyle, display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        <div style={{ ...subPanelStyle, display: 'flex', flexDirection: 'column', gap: '14px' }}>
           <div className="u0 u1 u5 u7 u12">
-            <span className="u27 u3 u4">Top Head Sensor (GPIO 12)</span>
-            <span className="u19 u3 u66 u10 u107 u72 u90">1-Sensor Mode</span>
+            <span className="u27 u3 u4">Touch Buttons</span>
+            <span className="u19 u3 u66 u10 u107 u72 u90">3-Sensor Mode</span>
           </div>
-          <div className="flux-grid-2 u36">
-            {TOP_TOUCH_FIELDS.map((f) => (
-              <Select
-                key={f.name}
-                compact
-                compactLabel
-                id={`cfg-${f.name}`}
-                name={f.name}
-                label={f.label}
-                value={form[f.name]}
-                onChange={handleChange}
-                options={TOUCH_ACTION_OPTIONS}
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: '1fr 1.35fr 1fr',
+              gap: '8px',
+              padding: '10px',
+              borderRadius: '12px',
+              background: 'var(--card-muted)',
+              border: '1px solid var(--border-light)'
+            }}
+          >
+            {[
+              { tag: 'L', title: 'Left', gpio: 'GPIO 10', color: '#38BDF8', action: form.act_left_tap },
+              { tag: 'C', title: 'Centre', gpio: 'GPIO 12', color: '#10B981', action: form.act_top_tap },
+              { tag: 'R', title: 'Right', gpio: 'GPIO 11', color: '#A78BFA', action: form.act_right_tap }
+            ].map((pad) => {
+              const lbl = TOUCH_ACTION_OPTIONS.find((o) => o.val === pad.action)?.lbl || pad.action
+              return (
+                <div
+                  key={pad.tag}
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    gap: '3px',
+                    padding: '8px 6px',
+                    borderRadius: '10px',
+                    background: 'var(--card-subtle)',
+                    border: `1px solid ${pad.color}44`,
+                    minWidth: 0
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                    <span
+                      style={{
+                        width: '7px',
+                        height: '7px',
+                        borderRadius: '999px',
+                        background: pad.color,
+                        flexShrink: 0
+                      }}
+                    />
+                    <span style={{ fontSize: '11.5px', fontWeight: 700, color: 'var(--text-dark)' }}>
+                      {pad.title}
+                    </span>
+                  </div>
+                  <span style={{ fontSize: '10px', fontWeight: 700, color: pad.color, letterSpacing: '0.02em' }}>
+                    {pad.gpio}
+                  </span>
+                  <span
+                    style={{
+                      fontSize: '9.5px',
+                      color: 'var(--text-muted)',
+                      maxWidth: '100%',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap'
+                    }}
+                    title={lbl}
+                  >
+                    {lbl}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            <div
+              style={{
+                padding: '12px',
+                borderRadius: '12px',
+                background: 'var(--card-muted)',
+                border: '1px solid var(--border-light)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '10px',
+                minWidth: 0
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                  <span style={{ width: '8px', height: '8px', borderRadius: '999px', background: '#38BDF8', flexShrink: 0 }} />
+                  <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>Left Sensor</span>
+                  <span
+                    style={{
+                      fontSize: '10px',
+                      fontWeight: 700,
+                      color: '#38BDF8',
+                      background: 'rgba(56,189,248,0.12)',
+                      border: '1px solid rgba(56,189,248,0.28)',
+                      borderRadius: '999px',
+                      padding: '2px 7px',
+                      whiteSpace: 'nowrap'
+                    }}
+                  >
+                    GPIO 10
+                  </span>
+                </div>
+                <Toggle name="tch_en_l" checked={form.tch_en_l === '1'} onChange={handleChange} label="Enabled" sm />
+              </div>
+              <div>
+                <div className="u0 u5 u11 u38">
+                  <span className="u13 u2">Left Debounce (ms): <strong className="u4">{form.tch_deb_l} ms</strong></span>
+                </div>
+                <WakeSlider
+                  value={Number(form.tch_deb_l ?? 65)}
+                  min={30}
+                  max={200}
+                  step={5}
+                  bars={28}
+                  height={32}
+                  restHeight={8}
+                  gap={4}
+                  fillColor="#38BDF8"
+                  trackColor="var(--slider-track)"
+                  crestColor="#7DD3FC"
+                  onChange={(v) => setField('tch_deb_l', v)}
+                  ariaLabel="Left Touch Debounce (ms)"
+                />
+              </div>
+              <div className="flux-grid-2 u36">
+                {LEFT_TOUCH_FIELDS.map((f) => (
+                  <Select
+                    key={f.name}
+                    compact
+                    compactLabel
+                    id={`cfg-${f.name}`}
+                    name={f.name}
+                    label={f.label}
+                    value={form[f.name]}
+                    onChange={handleChange}
+                    options={TOUCH_ACTION_OPTIONS}
+                  />
+                ))}
+              </div>
+            </div>
+
+            <div
+              style={{
+                padding: '12px',
+                borderRadius: '12px',
+                background: 'var(--card-muted)',
+                border: '1px solid var(--border-light)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+                minWidth: 0
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                  <span style={{ width: '8px', height: '8px', borderRadius: '999px', background: '#A78BFA', flexShrink: 0 }} />
+                  <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>Right Sensor</span>
+                  <span
+                    style={{
+                      fontSize: '10px',
+                      fontWeight: 700,
+                      color: '#A78BFA',
+                      background: 'rgba(167,139,250,0.12)',
+                      border: '1px solid rgba(167,139,250,0.28)',
+                      borderRadius: '999px',
+                      padding: '2px 7px',
+                      whiteSpace: 'nowrap'
+                    }}
+                  >
+                    GPIO 11
+                  </span>
+                </div>
+                <Toggle name="tch_en_r" checked={form.tch_en_r === '1'} onChange={handleChange} label="Enabled" sm />
+              </div>
+              <div>
+                <div className="u0 u5 u11 u38">
+                  <span className="u13 u2">Right Debounce (ms): <strong className="u4">{form.tch_deb_r} ms</strong></span>
+                </div>
+                <WakeSlider
+                  value={Number(form.tch_deb_r ?? 50)}
+                  min={30}
+                  max={200}
+                  step={5}
+                  bars={28}
+                  height={32}
+                  restHeight={8}
+                  gap={4}
+                  fillColor="#A78BFA"
+                  trackColor="var(--slider-track)"
+                  crestColor="#C4B5FD"
+                  onChange={(v) => setField('tch_deb_r', v)}
+                  ariaLabel="Right Touch Debounce (ms)"
+                />
+              </div>
+              <div className="flux-grid-2 u36">
+                {RIGHT_TOUCH_FIELDS.map((f) => (
+                  <Select
+                    key={f.name}
+                    compact
+                    compactLabel
+                    id={`cfg-${f.name}`}
+                    name={f.name}
+                    label={f.label}
+                    value={form[f.name]}
+                    onChange={handleChange}
+                    options={TOUCH_ACTION_OPTIONS}
+                  />
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div
+            style={{
+              padding: '12px',
+              borderRadius: '12px',
+              background: 'var(--card-muted)',
+              border: '1px solid var(--border-light)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span style={{ width: '8px', height: '8px', borderRadius: '999px', background: '#10B981', flexShrink: 0 }} />
+                <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>Centre Sensor</span>
+                <span
+                  style={{
+                    fontSize: '10px',
+                    fontWeight: 700,
+                    color: '#10B981',
+                    background: 'rgba(16,185,129,0.12)',
+                    border: '1px solid rgba(16,185,129,0.28)',
+                    borderRadius: '999px',
+                    padding: '2px 7px',
+                    whiteSpace: 'nowrap'
+                  }}
+                >
+                  GPIO 12
+                </span>
+              </div>
+              <span style={{ fontSize: '10px', fontWeight: 700, color: '#10B981' }}>Always ON (wake)</span>
+            </div>
+            <div>
+              <div className="u0 u5 u11 u38">
+                <span className="u13 u2">Centre Debounce (ms): <strong className="u4">{form.tch_deb} ms</strong></span>
+              </div>
+              <WakeSlider
+                value={Number(form.tch_deb ?? 65)}
+                min={30}
+                max={200}
+                step={5}
+                bars={28}
+                height={32}
+                restHeight={8}
+                gap={4}
+                fillColor="#10B981"
+                trackColor="var(--slider-track)"
+                crestColor="#34D399"
+                onChange={(v) => setField('tch_deb', v)}
+                ariaLabel="Centre Touch Debounce (ms)"
               />
-            ))}
+              <span style={{ fontSize: '10px', color: 'var(--text-muted)', display: 'block', marginTop: '4px' }}>
+                Lower = faster response, higher = fewer false triggers.
+              </span>
+            </div>
+            <div className="flux-grid-2 u36">
+              {TOP_TOUCH_FIELDS.map((f) => (
+                <Select
+                  key={f.name}
+                  compact
+                  compactLabel
+                  id={`cfg-${f.name}`}
+                  name={f.name}
+                  label={f.label}
+                  value={form[f.name]}
+                  onChange={handleChange}
+                  options={TOUCH_ACTION_OPTIONS}
+                />
+              ))}
+            </div>
           </div>
         </div>
       </div>

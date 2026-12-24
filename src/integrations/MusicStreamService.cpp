@@ -72,7 +72,15 @@ static void musicPcmPlayerTask(void *arg) {
     }
     if (s_httpEof.load(std::memory_order_acquire) && ringAvailable() == 0) {
       s_playerTask = nullptr;
-      vTaskDeleteWithCaps(nullptr);
+      {
+    static bool s_musicPcmStackLogged = false;
+    if (!s_musicPcmStackLogged) {
+      s_musicPcmStackLogged = true;
+      Serial.printf("[STACK] music_pcm free=%u of 4096\n",
+                    (unsigned)(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t)));
+    }
+  }
+  vTaskDeleteWithCaps(nullptr);
       return;
     }
     vTaskDelay(pdMS_TO_TICKS(20));
@@ -81,7 +89,15 @@ static void musicPcmPlayerTask(void *arg) {
   if (s_stopRequested.load(std::memory_order_acquire) || cancelRequest ||
       startRecording) {
     s_playerTask = nullptr;
-    vTaskDeleteWithCaps(nullptr);
+    {
+    static bool s_musicPcmStackLogged = false;
+    if (!s_musicPcmStackLogged) {
+      s_musicPcmStackLogged = true;
+      Serial.printf("[STACK] music_pcm free=%u of 4096\n",
+                    (unsigned)(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t)));
+    }
+  }
+  vTaskDeleteWithCaps(nullptr);
     return;
   }
 
@@ -152,6 +168,14 @@ static void musicPcmPlayerTask(void *arg) {
   }
 
   s_playerTask = nullptr;
+  {
+    static bool s_musicPcmStackLogged = false;
+    if (!s_musicPcmStackLogged) {
+      s_musicPcmStackLogged = true;
+      Serial.printf("[STACK] music_pcm free=%u of 4096\n",
+                    (unsigned)(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t)));
+    }
+  }
   vTaskDeleteWithCaps(nullptr);
 }
 

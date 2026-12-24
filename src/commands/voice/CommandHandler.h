@@ -95,6 +95,7 @@ bool handleGameCommand(const String &qIn);
 bool handleEmotionCommand(const String &qIn);
 bool handleSkinCommand(const String &qIn);
 bool handleVolumeCommand(const String &qIn);
+bool handleBrightnessCommand(const String &qIn);
 bool handleReminderCommand(const String &qIn);
 bool handleMusicStreamCommand(const String &qIn);
 bool handleTimerCommand(const String &qIn);

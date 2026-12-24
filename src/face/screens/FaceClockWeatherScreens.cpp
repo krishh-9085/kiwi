@@ -56,6 +56,9 @@ static void drawRoundedClockDigit(int x, int y, int w, int h, uint8_t d) {
 void drawClockScreen() {
   if (!oledOK)
     return;
+  DisplayLockGuard lock;
+  if (!lock.locked())
+    return;
   // Non-blocking time read (getLocalTime(..) would stall the UI while unsynced)
   struct tm timeinfo;
   time_t nowT = time(nullptr);
@@ -290,17 +293,20 @@ static void drawAnimatedWeatherIcon(int cx, int cy, int code, uint32_t now) {
 void drawWeatherScreen() {
   if (!oledOK)
     return;
+  DisplayLockGuard lock;
+  if (!lock.locked())
+    return;
   display.clearDisplay();
   display.setTextWrap(false);
   display.setTextColor(SSD1306_WHITE);
   uint32_t now = millis();
 
-  // If weather hasn't loaded yet
-  if (!hasValidWeatherData()) {
+  // If weather hasn't loaded yet (no saved value at any age)
+  if (!hasDisplayWeatherData()) {
     display.setTextSize(1);
     printCentered(fitText(weatherCity, 124), 8);
     display.drawFastHLine(14, 20, SCREEN_WIDTH - 28, SSD1306_WHITE);
-    if (hasValidAqiData()) {
+    if (hasDisplayAqiData()) {
       int aqiVal = getAqiValue();
       char aqiLine[32];
       snprintf(aqiLine, sizeof(aqiLine), "AQI %d (%s)", aqiVal,
@@ -336,47 +342,37 @@ void drawWeatherScreen() {
     return;
   }
 
-  // Header: Location pin + City left + Pulsing Live Dot + Time/LIVE right
-  display.fillCircle(6, 4, 2, SSD1306_WHITE);
-  display.drawPixel(6, 7, SSD1306_WHITE);
-  display.drawPixel(6, 8, SSD1306_WHITE);
+  // Minimal header: City left + time/OLD right (clean negative space, no divider clutter)
   display.setTextSize(1);
-  display.setCursor(11, 1);
-  display.print(fitText(weatherCity, 76));
-
   bool isFresh = !shouldRefreshWeather(1800000UL) && !hasWeatherFetchError();
-  bool pulseOn = isFresh && (((now / 650UL) & 1) == 0);
-  char badgeStr[8];
-  snprintf(badgeStr, sizeof(badgeStr), "%s", isFresh ? "LIVE" : "OLD");
-  struct tm ti;
-  if (timeSynced && getLocalTime(&ti, 0)) {
-    snprintf(badgeStr, sizeof(badgeStr), "%02d:%02d", ti.tm_hour, ti.tm_min);
+  char badgeStr[16];
+  int ageMin = getWeatherCacheAgeMinutes();
+  if (!isFresh && ageMin >= 30) {
+    snprintf(badgeStr, sizeof(badgeStr), "%dh%02dm", ageMin / 60, ageMin % 60);
+  } else if (!isFresh) {
+    snprintf(badgeStr, sizeof(badgeStr), "OLD");
+  } else {
+    struct tm ti;
+    if (timeSynced && getLocalTime(&ti, 0)) {
+      snprintf(badgeStr, sizeof(badgeStr), "%02d:%02d", ti.tm_hour, ti.tm_min);
+    } else {
+      snprintf(badgeStr, sizeof(badgeStr), "LIVE");
+    }
   }
   int16_t bx1, by1;
   uint16_t btw, bth;
   display.getTextBounds(badgeStr, 0, 0, &bx1, &by1, &btw, &bth);
-  int badgeX = SCREEN_WIDTH - (int)btw - 3;
-  int dotX = badgeX - 6;
-  if (isFresh) {
-    display.fillCircle(dotX, 4, 1, SSD1306_WHITE);
-    if (pulseOn) {
-      display.drawCircle(dotX, 4, 3, SSD1306_WHITE);
-    }
-  } else {
-    display.drawCircle(dotX, 4, 2, SSD1306_WHITE);
-  }
+  int badgeX = SCREEN_WIDTH - (int)btw - 2;
+  int cityMaxW = (badgeX - 6 > 40) ? (badgeX - 6) : 40;
+  display.setCursor(2, 1);
+  display.print(fitText(weatherCity, cityMaxW));
   display.setCursor(badgeX, 1);
   display.print(badgeStr);
 
-  // Left: Rounded Hero Weather Card (42x36) with animated icon
-  bool stormFlash = (weatherCode >= 95 && weatherCode <= 99 && (now % 1100UL) < 160UL);
-  display.drawRoundRect(2, 13, 42, 36, 5, SSD1306_WHITE);
-  if (stormFlash) {
-    display.drawRoundRect(3, 14, 40, 34, 4, SSD1306_WHITE);
-  }
-  drawAnimatedWeatherIcon(23, 31, weatherCode, now);
+  // Floating animated weather icon on pure black (left, no box)
+  drawAnimatedWeatherIcon(26, 30, weatherCode, now);
 
-  // Right: Big Temperature + Degree Ring + 'C' (x = 48..126)
+  // Big clean temperature + hollow degree ring (right, generous breathing room)
   char numStr[12];
   int roundedTemp = (int)lroundf(weatherTemp);
   snprintf(numStr, sizeof(numStr), "%d", roundedTemp);
@@ -385,73 +381,58 @@ void drawWeatherScreen() {
   int16_t x1, y1;
   uint16_t tw, th;
   display.getTextBounds(numStr, 0, 0, &x1, &y1, &tw, &th);
-  int totalW = (int)tw + 6 + 12; // number + ring + 'C'
-  int sx = 48 + ((78 - totalW) > 0 ? (78 - totalW) / 2 : 0);
+  int totalW = (int)tw + 8; // number + degree ring
+  int sx = 54 + ((72 - totalW) > 0 ? (72 - totalW) / 2 : 0);
   int ty = compactTemp ? 18 : 14;
   display.setCursor(sx, ty);
   display.print(numStr);
-  display.drawCircle(sx + (int)tw + 3, ty + 2, 2, SSD1306_WHITE);
-  display.setTextSize(2);
-  display.setCursor(sx + (int)tw + 7, compactTemp ? 18 : 20);
-  display.print("C");
+  display.drawCircle(sx + (int)tw + 4, ty + 3, 3, SSD1306_WHITE);
+  display.drawCircle(sx + (int)tw + 4, ty + 3, 2, SSD1306_WHITE);
 
-  // Condition text (ping-pong scroll if wider than 76px, else centered)
+  // Single short condition line centered under temperature
   display.setTextSize(1);
-  display.getTextBounds(weatherDesc, 0, 0, &x1, &y1, &tw, &th);
-  if ((int)tw <= 76) {
-    int dx = 48 + (78 - (int)tw) / 2;
-    display.setCursor(dx, 40);
-    display.print(weatherDesc);
-  } else {
-    int overflow = (int)tw - 76;
-    float ph = (float)(now % 3200UL) / 3200.0f;
-    float tri = (ph < 0.5f) ? ph * 2.0f : (1.0f - ph) * 2.0f;
-    int offset = (int)lroundf(smooth01(tri) * (float)overflow);
-    display.setCursor(48 - offset, 40);
-    display.print(weatherDesc);
-    // Cleanly mask left side over hero card so scrolling text never bleeds into icon
-    display.fillRect(44, 39, 4, 10, SSD1306_BLACK);
-    display.drawRoundRect(2, 13, 42, 36, 5, SSD1306_WHITE);
-  }
+  String shortDesc = fitText(weatherDesc, 72);
+  display.getTextBounds(shortDesc, 0, 0, &x1, &y1, &tw, &th);
+  int dx = 54 + ((72 - (int)tw) > 0 ? (72 - (int)tw) / 2 : 0);
+  display.setCursor(dx, 40);
+  display.print(shortDesc);
 
-  // Bottom Telemetry 3-Pill Layout: Humidity | Wind | AQI
-  // Pill 1: Humidity (x=2..35, w=34, y=51..62)
-  display.drawRoundRect(2, 51, 34, 12, 3, SSD1306_WHITE);
-  display.drawPixel(6, 53, SSD1306_WHITE);
-  display.drawFastHLine(5, 55, 3, SSD1306_WHITE);
-  display.drawFastHLine(4, 56, 5, SSD1306_WHITE);
-  display.drawFastHLine(4, 57, 5, SSD1306_WHITE);
-  display.drawFastHLine(5, 58, 3, SSD1306_WHITE);
+  // Clean borderless bottom telemetry strip (one subtle baseline, no crowded boxes)
+  display.drawFastHLine(8, 51, SCREEN_WIDTH - 16, SSD1306_WHITE);
+  bool aqiValid = hasDisplayAqiData();
+  int aqiVal = aqiValid ? getAqiValue() : -1;
+  bool aqiAlert = (aqiValid && aqiVal >= 201);
+
   char humStr[8];
   snprintf(humStr, sizeof(humStr), "%d%%", constrain(weatherHumidity, 0, 100));
-  display.setCursor(11, 53);
-  display.print(humStr);
-
-  // Pill 2: Wind (x=38..77, w=40, y=51..62)
-  display.drawRoundRect(38, 51, 40, 12, 3, SSD1306_WHITE);
-  int wShift = (int)((now / 180UL) % 3UL);
-  display.drawFastHLine(41 + wShift, 54, 4, SSD1306_WHITE);
-  display.drawFastHLine(41 + ((wShift + 1) % 3), 57, 5, SSD1306_WHITE);
-  display.drawFastHLine(42 + ((wShift + 2) % 3), 59, 4, SSD1306_WHITE);
-  char windStr[12];
-  snprintf(windStr, sizeof(windStr), "%.0fkm", weatherWind);
-  display.setCursor(49, 53);
-  display.print(fitText(String(windStr), 28));
-
-  // Pill 3: AQI (x=80..125, w=46, y=51..62)
-  display.drawRoundRect(80, 51, 46, 12, 3, SSD1306_WHITE);
+  char windStr[10];
+  snprintf(windStr, sizeof(windStr), "%.0fkm/h", weatherWind);
   char aqiStr[12];
-  if (hasValidAqiData()) {
-    snprintf(aqiStr, sizeof(aqiStr), "AQI %d", getAqiValue());
+  if (aqiValid) {
+    snprintf(aqiStr, sizeof(aqiStr), "AQI %d", aqiVal);
   } else {
     snprintf(aqiStr, sizeof(aqiStr), "AQI --");
   }
+
+  display.setCursor(4, 55);
+  display.print(humStr);
+  display.setCursor(35, 55);
+  display.print(windStr);
+
   int16_t ax1, ay1;
   uint16_t atw, ath;
   display.getTextBounds(aqiStr, 0, 0, &ax1, &ay1, &atw, &ath);
-  int aqiX = 80 + ((46 - (int)atw) > 0 ? (46 - (int)atw) / 2 : 2);
-  display.setCursor(aqiX, 53);
-  display.print(aqiStr);
+  int aqiX = SCREEN_WIDTH - (int)atw - 4;
+  if (aqiAlert) {
+    display.fillRoundRect(aqiX - 3, 53, (int)atw + 6, 11, 2, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK);
+    display.setCursor(aqiX, 55);
+    display.print(aqiStr);
+    display.setTextColor(SSD1306_WHITE);
+  } else {
+    display.setCursor(aqiX, 55);
+    display.print(aqiStr);
+  }
 
   presentDisplay();
 }

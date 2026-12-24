@@ -38,6 +38,9 @@ struct TouchGestureState {
   bool powerHandled = false;
   bool sleepHoldArmed = false;
   bool holdCuePlayed = false;
+  bool pressStartedBusy = false;
+  bool pressStartedAlarmRinging = false;
+  bool busyDismissFired = false;
 };
 
 struct TouchGestureInput {
@@ -51,10 +54,12 @@ struct TouchGestureInput {
   uint32_t powerOffHoldMs = 8000;
   uint32_t sleepWakeHoldMs = 2000;
   uint32_t tapCountResetMs = 400;
+  uint32_t busyDismissMinMs = 300;
   uint32_t holdRepeatMs = 0; // >0 enables periodic GESTURE_HOLD_REPEAT after hold
   bool isAsleep = false;
   bool isHungryOrAngry = false;
   bool isBusyOrOutputting = false;
+  bool isAlarmRinging = false;
   bool bootReady = true;
   bool pentaTapEnabled = false;
 };
@@ -66,6 +71,7 @@ struct TouchGestureOutput {
   uint32_t heldMs = 0;
   bool sleepHoldArmed = false;
   bool sleepHoldCancelled = false;
+  bool ignoredBusyShortPress = false;
 };
 
 // Pure, heap-free gesture state machine step (no Arduino dependencies).

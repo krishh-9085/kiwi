@@ -22,6 +22,10 @@ extern float idleYawnLid;   // Idle yawn eyelid droop
 extern float idleYawnCheek; // Idle yawn lower-cheek squint
 extern float idleYawnLiftY; // Idle yawn inhale-lift / exhale-drop Y offset
 extern float idleSleepyDroop; // Gentle late-night heavy eyelid droop
+extern std::atomic<bool> triggeredYawnActive;
+
+void triggerYawnAnimation(const char *src = "command", bool withSound = false);
+void cancelTriggeredYawn();
 
 enum IdleCameoType : uint8_t {
   CAMEO_NONE = 0,
@@ -41,7 +45,7 @@ extern std::atomic<uint32_t> idleCameoStartAt;
 extern float idleCameoWeight; // 0..1 smooth blend weight
 
 uint32_t getIdleCameoDurationMs(IdleCameoType t);
-bool triggerIdleCameo(IdleCameoType t, bool withSound = true);
+bool triggerIdleCameo(IdleCameoType t, bool withSound = true, bool force = false);
 bool tryTriggerCameoByName(const String &name, bool withSound = true);
 bool triggerChaiSipScene(bool withSound = true);
 void eyesInit(uint32_t now);

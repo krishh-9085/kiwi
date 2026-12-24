@@ -16,7 +16,7 @@ enum GameUiMode : uint8_t {
   GAME_UI_PLAYING
 };
 
-// State queries (lock-free, safe from Core 0/1)
+// State queries read atomics only; menu state is UI-task owned, input arrives via the pending-event queue.
 bool gamesIsActive();
 bool gamesMenuIsOpen();
 bool gamesIsPlaying();
@@ -33,8 +33,11 @@ void gamesCloseAll();
 // Input (raw press/release timestamps in ms — zero tap-window delay)
 void gamesHandlePress(uint32_t nowMs);
 void gamesHandleRelease(uint32_t nowMs);
+void gamesMenuMoveUp(uint32_t nowMs);
+void gamesMenuMoveDown(uint32_t nowMs);
 
 // Tick & render (called from existing ui_disp_task / tickFace — no extra task)
+void gamesDrainPendingEvents(uint32_t nowMs);
 void gamesTick(uint32_t nowMs);
 void gamesRender(Adafruit_SSD1306 &d, uint32_t nowMs);
 

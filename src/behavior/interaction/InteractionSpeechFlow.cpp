@@ -12,6 +12,7 @@
 #include "face/FaceEngine.h"
 #include "face/emotions/FaceExpressions.h"
 #include "face/emotions/MoodState.h"
+#include "face/idle/FaceIdle.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/peripherals/RgbLed.h"
 #include "hardware/touch/TouchController.h"
@@ -41,6 +42,9 @@ static SemaphoreHandle_t s_ttsWorkSem = nullptr;
 static SemaphoreHandle_t s_ttsQueueBufMux = nullptr;
 static portMUX_TYPE s_ttsInitMux = portMUX_INITIALIZER_UNLOCKED;
 static std::atomic<uint32_t> s_streamTurnId{0};
+static std::atomic<uint32_t> s_psramPartsQueued{0};
+static std::atomic<uint32_t> s_psramPartsSpoken{0};
+static std::atomic<uint32_t> s_psramPartsDropped{0};
 static std::atomic<bool> s_ttsWorkerActive{false};
 static std::atomic<bool> s_ttsWorkerStop{false};
 static char *s_ttsWorkBuf[2] = {nullptr, nullptr};
@@ -511,6 +515,9 @@ bool speakExpressiveSegments(const String &rawText,
       continue;
     }
     Emotion tagEmo = detectVocalEmotion("[" + lowerTag + "]");
+    if (lowerTag == "yawn" || lowerTag == "yawning") {
+      triggerYawnAnimation("llm", false);
+    }
 
     if (tagEmo == EMOTION_SPEAKING) {
       // Unknown natural-language cue: keep for Fish/Gnani if valid, never force SPEAKING
@@ -714,18 +721,22 @@ bool speakExpressiveSegments(const String &rawText,
         }
       }
       s_lastSpokenEmo.store((int)segs[i].emo, std::memory_order_relaxed);
-      TtsTimelineCue rawFrac[8];
-      TtsTimelineCue schedCues[8];
+      static constexpr int kMaxTimelineCues = 16;
+      TtsTimelineCue rawFrac[kMaxTimelineCues];
+      TtsTimelineCue schedCues[kMaxTimelineCues];
+      const int cueCount = (s_timelines[i].count < kMaxTimelineCues)
+                               ? s_timelines[i].count
+                               : kMaxTimelineCues;
       size_t mLen = segs[i].text.length();
-      for (int k = 0; k < s_timelines[i].count; k++) {
+      for (int k = 0; k < cueCount; k++) {
         float f = (mLen > 0)
                       ? ((float)s_timelines[i].cues[k].charOff / (float)mLen)
                       : 0.0f;
         rawFrac[k] = {f, (Emotion)s_timelines[i].cues[k].emo};
       }
       int schedCount = buildMergedTimelineCues(
-          segs[i].text, rawFrac, s_timelines[i].count, schedCues, 8,
-          segs[i].explicitTag || (s_timelines[i].count > 1));
+          segs[i].text, rawFrac, cueCount, schedCues, kMaxTimelineCues,
+          segs[i].explicitTag || (cueCount > 1));
       ttsSetPendingTimelineCues(schedCues, schedCount);
     } else {
       ttsSetPendingTimelineCues(nullptr, 0);
@@ -977,6 +988,7 @@ static void ttsFetchWorkerTask(void *arg) {
       taskEXIT_CRITICAL(&s_ttsWorkMux);
 
       if (swapBuf && swapLen > 0) {
+        s_psramPartsQueued.fetch_add(1, std::memory_order_relaxed);
         batch.reserve(swapLen + 1);
         batch.concat(swapBuf, swapLen);
       }
@@ -1005,6 +1017,11 @@ static void ttsFetchWorkerTask(void *arg) {
       if (isFirstBatch && (ok || anySegSpoken) && lastLatTtsMs == 0) {
         lastLatTtsMs = millis() - ttsStartAt;
         lastLatTotalMs = lastLatRecMs + lastLatSttMs + lastLatLlmMs + lastLatTtsMs;
+      }
+      if (ok && anySegSpoken) {
+        s_psramPartsSpoken.fetch_add(1, std::memory_order_relaxed);
+      } else if (cancelRequest || !ok) {
+        s_psramPartsDropped.fetch_add(1, std::memory_order_relaxed);
       }
       if (anySegSpoken) {
         streamSpk.anySpoken.store(true, std::memory_order_release);
@@ -1063,6 +1080,11 @@ static void ttsFetchWorkerTask(void *arg) {
     }
   }
 
+  Serial.printf("[PSRAM] answer done parts=%lu spoken=%lu dropped=%lu psram_free=%lu\n",
+                (unsigned long)s_psramPartsQueued.exchange(0, std::memory_order_relaxed),
+                (unsigned long)s_psramPartsSpoken.exchange(0, std::memory_order_relaxed),
+                (unsigned long)s_psramPartsDropped.exchange(0, std::memory_order_relaxed),
+                (unsigned long)(psramFound() ? ESP.getFreePsram() : 0));
   s_ttsWorkerActive.store(false, std::memory_order_release);
   vTaskDelete(nullptr);
 }
@@ -1183,20 +1205,23 @@ void streamSentenceCallback(const String &sentence, bool isFinal) {
       }
     }
     if (s_ttsWorkerActive.load(std::memory_order_acquire)) {
-      // Backpressure: wait while queue is near full so long stories/recitations never drop text
+      // Backpressure: wait while queue is near full OR audio ring > 9000ms
       while (!cancelRequest && s_ttsWorkerActive.load(std::memory_order_acquire)) {
         size_t qNow = ttsQueueLen();
-        if (qNow + sentence.length() + 1 <= StreamSpeakerState::kMaxPendingBytes)
+        bool ringBusy = ttsIsTurnStreamOpen() && (ttsTurnBufferedMs() > 9000UL);
+        if (!ringBusy && qNow + sentence.length() + 1 <= StreamSpeakerState::kMaxPendingBytes)
           break;
         xSemaphoreGive(s_ttsWorkSem);
         serviceUi();
         vTaskDelay(pdMS_TO_TICKS(15));
         qNow = ttsQueueLen();
-        if (qNow < 2048)
+        if (!ringBusy && qNow < 2048)
           break;
       }
-      if (cancelRequest)
+      if (cancelRequest) {
+        s_psramPartsDropped.fetch_add(1, std::memory_order_relaxed);
         return;
+      }
       ttsQueueAppend(sentence);
       xSemaphoreGive(s_ttsWorkSem);
       return;

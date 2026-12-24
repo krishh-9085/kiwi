@@ -54,6 +54,16 @@ bool hasTlsFetchHeap(uint32_t minNoPsramHeap) {
   return freeH >= minNoPsramHeap;
 }
 
+bool hasBgFetchHeap(uint32_t minNoPsramHeap) {
+  if (psramFound() && ESP.getFreePsram() >= KIWI_BG_FETCH_MIN_PSRAM_FREE) {
+    uint32_t freeH = ESP.getFreeHeap();
+    uint32_t maxBlk = ESP.getMaxAllocHeap();
+    return (freeH >= KIWI_BG_FETCH_PSRAM_MIN_FREE &&
+            maxBlk >= KIWI_BG_FETCH_PSRAM_MIN_MAXBLK);
+  }
+  return hasTlsFetchHeap(minNoPsramHeap);
+}
+
 bool httpReadLine(WiFiClient &c, String &line, uint32_t timeoutMs,
                   bool *outTruncated) {
   line = "";

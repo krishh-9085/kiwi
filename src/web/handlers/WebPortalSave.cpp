@@ -537,6 +537,7 @@ void handleSave() {
     float ttsPace;
     String fishEndpoint, fishKey, fishModel, fishVoice;
     String gnaniApiKey, gnaniVoice;
+  bool gnaniThinking;
     String geminiTtsEndpoint, geminiTtsKey, geminiTtsModel, geminiTtsVoice;
     String openrouterTtsEndpoint, openrouterTtsModel, openrouterTtsVoice;
     String weatherCity, weatherLat, weatherLon;
@@ -557,9 +558,12 @@ void handleSave() {
     uint8_t rgbLedBrightness;
     int sttTrailingMs, sttMaxSilenceMs;
     float sttNoiseK, sttRelK;
-    int touchDebounceMs, touchDoubleTapWindowMs;
+    int touchDebounceMs, touchLeftDebounceMs, touchRightDebounceMs, touchDoubleTapWindowMs;
+    bool touchTopEnabled, touchLeftEnabled, touchRightEnabled;
     bool touchFeedbackSound;
     TouchAction touchActTopTap, touchActTopDbl, touchActTopTpl, touchActTopHold;
+    TouchAction touchActLeftTap, touchActLeftDbl, touchActLeftTpl, touchActLeftHold;
+    TouchAction touchActRightTap, touchActRightDbl, touchActRightTpl, touchActRightHold;
     EyeSkin currentEyeSkin;
   };
   ConfigSaveSnapshot snap;
@@ -603,6 +607,7 @@ void handleSave() {
   snap.fishKey = fishKey;
   snap.gnaniApiKey = gnaniApiKey;
   snap.gnaniVoice = gnaniVoice;
+  snap.gnaniThinking = gnaniThinking;
   snap.fishModel = fishModel;
   snap.fishVoice = fishVoice;
   snap.geminiTtsEndpoint = geminiTtsEndpoint;
@@ -649,12 +654,25 @@ void handleSave() {
   snap.sttNoiseK = sttNoiseK;
   snap.sttRelK = sttRelK;
   snap.touchDebounceMs = touchDebounceMs;
+  snap.touchLeftDebounceMs = touchLeftDebounceMs;
+  snap.touchRightDebounceMs = touchRightDebounceMs;
+  snap.touchTopEnabled = touchTopEnabled;
+  snap.touchLeftEnabled = touchLeftEnabled;
+  snap.touchRightEnabled = touchRightEnabled;
   snap.touchDoubleTapWindowMs = touchDoubleTapWindowMs;
   snap.touchFeedbackSound = touchFeedbackSound;
   snap.touchActTopTap = touchActTopTap;
   snap.touchActTopDbl = touchActTopDbl;
   snap.touchActTopTpl = touchActTopTpl;
   snap.touchActTopHold = touchActTopHold;
+  snap.touchActLeftTap = touchActLeftTap;
+  snap.touchActLeftDbl = touchActLeftDbl;
+  snap.touchActLeftTpl = touchActLeftTpl;
+  snap.touchActLeftHold = touchActLeftHold;
+  snap.touchActRightTap = touchActRightTap;
+  snap.touchActRightDbl = touchActRightDbl;
+  snap.touchActRightTpl = touchActRightTpl;
+  snap.touchActRightHold = touchActRightHold;
   snap.currentEyeSkin = currentEyeSkin.load();
 
   auto rollbackConfig = [&]() {
@@ -698,6 +716,7 @@ void handleSave() {
     fishKey = snap.fishKey;
     gnaniApiKey = snap.gnaniApiKey;
     gnaniVoice = snap.gnaniVoice;
+    gnaniThinking = snap.gnaniThinking;
     fishModel = snap.fishModel;
     fishVoice = snap.fishVoice;
     geminiTtsEndpoint = snap.geminiTtsEndpoint;
@@ -750,12 +769,25 @@ void handleSave() {
     sttNoiseK = snap.sttNoiseK;
     sttRelK = snap.sttRelK;
     touchDebounceMs = snap.touchDebounceMs;
+    touchLeftDebounceMs = snap.touchLeftDebounceMs;
+    touchRightDebounceMs = snap.touchRightDebounceMs;
+    touchTopEnabled = snap.touchTopEnabled;
+    touchLeftEnabled = snap.touchLeftEnabled;
+    touchRightEnabled = snap.touchRightEnabled;
     touchDoubleTapWindowMs = snap.touchDoubleTapWindowMs;
     touchFeedbackSound = snap.touchFeedbackSound;
     touchActTopTap = snap.touchActTopTap;
     touchActTopDbl = snap.touchActTopDbl;
     touchActTopTpl = snap.touchActTopTpl;
     touchActTopHold = snap.touchActTopHold;
+    touchActLeftTap = snap.touchActLeftTap;
+    touchActLeftDbl = snap.touchActLeftDbl;
+    touchActLeftTpl = snap.touchActLeftTpl;
+    touchActLeftHold = snap.touchActLeftHold;
+    touchActRightTap = snap.touchActRightTap;
+    touchActRightDbl = snap.touchActRightDbl;
+    touchActRightTpl = snap.touchActRightTpl;
+    touchActRightHold = snap.touchActRightHold;
     currentEyeSkin = snap.currentEyeSkin;
     invalidateLlmPromptCache();
   };
@@ -869,9 +901,22 @@ void handleSave() {
     llmProvider = in.arg("llmprovider");
     llmProvider.trim();
     llmProvider.toLowerCase();
+    if (llmProvider == "evon")
+      llmProvider = "gnani";
     if (llmProvider != "gemini" && llmProvider != "groq" &&
-        llmProvider != "openrouter")
+        llmProvider != "openrouter" && llmProvider != "gnani")
       llmProvider = "gemini";
+  }
+  if (in.has("gnanithinking")) {
+    String gt = in.arg("gnanithinking");
+    gt.trim();
+    gt.toLowerCase();
+    gnaniThinking = (gt == "1" || gt == "true" || gt == "on");
+  } else if (in.has("gnaniThinking")) {
+    String gt = in.arg("gnaniThinking");
+    gt.trim();
+    gt.toLowerCase();
+    gnaniThinking = (gt == "1" || gt == "true" || gt == "on");
   }
   if (in.has("llmurl"))
     llmEndpoint = sanitizeUrl(in.arg("llmurl"), DEFAULT_LLM_URL);
@@ -1367,7 +1412,7 @@ void handleSave() {
       Serial.printf("[PORTAL] WARN: tch_deb invalid ('%s'), kept %d\n",
                     in.arg("tch_deb").c_str(), touchDebounceMs);
     } else {
-      int clamped = constrain(td, (int)TOUCH_TOP_MIN_DEBOUNCE_MS,
+      int clamped = constrain(td, (int)TOUCH_DEBOUNCE,
                               (int)TOUCH_DEBOUNCE_MAX_MS);
       if (clamped != td) {
         saveWarnings.push_back("tch_deb clamped to " + String(clamped));
@@ -1375,6 +1420,49 @@ void handleSave() {
       }
       touchDebounceMs = clamped;
     }
+  }
+  if (in.has("tch_deb_l")) {
+    int td = 0;
+    if (!parseStrictInt(in.arg("tch_deb_l"), td)) {
+      saveWarnings.push_back("tch_deb_l invalid; kept current value");
+      Serial.printf("[PORTAL] WARN: tch_deb_l invalid ('%s'), kept %d\n",
+                    in.arg("tch_deb_l").c_str(), touchLeftDebounceMs);
+    } else {
+      int clamped = constrain(td, (int)TOUCH_DEBOUNCE,
+                              (int)TOUCH_DEBOUNCE_MAX_MS);
+      if (clamped != td) {
+        saveWarnings.push_back("tch_deb_l clamped to " + String(clamped));
+        Serial.printf("[PORTAL] WARN: tch_deb_l %d clamped to %d\n", td, clamped);
+      }
+      touchLeftDebounceMs = clamped;
+    }
+  }
+  if (in.has("tch_deb_r")) {
+    int td = 0;
+    if (!parseStrictInt(in.arg("tch_deb_r"), td)) {
+      saveWarnings.push_back("tch_deb_r invalid; kept current value");
+      Serial.printf("[PORTAL] WARN: tch_deb_r invalid ('%s'), kept %d\n",
+                    in.arg("tch_deb_r").c_str(), touchRightDebounceMs);
+    } else {
+      int clamped = constrain(td, (int)TOUCH_DEBOUNCE,
+                              (int)TOUCH_DEBOUNCE_MAX_MS);
+      if (clamped != td) {
+        saveWarnings.push_back("tch_deb_r clamped to " + String(clamped));
+        Serial.printf("[PORTAL] WARN: tch_deb_r %d clamped to %d\n", td, clamped);
+      }
+      touchRightDebounceMs = clamped;
+    }
+  }
+  if (in.has("tch_en_l")) {
+    touchLeftEnabled = parsePortalBool(in.arg("tch_en_l"));
+  }
+  if (in.has("tch_en_r")) {
+    touchRightEnabled = parsePortalBool(in.arg("tch_en_r"));
+  }
+  if (in.has("tch_en_c") && !parsePortalBool(in.arg("tch_en_c"))) {
+    saveWarnings.push_back("Centre sensor cannot be disabled (required for wake/power-off)");
+    Serial.println("[PORTAL] WARN: Refused disabling centre touch sensor (wake safety)");
+    touchTopEnabled = true;
   }
   if (in.has("tap_win")) {
     int tw = 0;
@@ -1408,6 +1496,30 @@ void handleSave() {
   if (in.has("act_top_hld"))
     touchActTopHold =
         parseTouchAction(in.arg("act_top_hld"), TOUCH_ACT_LISTEN);
+  if (in.has("act_left_tap"))
+    touchActLeftTap =
+        parseTouchAction(in.arg("act_left_tap"), TOUCH_ACT_VOL_DOWN);
+  if (in.has("act_left_dbl"))
+    touchActLeftDbl =
+        parseTouchAction(in.arg("act_left_dbl"), TOUCH_ACT_NONE);
+  if (in.has("act_left_tpl"))
+    touchActLeftTpl =
+        parseTouchAction(in.arg("act_left_tpl"), TOUCH_ACT_NONE);
+  if (in.has("act_left_hld"))
+    touchActLeftHold =
+        parseTouchAction(in.arg("act_left_hld"), TOUCH_ACT_VOL_DOWN);
+  if (in.has("act_right_tap"))
+    touchActRightTap =
+        parseTouchAction(in.arg("act_right_tap"), TOUCH_ACT_VOL_UP);
+  if (in.has("act_right_dbl"))
+    touchActRightDbl =
+        parseTouchAction(in.arg("act_right_dbl"), TOUCH_ACT_NONE);
+  if (in.has("act_right_tpl"))
+    touchActRightTpl =
+        parseTouchAction(in.arg("act_right_tpl"), TOUCH_ACT_NONE);
+  if (in.has("act_right_hld"))
+    touchActRightHold =
+        parseTouchAction(in.arg("act_right_hld"), TOUCH_ACT_VOL_UP);
 
   if (in.has("skin")) {
     EyeSkin nextSkin = SKIN_KIWI;
@@ -1629,6 +1741,7 @@ void handleSave() {
 
   clearDeadLlmModels();
   clearDeadTtsModels();
+  clearTtsProviderCooldowns();
   String warningsJson = "";
   if (!saveWarnings.empty()) {
     warningsJson = ",\"warnings\":[";
@@ -1650,9 +1763,20 @@ void handleSave() {
     delay(1000);
     ESP.restart();
   } else {
+    if (llmProvider != snap.llmProvider) {
+      invalidateLlmPromptCache();
+      closeIdleGeminiTls();
+      prewarmVoiceTlsSequentialAsync();
+    }
     if (ttsProvider != snap.ttsProvider) {
       closeIdleTtsTls();
       prewarmSelectedTtsTlsAsync();
+    }
+    if (sttProvider != snap.sttProvider) {
+      closeIdleSttTls();
+      if (sttProvider == "gnani") {
+        prewarmSttTlsAsync();
+      }
     }
     String msg = saveWarnings.empty()
                      ? "Settings saved and applied live!"

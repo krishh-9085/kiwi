@@ -115,6 +115,26 @@ static const char *const GREETINGS_NIGHT[] = {
     "Late night{n}! Sone ka time ho gaya hai.",
     "Hey night owl{n}! Ab rest karo, good night!"};
 
+static const char *const GREETINGS_MORNING_HI[] = {
+    "सुप्रभात{n}! आज का दिन ज़बरदस्त जाए।",
+    "गुड मॉर्निंग{n}! नई शुरुआत, आज के लिए तैयार हो?",
+    "उठ जाओ{n}! नया दिन, नई एनर्जी!"};
+
+static const char *const GREETINGS_AFTERNOON_HI[] = {
+    "गुड आफ्टरनून{n}! लंच हो गया क्या?",
+    "नमस्ते{n}! कैसा चल रहा है दिन?",
+    "अरे{n}, दोपहर हो गई! काम बढ़िया चल रहा है?"};
+
+static const char *const GREETINGS_EVENING_HI[] = {
+    "गुड इवनिंग{n}! आज का दिन कैसा रहा?",
+    "शुभ संध्या{n}! अब थोड़ा आराम करो।",
+    "अरे{n}, शाम हो गई! आज का क्या प्लान है?"};
+
+static const char *const GREETINGS_NIGHT_HI[] = {
+    "शुभ रात्रि{n}! सो जाओ, कल मिलते हैं।",
+    "काफी रात हो गई{n}! अब सोने का टाइम है।",
+    "अरे नाइट आउल{n}! अब आराम करो, गुड नाइट!"};
+
 static constexpr int MAX_RECENT_GREETINGS = 4;
 static String s_recentGreetings[MAX_RECENT_GREETINGS];
 static int s_recentGreetWrite = 0;
@@ -136,25 +156,30 @@ static int getLogicalGreetDayKey() {
 }
 
 static String buildPeriodicGreeting(int period, const String &ownerName) {
+  const bool useHi = isGnaniTtsSelected();
   const char *const *pool = nullptr;
   int count = 0;
   switch (period) {
   case 0:
-    pool = GREETINGS_MORNING;
-    count = sizeof(GREETINGS_MORNING) / sizeof(GREETINGS_MORNING[0]);
+    pool = useHi ? GREETINGS_MORNING_HI : GREETINGS_MORNING;
+    count = useHi ? (sizeof(GREETINGS_MORNING_HI) / sizeof(GREETINGS_MORNING_HI[0]))
+                  : (sizeof(GREETINGS_MORNING) / sizeof(GREETINGS_MORNING[0]));
     break;
   case 1:
-    pool = GREETINGS_AFTERNOON;
-    count = sizeof(GREETINGS_AFTERNOON) / sizeof(GREETINGS_AFTERNOON[0]);
+    pool = useHi ? GREETINGS_AFTERNOON_HI : GREETINGS_AFTERNOON;
+    count = useHi ? (sizeof(GREETINGS_AFTERNOON_HI) / sizeof(GREETINGS_AFTERNOON_HI[0]))
+                  : (sizeof(GREETINGS_AFTERNOON) / sizeof(GREETINGS_AFTERNOON[0]));
     break;
   case 2:
-    pool = GREETINGS_EVENING;
-    count = sizeof(GREETINGS_EVENING) / sizeof(GREETINGS_EVENING[0]);
+    pool = useHi ? GREETINGS_EVENING_HI : GREETINGS_EVENING;
+    count = useHi ? (sizeof(GREETINGS_EVENING_HI) / sizeof(GREETINGS_EVENING_HI[0]))
+                  : (sizeof(GREETINGS_EVENING) / sizeof(GREETINGS_EVENING[0]));
     break;
   case 3:
   default:
-    pool = GREETINGS_NIGHT;
-    count = sizeof(GREETINGS_NIGHT) / sizeof(GREETINGS_NIGHT[0]);
+    pool = useHi ? GREETINGS_NIGHT_HI : GREETINGS_NIGHT;
+    count = useHi ? (sizeof(GREETINGS_NIGHT_HI) / sizeof(GREETINGS_NIGHT_HI[0]))
+                  : (sizeof(GREETINGS_NIGHT) / sizeof(GREETINGS_NIGHT[0]));
     break;
   }
   int idx = random(count);
@@ -165,6 +190,9 @@ static String buildPeriodicGreeting(int period, const String &ownerName) {
 }
 
 static bool hasActiveLlmKey() {
+  if (llmProvider == "gnani") {
+    return gnaniApiKey.length() > 0;
+  }
   if (llmProvider == "openrouter") {
     return openrouterKey.length() > 0;
   }
@@ -305,9 +333,11 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
   }
   uint32_t seed = random(1000, 9999);
 
-  const char *greetLangRule = (replyLang == "en")
-      ? "natural, crisp conversational English."
-      : "natural, warm, lively conversational Hinglish (Hindi + English) in Roman script.";
+  const char *greetLangRule = isGnaniTtsSelected()
+      ? "natural, warm, lively conversational Hindi in Devanagari script ONLY (never Roman Hinglish, never Urdu script)."
+      : ((replyLang == "en")
+             ? "natural, crisp conversational English."
+             : "natural, warm, lively conversational Hinglish (Hindi + English) in Roman script.");
   String prompt;
   prompt.reserve(640);
   prompt += F("You are Kiwi, a living boy desktop AI robot pet (he/him).\nYou just noticed your owner (");
@@ -440,7 +470,10 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
 
     if (allowLlm) {
       setGreetingRtcStage(GREET_STAGE_LLM);
-      logGreetingStage("llm");
+      Serial.printf("[BOOT] heap stage=greeting_start free=%lu maxblk=%lu\n",
+                (unsigned long)ESP.getFreeHeap(),
+                (unsigned long)ESP.getMaxAllocHeap());
+  logGreetingStage("llm");
       feedLoopWDT();
       greeting = generateLlmGreeting(hour, minute, wday, ownerName);
       feedLoopWDT();
@@ -489,6 +522,9 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
     if (!deadlineHit && spoken) {
       setGreetingRtcStage(GREET_STAGE_DONE);
       logGreetingStage("done");
+  Serial.printf("[BOOT] heap stage=greeting_done free=%lu maxblk=%lu\n",
+                (unsigned long)ESP.getFreeHeap(),
+                (unsigned long)ESP.getMaxAllocHeap());
       setGreetingRtcStage(GREET_STAGE_IDLE);
       // F59: record in anti-repeat ring ONLY after TTS actually succeeded
       recordSpokenGreeting(greeting);

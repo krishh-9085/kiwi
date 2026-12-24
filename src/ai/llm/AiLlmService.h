@@ -6,6 +6,7 @@ typedef std::function<void(const String &sentence, bool isFinal)> SentenceCallba
 
 void initLlmService();
 bool isLlmLongMode();
+bool isLlmStoryMode();
 bool isLlmStoredMode();
 String askLLM(const String &prompt, SentenceCallback onSentence = nullptr,
               bool saveChatHistory = true, bool executeActions = true,
@@ -19,4 +20,7 @@ bool isLlmStreamActive();
 bool isGeminiTlsWarm();
 bool isGeminiPrewarmInFlight();
 void clearDeadLlmModels();
+void releaseLlmTurnBuffers();
 void invalidateLlmPromptCache();
+bool isGnaniTtsSelected();
+const char *getGnaniScriptRule();

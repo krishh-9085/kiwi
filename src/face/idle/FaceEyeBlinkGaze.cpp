@@ -407,8 +407,10 @@ void eyesUpdateAnim(uint32_t now) {
     s_lastStartleAt = now;
     {
       FaceStateGuard guard;
-      gazeTgtX = 0.0f;
-      gazeTgtY = 0.0f;
+      if (guard.locked()) {
+        gazeTgtX = 0.0f;
+        gazeTgtY = 0.0f;
+      }
     }
     tryTriggerBlink(now, false, false);
   }
@@ -426,6 +428,8 @@ void eyesUpdateAnim(uint32_t now) {
       eyeNextGaze = now + 200;
     } else if (redMot) {
       FaceStateGuard guard;
+      if (!guard.locked())
+        return;
       gazeTgtX = 0.0f;
       gazeTgtY = 0.0f;
       eyeNextGaze = now + 1500;
@@ -451,6 +455,8 @@ void eyesUpdateAnim(uint32_t now) {
 
       {
         FaceStateGuard guard;
+        if (!guard.locked())
+          return;
         gazeTgtX = newX;
         gazeTgtY = newY;
       }

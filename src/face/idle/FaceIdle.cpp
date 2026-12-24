@@ -83,6 +83,35 @@ float idleSleepyDroop = 0.0f;
 static uint32_t nextIdleYawnAt = 0;
 static uint32_t idleYawnStartAt = 0;
 static const uint32_t YAWN_DURATION = 2400; // 2.4s cute idle yawn
+std::atomic<bool> triggeredYawnActive{false};
+static std::atomic<uint32_t> s_trigYawnStartAt{0};
+static float s_trigYawnTiltDir = 1.0f;
+static bool s_trigYawnBlinkTriggered = false;
+static const uint32_t YAWN_DURATION_TRIG = 2600; // 2.6s commanded/LLM yawn
+
+void triggerYawnAnimation(const char *src, bool withSound) {
+  uint32_t now = millis();
+  if (now == 0)
+    now = 1;
+  bool already = triggeredYawnActive.exchange(true, std::memory_order_acq_rel);
+  s_trigYawnStartAt.store(now, std::memory_order_release);
+  if (!already) {
+    s_trigYawnTiltDir = (random(0, 2) == 0) ? -1.0f : 1.0f;
+    s_trigYawnBlinkTriggered = false;
+    Serial.printf("[FACE] yawn start src=%s\n", src ? src : "command");
+  }
+  if (withSound && yawnSound && !isSpeechPlaying()) {
+    soundYawn();
+  }
+}
+
+void cancelTriggeredYawn() {
+  if (triggeredYawnActive.exchange(false, std::memory_order_acq_rel)) {
+    s_trigYawnStartAt.store(0, std::memory_order_release);
+    cancelScheduledSounds();
+    Serial.println("[FACE] yawn done");
+  }
+}
 #if FACE_NIGHT_YAWN
 static uint32_t nextNightYawnAt = 0;
 static uint32_t nightYawnStartAt = 0;
@@ -248,19 +277,29 @@ bool isTriggeringIdleMood() { return s_triggeringIdleMood; }
 
 void resetIdleMoodTimer() { nextIdleMoodAt = 0; }
 
-bool triggerIdleCameo(IdleCameoType type, bool withSound) {
+bool triggerIdleCameo(IdleCameoType type, bool withSound, bool force) {
   if (type <= CAMEO_NONE || type >= CAMEO_COUNT)
     return false;
-  if (manualSleep || inCircadianSleep || isKiwiAngry())
+  if (manualSleep || inCircadianSleep || isKiwiAngry()) {
+    if (force) {
+      Serial.printf("[HUNGER] Cookie face skipped (sleep=%d angry=%d)\n",
+                    (int)(manualSleep || inCircadianSleep), (int)isKiwiAngry());
+    }
     return false;
+  }
   // H38: only trigger idle cameos when truly idle (never during speech/busy/screens/games)
+  // Exception: force=true is used exclusively for H_EVENT_FED cookie cameo.
   Emotion curEmo = currentEmotion.load(std::memory_order_relaxed);
-  if (busyProcessing || startRecording || isSpeechPlaying() || bannerActive ||
-      showClockScreen || showWeatherScreen ||
-      curEmo == EMOTION_LISTENING ||
-      curEmo == EMOTION_THINKING || curEmo == EMOTION_SPEAKING) {
+  if (!force &&
+      (busyProcessing || startRecording || isSpeechPlaying() || bannerActive ||
+       showClockScreen || showWeatherScreen || curEmo == EMOTION_LISTENING ||
+       curEmo == EMOTION_THINKING || curEmo == EMOTION_SPEAKING)) {
     Serial.println("[IDLE] Cameo skipped: busy or non-idle state");
     return false;
+  }
+  if (force && type == CAMEO_COOKIE) {
+    bannerActive = false;
+    Serial.println("[HUNGER] Cookie face started");
   }
   uint32_t now = millis();
   if (now == 0)
@@ -275,6 +314,8 @@ bool triggerIdleCameo(IdleCameoType type, bool withSound) {
   setEmotion(EMOTION_IDLE);
   {
     FaceStateGuard g;
+    if (!g.locked())
+      return false;
     faceTgt.lidIn = 0;
     faceTgt.lidOut = 0;
     faceTgt.lidInR = 0;
@@ -402,20 +443,113 @@ void updateIdleVariety() {
 #endif
   bool cameoDuringBusy =
       (cameoStarted != 0) && (idleCameoType.load() == CAMEO_COOKIE);
-  bool allowIdle = (currentEmotion == EMOTION_IDLE) &&
+  bool allowIdle = (currentEmotion == EMOTION_IDLE || cameoDuringBusy) &&
                    (!busyProcessing || cameoDuringBusy) &&
                    !manualSleep && !inCircadianSleep && !showWeatherScreen &&
                    !showClockScreen &&
-                   !showReminderScreen && !isSpeechPlaying() &&
+                   !showReminderScreen &&
+                   (!isSpeechPlaying() || cameoDuringBusy) &&
                    toneOkDuringCameo && !bootBlocking;
 
+  // Triggered (command / LLM / action) yawn runs independently of EMOTION_IDLE,
+  // allowIdle, busyProcessing, and speech so the animated face always matches the sound.
+  if (triggeredYawnActive.load(std::memory_order_acquire)) {
+    bool redMotTrig = reducedMotionEnabled.load();
+    uint32_t t0 = s_trigYawnStartAt.load(std::memory_order_acquire);
+    uint32_t yt = (t0 != 0) ? (uint32_t)(now - t0) : YAWN_DURATION_TRIG;
+    uint32_t dur = redMotTrig ? 1400UL : YAWN_DURATION_TRIG;
+    float tiltAmt = redMotTrig ? 0.0f : 1.0f;
+    float intensity = redMotTrig ? 0.45f : 1.0f;
+    NightYawnFrame ty =
+        evaluateNightYawnPhase(yt, dur, s_trigYawnTiltDir, tiltAmt, intensity);
+    if (ty.active) {
+      idleYawnMouth = ty.mouthOpen;
+      idleYawnLid = ty.lidSquint * 9.5f;
+      idleYawnCheek = ty.cheekSquint * 4.5f;
+      idleYawnLiftY = redMotTrig ? 0.0f : ty.headLiftY;
+      if (!redMotTrig) {
+        FaceStateGuard g;
+        if (g.locked())
+          faceTgt.headTilt = ty.tiltDeg * 0.45f;
+      }
+      if (!s_trigYawnBlinkTriggered && yt >= (dur * 2050UL) / 2600UL) {
+        s_trigYawnBlinkTriggered = true;
+        if (!eyeBlinking && !emotionSuppressesBlink(currentEmotion)) {
+          startBlinkCycle(now);
+        }
+      }
+      return;
+    }
+    triggeredYawnActive.store(false, std::memory_order_release);
+    s_trigYawnStartAt.store(0, std::memory_order_release);
+    idleYawnMouth = 0.0f;
+    idleYawnLid = 0.0f;
+    idleYawnCheek = 0.0f;
+    idleYawnLiftY = 0.0f;
+    {
+      FaceStateGuard g;
+      if (g.locked())
+        faceTgt.headTilt = 0.0f;
+    }
+    Serial.println("[FACE] yawn done");
+  }
+
   if (!allowIdle) {
+    bool hardInterrupt = manualSleep || inCircadianSleep ||
+                         showWeatherScreen || showClockScreen ||
+                         showReminderScreen || bootBlocking;
+    bool yawnInProgress = (idleYawnStartAt != 0)
+#if FACE_NIGHT_YAWN
+                          || (nightYawnStartAt != 0)
+#endif
+        ;
+    if (yawnInProgress && !hardInterrupt) {
+      // Let an already-started idle/night yawn finish instead of dropping its face mid-sound.
+      if (idleYawnStartAt > 0) {
+        uint32_t yt = now - idleYawnStartAt;
+        NightYawnFrame iy =
+            evaluateNightYawnPhase(yt, YAWN_DURATION, s_idleYawnTiltDir);
+        if (iy.active) {
+          idleYawnMouth = iy.mouthOpen;
+          idleYawnLid = iy.lidSquint * 9.5f;
+          idleYawnCheek = iy.cheekSquint * 4.5f;
+          idleYawnLiftY = iy.headLiftY;
+          return;
+        }
+        idleYawnStartAt = 0;
+      }
+#if FACE_NIGHT_YAWN
+      if (nightYawnStartAt > 0) {
+        uint32_t yt = now - nightYawnStartAt;
+        NightYawnFrame ny = evaluateNightYawnPhase(
+            yt, 2600UL, s_nightYawnTiltDir,
+            reducedMotionEnabled.load() ? 0.0f : 1.0f);
+        if (ny.active) {
+          idleYawnMouth = ny.mouthOpen;
+          idleYawnLid = ny.lidSquint * 9.5f;
+          idleYawnCheek = ny.cheekSquint * 4.5f;
+          idleYawnLiftY = ny.headLiftY;
+          return;
+        }
+        nightYawnStartAt = 0;
+        s_nightYawnSoundPlayed = false;
+        s_nightYawnBlinkTriggered = false;
+      }
+#endif
+    }
     // Smooth 0.2s blend-out when speech, interaction, or screen interrupts idle
     s_idleEffectWeight = idleApproach(s_idleEffectWeight, 0.0f, 15.0f, dt);
     if (s_idleEffectWeight < 0.02f) {
       s_idleEffectWeight = 0.0f;
       idleSqueezeEnd = 0;
       deskSighStartAt = 0;
+      if (idleYawnStartAt != 0
+#if FACE_NIGHT_YAWN
+          || nightYawnStartAt != 0
+#endif
+      ) {
+        cancelScheduledSounds();
+      }
       idleYawnStartAt = 0;
 #if FACE_NIGHT_YAWN
       nightYawnStartAt = 0;
@@ -433,7 +567,8 @@ void updateIdleVariety() {
       s_rawCameoWeight = 0.0f;
       if (currentEmotion == EMOTION_IDLE) {
         FaceStateGuard g;
-        faceTgt.headTilt = 0.0f;
+        if (g.locked())
+          faceTgt.headTilt = 0.0f;
       }
     }
     idleSighY = rawSighY * s_idleEffectWeight;
@@ -490,6 +625,8 @@ void updateIdleVariety() {
   if (idleSqueezeEnd > 0 && (int32_t)(now - idleSqueezeEnd) >= 0) {
     if (currentEmotion == EMOTION_IDLE) {
       FaceStateGuard g;
+      if (!g.locked())
+        return;
       faceTgt.lidIn = 0;
       faceTgt.lidOut = 0;
       faceTgt.lidInR = 0;
@@ -510,6 +647,8 @@ void updateIdleVariety() {
     float tiltRand = (random(0, 2) == 0) ? -2.0f : 2.0f;
     {
       FaceStateGuard g;
+      if (!g.locked())
+        return;
       if (sqType == 0) {
         faceTgt.lidIn = 5.0f;
         faceTgt.lidOut = 5.0f;
@@ -594,6 +733,8 @@ void updateIdleVariety() {
     }
     {
       FaceStateGuard g;
+      if (!g.locked())
+        return;
       gazeTgtX = newX;
       gazeTgtY = newY;
     }
@@ -688,8 +829,10 @@ void updateIdleVariety() {
       if (nextIdleYawnAt == 0)
         nextIdleYawnAt = 1;
       FaceStateGuard g;
-      gazeTgtX = 0.0f;
-      gazeTgtY = -1.5f;
+      if (g.locked()) {
+        gazeTgtX = 0.0f;
+        gazeTgtY = -1.5f;
+      }
     }
     if (idleYawnStartAt > 0) {
       uint32_t yt = now - idleYawnStartAt;
@@ -702,7 +845,8 @@ void updateIdleVariety() {
         rawYawnLiftY = iy.headLiftY;
         {
           FaceStateGuard g;
-          faceTgt.headTilt = iy.tiltDeg * 0.45f;
+          if (g.locked())
+            faceTgt.headTilt = iy.tiltDeg * 0.45f;
         }
         if (!s_idleYawnBlinkTriggered && yt >= 2050UL) {
           s_idleYawnBlinkTriggered = true;
@@ -718,10 +862,12 @@ void updateIdleVariety() {
         rawYawnLiftY = 0.0f;
         if (currentEmotion == EMOTION_IDLE) {
           FaceStateGuard g;
-          if (idleSqueezeEnd == 0)
-            faceTgt.headTilt = 0.0f;
-          if (gazeTgtY == -1.5f) // only undo our own yawn gaze
-            gazeTgtY = 0.0f;
+          if (g.locked()) {
+            if (idleSqueezeEnd == 0)
+              faceTgt.headTilt = 0.0f;
+            if (gazeTgtY == -1.5f) // only undo our own yawn gaze
+              gazeTgtY = 0.0f;
+          }
         }
       }
     } else {
@@ -757,7 +903,8 @@ void updateIdleVariety() {
         rawYawnLiftY = ny.headLiftY;
         {
           FaceStateGuard g;
-          faceTgt.headTilt = ny.tiltDeg * 0.5f;
+          if (g.locked())
+            faceTgt.headTilt = ny.tiltDeg * 0.5f;
         }
         if (!s_nightYawnBlinkTriggered && yt >= (nyDurationMs * 2200UL) / 2600UL) {
           s_nightYawnBlinkTriggered = true;
@@ -776,7 +923,8 @@ void updateIdleVariety() {
       rawYawnLiftY = 0.0f;
       if (!redMot && idleSqueezeEnd == 0 && currentEmotion == EMOTION_IDLE) {
         FaceStateGuard g;
-        faceTgt.headTilt = 0.0f;
+        if (g.locked())
+          faceTgt.headTilt = 0.0f;
       }
     }
   } else {
@@ -854,7 +1002,8 @@ void updateIdleVariety() {
         nextIdleCameoAt = 1;
     }
     uint32_t cameoT0 = idleCameoStartAt.load();
-    if (cameoT0 != 0 && touchT.state) {
+    if (cameoT0 != 0 && touchT.state &&
+        idleCameoType.load() != CAMEO_COOKIE) {
       // Caught mid-cameo by touch -> cancel pending cameo cues + surprised reaction
       cancelScheduledSounds();
       if (idleCameoStartAt.load() != 0) {
@@ -915,8 +1064,10 @@ void updateIdleVariety() {
         s_rawCameoWeight = 0.0f;
         if (currentEmotion == EMOTION_IDLE) {
           FaceStateGuard g;
-          gazeTgtX = 0.0f;
-          gazeTgtY = 0.0f;
+          if (g.locked()) {
+            gazeTgtX = 0.0f;
+            gazeTgtY = 0.0f;
+          }
         }
       }
     } else {

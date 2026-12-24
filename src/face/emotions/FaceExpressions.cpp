@@ -102,6 +102,8 @@ void maybeMorphThinkMood(uint32_t now) {
   }
   if ((int32_t)(now - s_thinkMorphAt) >= 0) {
     FaceStateGuard guard;
+    if (!guard.locked())
+      return;
     if (currentEmotion.load() == EMOTION_THINKING) {
       thinkMood = pickNextThinkMoodUnlocked();
       faceTargetsForEmotionUnlocked(EMOTION_THINKING, petMood.load());
@@ -126,12 +128,14 @@ static inline SemaphoreHandle_t getFaceMutex() {
   return s_faceMutex;
 }
 
-void faceStateLock() {
+bool faceStateLock() {
   if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
     if (xSemaphoreTakeRecursive(getFaceMutex(), pdMS_TO_TICKS(50)) != pdTRUE) {
       Serial.println("[FACE] WARN: faceStateLock timed out after 50ms");
+      return false;
     }
   }
+  return true;
 }
 
 void faceStateUnlock() {
@@ -164,6 +168,8 @@ size_t getEmotionHistory(EmotionHistoryEntry *out, size_t maxEntries) {
   if (!out || maxEntries == 0)
     return 0;
   FaceStateGuard guard;
+  if (!guard.locked())
+    return 0;
   size_t count = (s_emotionHistCount < maxEntries) ? s_emotionHistCount
                                                    : maxEntries;
   for (size_t i = 0; i < count; i++) {
@@ -174,8 +180,9 @@ size_t getEmotionHistory(EmotionHistoryEntry *out, size_t maxEntries) {
   return count;
 }
 
-void faceStateSnapshot(FaceRenderState &out) {
-  faceStateLock();
+bool faceStateSnapshot(FaceRenderState &out) {
+  if (!faceStateLock())
+    return false;
   out.tgt = faceTgt;
   out.emotion = currentEmotion.load();
   out.petMood = petMood.load();
@@ -190,11 +197,14 @@ void faceStateSnapshot(FaceRenderState &out) {
   out.showMouth = showMouth.load();
   out.tweenMs = faceTweenMs.load();
   faceStateUnlock();
+  return true;
 }
 
 void setFlourish(Flourish fl, uint32_t t0) {
   uint32_t stamp = (t0 != 0) ? t0 : millis();
   FaceStateGuard guard;
+  if (!guard.locked())
+    return;
   flourishT0 = stamp;
   flourish = fl;
 }
@@ -202,6 +212,8 @@ void setFlourish(Flourish fl, uint32_t t0) {
 void setFace(float w, float h, float gap, float y, float r, float lidIn,
              float lidOut, float cheek, float blush) {
   FaceStateGuard guard;
+  if (!guard.locked())
+    return;
   setFaceUnlocked(w, h, gap, y, r, lidIn, lidOut, cheek, blush);
 }
 
@@ -277,6 +289,8 @@ bool requestEmotion(const EmotionRequest &reqIn) {
   uint32_t lookJitter = (e == EMOTION_IDLE) ? (uint32_t)random(0, 500) : 0;
   {
     FaceStateGuard guard;
+    if (!guard.locked())
+      return false;
     prev = currentEmotion.load();
     if (e != prev) {
       lastEmotionChangeAt = now;
@@ -337,6 +351,8 @@ void setEmotionWithIntensity(Emotion e, float intensity) {
 
 void faceTargetsForEmotion(Emotion e, PetMood pm) {
   FaceStateGuard guard;
+  if (!guard.locked())
+    return;
   faceTargetsForEmotionUnlocked(e, pm);
 }
 
@@ -467,6 +483,8 @@ void holdFace(uint32_t ms) {
 void showEmotionFor(Emotion e, uint32_t ms) {
   if (e == EMOTION_THINKING && currentEmotion.load() == EMOTION_THINKING) {
     FaceStateGuard guard;
+    if (!guard.locked())
+      return;
     thinkMood = pickNextThinkMoodUnlocked();
   }
   EmotionRequest req;
@@ -483,6 +501,8 @@ void showPetMood(PetMood m, uint32_t ms) {
   Flourish fl = flourishForMood((int)m);
   {
     FaceStateGuard guard;
+    if (!guard.locked())
+      return;
     petMood = m;
     petMoodT0 = now;
     flourishT0 = now;
@@ -656,7 +676,8 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
       }
       if (m.e == EMOTION_THINKING && currentEmotion.load() == EMOTION_THINKING) {
         FaceStateGuard guard;
-        thinkMood = pickNextThinkMoodUnlocked();
+        if (guard.locked())
+          thinkMood = pickNextThinkMoodUnlocked();
       }
       uint32_t soundHoldMs = m.defaultMs;
       uint32_t soundOffsetMs = 120UL;
@@ -779,6 +800,8 @@ bool triggerEmotionByName(const String &nameIn, uint32_t holdMs,
     Flourish fl = flourishForMood(mood);
     {
       FaceStateGuard guard;
+      if (!guard.locked())
+        return false;
       petMood = (PetMood)mood;
       petMoodT0 = now;
       flourishT0 = now;

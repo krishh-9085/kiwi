@@ -395,6 +395,9 @@ static void drawBootFrame(Adafruit_SSD1306 &d, uint32_t t, bool &outSkipped) {
 void bootWakeDraw(Adafruit_SSD1306 &d) {
   if (!oledOK || bootState == BootWakeState::Idle)
     return;
+  DisplayLockGuard lock;
+  if (!lock.locked())
+    return;
   bool skipped = false;
   uint32_t t = millis() - bootStartMs;
   drawBootFrame(d, t, skipped);

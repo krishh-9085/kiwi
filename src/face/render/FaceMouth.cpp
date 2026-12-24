@@ -251,7 +251,9 @@ void renderMouthBlock(const FaceRenderState &rs, const CameoPose &cameo,
   }
   s_wasMouthTalking = mouthTalking;
 
-  if (rs.emotion == EMOTION_IDLE && idleYawnMouth > 0.08f) {
+  if ((triggeredYawnActive.load(std::memory_order_relaxed) ||
+       rs.emotion == EMOTION_IDLE) &&
+      idleYawnMouth > 0.08f) {
     int mw = 7 + iround(idleYawnMouth * 4.0f);
     int mh = 3 + iround(idleYawnMouth * 10.0f);
     drawMouthShape(mxMouth, myBase, mw, mh, 0.0f, MOUTH_NORMAL);

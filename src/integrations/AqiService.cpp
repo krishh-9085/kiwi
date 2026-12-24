@@ -49,6 +49,8 @@ static std::atomic<int64_t> s_aqiEpoch{0};
 static std::atomic<bool> s_aqiNvsValid{false};
 static constexpr uint32_t kAqiPendingExpireMs = 2UL * 3600000UL; // 2 hours
 static constexpr size_t kAqiMinTlsHeapBytes = 32000;
+static constexpr uint32_t kAqiLowHeapBackoffMs = 60UL * 1000UL;
+static constexpr uint32_t kAqiLowHeapScreenBackoffMs = 30UL * 1000UL;
 static constexpr int kAqiMaxHourlyPts = 64;
 static constexpr int kAqiMinValidHours = 16;
 
@@ -159,19 +161,17 @@ void loadAqiCacheFromNvs() {
     return;
   if (!hasEp || !hasVal || val < 0 || val > 500)
     return;
-  time_t nowSec = 0;
-  if (isAqiTimeSynced(nowSec) && ep > 0 &&
-      ((int64_t)nowSec - (int64_t)ep) > kAqiMaxAgeSec) {
-    return;
-  }
   s_aqiValue.store(val);
   if (isfinite(pm25)) s_pm25.store(pm25);
   if (isfinite(pm10)) s_pm10.store(pm10);
   if (isfinite(pm25now)) s_pm25Now.store(pm25now);
   s_aqiEpoch.store((int64_t)ep);
-  s_aqiNvsValid.store(true);
-  Serial.printf("[AQI] Restored cached AQI (epoch=%lu, aqi=%ld)\n",
-                (unsigned long)ep, (long)val);
+  time_t nowSec = 0;
+  bool stale = isAqiTimeSynced(nowSec) && ep > 0 &&
+               ((int64_t)nowSec - (int64_t)ep) > kAqiMaxAgeSec;
+  s_aqiNvsValid.store(!stale);
+  Serial.printf("[AQI] Restored cached AQI (epoch=%lu, aqi=%ld%s)\n",
+                (unsigned long)ep, (long)val, stale ? ", stale" : "");
 }
 
 int getAqiCacheAgeMinutes() {
@@ -186,6 +186,8 @@ int getAqiCacheAgeMinutes() {
     return (int)((uint32_t)(millis() - ts) / 60000UL);
   return -1;
 }
+
+bool hasDisplayAqiData() { return s_aqiValue.load() >= 0; }
 
 bool hasValidAqiData() {
   int v = s_aqiValue.load();
@@ -412,33 +414,35 @@ void tickAqiLedRestore() {
   }
 }
 
-static bool extractJsonSectionAqi(const String &payload, const char *sectionKey,
-                                  String &outObj) {
-  const char *p = payload.c_str();
+static bool extractJsonSectionAqi(const char *p, size_t len, const char *sectionKey,
+                                  const char *&outPtr, size_t &outLen) {
+  if (!p || !sectionKey || !sectionKey[0] || len == 0) return false;
+  const char *endAll = p + len;
   size_t klen = strlen(sectionKey);
   const char *pos = strstr(p, sectionKey);
-  while (pos) {
+  while (pos && pos < endAll) {
     const char *q = pos + klen;
-    while (*q && isspace((unsigned char)*q)) q++;
-    if (*q == ':') {
+    while (q < endAll && isspace((unsigned char)*q)) q++;
+    if (q < endAll && *q == ':') {
       q++;
-      while (*q && isspace((unsigned char)*q)) q++;
-      if (*q == '{') {
-        int start = (int)(q - p);
-        int depth = 0, end = -1;
-        for (int idx = start; idx < (int)payload.length(); idx++) {
-          char c = payload[idx];
-          if (c == '{') depth++;
-          else if (c == '}') {
+      while (q < endAll && isspace((unsigned char)*q)) q++;
+      if (q < endAll && *q == '{') {
+        const char *start = q;
+        int depth = 0;
+        const char *end = nullptr;
+        for (const char *cur = start; cur < endAll; cur++) {
+          if (*cur == '{') depth++;
+          else if (*cur == '}') {
             depth--;
             if (depth == 0) {
-              end = idx;
+              end = cur;
               break;
             }
           }
         }
-        if (end > start) {
-          outObj = payload.substring(start, end + 1);
+        if (end && end > start) {
+          outPtr = start;
+          outLen = (size_t)(end - start + 1);
           return true;
         }
       }
@@ -448,24 +452,26 @@ static bool extractJsonSectionAqi(const String &payload, const char *sectionKey,
   return false;
 }
 
-static bool extractJsonNumberAqi(const String &obj, const char *key,
+static bool extractJsonNumberAqi(const char *p, size_t len, const char *key,
                                  double &outVal) {
-  if (!key || !key[0]) return false;
-  const char *p = obj.c_str();
+  if (!p || !key || !key[0] || len == 0) return false;
+  const char *endAll = p + len;
   size_t klen = strlen(key);
   const char *scan = p;
-  while ((scan = strstr(scan, key)) != nullptr) {
-    if (scan > p && scan[-1] == '"' && scan[klen] == '"') {
+  while (scan < endAll && (scan = strstr(scan, key)) != nullptr && scan < endAll) {
+    if (scan > p && scan[-1] == '"' && (scan + klen) < endAll && scan[klen] == '"') {
       const char *q = scan + klen + 1;
-      while (*q && isspace((unsigned char)*q)) q++;
-      if (*q == ':') {
+      while (q < endAll && isspace((unsigned char)*q)) q++;
+      if (q < endAll && *q == ':') {
         q++;
-        while (*q && isspace((unsigned char)*q)) q++;
-        char *endPtr = nullptr;
-        double v = strtod(q, &endPtr);
-        if (endPtr != q && isfinite(v)) {
-          outVal = v;
-          return true;
+        while (q < endAll && isspace((unsigned char)*q)) q++;
+        if (q < endAll) {
+          char *endPtr = nullptr;
+          double v = strtod(q, &endPtr);
+          if (endPtr != q && endPtr <= endAll && isfinite(v)) {
+            outVal = v;
+            return true;
+          }
         }
       }
     }
@@ -489,19 +495,19 @@ static bool parseCoordAqi(const String &raw, double minVal, double maxVal,
   return true;
 }
 
-static const char *findJsonArrayStart(const String &obj, const char *key) {
-  if (!key || !key[0]) return nullptr;
-  const char *p = obj.c_str();
+static const char *findJsonArrayStart(const char *p, size_t len, const char *key) {
+  if (!p || !key || !key[0] || len == 0) return nullptr;
+  const char *endAll = p + len;
   size_t klen = strlen(key);
   const char *scan = p;
-  while ((scan = strstr(scan, key)) != nullptr) {
-    if (scan > p && scan[-1] == '"' && scan[klen] == '"') {
+  while (scan < endAll && (scan = strstr(scan, key)) != nullptr && scan < endAll) {
+    if (scan > p && scan[-1] == '"' && (scan + klen) < endAll && scan[klen] == '"') {
       const char *q = scan + klen + 1;
-      while (*q && isspace((unsigned char)*q)) q++;
-      if (*q == ':') {
+      while (q < endAll && isspace((unsigned char)*q)) q++;
+      if (q < endAll && *q == ':') {
         q++;
-        while (*q && isspace((unsigned char)*q)) q++;
-        if (*q == '[') return q + 1;
+        while (q < endAll && isspace((unsigned char)*q)) q++;
+        if (q < endAll && *q == '[') return q + 1;
       }
     }
     scan += klen;
@@ -509,51 +515,53 @@ static const char *findJsonArrayStart(const String &obj, const char *key) {
   return nullptr;
 }
 
-static int parseJsonTimeArray(const String &obj, const char *key,
+static int parseJsonTimeArray(const char *obj, size_t len, const char *key,
                               char out[][17], int maxCount) {
-  const char *q = findJsonArrayStart(obj, key);
+  const char *endAll = obj + len;
+  const char *q = findJsonArrayStart(obj, len, key);
   if (!q) return 0;
   int count = 0;
-  while (*q && *q != ']' && count < maxCount) {
-    while (*q && (isspace((unsigned char)*q) || *q == ',')) q++;
-    if (*q == ']' || !*q) break;
+  while (q < endAll && *q && *q != ']' && count < maxCount) {
+    while (q < endAll && *q && (isspace((unsigned char)*q) || *q == ',')) q++;
+    if (q >= endAll || *q == ']' || !*q) break;
     if (*q == '"') {
       q++;
       int i = 0;
-      while (*q && *q != '"' && i < 16) {
+      while (q < endAll && *q && *q != '"' && i < 16) {
         out[count][i++] = *q++;
       }
       out[count][i] = '\0';
-      while (*q && *q != '"') q++;
-      if (*q == '"') q++;
+      while (q < endAll && *q && *q != '"') q++;
+      if (q < endAll && *q == '"') q++;
       count++;
     } else {
-      while (*q && *q != ',' && *q != ']') q++;
+      while (q < endAll && *q && *q != ',' && *q != ']') q++;
     }
   }
   return count;
 }
 
-static int parseJsonFloatArray(const String &obj, const char *key,
+static int parseJsonFloatArray(const char *obj, size_t len, const char *key,
                                float *out, int maxCount) {
-  const char *q = findJsonArrayStart(obj, key);
+  const char *endAll = obj + len;
+  const char *q = findJsonArrayStart(obj, len, key);
   if (!q) return 0;
   int count = 0;
-  while (*q && *q != ']' && count < maxCount) {
-    while (*q && (isspace((unsigned char)*q) || *q == ',')) q++;
-    if (*q == ']' || !*q) break;
-    if (strncmp(q, "null", 4) == 0) {
+  while (q < endAll && *q && *q != ']' && count < maxCount) {
+    while (q < endAll && *q && (isspace((unsigned char)*q) || *q == ',')) q++;
+    if (q >= endAll || *q == ']' || !*q) break;
+    if ((size_t)(endAll - q) >= 4 && strncmp(q, "null", 4) == 0) {
       out[count++] = NAN;
       q += 4;
     } else {
       char *endPtr = nullptr;
       double v = strtod(q, &endPtr);
-      if (endPtr != q) {
+      if (endPtr != q && endPtr <= endAll) {
         out[count++] = isfinite(v) ? (float)v : NAN;
         q = endPtr;
       } else {
         out[count++] = NAN;
-        while (*q && *q != ',' && *q != ']') q++;
+        while (q < endAll && *q && *q != ',' && *q != ']') q++;
       }
     }
   }
@@ -603,11 +611,19 @@ static bool fetchAqiImpl() {
     return false;
   }
 
-  if (!hasTlsFetchHeap(kAqiMinTlsHeapBytes)) {
-    Serial.printf("[AQI] Low heap (%u B < %u B), skipping TLS fetch\n",
-                  (unsigned)ESP.getFreeHeap(), (unsigned)kAqiMinTlsHeapBytes);
+  if (!hasBgFetchHeap(kAqiMinTlsHeapBytes)) {
+    uint32_t backoffMs = showWeatherScreen ? kAqiLowHeapScreenBackoffMs
+                                           : kAqiLowHeapBackoffMs;
+    uint32_t nextAt = millis() + backoffMs;
+    s_aqiNextRetryAt.store(nextAt == 0 ? 1 : nextAt);
+    Serial.printf("[AQI] Low heap free=%u maxblk=%u, skipping TLS fetch (backoff %lus)\n",
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+                  (unsigned long)(backoffMs / 1000UL));
     return false;
   }
+
+  Serial.printf("[AQI] Fetch attempt free=%u maxblk=%u payload=psram\n",
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
 
   if (!ensureDns("air-quality-api.open-meteo.com")) {
     Serial.println("[AQI] DNS lookup failed for air-quality-api.open-meteo.com");
@@ -654,24 +670,28 @@ static bool fetchAqiImpl() {
     return false;
   }
 
-  String payload;
-  payload.reserve(contentLen > 0
-                      ? min(contentLen + 1, (int)kMaxAqiPayloadBytes + 1)
-                      : 2048);
-  BoundedStringStream sink(payload, kMaxAqiPayloadBytes);
+  BoundedPsramStream sink(kMaxAqiPayloadBytes, "aqi_payload");
+  if (!sink.ok()) {
+    http.end();
+    client.stop();
+    Serial.println("[AQI] PSRAM payload alloc failed; aborting fetch");
+    return false;
+  }
   int written = http.writeToStream(&sink);
   http.end();
   client.stop();
 
-  if (written <= 0 || sink.overflowed() || payload.length() == 0) {
+  if (written <= 0 || sink.overflowed() || sink.length() == 0) {
     Serial.printf("[AQI] Body read failed: written=%d overflow=%d\n",
                   written, (int)sink.overflowed());
     return false;
   }
 
+  const char *bodyPtr = sink.data();
+  size_t bodyLen = sink.length();
   double utcOffSec = (double)tzOffsetMin * 60.0;
   double parsedOff = 0.0;
-  if (extractJsonNumberAqi(payload, "utc_offset_seconds", parsedOff) &&
+  if (extractJsonNumberAqi(bodyPtr, bodyLen, "utc_offset_seconds", parsedOff) &&
       parsedOff >= -50400.0 && parsedOff <= 50400.0) {
     utcOffSec = parsedOff;
   }
@@ -684,19 +704,31 @@ static bool fetchAqiImpl() {
            localTm.tm_year + 1900, localTm.tm_mon + 1, localTm.tm_mday,
            localTm.tm_hour);
 
-  String hourlyObj;
-  if (!extractJsonSectionAqi(payload, "\"hourly\"", hourlyObj)) {
+  const char *hourlyPtr = nullptr;
+  size_t hourlyLen = 0;
+  if (!extractJsonSectionAqi(bodyPtr, bodyLen, "\"hourly\"", hourlyPtr, hourlyLen)) {
     Serial.println("[AQI] Missing 'hourly' section in response");
     return false;
   }
 
-  static char times[kAqiMaxHourlyPts][17];
-  static float pm25Arr[kAqiMaxHourlyPts];
-  static float pm10Arr[kAqiMaxHourlyPts];
+  struct AqiWorkBufs {
+    char times[kAqiMaxHourlyPts][17];
+    float pm25Arr[kAqiMaxHourlyPts];
+    float pm10Arr[kAqiMaxHourlyPts];
+  };
+  AqiWorkBufs *wb = (AqiWorkBufs *)kiwiPsramAllocStrict(sizeof(AqiWorkBufs), "aqi_work_bufs");
+  if (!wb) {
+    Serial.println("[AQI] PSRAM work buffer alloc failed; aborting parse");
+    return false;
+  }
+  struct AqiWorkGuard {
+    AqiWorkBufs *p;
+    ~AqiWorkGuard() { kiwiPsramFree(p); }
+  } wbGuard{wb};
 
-  int nTime = parseJsonTimeArray(hourlyObj, "time", times, kAqiMaxHourlyPts);
-  int n25 = parseJsonFloatArray(hourlyObj, "pm2_5", pm25Arr, kAqiMaxHourlyPts);
-  int n10 = parseJsonFloatArray(hourlyObj, "pm10", pm10Arr, kAqiMaxHourlyPts);
+  int nTime = parseJsonTimeArray(hourlyPtr, hourlyLen, "time", wb->times, kAqiMaxHourlyPts);
+  int n25 = parseJsonFloatArray(hourlyPtr, hourlyLen, "pm2_5", wb->pm25Arr, kAqiMaxHourlyPts);
+  int n10 = parseJsonFloatArray(hourlyPtr, hourlyLen, "pm10", wb->pm10Arr, kAqiMaxHourlyPts);
   int n = min(nTime, max(n25, n10));
   if (n <= 0) {
     Serial.println("[AQI] Empty hourly arrays in response");
@@ -706,7 +738,7 @@ static bool fetchAqiImpl() {
   // Find last index <= current local hour (never include future forecast hours)
   int curIdx = -1;
   for (int i = 0; i < n; i++) {
-    if (strcmp(times[i], curHourStr) <= 0) {
+    if (strcmp(wb->times[i], curHourStr) <= 0) {
       curIdx = i;
     } else {
       break;
@@ -724,15 +756,15 @@ static bool fetchAqiImpl() {
   float pm25Now = NAN;
 
   for (int i = startIdx; i <= curIdx; i++) {
-    if (i < n25 && isfinite(pm25Arr[i]) && pm25Arr[i] >= 0.0f &&
-        pm25Arr[i] <= 2000.0f) {
-      sum25 += pm25Arr[i];
+    if (i < n25 && isfinite(wb->pm25Arr[i]) && wb->pm25Arr[i] >= 0.0f &&
+        wb->pm25Arr[i] <= 2000.0f) {
+      sum25 += wb->pm25Arr[i];
       valid25++;
-      pm25Now = pm25Arr[i];
+      pm25Now = wb->pm25Arr[i];
     }
-    if (i < n10 && isfinite(pm10Arr[i]) && pm10Arr[i] >= 0.0f &&
-        pm10Arr[i] <= 2000.0f) {
-      sum10 += pm10Arr[i];
+    if (i < n10 && isfinite(wb->pm10Arr[i]) && wb->pm10Arr[i] >= 0.0f &&
+        wb->pm10Arr[i] <= 2000.0f) {
+      sum10 += wb->pm10Arr[i];
       valid10++;
     }
   }
@@ -792,7 +824,7 @@ static bool fetchAqiImpl() {
 
   Serial.printf(
       "[AQI] window=%s..%s n25=%d n10=%d pm25_24h=%.1f pm10_24h=%.1f pm25_now=%.1f aqi=%d cat=%s\n",
-      times[startIdx], times[curIdx], valid25, valid10,
+      wb->times[startIdx], wb->times[curIdx], valid25, valid10,
       isfinite(pm25Mean) ? pm25Mean : -1.0f,
       isfinite(pm10Mean) ? pm10Mean : -1.0f,
       isfinite(pm25Now) ? pm25Now : -1.0f,
@@ -845,6 +877,16 @@ bool fetchAqiAsync() {
     return false;
   if (shouldDeferBgFetch())
     return false;
+  if (!hasBgFetchHeap(kAqiMinTlsHeapBytes)) {
+    uint32_t backoffMs = showWeatherScreen ? kAqiLowHeapScreenBackoffMs
+                                           : kAqiLowHeapBackoffMs;
+    uint32_t nextAt = millis() + backoffMs;
+    s_aqiNextRetryAt.store(nextAt == 0 ? 1 : nextAt);
+    Serial.printf("[AQI] Low heap free=%u maxblk=%u, skipping async fetch (backoff %lus)\n",
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+                  (unsigned long)(backoffMs / 1000UL));
+    return false;
+  }
   bool expected = false;
   if (!s_aqiFetchRunning.compare_exchange_strong(expected, true))
     return true;

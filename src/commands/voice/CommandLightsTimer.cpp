@@ -101,7 +101,7 @@ bool handleReminderCommand(const String &qIn) {
     return false;
   }
 
-  if (hasNegationIntent(q) ||
+  if (hasNegationIntent(q) || isQuestionFormQuery(qIn, q) ||
       hasAny(q, {"what is a reminder", "how does reminder", "explain"})) {
     return false;
   }
@@ -125,7 +125,7 @@ bool handleReminderCommand(const String &qIn) {
       return true;
     }
     int nCleared = 0;
-    bool wantAll = hasWord(q, {"all", "saare", "sare", "sab", "sabhi", "every"});
+    bool wantAll = hasWord(q, {"all", "saare", "sare", "sab", "sabhi"});
     String targetKw = "";
     if (!wantAll) {
       if (hasWord(q, {"water", "paani", "pani"}) || hasAny(q, {"पानी"})) {

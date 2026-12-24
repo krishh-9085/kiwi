@@ -5,6 +5,8 @@
 // HARDWARE PIN MAP (ESP32-S3 Super Mini)
 // ============================================================
 #define PIN_TOUCH_TOP 12   // RTC GPIO, deep sleep wakeup
+#define PIN_TOUCH_LEFT 10   // Left touch sensor, tap/multi-tap/hold
+#define PIN_TOUCH_RIGHT 11  // Right touch sensor, tap/multi-tap/hold
 #define PIN_MIC_SD 13
 // HI1 NOTE: GPIO43 (U0TXD) and GPIO44 (U0RXD) are ESP32-S3 hardware UART0 pins.
 // USB-CDC serial is unaffected, but raw UART0 ROM/boot logs share these pins and
@@ -67,6 +69,7 @@ extern std::atomic<int> faceTweenMs;
 #define MIC_SLOT_OFFSET 0
 #define MIC_GAIN 6.5f
 #define NOISE_GATE_THRESHOLD 60
+constexpr uint32_t TOUCH_BUSY_DISMISS_MIN_MS = 300;
 
 extern int speakerVolume;
 extern int micSlot;
@@ -103,6 +106,8 @@ extern bool wakeWordSpikeTrigger;
 // ============================================================
 constexpr uint32_t TOUCH_DEBOUNCE = 30;
 constexpr uint32_t TOUCH_TOP_MIN_DEBOUNCE_MS = 65; // Minimum effective press debounce on PIN_TOUCH_TOP (RF/amp glitch guard)
+constexpr uint32_t TOUCH_LEFT_DEFAULT_DEBOUNCE_MS = 65;
+constexpr uint32_t TOUCH_RIGHT_DEFAULT_DEBOUNCE_MS = 50; // Right sensor is physically less sensitive; keep <= centre
 constexpr uint32_t TOUCH_DEBOUNCE_MAX_MS = 200;
 constexpr uint32_t TOUCH_CLOCK_MS = 1500;
 constexpr uint32_t TOUCH_HOLD_TOP_MS = 1000;
@@ -118,6 +123,11 @@ constexpr uint32_t FACE_FRAME_MS_ACTIVE = 25;
 constexpr uint32_t FACE_FRAME_MS_IDLE = 50;
 
 extern int touchDebounceMs;
+extern int touchLeftDebounceMs;
+extern int touchRightDebounceMs;
+extern bool touchTopEnabled;
+extern bool touchLeftEnabled;
+extern bool touchRightEnabled;
 extern int touchDoubleTapWindowMs;
 extern bool touchFeedbackSound;
 extern bool yawnSound;
@@ -125,6 +135,14 @@ extern TouchAction touchActTopTap;
 extern TouchAction touchActTopDbl;
 extern TouchAction touchActTopTpl;
 extern TouchAction touchActTopHold;
+extern TouchAction touchActLeftTap;
+extern TouchAction touchActLeftDbl;
+extern TouchAction touchActLeftTpl;
+extern TouchAction touchActLeftHold;
+extern TouchAction touchActRightTap;
+extern TouchAction touchActRightDbl;
+extern TouchAction touchActRightTpl;
+extern TouchAction touchActRightHold;
 
 TouchAction parseTouchAction(const String &s, TouchAction def);
 String touchActionToString(TouchAction a);

@@ -4,6 +4,7 @@
 
 - **Firmware:** `v2.0` (`FIRMWARE_VERSION` in [CoreConfig.h](src/config/CoreConfig.h#L9))
 - **MCU:** ESP32-S3 Dual-Core @ 240 MHz, 4 MB Flash ([partitions_usb_4mb.csv](partitions_usb_4mb.csv): single `3.87 MB` app slot for USB flashing; switch to [partitions_ota_4mb.csv](partitions_ota_4mb.csv) in [platformio.ini](platformio.ini) anytime for dual `1.93 MB` Web OTA slots), 2 MB Quad PSRAM
+- **USB Mode:** Hardware USB Serial/JTAG (`ARDUINO_USB_MODE=1`, TinyUSB removed — saves ~31.4 KB internal static SRAM and ~55.7 KB Flash)
 - **Web UI:** React 19 / Preact + Vite SPA embedded in PROGMEM Gzip ([dashboard_html_gz.h](src/web/assets/dashboard_html_gz.h))
 - **Build System:** PlatformIO (`default_envs = esp32s3`, `-Os`) — Arduino IDE is not supported
 
@@ -16,7 +17,9 @@ Defined in [HardwareConfig.h](src/config/HardwareConfig.h):
 | Peripheral | Signal | Pin | Notes |
 | :--- | :--- | :--- | :--- |
 | **OLED (1.3" SH1106, `0x3C`)** | `SDA` / `SCL` | `GPIO2` / `GPIO3` | 400 kHz I2C (`-DOLED_DRIVER_SH1106=0` for SSD1306 @ 800 kHz) |
-| **Top Touch Sensor** | `SIG` | `GPIO12` | RTC GPIO (wakes ESP32-S3 from deep sleep) |
+| **Left Touch Sensor** | `SIG` | `GPIO10` | Capacitive touch (configurable 1x/2x/3x/hold, Games UP) |
+| **Right Touch Sensor** | `SIG` | `GPIO11` | Capacitive touch (configurable 1x/2x/3x/hold, Games DOWN) |
+| **Centre/Top Touch Sensor** | `SIG` | `GPIO12` | RTC GPIO (wakes ESP32-S3 from deep sleep; always ON) |
 | **INMP441 Microphone** | `SD` | `GPIO13` | 16 kHz I2S RX |
 | **MAX98357A Amplifier** | `DIN` | `GPIO1` | 16 kHz I2S TX (`SPEAKER_COIN_8OHM_1W`) |
 | **I2S Shared Bus** | `BCLK` / `WS` | `GPIO43` / `GPIO44` | Shared between mic & amp |
@@ -42,13 +45,13 @@ Defined in [HardwareConfig.h](src/config/HardwareConfig.h):
   - **Idle Life:** Weighted idle mood rotation, realistic 4-phase day/night yawns, desk sighs, and **8 idle cameos** (`chai`, `cookie`, `sneeze`, `bubble`, `book`, `lofi`, `stretch`, `whistle`).
   - **Overlay Screens:** 12h Clock, Live Weather (Open-Meteo), Ringing Reminder/Timer, and Marquee Banner.
 - **Cloud AI & Integrations:**
-  - **STT:** Sarvam `saaras:v4` / Groq `whisper-large-v3-turbo` & `whisper-large-v3` with PSRAM capture, persistent TLS keep-alive reuse, transcript deduplication, follow-up hallucination guard (`verbose_json`), and failover.
-  - **LLM:** Google Gemini (`gemini-3.5-flash-lite` default, `gemini-3.8-flash`, `gemini-3.1-flash-lite`, `gemini-4-hydrogen`; persistent `HTTPClient` keep-alive TLS, clause/time-based streaming flush, per-boot 404 skip & live fallback) / Groq / OpenRouter with live time, weather, and active reminder context, shared `BASE_PROMPT` + 5 personality deltas (`friendly`, `funny`, `serious`, `savage`, `cute`) + `custom` layered on base, and 16-turn PSRAM history + 16-fact NVS diary.
-  - **TTS:** **Gnani Vachana** *(default)* (`timbre-v3.0`, `hi-en` Hinglish, raw 16 kHz PCM, 13 inline emotion tags, 6 voices defaulting to `Shivani`), Fish Audio (`s3-pro-free` / `s3-pro` with S3 Pro bracket + scoped emotion tags), Gemini TTS (`gemini-3.8-flash-lite-tts` / `gemini-3.8-flash-tts`), OpenRouter (`heygen/heygen-voice-1-turbo:free` / `fish-audio/s3-pro:free`), and Sarvam `bulbul:v3` / `bulbul:v4-flash`. Fallback order: `gnani → fish → gemini → openrouter → sarvam`. Selected-provider TLS pre-warm (Fish/Gnani, off during sleep, live swap on portal save), PSRAM async PCM ring (1.5 s start cushion, 600 ms pause keep, 100 ms UI pump throttle) & 0 ms last-reply replay.
+  - **STT:** **Gnani Prisma** (`prisma-v3.0`, keep-alive TLS shared with Gnani TTS), Sarvam `saaras:v4`, and Groq `whisper-large-v3-turbo` / `whisper-large-v3` with PSRAM capture, transcript deduplication, follow-up hallucination guard (`verbose_json`), and failover.
+  - **LLM:** Google Gemini (`gemini-3.5-flash-lite` default, `gemini-3.8-flash`, `gemini-3.1-flash-lite`, `gemini-4-hydrogen`), **Gnani Evon** (`evon-v3.5`, optional Thinking ON/OFF, persistent TLS reuse), Groq, and OpenRouter. All request bodies build directly in PSRAM (`buildGeminiBodyPsram` / `buildOpenAiBodyPsram`). Includes dedicated **Story Mode** (`12–15` sentences / `550–750` Devanagari chars, `700`-token cap, max 1 continuation, `STORY_MAX_BYTES = 2600`, zero mid/end questions, negation & recitation guards), live time/weather/AQI/reminder context, shared `BASE_PROMPT` + 5 personality deltas + `custom`, and 16-turn PSRAM history + 16-fact NVS diary.
+  - **TTS:** **Gnani Vachana** *(default)* (`timbre-v3.0`, `hi-en` / Devanagari `"tum"` script rule, raw 16 kHz PCM, 13 inline emotion tags, **34 official voices** defaulting to `Shivani`), Fish Audio (`s3-pro-free` / `s3-pro`), Gemini TTS (`gemini-3.8-flash-lite-tts` / `gemini-3.8-flash-tts`), OpenRouter, and Sarvam `bulbul:v3` / `bulbul:v4-flash`. Fallback order: `gnani → fish → gemini → openrouter → sarvam`. Features **shared Gnani STT+TTS socket** (`s_sttTls`), proactive Gnani idle refresh (`> 3000 ms`), 429 busy retry (`600 ms` / `1200 ms`, no 10-min cooldown on busy 429), single-chunk fallback (next chunk retries primary), `countSpeakableLetters()` tiny-chunk guard, lossless `160 B` chunk splitter with `< 40 B` tail merge, and smooth PSRAM async PCM ring cushions (`600 ms` short / `1200 ms` default / `2500 ms` story / `2000 ms` rebuffer / `8.2 s` prefetch threshold).
   - **Fresh/Reset Defaults:** STT `sarvam` (`saaras:v4`), LLM `gemini` (`gemini-3.5-flash-lite`), TTS `gnani` (`timbre-v3.0`, `Shivani`).
   - **Eco Sleep & Fast Reboot:** Manual light sleep and circadian/manual deep sleep require a 2 s touch hold (`TOUCH_SLEEP_WAKE_HOLD_MS`) with LED progress to wake (short taps re-sleep silently). Web Portal restart overlay detects fast reboots via `bootId` + `uptimeMs` in `/status`.
-  - **Integrations:** Persistent NVS reminders (`MAX_REMINDERS = 6`), Tamagotchi meal/petting system, Weather + **AQI service** (`AqiService`, 2 h persistent NVS cache across restarts, AQI-only screen fallback when weather expires), **Games menu & Dino runner** (`src/games/DinoGame.cpp`, `GamesMenu.cpp`), Urdu/Devanagari/Roman emotion triggers (with negation guards), and Laptop Music Relay (`MusicStreamService` + `yt-dlp`→`ffmpeg` pipe bridge with stderr drain, `/ping` check, stall watchdog & 502/504 handling).
-  - **Security & OTA Status:** Web Portal has **no PIN login** (direct LAN/AP access on trusted home networks); write endpoints keep same-origin checks, a per-boot random CSRF token, and per-IP rate limiting. Secrets (API keys and `apPassword`) are masked in `/config`. **Web OTA is currently disabled** (`KIWI_ENABLE_WEB_OTA=0` in [platformio.ini](platformio.ini)) because the active layout is single-app USB (`partitions_usb_4mb.csv`) and `firmware.bin` exceeds the `1,984 KiB` (`2,031,616 B`) dual-OTA slot.
+  - **Integrations:** Persistent NVS reminders (`MAX_REMINDERS = 6`), Tamagotchi meal/petting system (forced `CAMEO_COOKIE` animation on feed), voice brightness command (`5–100%`), PSRAM-backed Weather + **AQI service** (`BoundedPsramStream`, 2 h persistent NVS cache, `OLD` stale badge fallback), **Games menu & Dino runner** (`src/games/DinoGame.cpp`, `GamesMenu.cpp`, Left=UP / Right=DOWN / Centre=Select), Urdu/Devanagari/Roman emotion triggers (with negation guards), and Laptop Music Relay (`MusicStreamService`).
+  - **Vitals Telemetry & Web Portal:** Independent memory meters in `ContextMeter` showing real ESP32-S3 usable **SRAM (`366 KB` / `374,528 B`)**, internal `heap` (`total/free/used/pct/maxBlock/minFree`), `psram`, `flash` (`partitionUsed/partitionTotal/chipTotal`), `chipTempC`, `wifi.pctApprox`, and `latency.measured`. No PIN login (direct LAN/AP access on trusted home networks); write endpoints keep same-origin checks, a per-boot random CSRF token, and per-IP rate limiting. Secrets are masked in `/config`. **Web OTA is currently disabled** (`KIWI_ENABLE_WEB_OTA=0` in [platformio.ini](platformio.ini)).
   - **NVS Partition Note:** Both partition layouts allocate `20 KiB` (`0x5000`) for `nvs` (`0x9000–0xE000`). Combined with `otadata` (`8 KiB`) and flash tail alignment, `~72 KiB` sits around the `0x10000` app boundary; any future layout change should consider growing NVS (e.g. `20 → 36 KiB`), which requires a full flash/re-provisioning decision by the user since changing offsets erases existing NVS/config.
 
 ---
@@ -74,15 +77,20 @@ Defined in [HardwareConfig.h](src/config/HardwareConfig.h):
 
 ---
 
-## Default Touch Controls (`GPIO12`)
+## Touch Controls (Left `GPIO10`, Centre `GPIO12`, Right `GPIO11`)
 
-| Gesture | Action |
+All three sensors support configurable Single/Double/Triple/Hold actions from the Web Portal with per-sensor debounce, mutual exclusion, and neighbor guard.
+
+| Gesture | Default Action |
 | :--- | :--- |
-| Single Tap | Pet bond reaction / dismiss active overlay or speech |
-| Double Tap | 12h Digital Clock screen |
-| Triple Tap | Cycle eye skin (`Kiwi` ↔ `EMO-style`) |
-| Quadruple Tap | Tickle laugh reaction |
-| Hold 1.0 s | Listen (or feed/apologize when hungry/angry) |
+| Left Tap / Right Tap | Look Left / Look Right (Games menu: UP / DOWN) |
+| Left + Right Together | Toggle Mute (RAM-only, top-right indicator) |
+| Left / Right Hold (800 ms) | Volume Down / Volume Up ramp with bottom capsule pill |
+| Centre Single Tap | Pet bond reaction / dismiss active overlay or speech |
+| Centre Double Tap | 12h Digital Clock screen |
+| Centre Triple Tap | Weather screen |
+| Centre Hold 1.5 s | Listen (or feed/apologize when hungry/angry) |
+| 3-Sensor Multi-Pass Swipe | Tickle reaction (non-cancellable once active) |
 | Tap + Hold 5 s (2 s asleep) | Toggle manual sleep |
 | Tap during alarm/reminder | Dismiss alarm |
 

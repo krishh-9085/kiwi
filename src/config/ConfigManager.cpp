@@ -86,11 +86,21 @@ static uint32_t calcConfigCrc() {
       micSlot,
       (int32_t)currentEyeSkin.load(),
       touchDebounceMs,
+      touchLeftDebounceMs,
+      touchRightDebounceMs,
       touchDoubleTapWindowMs,
       (int32_t)touchActTopTap,
       (int32_t)touchActTopDbl,
       (int32_t)touchActTopTpl,
       (int32_t)touchActTopHold,
+      (int32_t)touchActLeftTap,
+      (int32_t)touchActLeftDbl,
+      (int32_t)touchActLeftTpl,
+      (int32_t)touchActLeftHold,
+      (int32_t)touchActRightTap,
+      (int32_t)touchActRightDbl,
+      (int32_t)touchActRightTpl,
+      (int32_t)touchActRightHold,
       faceTweenMs.load(),
       maxChatHistory,
       sttTrailingMs,
@@ -113,7 +123,8 @@ static uint32_t calcConfigCrc() {
                      (uint8_t)touchFeedbackSound,
                      (uint8_t)yawnSound,
                      (uint8_t)reducedMotionEnabled.load(),
-                     (uint8_t)micSlotLocked};
+                     (uint8_t)micSlotLocked,
+                     (uint8_t)gnaniThinking};
   crc = esp_rom_crc32_le(crc, flags, sizeof(flags));
   float flts[] = {ttsPace, wakeWordCutoff, wakeWordGain, sttNoiseK, sttRelK};
   crc = esp_rom_crc32_le(crc, (const uint8_t *)flts, sizeof(flts));
@@ -171,7 +182,7 @@ String normalizeSttProvider(const String &v) {
 
   s.toLowerCase();
 
-  if (s == "groq" || s == "sarvam")
+  if (s == "groq" || s == "sarvam" || s == "gnani")
 
     return s;
 
@@ -200,9 +211,24 @@ String normalizeTtsProvider(const String &v) {
   return "gnani";
 }
 
+// Must match Gnani voices in react_ui/src/components/settings/providers.js
+static const char *const kGnaniVoices[] = {
+    "Anitasingh", "Arko",       "Avinash",    "Chetana",   "Devansh",
+    "Harshad",    "Kalpana",    "Lakshmi",    "Lakshmidevi", "Mahendra",
+    "Manjunath",  "Neelam",     "Nitin",      "Prakash",   "Priyasharm",
+    "Rahulmehta", "Rajeev",     "Rajni",      "Rakesh",    "Rekha",
+    "Riyaa",      "Santosh",    "Shivani",    "Shruthi",   "Shubham",
+    "Sneha",      "Sohini",     "Sunaina",    "Swathi",    "Tarika",
+    "Vasudha",    "Vikramdasu", "Vinod",      "Yashraj"};
+static constexpr size_t kGnaniVoiceCount =
+    sizeof(kGnaniVoices) / sizeof(kGnaniVoices[0]);
+
 bool isValidGnaniVoice(const String &v) {
-  return (v == "Shivani" || v == "Avinash" || v == "Lakshmi" ||
-          v == "Shubham" || v == "Prakash" || v == "Riyaa");
+  for (size_t i = 0; i < kGnaniVoiceCount; i++) {
+    if (v == kGnaniVoices[i])
+      return true;
+  }
+  return false;
 }
 
 String normalizeLlmProvider(const String &v) {
@@ -215,6 +241,8 @@ String normalizeLlmProvider(const String &v) {
     return "openrouter";
   if (s == "groq")
     return "groq";
+  if (s == "gnani" || s == "evon")
+    return "gnani";
   return "gemini";
 }
 
@@ -734,6 +762,7 @@ void loadConfig() {
   reducedMotionEnabled = prefs.getBool("red_mot", false);
   wakeWordEnabled = prefs.getBool("ww_en", true);
   followUpOnQuestion = prefs.getBool("fup_q", true);
+  gnaniThinking = prefs.getBool("gn_think", false);
   wakeWordModel = prefs.getUChar("ww_model", WAKE_WORD_KIWI);
   if (wakeWordModel > WAKE_WORD_HEY_KIWI_2)
     wakeWordModel = WAKE_WORD_KIWI;
@@ -865,7 +894,7 @@ void loadConfig() {
   } else if (savedSkin == 2) {
     Serial.println("[FACE] skin migrated round->kiwi");
     savedSkin = (int)SKIN_KIWI;
-  } else if (savedSkin < 0 || savedSkin >= SKIN_COUNT) {
+  } else if (savedSkin != (int)SKIN_KIWI && savedSkin != (int)SKIN_EMO) {
     Serial.printf("[CONFIG] Legacy/invalid eyeskin %d -> SKIN_KIWI (0)\n",
                   savedSkin);
     savedSkin = (int)SKIN_KIWI;
@@ -885,10 +914,28 @@ void loadConfig() {
       sanitizeUrl(prefs.getString("music_url", ""), "", true, true, "music_url");
 
   touchDebounceMs = prefs.getInt("tch_deb", (int)TOUCH_TOP_MIN_DEBOUNCE_MS);
-  if (touchDebounceMs < (int)TOUCH_TOP_MIN_DEBOUNCE_MS)
-    touchDebounceMs = (int)TOUCH_TOP_MIN_DEBOUNCE_MS;
+  if (touchDebounceMs < (int)TOUCH_DEBOUNCE)
+    touchDebounceMs = (int)TOUCH_DEBOUNCE;
   if (touchDebounceMs > (int)TOUCH_DEBOUNCE_MAX_MS)
     touchDebounceMs = (int)TOUCH_DEBOUNCE_MAX_MS;
+
+  touchLeftDebounceMs =
+      prefs.getInt("tch_deb_l", (int)TOUCH_LEFT_DEFAULT_DEBOUNCE_MS);
+  if (touchLeftDebounceMs < (int)TOUCH_DEBOUNCE)
+    touchLeftDebounceMs = (int)TOUCH_DEBOUNCE;
+  if (touchLeftDebounceMs > (int)TOUCH_DEBOUNCE_MAX_MS)
+    touchLeftDebounceMs = (int)TOUCH_DEBOUNCE_MAX_MS;
+
+  touchRightDebounceMs =
+      prefs.getInt("tch_deb_r", (int)TOUCH_RIGHT_DEFAULT_DEBOUNCE_MS);
+  if (touchRightDebounceMs < (int)TOUCH_DEBOUNCE)
+    touchRightDebounceMs = (int)TOUCH_DEBOUNCE;
+  if (touchRightDebounceMs > (int)TOUCH_DEBOUNCE_MAX_MS)
+    touchRightDebounceMs = (int)TOUCH_DEBOUNCE_MAX_MS;
+
+  touchTopEnabled = true; // Safety: centre is always enabled for wake/power-off
+  touchLeftEnabled = prefs.getBool("tch_en_l", true);
+  touchRightEnabled = prefs.getBool("tch_en_r", true);
 
   touchDoubleTapWindowMs =
       prefs.getInt("tap_win", (int)DEFAULT_DOUBLE_TAP_WINDOW_MS);
@@ -918,6 +965,52 @@ void loadConfig() {
       (TouchAction)prefs.getInt("act_top_hld", (int)TOUCH_ACT_LISTEN);
   if ((int)touchActTopHold < 0 || (int)touchActTopHold >= TOUCH_ACTION_COUNT) {
     touchActTopHold = TOUCH_ACT_LISTEN;
+  }
+  touchActLeftTap =
+      (TouchAction)prefs.getInt("act_left_tap", (int)TOUCH_ACT_VOL_DOWN);
+  if ((int)touchActLeftTap < 0 || (int)touchActLeftTap >= TOUCH_ACTION_COUNT) {
+    touchDebounceMs = (int)TOUCH_TOP_MIN_DEBOUNCE_MS;
+  touchLeftDebounceMs = (int)TOUCH_LEFT_DEFAULT_DEBOUNCE_MS;
+  touchRightDebounceMs = (int)TOUCH_RIGHT_DEFAULT_DEBOUNCE_MS;
+  touchTopEnabled = true;
+  touchLeftEnabled = true;
+  touchRightEnabled = true;
+  touchActLeftTap = TOUCH_ACT_VOL_DOWN;
+  }
+  touchActLeftDbl =
+      (TouchAction)prefs.getInt("act_left_dbl", (int)TOUCH_ACT_NONE);
+  if ((int)touchActLeftDbl < 0 || (int)touchActLeftDbl >= TOUCH_ACTION_COUNT) {
+    touchActLeftDbl = TOUCH_ACT_NONE;
+  }
+  touchActLeftTpl =
+      (TouchAction)prefs.getInt("act_left_tpl", (int)TOUCH_ACT_NONE);
+  if ((int)touchActLeftTpl < 0 || (int)touchActLeftTpl >= TOUCH_ACTION_COUNT) {
+    touchActLeftTpl = TOUCH_ACT_NONE;
+  }
+  touchActLeftHold =
+      (TouchAction)prefs.getInt("act_left_hld", (int)TOUCH_ACT_VOL_DOWN);
+  if ((int)touchActLeftHold < 0 || (int)touchActLeftHold >= TOUCH_ACTION_COUNT) {
+    touchActLeftHold = TOUCH_ACT_VOL_DOWN;
+  }
+  touchActRightTap =
+      (TouchAction)prefs.getInt("act_right_tap", (int)TOUCH_ACT_VOL_UP);
+  if ((int)touchActRightTap < 0 || (int)touchActRightTap >= TOUCH_ACTION_COUNT) {
+    touchActRightTap = TOUCH_ACT_VOL_UP;
+  }
+  touchActRightDbl =
+      (TouchAction)prefs.getInt("act_right_dbl", (int)TOUCH_ACT_NONE);
+  if ((int)touchActRightDbl < 0 || (int)touchActRightDbl >= TOUCH_ACTION_COUNT) {
+    touchActRightDbl = TOUCH_ACT_NONE;
+  }
+  touchActRightTpl =
+      (TouchAction)prefs.getInt("act_right_tpl", (int)TOUCH_ACT_NONE);
+  if ((int)touchActRightTpl < 0 || (int)touchActRightTpl >= TOUCH_ACTION_COUNT) {
+    touchActRightTpl = TOUCH_ACT_NONE;
+  }
+  touchActRightHold =
+      (TouchAction)prefs.getInt("act_right_hld", (int)TOUCH_ACT_VOL_UP);
+  if ((int)touchActRightHold < 0 || (int)touchActRightHold >= TOUCH_ACTION_COUNT) {
+    touchActRightHold = TOUCH_ACT_VOL_UP;
   }
 
   int savedMic = prefs.getInt("micslot", -1);
@@ -1217,6 +1310,8 @@ bool saveConfigImmediate() {
       {"circ_emin", &circadianSleepEndMin},
       {"boredom_mins", &boredomMinutes},
       {"tch_deb", &touchDebounceMs},
+      {"tch_deb_l", &touchLeftDebounceMs},
+      {"tch_deb_r", &touchRightDebounceMs},
       {"tap_win", &touchDoubleTapWindowMs},
       {"chat_hist", &maxChatHistory},
       {"stt_trail_ms", &sttTrailingMs},
@@ -1243,6 +1338,7 @@ bool saveConfigImmediate() {
       {"boredom", &boredomEnabled},
       {"tch_snd", &touchFeedbackSound},
       {"yawn_snd", &yawnSound},
+      {"gn_think", &gnaniThinking},
   };
   for (size_t i = 0; i < sizeof(kBoolFields) / sizeof(kBoolFields[0]); i++) {
     nvsSyncU8(h, kBoolFields[i].key, (*kBoolFields[i].val) ? 1 : 0, ok,
@@ -1300,6 +1396,16 @@ bool saveConfigImmediate() {
   nvsSyncI32(h, "act_top_dbl", (int32_t)touchActTopDbl, ok, wroteAny);
   nvsSyncI32(h, "act_top_tpl", (int32_t)touchActTopTpl, ok, wroteAny);
   nvsSyncI32(h, "act_top_hld", (int32_t)touchActTopHold, ok, wroteAny);
+  nvsSyncU8(h, "tch_en_l", touchLeftEnabled ? 1 : 0, ok, wroteAny);
+  nvsSyncU8(h, "tch_en_r", touchRightEnabled ? 1 : 0, ok, wroteAny);
+  nvsSyncI32(h, "act_left_tap", (int32_t)touchActLeftTap, ok, wroteAny);
+  nvsSyncI32(h, "act_left_dbl", (int32_t)touchActLeftDbl, ok, wroteAny);
+  nvsSyncI32(h, "act_left_tpl", (int32_t)touchActLeftTpl, ok, wroteAny);
+  nvsSyncI32(h, "act_left_hld", (int32_t)touchActLeftHold, ok, wroteAny);
+  nvsSyncI32(h, "act_right_tap", (int32_t)touchActRightTap, ok, wroteAny);
+  nvsSyncI32(h, "act_right_dbl", (int32_t)touchActRightDbl, ok, wroteAny);
+  nvsSyncI32(h, "act_right_tpl", (int32_t)touchActRightTpl, ok, wroteAny);
+  nvsSyncI32(h, "act_right_hld", (int32_t)touchActRightHold, ok, wroteAny);
   nvsSyncI32(h, "face_tween", (int32_t)faceTweenMs.load(), ok, wroteAny);
   nvsSyncStr(h, "ap_pass", apPasswordBuf, ok, wroteAny);
 
@@ -1407,6 +1513,7 @@ void clearConfig() {
   fishKey = "";
   gnaniApiKey = "";
   gnaniVoice = "Shivani";
+  gnaniThinking = false;
   geminiTtsEndpoint = DEFAULT_GEMINI_TTS_URL;
   geminiTtsModel = DEFAULT_GEMINI_TTS_MODEL;
   geminiTtsVoice = DEFAULT_GEMINI_TTS_VOICE;
@@ -1423,6 +1530,21 @@ void clearConfig() {
   weatherLat = "28.6139";
   weatherLon = "77.2090";
   musicBridgeUrl = "";
+
+  touchDebounceMs = (int)TOUCH_TOP_MIN_DEBOUNCE_MS;
+  touchLeftDebounceMs = (int)TOUCH_LEFT_DEFAULT_DEBOUNCE_MS;
+  touchRightDebounceMs = (int)TOUCH_RIGHT_DEFAULT_DEBOUNCE_MS;
+  touchTopEnabled = true;
+  touchLeftEnabled = true;
+  touchRightEnabled = true;
+  touchActLeftTap = TOUCH_ACT_VOL_DOWN;
+  touchActLeftDbl = TOUCH_ACT_NONE;
+  touchActLeftTpl = TOUCH_ACT_NONE;
+  touchActLeftHold = TOUCH_ACT_VOL_DOWN;
+  touchActRightTap = TOUCH_ACT_VOL_UP;
+  touchActRightDbl = TOUCH_ACT_NONE;
+  touchActRightTpl = TOUCH_ACT_NONE;
+  touchActRightHold = TOUCH_ACT_VOL_UP;
 
   invalidateWeatherCache();
   invalidateAqiCache();

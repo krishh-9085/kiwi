@@ -13,6 +13,7 @@ enum AqiBand : uint8_t {
 };
 
 bool hasValidAqiData();
+bool hasDisplayAqiData();
 bool shouldRefreshAqi(uint32_t maxAgeMs = 1800000UL);
 void invalidateAqiCache();
 void loadAqiCacheFromNvs();

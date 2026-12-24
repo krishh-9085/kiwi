@@ -8,7 +8,9 @@ struct SttCfg {
   String url;
   String key;
   String model;
-  bool sarvam;
+  String provider; // "sarvam", "groq", "gnani"
+  bool sarvam = false;
+  bool isGnani() const { return provider == "gnani"; }
 };
 
 enum ToneShape : uint8_t {
@@ -92,10 +94,12 @@ enum TouchAction {
   TOUCH_ACT_DISMISS,
   TOUCH_ACT_NONE,
   TOUCH_ACT_CAMEO,
-  TOUCH_ACT_GAMES
+  TOUCH_ACT_GAMES,
+  TOUCH_ACT_LOOK_LEFT,
+  TOUCH_ACT_LOOK_RIGHT
 };
-#define TOUCH_ACTION_COUNT 12
-static_assert((int)TOUCH_ACT_GAMES + 1 == TOUCH_ACTION_COUNT,
+#define TOUCH_ACTION_COUNT 14
+static_assert((int)TOUCH_ACT_LOOK_RIGHT + 1 == TOUCH_ACTION_COUNT,
               "TOUCH_ACTION_COUNT mismatch");
 
 enum Emotion {
@@ -174,8 +178,41 @@ static_assert((int)THINK_PUZZLED + 1 == THINK_MOOD_COUNT,
 enum Flourish { FL_NONE, FL_HEART, FL_SPARKLE, FL_NOTE, FL_MOON, FL_STAR };
 
 enum EyeSkin : uint8_t {
-  SKIN_KIWI = 0,          // Kiwi (Flagship Cute Desk Buddy) - Default #1
-  SKIN_EMO = 1            // EMO-style (#2, Large rounded-rectangular eyes, no pupils)
+  SKIN_KIWI = 0, // Kiwi (Flagship Cute Desk Buddy) - Default #1
+  SKIN_EMO = 1   // EMO-style (#2, Large rounded-rectangular eyes, no pupils)
 };
 #define SKIN_COUNT 2
 static_assert((int)SKIN_EMO + 1 == SKIN_COUNT, "SKIN_COUNT mismatch");
+
+inline EyeSkin nextEyeSkin(EyeSkin s) {
+  switch (s) {
+  case SKIN_KIWI:
+    return SKIN_EMO;
+  case SKIN_EMO:
+    return SKIN_KIWI;
+  default:
+    return SKIN_KIWI;
+  }
+}
+
+inline const char *eyeSkinId(EyeSkin s) {
+  switch (s) {
+  case SKIN_KIWI:
+    return "kiwi";
+  case SKIN_EMO:
+    return "emo";
+  default:
+    return "kiwi";
+  }
+}
+
+inline const char *eyeSkinLabel(EyeSkin s) {
+  switch (s) {
+  case SKIN_KIWI:
+    return "Kiwi";
+  case SKIN_EMO:
+    return "EMO Style";
+  default:
+    return "Kiwi";
+  }
+}

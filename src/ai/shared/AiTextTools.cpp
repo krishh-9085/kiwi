@@ -28,6 +28,47 @@ int utf8CharLen(unsigned char c) {
   return 1;
 }
 
+int countSpeakableLetters(const String &s) {
+  int count = 0;
+  bool inBracket = false;
+  bool inAngle = false;
+  const size_t n = s.length();
+  for (size_t i = 0; i < n; ) {
+    uint8_t c = (uint8_t)s[i];
+    if (c == '[') { inBracket = true; i++; continue; }
+    if (c == ']' && inBracket) { inBracket = false; i++; continue; }
+    if (c == '<') { inAngle = true; i++; continue; }
+    if (c == '>' && inAngle) { inAngle = false; i++; continue; }
+    if (inBracket || inAngle) { i++; continue; }
+    if (c < 0x80) {
+      if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+          (c >= '0' && c <= '9')) {
+        count++;
+      }
+      i++;
+      continue;
+    }
+    int cl = utf8CharLen(c);
+    if (cl == 3 && i + 2 < n && c == 0xE0) {
+      uint8_t b1 = (uint8_t)s[i + 1];
+      uint8_t b2 = (uint8_t)s[i + 2];
+      // Devanagari block U+0900..U+097F excluding danda (U+0964) & double danda (U+0965)
+      if ((b1 >= 0xA4 && b1 <= 0xA5) &&
+          !(b1 == 0xA5 && (b2 == 0xA4 || b2 == 0xA5))) {
+        count++;
+      }
+    } else if (cl == 2 && i + 1 < n && (c >= 0xD8 && c <= 0xDB)) {
+      // Urdu/Arabic letters excluding full stop (DB 94) & question mark (D8 9F)
+      uint8_t b1 = (uint8_t)s[i + 1];
+      if (!((c == 0xDB && b1 == 0x94) || (c == 0xD8 && b1 == 0x9F))) {
+        count++;
+      }
+    }
+    i += (cl > 0) ? (size_t)cl : 1;
+  }
+  return count;
+}
+
 String utf8Truncate(const String &s, int maxChars) {
   int n = 0;
   size_t i = 0;
@@ -1129,12 +1170,16 @@ bool nextSpeechChunk(const String &s, size_t &offset, int maxChars,
 }
 
 bool nextSentenceSpeechChunk(const String &s, size_t &offset,
-                             bool isFirstChunk, String &outChunk) {
+                             bool isFirstChunk, String &outChunk,
+                             bool longMode) {
   static constexpr int kTtsHardCapChars = 300;
   static constexpr int kFirstChunkMaxChars = 180;
   static constexpr int kNormChunkMaxChars = 260;
   static constexpr int kTinySentenceChars = 30;
   static constexpr int kTinyMergeMaxChars = 240;
+  static constexpr int kLongHardCapChars = 220;
+  static constexpr int kLongNormChunkMaxChars = 200;
+  static constexpr int kLongTinyMergeMaxChars = 200;
 
   const size_t len = s.length();
   while (offset < len &&
@@ -1147,9 +1192,12 @@ bool nextSentenceSpeechChunk(const String &s, size_t &offset,
     return false;
   }
 
+  const int hardCap = longMode ? kLongHardCapChars : kTtsHardCapChars;
+  const int mergeCap = longMode ? kLongTinyMergeMaxChars : kTinyMergeMaxChars;
   const int maxChars =
-      isFirstChunk ? kFirstChunkMaxChars : kNormChunkMaxChars;
-  const int safeMax = (maxChars > kTtsHardCapChars) ? kTtsHardCapChars : maxChars;
+      isFirstChunk ? kFirstChunkMaxChars
+                   : (longMode ? kLongNormChunkMaxChars : kNormChunkMaxChars);
+  const int safeMax = (maxChars > hardCap) ? hardCap : maxChars;
 
   auto findFirstSentenceEnd = [&](size_t from, int limitChars,
                                   size_t &outEnd) -> bool {
@@ -1230,10 +1278,10 @@ bool nextSentenceSpeechChunk(const String &s, size_t &offset,
       if (nextStart >= len)
         break;
       size_t nextEnd = 0;
-      if (!findFirstSentenceEnd(nextStart, kTinyMergeMaxChars, nextEnd)) {
+      if (!findFirstSentenceEnd(nextStart, mergeCap, nextEnd)) {
         break;
       }
-      if ((int)(nextEnd - start) > kTinyMergeMaxChars) {
+      if ((int)(nextEnd - start) > mergeCap) {
         break;
       }
       sentEnd = nextEnd;
@@ -1242,9 +1290,9 @@ bool nextSentenceSpeechChunk(const String &s, size_t &offset,
     }
     outChunk = cand;
     offset = sentEnd;
-    if ((int)outChunk.length() > kTtsHardCapChars) {
+    if ((int)outChunk.length() > hardCap) {
       size_t tmpOff = start;
-      return nextSpeechChunk(s, tmpOff, kTtsHardCapChars, outChunk) &&
+      return nextSpeechChunk(s, tmpOff, hardCap, outChunk) &&
              ((offset = tmpOff), true);
     }
     return outChunk.length() > 0 || offset < len;

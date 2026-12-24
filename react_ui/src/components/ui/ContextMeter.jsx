@@ -32,6 +32,7 @@ export default function ContextMeter({
   unit = 'tokens',
   formatValue = defaultFormat,
   overlay = false,
+  independent = false,
   className = '',
   style
 } = {}) {
@@ -51,22 +52,30 @@ export default function ContextMeter({
     color: item.color ?? palette[i % palette.length]
   }));
 
+  const clampPct = v => (Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : 0);
+
   let total = 0;
-  const ends = data.map(item => {
+  const ends = independent ? [] : data.map(item => {
     total += item.tokens;
     return total / max;
   });
 
   const current = hover >= 0 ? hover : focused >= 0 ? focused : pinned;
   const chosen = data[current];
+  const primary = independent ? data[0] : null;
+  const activeIndependent = independent ? (chosen ?? primary) : null;
 
   const percentage = value => {
     const pct = Math.round((value / max) * 100);
     return pct > 999 ? '999%+' : `${pct}%`;
   };
 
-  const over = total > max;
-  const pctText = percentage(chosen?.tokens ?? total);
+  const primaryPct = independent ? clampPct(primary?.barPct) : 0;
+  const activeIndPct = independent ? clampPct(activeIndependent?.barPct) : 0;
+  const over = independent ? false : (total > max);
+  const pctText = independent
+    ? (activeIndependent ? `${activeIndPct}%` : '--')
+    : percentage(chosen?.tokens ?? total);
   const timeMs = Math.max(0, duration);
 
   const reset = () => {
@@ -85,9 +94,21 @@ export default function ContextMeter({
 
   const unitSuffix = unit ? ` ${unit}` : '';
   const headline = chosen?.label ?? title;
-  const caption = chosen
-    ? (chosen.sublabel ?? `${formatValue(chosen.tokens)}${unitSuffix}`)
-    : `${formatValue(total)} / ${formatValue(max)}${unitSuffix}`;
+  const caption = independent
+    ? (chosen
+      ? (chosen.sublabel ?? '--')
+      : (primary ? `${primary.label} ${formatValue(primary.tokens)} / ${formatValue(max)}${unitSuffix}` : '--'))
+    : (chosen
+      ? (chosen.sublabel ?? `${formatValue(chosen.tokens)}${unitSuffix}`)
+      : `${formatValue(total)} / ${formatValue(max)}${unitSuffix}`);
+  const ariaLabel = independent
+    ? (primary
+      ? `${title}, ${primary.label} ${formatValue(primary.tokens)} of ${formatValue(max)}${unitSuffix} used (${primaryPct}%)`
+      : title)
+    : `${title}, ${formatValue(total)} of ${formatValue(max)}${unitSuffix} used${over ? ', over limit' : ''}`;
+  const compactText = independent
+    ? (primary ? `${primaryPct}% used` : '--')
+    : `${percentage(total)} used`;
 
   const strokeWidth = Math.min(5, 138 / count);
 
@@ -119,7 +140,7 @@ export default function ContextMeter({
           aria-expanded={open}
           aria-controls={id}
           onClick={toggle}
-          aria-label={`${title}, ${formatValue(total)} of ${formatValue(max)}${unitSuffix} used${over ? ', over limit' : ''}`}
+          aria-label={ariaLabel}
         >
           <span
             className="context-meter__dial"
@@ -127,10 +148,21 @@ export default function ContextMeter({
           >
             <svg viewBox="0 0 80 80" width="100%" height="100%">
               {Array.from({ length: count }, (_, i) => {
-                const owner = ends.findIndex(end => end > (i + 0.5) / count);
-                const segment = data[owner];
-                const lit = Boolean(chosen && owner === current);
-                const dimmed = Boolean(chosen && !lit);
+                let tickColor = 'var(--cm-empty)';
+                let lit = false;
+                let dimmed = false;
+                if (independent) {
+                  const fillFrac = activeIndPct / 100;
+                  const active = (i + 0.5) / count <= fillFrac;
+                  tickColor = active ? (activeIndependent?.color ?? 'var(--cm-empty)') : 'var(--cm-empty)';
+                  lit = Boolean(chosen && active);
+                } else {
+                  const owner = ends.findIndex(end => end > (i + 0.5) / count);
+                  const segment = data[owner];
+                  lit = Boolean(chosen && owner === current);
+                  dimmed = Boolean(chosen && !lit);
+                  tickColor = segment?.color ?? 'var(--cm-empty)';
+                }
                 const y2 = lit ? 15 : open ? 12 : 14;
                 const delayMs = lit ? Math.round((timeMs * 0.18 * i) / count) : 0;
                 return (
@@ -141,7 +173,7 @@ export default function ContextMeter({
                       y1="3"
                       x2="40"
                       y2={y2}
-                      stroke={segment?.color ?? 'var(--cm-empty)'}
+                      stroke={tickColor}
                       strokeWidth={strokeWidth}
                       strokeLinecap="round"
                       style={{
@@ -170,7 +202,7 @@ export default function ContextMeter({
               className="context-meter__name context-meter__compact"
               style={{ color: over ? 'var(--cm-alert)' : undefined }}
             >
-              {percentage(total)} used
+              {compactText}
             </span>
           </span>
 
@@ -261,7 +293,7 @@ export default function ContextMeter({
                 );
               })}
 
-              {(!data.length || showRemaining || over) && (
+              {!independent && (!data.length || showRemaining || over) && (
                 <div
                   className="context-meter__remaining"
                   onPointerEnter={() => setHover(-1)}

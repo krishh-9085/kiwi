@@ -49,28 +49,46 @@ String sttMakeBoundary() {
 // ============================================================
 // SPEECH-TO-TEXT (STT)
 // ============================================================
-static SttCfg resolveSttByProvider(bool useGroq) {
+static const char *gnaniSttLangCode() {
+  if (sttLang == "hi")
+    return "hi-IN,en-IN";
+  if (sttLang == "en")
+    return "en-IN,hi-IN";
+  return "indic-auto";
+}
+
+static SttCfg resolveSttByProvider(const String &prov) {
   SttCfg c;
-  if (useGroq) {
+  if (prov == "groq") {
     c.url = groqSttEndpoint;
     c.key = groqSttKey;
     c.model = groqSttModel;
+    c.provider = "groq";
+    c.sarvam = false;
+  } else if (prov == "gnani") {
+    c.url = "https://api.vachana.ai/stt/v3";
+    c.key = gnaniApiKey;
+    c.model = "prisma-v3.0";
+    c.provider = "gnani";
     c.sarvam = false;
   } else {
     c.url = sttEndpoint;
     c.key = sttKey;
     c.model = sttModel;
+    c.provider = "sarvam";
     c.sarvam = true;
   }
   return c;
 }
 
 SttCfg resolveStt() {
-  if (sttProvider != "groq" && sttProvider != "sarvam") {
+  if (sttProvider != "groq" && sttProvider != "sarvam" &&
+      sttProvider != "gnani") {
     Serial.printf("[STT] WARN: unknown provider '%s', falling back to sarvam\n",
                   sttProvider.c_str());
+    return resolveSttByProvider("sarvam");
   }
-  return resolveSttByProvider(sttProvider == "groq");
+  return resolveSttByProvider(sttProvider);
 }
 
 static String sanitizeMultipartField(String v, const String &boundary) {
@@ -85,7 +103,11 @@ static String sanitizeMultipartField(String v, const String &boundary) {
 
 bool sttResolveAlternate(const SttCfg &primary, SttCfg &altOut,
                                 String &altHost, String &altPath) {
-  altOut = resolveSttByProvider(primary.sarvam);
+  if (primary.isGnani()) {
+    altOut = resolveSttByProvider("groq");
+  } else {
+    altOut = resolveSttByProvider(primary.sarvam ? "groq" : "sarvam");
+  }
   if (!altOut.key.length())
     return false;
   return parseUrl(altOut.url, altHost, altPath);
@@ -94,15 +116,40 @@ bool sttResolveAlternate(const SttCfg &primary, SttCfg &altOut,
 void sttBuildMultipartParts(const SttCfg &cfg, const String &boundary,
                                    String &part1, String &part2,
                                    String &ending) {
+  const char *fileField = cfg.isGnani() ? "audio_file" : "file";
   part1 = "--" + boundary +
           "\r\n"
-          "Content-Disposition: form-data; name=\"file\"; "
+          "Content-Disposition: form-data; name=\"" +
+          String(fileField) +
+          "\"; "
           "filename=\"audio.wav\"\r\n"
           "Content-Type: audio/wav\r\n\r\n";
 
   part2 = "";
   part2.reserve(384);
-  if (cfg.sarvam) {
+  if (cfg.isGnani()) {
+    const char *langCode = gnaniSttLangCode();
+    String safeModel = sanitizeMultipartField(cfg.model, boundary);
+    if (!safeModel.length())
+      safeModel = "prisma-v3.0";
+    Serial.printf("[STT/Gnani] lang_code=%s model=%s format=codemix\n",
+                  langCode, safeModel.c_str());
+    part2 = "\r\n--" + boundary +
+            "\r\n"
+            "Content-Disposition: form-data; name=\"model\"\r\n\r\n" +
+            safeModel +
+            "\r\n--" + boundary +
+            "\r\n"
+            "Content-Disposition: form-data; name=\"language_code\"\r\n\r\n" +
+            String(langCode) +
+            "\r\n--" + boundary +
+            "\r\n"
+            "Content-Disposition: form-data; name=\"format\"\r\n\r\ncodemix"
+            "\r\n--" + boundary +
+            "\r\n"
+            "Content-Disposition: form-data; name=\"keyterms\"\r\n\r\n"
+            "[\"Kiwi\",\"Krishna\"]\r\n";
+  } else if (cfg.sarvam) {
     String sarvamLang = sarvamSttLangCode();
     String safeModel = sanitizeMultipartField(cfg.model, boundary);
     part2 = "\r\n--" + boundary +
@@ -205,6 +252,7 @@ int sttReadHttpResponse(WiFiClientSecure &client, const char *logTag,
         break;
       responseOut.concat((const char *)tmp, nr);
       readStart = millis();
+      lastProgressAt = readStart;
     }
     if (hdrEndIdx < 0) {
       hdrEndIdx = responseOut.indexOf("\r\n\r\n");
@@ -400,19 +448,10 @@ int sttReadHttpResponse(WiFiClientSecure &client, const char *logTag,
   return statusCode;
 }
 
-int sttUploadReplay(const SttCfg &cfg, const String &host,
-                           const String &path, const int16_t *pcm,
-                           size_t count, String &responseOut,
-                           String &retryAfterOut) {
-  if (!ensureDns(host))
-    return 0;
-  WiFiClientSecure fbClient;
-  fbClient.setCACert(kiwiRootCasForHost(host.c_str()));
-  fbClient.setTimeout(8000);
-  fbClient.setHandshakeTimeout(8);
-  if (!tlsConnect(fbClient, host, "STT-FB"))
-    return 0;
-
+static bool sttSendReplayPayload(WiFiClientSecure &client, const SttCfg &cfg,
+                                 const String &host, const String &path,
+                                 const int16_t *pcm, size_t count,
+                                 bool keepAlive) {
   const String boundary = sttMakeBoundary();
   String part1, part2, ending;
   sttBuildMultipartParts(cfg, boundary, part1, part2, ending);
@@ -421,49 +460,157 @@ int sttUploadReplay(const SttCfg &cfg, const String &host,
 
   String reqHdr;
   reqHdr.reserve(320);
+  String authHdr = cfg.isGnani()
+                       ? ("X-API-Key-ID: " + cfg.key + "\r\n")
+                       : (cfg.sarvam ? ("api-subscription-key: " + cfg.key + "\r\n")
+                                     : ("Authorization: Bearer " + cfg.key + "\r\n"));
   reqHdr = "POST " + path + " HTTP/1.1\r\n" +
            "Host: " + host + "\r\n" +
-           (cfg.sarvam ? ("api-subscription-key: " + cfg.key + "\r\n")
-                       : ("Authorization: Bearer " + cfg.key + "\r\n")) +
+           authHdr +
            "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n" +
            "Content-Length: " + String((unsigned long)totalLen) + "\r\n" +
-           "Connection: close\r\n\r\n";
+           "Connection: " + String(keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
 
-  if (!clientWriteAll(fbClient, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) ||
-      !clientWriteAll(fbClient, (const uint8_t *)part1.c_str(), part1.length())) {
-    fbClient.stop();
-    return 0;
+  if (!clientWriteAll(client, (const uint8_t *)reqHdr.c_str(), reqHdr.length()) ||
+      !clientWriteAll(client, (const uint8_t *)part1.c_str(), part1.length())) {
+    return false;
   }
 
   uint8_t wav[44];
   makeWavHeader(wav, (uint32_t)pcmBytes);
-  if (!clientWriteAll(fbClient, wav, 44)) {
-    fbClient.stop();
-    return 0;
+  if (!clientWriteAll(client, wav, 44)) {
+    return false;
   }
 
   const uint8_t *rawBytes = (const uint8_t *)pcm;
   size_t off = 0;
   while (off < pcmBytes) {
-    if (cancelRequest) {
-      fbClient.stop();
-      return -2;
-    }
+    if (cancelRequest)
+      return false;
     size_t chunk = min((size_t)2048, pcmBytes - off);
-    if (!clientWriteAll(fbClient, rawBytes + off, chunk)) {
-      fbClient.stop();
-      return 0;
+    if (!clientWriteAll(client, rawBytes + off, chunk)) {
+      return false;
     }
     off += chunk;
     serviceUi();
   }
 
-  if (!clientWriteAll(fbClient, (const uint8_t *)part2.c_str(), part2.length()) ||
-      !clientWriteAll(fbClient, (const uint8_t *)ending.c_str(), ending.length())) {
+  if (!clientWriteAll(client, (const uint8_t *)part2.c_str(), part2.length()) ||
+      !clientWriteAll(client, (const uint8_t *)ending.c_str(), ending.length())) {
+    return false;
+  }
+  client.flush();
+  return true;
+}
+
+int sttUploadReplay(const SttCfg &cfg, const String &host,
+                    const String &path, const int16_t *pcm,
+                    size_t count, String &responseOut,
+                    String &retryAfterOut) {
+  static constexpr uint32_t kSttReplayReuseWindowMs = 45000UL;
+  // Primary Gnani reuses warm s_sttTls under lock with keep-alive; fallback stays fresh + Connection: close
+  if (cfg.isGnani()) {
+    SemaphoreHandle_t mux = getSttTlsMux();
+    if (mux && xSemaphoreTake(mux, pdMS_TO_TICKS(1500)) == pdTRUE) {
+      bool reused = false;
+      uint32_t idleMs = 0;
+      uint32_t connectMs = 0;
+      uint32_t now = millis();
+      if (s_sttTls.host == host && s_sttTls.client.connected() &&
+          s_sttTls.client.available() == 0 &&
+          (uint32_t)(now - s_sttTls.lastUsedAt) < kSttReplayReuseWindowMs) {
+        reused = true;
+        idleMs = (uint32_t)(now - s_sttTls.lastUsedAt);
+      } else {
+        s_sttTls.reset();
+        if (!ensureDns(host)) {
+          xSemaphoreGive(mux);
+          return 0;
+        }
+        s_sttTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
+        s_sttTls.client.setTimeout(8000);
+        s_sttTls.client.setHandshakeTimeout(8);
+        s_sttTls.client.setNoDelay(true);
+        uint32_t t0 = millis();
+        if (!tlsConnect(s_sttTls.client, host, "STT")) {
+          s_sttTls.reset();
+          xSemaphoreGive(mux);
+          return 0;
+        }
+        connectMs = millis() - t0;
+        s_sttTls.host = host;
+      }
+      Serial.printf("[STT] tls reused=%d connect=%lums idle=%lums\n",
+                    reused ? 1 : 0, (unsigned long)connectMs,
+                    (unsigned long)idleMs);
+
+      bool sent = sttSendReplayPayload(s_sttTls.client, cfg, host, path, pcm, count, true);
+      int status = 0;
+      bool keptAlive = false;
+      if (sent) {
+        status = sttReadHttpResponse(s_sttTls.client, "STT", responseOut,
+                                     retryAfterOut, true, &keptAlive,
+                                     reused ? 4000UL : 12000UL);
+      }
+      if (keptAlive && status == 200 && !cancelRequest) {
+        s_sttTls.lastUsedAt = millis();
+      } else {
+        s_sttTls.reset();
+      }
+
+      // If reused socket dropped silently, retry ONCE on fresh TLS
+      if (reused && (!sent || status == 0) && !cancelRequest) {
+        Serial.println("[STT] Warm socket dropped -> retrying fresh TLS");
+        if (ensureDns(host)) {
+          s_sttTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
+          s_sttTls.client.setTimeout(8000);
+          s_sttTls.client.setHandshakeTimeout(8);
+          s_sttTls.client.setNoDelay(true);
+          uint32_t t0 = millis();
+          if (tlsConnect(s_sttTls.client, host, "STT")) {
+            connectMs = millis() - t0;
+            s_sttTls.host = host;
+            Serial.printf("[STT] tls reused=0 connect=%lums idle=0ms\n",
+                          (unsigned long)connectMs);
+            if (sttSendReplayPayload(s_sttTls.client, cfg, host, path, pcm, count, true)) {
+              keptAlive = false;
+              status = sttReadHttpResponse(s_sttTls.client, "STT", responseOut,
+                                           retryAfterOut, true, &keptAlive, 12000UL);
+              if (keptAlive && status == 200 && !cancelRequest) {
+                s_sttTls.lastUsedAt = millis();
+              } else {
+                s_sttTls.reset();
+              }
+            } else {
+              s_sttTls.reset();
+              status = 0;
+            }
+          } else {
+            s_sttTls.reset();
+          }
+        }
+      }
+      xSemaphoreGive(mux);
+      return status;
+    }
+  }
+
+  // Fallback / non-Gnani providers: always fresh TLS + Connection: close
+  if (!ensureDns(host))
+    return 0;
+  WiFiClientSecure fbClient;
+  fbClient.setCACert(kiwiRootCasForHost(host.c_str()));
+  fbClient.setTimeout(8000);
+  fbClient.setHandshakeTimeout(8);
+  uint32_t t0 = millis();
+  if (!tlsConnect(fbClient, host, "STT-FB"))
+    return 0;
+  Serial.printf("[STT] tls reused=0 connect=%lums idle=0ms\n",
+                (unsigned long)(millis() - t0));
+  if (!sttSendReplayPayload(fbClient, cfg, host, path, pcm, count, false)) {
     fbClient.stop();
     return 0;
   }
-  fbClient.flush();
   return sttReadHttpResponse(fbClient, "STT-FB", responseOut, retryAfterOut);
 }
 

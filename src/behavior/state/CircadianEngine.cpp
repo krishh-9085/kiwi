@@ -1,4 +1,5 @@
 #include "behavior/state/CircadianEngine.h"
+#include "ai/stt/AiSttService.h"
 #include "ai/llm/AiLlmService.h"
 #include "ai/tts/AiTtsService.h"
 #include "games/GamesMenu.h"
@@ -29,6 +30,7 @@ uint32_t getSleepLightExitAt() {
 static void closeIdleVoiceSocketsForSleep() {
   closeIdleGeminiTls();
   closeIdleTtsTls();
+  closeIdleSttTls();
 }
 
 void sleepLightModeEnter(const char *reason) {

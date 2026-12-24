@@ -18,6 +18,15 @@
 #ifndef KIWI_BG_FETCH_MIN_MAXBLK
 #define KIWI_BG_FETCH_MIN_MAXBLK 14000UL // background fetch only, unchanged value
 #endif
+#ifndef KIWI_BG_FETCH_PSRAM_MIN_FREE
+#define KIWI_BG_FETCH_PSRAM_MIN_FREE 16000UL // idle PSRAM-backed weather/AQI free-heap floor
+#endif
+#ifndef KIWI_BG_FETCH_PSRAM_MIN_MAXBLK
+#define KIWI_BG_FETCH_PSRAM_MIN_MAXBLK 7000UL // idle PSRAM-backed weather/AQI maxblk floor
+#endif
+#ifndef KIWI_BG_FETCH_MIN_PSRAM_FREE
+#define KIWI_BG_FETCH_MIN_PSRAM_FREE 65536UL
+#endif
 #ifndef KIWI_TTS_FIRST_CHUNK_CHARS
 #define KIWI_TTS_FIRST_CHUNK_CHARS 100
 #endif
@@ -96,6 +105,7 @@ extern String groqKey;
 extern String openrouterEndpoint;
 extern String openrouterModel;
 extern String openrouterKey;
+extern bool gnaniThinking;
 
 extern String ttsProvider;
 extern String ttsEndpoint;

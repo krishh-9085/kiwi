@@ -146,10 +146,10 @@ static void testHoldToSleepArmAfterSingleTap() {
   touchGestureStep(st, makeInput(true, 1300 + 6000), out);
   CHECK(out.event == GESTURE_NONE);
 
-  // Release at 6000 ms ([5000, 8000)) -> GESTURE_HOLD_SLEEP_TOGGLE
+  // Release at 6000 ms ([5000, 8000)) -> power-off-only flow cancels cleanly
   touchGestureStep(st, makeInput(false, 1300 + 6000), out);
   touchGestureStep(st, makeInput(false, 1300 + 6070), out);
-  CHECK(out.event == GESTURE_HOLD_SLEEP_TOGGLE);
+  CHECK(out.event == GESTURE_RELEASE && out.sleepHoldCancelled);
   std::printf("[PASS] testHoldToSleepArmAfterSingleTap\n");
 }
 
@@ -317,6 +317,113 @@ static void testTableDrivenEdgeCases() {
   std::printf("[PASS] hold_repeat\n");
 }
 
+static void testBusyShortPressGate() {
+  // (a) Busy press 185 ms -> ignored, no dismiss, tap count unchanged
+  {
+    TouchGestureState st;
+    TouchGestureOutput out;
+    TouchGestureInput in = makeInput(true, 1000, false, false, true);
+    touchGestureStep(st, in, out);
+    in.nowMs = 1070;
+    touchGestureStep(st, in, out);
+    CHECK(out.event == GESTURE_PRESS);
+    in.raw = false;
+    in.nowMs = 1185;
+    touchGestureStep(st, in, out);
+    in.nowMs = 1255;
+    touchGestureStep(st, in, out);
+    CHECK(out.event == GESTURE_NONE && out.ignoredBusyShortPress);
+    CHECK(st.tapCount == 0);
+  }
+  // (b) Busy press 202 ms -> ignored, no dismiss
+  {
+    TouchGestureState st;
+    TouchGestureOutput out;
+    TouchGestureInput in = makeInput(true, 2000, false, false, true);
+    touchGestureStep(st, in, out);
+    in.nowMs = 2070;
+    touchGestureStep(st, in, out);
+    CHECK(out.event == GESTURE_PRESS);
+    in.raw = false;
+    in.nowMs = 2202;
+    touchGestureStep(st, in, out);
+    in.nowMs = 2272;
+    touchGestureStep(st, in, out);
+    CHECK(out.event == GESTURE_NONE && out.ignoredBusyShortPress);
+    CHECK(st.tapCount == 0);
+  }
+  // (c) Busy press held to 300 ms -> dismiss fires once at threshold; release at 500 ms -> no further event
+  {
+    TouchGestureState st;
+    TouchGestureOutput out;
+    TouchGestureInput in = makeInput(true, 3000, false, false, true);
+    touchGestureStep(st, in, out);
+    in.nowMs = 3070;
+    touchGestureStep(st, in, out);
+    CHECK(out.event == GESTURE_PRESS);
+    in.nowMs = 3299;
+    touchGestureStep(st, in, out);
+    CHECK(out.event == GESTURE_NONE);
+    in.nowMs = 3300;
+    touchGestureStep(st, in, out);
+    CHECK(out.event == GESTURE_BARGE_IN_OR_BUSY_TAP);
+    in.raw = false;
+    in.nowMs = 3500;
+    touchGestureStep(st, in, out);
+    in.nowMs = 3570;
+    touchGestureStep(st, in, out);
+    CHECK(out.event == GESTURE_NONE && !out.ignoredBusyShortPress);
+  }
+  // (d) Idle press 117 ms -> normal tap unchanged
+  {
+    TouchGestureState st;
+    TouchGestureOutput out;
+    CHECK(stepTap(st, 4000, 4117) == GESTURE_RELEASE);
+    touchGestureStep(st, makeInput(false, 4700), out);
+    CHECK(out.event == GESTURE_SINGLE_TAP);
+  }
+  // (e) Alarm-ringing press 117 ms -> dismiss still fires immediately
+  {
+    TouchGestureState st;
+    TouchGestureOutput out;
+    TouchGestureInput in = makeInput(true, 5000, false, false, true);
+    in.isAlarmRinging = true;
+    touchGestureStep(st, in, out);
+    in.nowMs = 5070;
+    touchGestureStep(st, in, out);
+    CHECK(out.event == GESTURE_PRESS);
+    in.raw = false;
+    in.nowMs = 5117;
+    touchGestureStep(st, in, out);
+    in.nowMs = 5187;
+    touchGestureStep(st, in, out);
+    CHECK(out.event == GESTURE_BARGE_IN_OR_BUSY_TAP);
+  }
+  // (f) Busy press starts, turn ends at 150 ms, release at 200 ms -> still ignored (latched), no idle tap
+  {
+    TouchGestureState st;
+    TouchGestureOutput out;
+    TouchGestureInput in = makeInput(true, 6000, false, false, true);
+    touchGestureStep(st, in, out);
+    in.nowMs = 6070;
+    touchGestureStep(st, in, out);
+    CHECK(out.event == GESTURE_PRESS);
+    in.isBusyOrOutputting = false;
+    in.nowMs = 6150;
+    touchGestureStep(st, in, out);
+    CHECK(out.event == GESTURE_NONE);
+    in.raw = false;
+    in.nowMs = 6200;
+    touchGestureStep(st, in, out);
+    in.nowMs = 6270;
+    touchGestureStep(st, in, out);
+    CHECK(out.event == GESTURE_NONE && out.ignoredBusyShortPress);
+    touchGestureStep(st, makeInput(false, 6900), out);
+    CHECK(out.event == GESTURE_NONE);
+  }
+  std::printf("[PASS] testBusyShortPressGate\n");
+}
+
 int main() {
   testDebounceGlitchRejection();
   testSingleTapAndReleaseAfterWindow();
@@ -328,6 +435,7 @@ int main() {
   testHoldToPowerOffAndRelease();
   testPlainHold8sAndBusyBlocked();
   testTableDrivenEdgeCases();
+  testBusyShortPressGate();
   std::printf("ALL TOUCH_GESTURE_SIM TESTS PASSED!\n");
   return 0;
 }

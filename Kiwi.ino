@@ -98,6 +98,10 @@ static void initBootDiagnostics() {
   greetingCaptureBootRtcStage();
   bootResetReason = resetReasonName(esp_reset_reason());
   Serial.printf("[BOOT] Reset reason: %s\n", bootResetReason.c_str());
+  if (esp_reset_reason() == ESP_RST_BROWNOUT) {
+    audioSetBrownoutGainCap(true);
+    Serial.println("[BOOT] Brownout reset: speaker gain capped at 60% for this boot");
+  }
   Serial.printf("[BOOT] Previous greeting stage: %s reset=%s\n",
                 greetingGetPreviousRtcStageName(), bootResetReason.c_str());
 }
@@ -293,6 +297,19 @@ void setup() {
 
   lastUserInteractionAt = millis();
   initCore1Watchdog();
+  xTaskCreatePinnedToCore(
+      [](void *) {
+        for (;;) {
+          vTaskDelay(pdMS_TO_TICKS(1000));
+          if (busyProcessing && !otaInProgress &&
+              (uint32_t)(millis() - lastProgressAt) >= 45000UL) {
+            Serial.println("[WATCHDOG] No progress for 45s; cancelling stuck turn");
+            cancelRequest = true;
+            lastProgressAt = millis();
+          }
+        }
+      },
+      "turn_wdt_mon", 3072, nullptr, 1, nullptr, 1);
 #if BOOT_TIMING_LOG
   Serial.printf("[BOOT_T] setup_exit t=%lu ms\n",
                 (unsigned long)(millis() - bootSetupEnterAt));
@@ -870,6 +887,7 @@ void loop() {
               setEmotion(EMOTION_IDLE);
             }
           }
+          bool shouldPrewarmAfterTurn = false;
           if (!bargeInListen) {
             uint32_t spkWaitStart = millis();
             while ((ttsIsAsyncActive() || !spkIsOwnerNone()) &&
@@ -880,15 +898,39 @@ void loop() {
             if (!ttsIsAsyncActive() && !spkIsOwnerNone()) {
               spkEndSpeech();
             }
+            uint32_t endFree = ESP.getFreeHeap();
             uint32_t endMaxBlk = ESP.getMaxAllocHeap();
+            resetSttPrewarmSkipLog();
             if (endMaxBlk < KIWI_VOICE_MIN_MAXBLK) {
-              closeFishTlsIfLowHeap();
-              uint32_t afterFishMaxBlk = ESP.getMaxAllocHeap();
-              if (afterFishMaxBlk < KIWI_VOICE_MIN_MAXBLK) {
-                closeIdleGeminiTls();
+              // Eviction order: other-provider idle sockets first, shared Gnani socket last
+              closeIdleTtsTls();
+              releaseLlmTurnBuffers();
+              bool closedGem = false;
+              if (ESP.getMaxAllocHeap() < KIWI_VOICE_MIN_MAXBLK) {
+                closedGem = closeIdleGeminiTls();
+              }
+              bool closedStt = false;
+              if (ESP.getMaxAllocHeap() < KIWI_VOICE_MIN_MAXBLK) {
+                closedStt = closeIdleSttTls();
+              } else if (isSttTlsWarm()) {
+                Serial.println("[HEAP] Recovery kept warm shared/STT TLS");
+              }
+              uint32_t postMaxBlk = ESP.getMaxAllocHeap();
+              Serial.printf("[HEAP] Recovery ran (closedStt=%d closedGemini=%d free=%lu->%lu maxblk=%lu->%lu)\n",
+                            closedStt ? 1 : 0, closedGem ? 1 : 0,
+                            (unsigned long)endFree, (unsigned long)ESP.getFreeHeap(),
+                            (unsigned long)endMaxBlk, (unsigned long)postMaxBlk);
+              if (!isSleepLightActive()) {
+                if (postMaxBlk >= KIWI_VOICE_MIN_MAXBLK) {
+                  shouldPrewarmAfterTurn = true;
+                } else {
+                  Serial.printf("[HEAP] Post-recovery prewarm skipped (maxblk=%lu < %lu)\n",
+                                (unsigned long)postMaxBlk,
+                                (unsigned long)KIWI_VOICE_MIN_MAXBLK);
+                }
               }
             } else if (!isSleepLightActive()) {
-              prewarmVoiceTlsSequentialAsync();
+              shouldPrewarmAfterTurn = true;
             }
             wakeWordSuppressUntil(millis() + 400UL);
           }
@@ -896,8 +938,40 @@ void loop() {
           Serial.printf("[HEAP] Turn end: free=%lu maxblk=%lu\n",
                         (unsigned long)ESP.getFreeHeap(),
                         (unsigned long)ESP.getMaxAllocHeap());
+          {
+            if (sttProvider == "gnani" && ttsProvider == "gnani") {
+              int wShared = isSttTlsWarm() ? 1 : 0;
+              int wLlm = isGeminiTlsWarm() ? 1 : 0;
+              int wTotal = wShared + wLlm;
+              Serial.printf("[HEAP] Resting: free=%lu maxblk=%lu warm_shared=%d warm_llm=%d (~%dKB TLS)\n",
+                            (unsigned long)ESP.getFreeHeap(),
+                            (unsigned long)ESP.getMaxAllocHeap(),
+                            wShared, wLlm, wTotal * 6);
+            } else {
+              int wStt = isSttTlsWarm() ? 1 : 0;
+              int wTts = isSelectedTtsTlsWarm() ? 1 : 0;
+              int wGem = isGeminiTlsWarm() ? 1 : 0;
+              int wTotal = wStt + wTts + wGem;
+              Serial.printf("[HEAP] Resting: free=%lu maxblk=%lu warm_stt=%d warm_tts=%d warm_gem=%d (~%dKB TLS)\n",
+                            (unsigned long)ESP.getFreeHeap(),
+                            (unsigned long)ESP.getMaxAllocHeap(),
+                            wStt, wTts, wGem, wTotal * 6);
+            }
+          }
+          {
+            static bool s_loopStackLogged = false;
+            if (!s_loopStackLogged) {
+              s_loopStackLogged = true;
+              Serial.printf("[STACK] loop free=%u of %u\n",
+                            (unsigned)(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t)),
+                            (unsigned)ARDUINO_LOOP_STACK_SIZE);
+            }
+          }
           resyncTouch();
           busyProcessing.store(false, std::memory_order_release);
+          if (shouldPrewarmAfterTurn) {
+            prewarmVoiceTlsSequentialAsync();
+          }
         };
         endTurnCleanup(cancelRequest, startRecording);
       }
@@ -962,17 +1036,23 @@ void loop() {
           !ttsIsAsyncActive() && !isLlmStreamActive() &&
           (s_lastHeapRecoverAt == 0 || (uint32_t)(hNow - s_lastHeapRecoverAt) >= 30000UL)) {
         s_lastHeapRecoverAt = hNow;
-        closeFishTlsIfLowHeap();
+        uint32_t beforeFree = freeH;
+        uint32_t beforeMaxBlk = maxAlloc;
+        closeIdleTtsTls();
+        releaseLlmTurnBuffers();
         bool closedGem = false;
         if (ESP.getMaxAllocHeap() < KIWI_VOICE_MIN_MAXBLK) {
           closedGem = closeIdleGeminiTls();
         }
 #if !defined(KIWI_DISABLE_SERIAL_LOGS) || !KIWI_DISABLE_SERIAL_LOGS
-        Serial.printf("[HEAP] Recovery ran (closedGemini=%d free=%u maxblk=%u)\n",
-                      closedGem ? 1 : 0, (unsigned)ESP.getFreeHeap(),
-                      (unsigned)ESP.getMaxAllocHeap());
+        Serial.printf("[HEAP] Recovery ran (closedGemini=%d free=%u->%u maxblk=%u->%u)\n",
+                      closedGem ? 1 : 0,
+                      (unsigned)beforeFree, (unsigned)ESP.getFreeHeap(),
+                      (unsigned)beforeMaxBlk, (unsigned)ESP.getMaxAllocHeap());
 #else
         (void)closedGem;
+        (void)beforeFree;
+        (void)beforeMaxBlk;
 #endif
       }
     } else {

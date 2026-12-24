@@ -1,5 +1,6 @@
 #include "commands/actions/ActionExecutor.h"
 #include "ai/shared/AiService.h"
+#include "ai/tts/AiTtsService.h"
 #include "behavior/interaction/InteractionManager.h"
 #include "behavior/state/CircadianEngine.h"
 #include "commands/actions/ReminderService.h"
@@ -32,12 +33,12 @@ static constexpr size_t kMaxBannerChars = 120;
 static constexpr int kMaxActionsPerTurn = 12;
 
 static String sanitizeActionText(const String &raw, size_t maxLen) {
-  // F89: drop ASCII control chars first, then truncate strictly on a UTF-8 char boundary
+  // F89: drop ASCII control chars and brackets first, then truncate strictly on a UTF-8 char boundary
   String cleaned;
   cleaned.reserve(raw.length());
   for (size_t i = 0; i < raw.length(); i++) {
     uint8_t c = (uint8_t)raw[i];
-    if (c < 0x20 || c == 0x7F)
+    if (c < 0x20 || c == 0x7F || c == '[' || c == ']')
       continue;
     cleaned += (char)c;
   }
@@ -45,6 +46,80 @@ static String sanitizeActionText(const String &raw, size_t maxLen) {
   String out = utf8Truncate(cleaned, maxLen);
   out.trim();
   return out;
+}
+
+static bool isQuoteCharAt(const String &text, int idx, bool isBefore) {
+  if (idx < 0 || idx >= (int)text.length())
+    return false;
+  uint8_t c = (uint8_t)text[idx];
+  if (c == '"' || c == '\'' || c == '`')
+    return true;
+  if (isBefore) {
+    // Curly opening quotes U+201C “ (E2 80 9C) or U+2018 ‘ (E2 80 98)
+    if (idx >= 2 && (uint8_t)text[idx - 2] == 0xE2 &&
+        (uint8_t)text[idx - 1] == 0x80 && (c == 0x9C || c == 0x98)) {
+      return true;
+    }
+  } else {
+    // Curly closing quotes U+201D ” (E2 80 9D) or U+2019 ’ (E2 80 99)
+    if (idx + 2 < (int)text.length() && c == 0xE2 &&
+        (uint8_t)text[idx + 1] == 0x80 &&
+        ((uint8_t)text[idx + 2] == 0x9D || (uint8_t)text[idx + 2] == 0x99)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isQuotedActionTag(const String &text, int tagStart, int tagEnd) {
+  int before = tagStart - 1;
+  while (before >= 0 && text[before] == ' ')
+    before--;
+  if (isQuoteCharAt(text, before, true))
+    return true;
+  int after = tagEnd + 1;
+  while (after < (int)text.length() && text[after] == ' ')
+    after++;
+  if (isQuoteCharAt(text, after, false))
+    return true;
+  return false;
+}
+
+static String canonicalActionType(const String &actionType) {
+  if (actionType == "lights" || actionType == "neopixel" ||
+      actionType == "led" || actionType == "rgb")
+    return "light";
+  if (actionType == "countdown" || actionType == "alarm")
+    return "timer";
+  if (actionType == "remind")
+    return "reminder";
+  if (actionType == "eyes" || actionType == "theme")
+    return "skin";
+  if (actionType == "face" || actionType == "mood")
+    return "emotion";
+  if (actionType == "night")
+    return "sleep";
+  if (actionType == "morning")
+    return "wake";
+  if (actionType == "song" || actionType == "play_music")
+    return "music";
+  if (actionType == "forecast")
+    return "weather";
+  if (actionType == "clock")
+    return "time";
+  if (actionType == "sfx")
+    return "sound";
+  if (actionType == "shinchan" || actionType == "balle")
+    return "dance";
+  if (actionType == "persona" || actionType == "vibe")
+    return "personality";
+  if (actionType == "reset_chat" || actionType == "clear_chat")
+    return "new_topic";
+  if (actionType == "banner" || actionType == "text")
+    return "marquee";
+  if (actionType == "vol" || actionType == "soundlevel")
+    return "volume";
+  return actionType;
 }
 
 static bool parseStrictActionInt(const String &raw, long &outVal,
@@ -92,6 +167,14 @@ static uint32_t robotTimerRingingStartMs = 0;
 static uint32_t robotTimerLastAlertMs = 0;
 static uint16_t robotTimerAlertCount = 0;
 
+static bool s_timerAlarmPending = false;
+static bool s_timerPendingEnteredLogged = false;
+static bool s_timerPending120sLogged = false;
+static uint32_t s_timerPendingSinceMs = 0;
+static String s_timerPendingLabel = "";
+static bool s_timerPendingIsHindi = false;
+static int s_timerPendingCount = 0;
+
 static void syncSoonestTimerState() {
   uint32_t now = millis();
   int bestIdx = -1;
@@ -109,7 +192,7 @@ static void syncSoonestTimerState() {
     robotTimerActive = true;
     robotTimerEndMs = s_timers[bestIdx].endMs;
     robotTimerTotalSec = s_timers[bestIdx].totalSec;
-    if (!robotTimerRinging) {
+    if (!robotTimerRinging && !s_timerAlarmPending) {
       robotTimerLabel = s_timers[bestIdx].label;
       robotTimerIsHindi = s_timers[bestIdx].isHindi;
     }
@@ -157,6 +240,22 @@ std::atomic<bool> timerAlarmCancel{false};
 // Item 0 (F65 gap): track whether the timer alarm itself owns busyProcessing
 static bool s_timerOwnsBusy = false;
 
+static bool isConversationBusyForTimer() {
+  return (busyProcessing.load(std::memory_order_acquire) && !s_timerOwnsBusy) ||
+         startRecording || isSpeechPlaying() || ttsIsAsyncActive() ||
+         isReminderRinging();
+}
+
+static void clearPendingTimerState() {
+  s_timerAlarmPending = false;
+  s_timerPendingEnteredLogged = false;
+  s_timerPending120sLogged = false;
+  s_timerPendingSinceMs = 0;
+  s_timerPendingLabel = "";
+  s_timerPendingIsHindi = false;
+  s_timerPendingCount = 0;
+}
+
 static void releaseTimerOwnedBusy() {
   if (s_timerOwnsBusy) {
     s_timerOwnsBusy = false;
@@ -165,16 +264,22 @@ static void releaseTimerOwnedBusy() {
 }
 
 void stopRobotTimerAlarm() {
-  if (robotTimerRinging) {
+  if (robotTimerRinging || s_timerAlarmPending) {
+    bool wasPendingOnly = (s_timerAlarmPending && !robotTimerRinging);
+    clearPendingTimerState();
     robotTimerRinging = false;
     timerAlarmCancel.store(true, std::memory_order_release);
-    spkEndSpeech();
-    releaseTimerOwnedBusy();
-    Serial.println("[TIMER] Alarm stopped by hold / command");
+    if (!wasPendingOnly) {
+      spkEndSpeech();
+      releaseTimerOwnedBusy();
+      soundPetSparkle();
+      setEmotion(EMOTION_IDLE);
+      returnIdleAt = 0;
+    }
+    Serial.println(wasPendingOnly
+                       ? "[TIMER] Pending alarm dismissed before ringing"
+                       : "[TIMER] Alarm stopped by hold / command");
     addTerminalLog("[TIMER] Alarm stopped");
-    soundPetSparkle();
-    setEmotion(EMOTION_IDLE);
-    returnIdleAt = 0;
     syncSoonestTimerState();
   }
 }
@@ -342,45 +447,81 @@ bool startRobotTimer(uint32_t seconds, const String &label, bool isHindi) {
 }
 
 void checkRobotTimer() {
-  if (!robotTimerActive && !robotTimerRinging)
+  if (!robotTimerActive && !s_timerAlarmPending && !robotTimerRinging)
     return;
 
   uint32_t now = millis();
 
-  // F65: 1. Combine all simultaneously expired timers into ONE ringing announcement
+  // F65: 1. Collect newly expired timer slots into pending state (combine simultaneously expired)
   if (robotTimerActive && !robotTimerRinging) {
-    String combinedLbl = "";
-    bool anyHi = false;
-    int expCount = 0;
+    bool newlyExpired = false;
     for (int i = 0; i < kMaxTimers; i++) {
       if (s_timers[i].active && (int32_t)(now - s_timers[i].endMs) >= 0) {
         s_timers[i].active = false;
-        if (combinedLbl.length() > 0)
-          combinedLbl += " and ";
-        combinedLbl += s_timers[i].label;
+        if (s_timerPendingLabel.length() > 0)
+          s_timerPendingLabel += " and ";
+        s_timerPendingLabel += s_timers[i].label;
         if (s_timers[i].isHindi)
-          anyHi = true;
-        expCount++;
+          s_timerPendingIsHindi = true;
+        s_timerPendingCount++;
+        newlyExpired = true;
       }
     }
-    if (expCount > 0) {
-      sleepLightModeExit("timer");
-      robotTimerRinging = true;
-      robotTimerLabel = combinedLbl;
-      robotTimerIsHindi = anyHi;
-      robotTimerRingingStartMs = now;
-      robotTimerLastAlertMs = 0; // Trigger first ring immediately
-      robotTimerAlertCount = 0;
-      // Claim busyProcessing only if free so we never clobber another turn's ownership
-      bool expectedBusy = false;
-      if (busyProcessing.compare_exchange_strong(expectedBusy, true,
-                                                 std::memory_order_acq_rel)) {
-        s_timerOwnsBusy = true;
+    if (newlyExpired) {
+      if (!s_timerAlarmPending) {
+        s_timerAlarmPending = true;
+        s_timerPendingSinceMs = now;
+        s_timerPendingEnteredLogged = false;
+        s_timerPending120sLogged = false;
       }
-      Serial.printf("[TIMER] %d timer(s) expired! Ringing alarm for '%s'...\n",
-                    expCount, robotTimerLabel.c_str());
-      addTerminalLog("[TIMER] Alarm ringing: " + robotTimerLabel);
+      syncSoonestTimerState();
     }
+  }
+
+  // Defer ringing while a conversation turn or reminder alarm is active
+  if (s_timerAlarmPending && !robotTimerRinging) {
+    if (isConversationBusyForTimer()) {
+      if (!s_timerPendingEnteredLogged) {
+        s_timerPendingEnteredLogged = true;
+        Serial.printf(
+            "[TIMER] Expired during conversation; alarm pending (count=%d, label='%s')\n",
+            s_timerPendingCount, s_timerPendingLabel.c_str());
+      }
+      if (!s_timerPending120sLogged &&
+          (uint32_t)(now - s_timerPendingSinceMs) >= 120000UL) {
+        s_timerPending120sLogged = true;
+        Serial.println("[TIMER] Alarm still pending after 120s");
+      }
+      return;
+    }
+
+    uint32_t waitedMs = (uint32_t)(now - s_timerPendingSinceMs);
+    String combinedLbl = s_timerPendingLabel;
+    bool anyHi = s_timerPendingIsHindi;
+    int expCount = s_timerPendingCount;
+    bool wasLoggedPending = s_timerPendingEnteredLogged;
+    clearPendingTimerState();
+
+    sleepLightModeExit("timer");
+    robotTimerRinging = true;
+    robotTimerLabel = combinedLbl;
+    robotTimerIsHindi = anyHi;
+    robotTimerRingingStartMs = now;
+    robotTimerLastAlertMs = 0; // Trigger first ring immediately
+    robotTimerAlertCount = 0;
+    // Claim busyProcessing only if free so we never clobber another turn's ownership
+    bool expectedBusy = false;
+    if (busyProcessing.compare_exchange_strong(expectedBusy, true,
+                                               std::memory_order_acq_rel)) {
+      s_timerOwnsBusy = true;
+    }
+    if (wasLoggedPending) {
+      Serial.printf("[TIMER] Alarm ringing after wait %lums\n",
+                    (unsigned long)waitedMs);
+    }
+    Serial.printf("[TIMER] %d timer(s) expired! Ringing alarm for '%s'...\n",
+                  expCount, robotTimerLabel.c_str());
+    addTerminalLog("[TIMER] Alarm ringing: " + robotTimerLabel);
     syncSoonestTimerState();
   }
 
@@ -480,8 +621,9 @@ bool setEyeSkinByName(const String &nameIn) {
   if (n == "next" || n == "cycle" || n == "change" || n == "अगला" ||
       n == "बदलो") {
     FaceStateGuard guard;
-    currentEyeSkin =
-        (EyeSkin)(((uint8_t)currentEyeSkin.load() + 1) % SKIN_COUNT);
+    if (!guard.locked())
+      return false;
+    currentEyeSkin = nextEyeSkin(currentEyeSkin.load());
     return true;
   }
 
@@ -820,23 +962,19 @@ bool executeRobotAction(const String &actionCmd, ActionSource src,
   Serial.printf("[ACTION] Dispatching (src=%d): type='%s' param='%s'\n",
                 (int)src, actionType.c_str(), param.c_str());
 
-  if (src == ACT_SRC_USER_VOICE && hasNegationIntent(qLow)) {
+  if (src == ACT_SRC_USER_VOICE &&
+      (hasNegationIntent(qLow) || isQuestionFormQuery(rawUtterance, qLow))) {
+    String canonType = canonicalActionType(actionType);
     String pLow = param;
     pLow.toLowerCase();
-    bool isGuarded =
-        (actionType == "sleep" || actionType == "night" ||
-         actionType == "volume" ||
-         actionType == "vol" || actionType == "soundlevel" ||
-         actionType == "light" || actionType == "led" || actionType == "rgb" ||
-         actionType == "music" || actionType == "song" ||
-         actionType == "play_music" ||
-         ((actionType == "timer" || actionType == "reminder") &&
-          !pLow.startsWith("cancel") && !pLow.startsWith("stop") &&
-          !pLow.startsWith("clear") && !pLow.startsWith("list")));
-    if (isGuarded) {
+    bool isSafeCancelException =
+        ((canonType == "timer" || canonType == "reminder") &&
+         (pLow.startsWith("cancel") || pLow.startsWith("stop") ||
+          pLow.startsWith("clear") || pLow.startsWith("list")));
+    if (!isSafeCancelException) {
       Serial.printf("[ACTION] blocked by negation/question: %s\n",
-                    actionType.c_str());
-      addTerminalLog("[ACTION] blocked by negation/question: " + actionType);
+                    canonType.c_str());
+      addTerminalLog("[ACTION] blocked by negation/question: " + canonType);
       return false;
     }
   }
@@ -908,7 +1046,8 @@ bool executeRobotAction(const String &actionCmd, ActionSource src,
     if (pLow == "cancel" || pLow == "stop" || pLow == "off" ||
         pLow == "dismiss" || pLow.startsWith("cancel ") ||
         pLow.startsWith("stop ")) {
-      if (src == ACT_SRC_USER_VOICE && hasNegationIntent(qLow)) {
+      if (src == ACT_SRC_USER_VOICE &&
+          (hasNegationIntent(qLow) || isQuestionFormQuery(rawUtterance, qLow))) {
         addTerminalLog("[ACTION] Blocked negated/question timer cancel");
         return false;
       }
@@ -948,7 +1087,8 @@ bool executeRobotAction(const String &actionCmd, ActionSource src,
     if (pLow == "cancel" || pLow == "stop" || pLow == "clear" ||
         pLow == "dismiss" || pLow.startsWith("cancel ") ||
         pLow.startsWith("stop ")) {
-      if (src == ACT_SRC_USER_VOICE && hasNegationIntent(qLow)) {
+      if (src == ACT_SRC_USER_VOICE &&
+          (hasNegationIntent(qLow) || isQuestionFormQuery(rawUtterance, qLow))) {
         addTerminalLog("[ACTION] Blocked negated/question reminder cancel");
         return false;
       }
@@ -1203,6 +1343,13 @@ int parseAndExecuteActions(String &text, bool expressiveOnly, ActionSource src,
     int end = text.indexOf(']', start);
     if (end < 0)
       break;
+
+    if (isQuotedActionTag(text, start, end)) {
+      String qTag = text.substring(start, end + 1);
+      Serial.printf("[ACTION] Skipped quoted action tag: %s\n", qTag.c_str());
+      text.remove(start, (end - start) + 1);
+      continue;
+    }
 
     if (tagsProcessed < kMaxActionsPerTurn) {
       int k = start + 1;

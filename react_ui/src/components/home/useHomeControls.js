@@ -11,7 +11,7 @@ function readStoredVol() {
   }
 }
 
-export function useHomeControls(status, config, connected, isListeningProp, onMicToggle, onTriggerAction, onToast) {
+export function useHomeControls(status, config, connected, isListeningProp, onMicToggle, onTriggerAction, onToast, onRefresh) {
   const serverVol = status?.volume != null
     ? Math.round(status.volume / 5) * 5
     : (config?.volume != null ? Math.round(config.volume / 5) * 5 : 70)

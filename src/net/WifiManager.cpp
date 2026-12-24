@@ -1,9 +1,12 @@
 #include "net/WifiManager.h"
+#include "ai/shared/AiTransport.h"
 #include "ai/llm/AiLlmService.h"
+#include "ai/stt/AiSttService.h"
 #include "ai/tts/AiTtsService.h"
 #include <Preferences.h>
 #include "behavior/interaction/OfflineBrain.h"
 #include "behavior/state/CircadianEngine.h"
+#include "config/AiConfig.h"
 #include "config/BehaviorConfig.h"
 #include "config/NetworkConfig.h"
 #include "config/ConfigManager.h"
@@ -211,6 +214,9 @@ bool isWifiConnecting() {
   return true;
 }
 
+static uint8_t s_bootBgPhase = 0; // 0=weather, 1=aqi, 2=prewarm, 3=done
+static uint32_t s_bootBgDeferUntil = 0;
+
 void finalizeWifiConnected() {
   saveLastGoodWifiSsid(WiFi.SSID());
   wifiConnecting = false;
@@ -227,16 +233,16 @@ void finalizeWifiConnected() {
   resetWeatherRetryState();
   if (shouldRefreshWeather(1800000UL)) {
     setWeatherBootFetchPending(true);
-    Serial.println("[WEATHER] Boot fetch scheduled");
+    Serial.println("[WEATHER] Boot fetch scheduled (after greeting)");
   } else {
     setWeatherBootFetchPending(false);
     Serial.println("[WEATHER] Boot fetch skipped (fresh cache <30m)");
   }
-  if (shouldRefreshAqi(1800000UL) && !isAqiFetchRunning()) {
-    fetchAqiAsync();
-    Serial.println("[AQI] Boot fetch scheduled");
-  }
-  prewarmVoiceTlsSequentialAsync();
+  s_bootBgPhase = 0;
+  s_bootBgDeferUntil = 0;
+  Serial.printf("[BOOT] heap stage=wifi free=%lu maxblk=%lu\n",
+                (unsigned long)ESP.getFreeHeap(),
+                (unsigned long)ESP.getMaxAllocHeap());
   Serial.printf("[WIFI] Connected! IP: %s\n",
                 WiFi.localIP().toString().c_str());
 }
@@ -329,46 +335,158 @@ void maintainWiFi() {
     }
     static uint32_t lastWeatherAttempt = 0;
     static uint32_t s_lastBootWeatherAttempt = 0;
+    static uint8_t s_bootPhaseDefers = 0;
+    static bool s_preferAqiNext = false;
     uint32_t nowMs = millis();
     extern bool isBootGreetingPending();
-    // Boot weather fetch: runs once after greeting finishes (ignores 60s sleep-wake cooldown).
-    if (isWeatherBootFetchPending()) {
-      if (hasValidWeatherData() || nowMs >= 300000UL) {
-        setWeatherBootFetchPending(false);
-      } else if (bootCompleted && !busyProcessing && !startRecording &&
-                 !isSpeechPlaying() && !isBootGreetingPending() &&
-                 !isSleepLightActive() &&
-                 (s_lastBootWeatherAttempt == 0 ||
-                  (uint32_t)(nowMs - s_lastBootWeatherAttempt) >= 3000UL)) {
-        s_lastBootWeatherAttempt = nowMs;
-        if (fetchWeatherAsync()) {
-          lastWeatherAttempt = nowMs;
+    // Boot background sequence (strictly one at a time after greeting):
+    // weather -> wait -> aqi -> wait -> sequential prewarm.
+    if (s_bootBgPhase < 3 && bootCompleted && !busyProcessing &&
+        !startRecording && !isSpeechPlaying() && !isBootGreetingPending() &&
+        !isSleepLightActive()) {
+      bool deferActive = (s_bootBgDeferUntil != 0 &&
+                          (int32_t)(nowMs - s_bootBgDeferUntil) < 0);
+      if (!deferActive) {
+        uint32_t curMaxBlk = ESP.getMaxAllocHeap();
+        if (s_bootBgPhase == 0) {
+          if (isWeatherFetchRunning()) {
+            // Wait for running weather fetch to finish before starting AQI
+          } else if (isWeatherBootFetchPending()) {
+            if (hasValidWeatherData() || s_bootPhaseDefers >= 3 || nowMs >= 300000UL) {
+              setWeatherBootFetchPending(false);
+              s_bootPhaseDefers = 0;
+              s_bootBgPhase = 1;
+            } else if (!hasBgFetchHeap(32000)) {
+              s_bootPhaseDefers++;
+              Serial.printf("[BOOT] stage=weather deferred %u/3 (free=%lu maxblk=%lu)\n",
+                            (unsigned)s_bootPhaseDefers,
+                            (unsigned long)ESP.getFreeHeap(),
+                            (unsigned long)curMaxBlk);
+              s_bootBgDeferUntil = nowMs + 30000UL;
+            } else if (s_lastBootWeatherAttempt == 0 ||
+                       (uint32_t)(nowMs - s_lastBootWeatherAttempt) >= 3000UL) {
+              s_lastBootWeatherAttempt = nowMs;
+              Serial.printf("[BOOT] stage=weather free=%lu maxblk=%lu\n",
+                            (unsigned long)ESP.getFreeHeap(),
+                            (unsigned long)curMaxBlk);
+              if (fetchWeatherAsync()) {
+                lastWeatherAttempt = nowMs;
+                s_bootPhaseDefers = 0;
+              } else {
+                s_bootPhaseDefers++;
+                s_bootBgDeferUntil = nowMs + 30000UL;
+              }
+            }
+          } else {
+            s_bootPhaseDefers = 0;
+            s_bootBgPhase = 1;
+          }
+        } else if (s_bootBgPhase == 1) {
+          if (isAqiFetchRunning()) {
+            // Wait for running AQI fetch to finish before prewarm
+          } else if (shouldRefreshAqi(1800000UL)) {
+            if (s_bootPhaseDefers >= 3) {
+              s_bootPhaseDefers = 0;
+              s_bootBgPhase = 2;
+            } else if (!hasBgFetchHeap(32000)) {
+              s_bootPhaseDefers++;
+              Serial.printf("[BOOT] stage=aqi deferred %u/3 (free=%lu maxblk=%lu)\n",
+                            (unsigned)s_bootPhaseDefers,
+                            (unsigned long)ESP.getFreeHeap(),
+                            (unsigned long)curMaxBlk);
+              s_bootBgDeferUntil = nowMs + 30000UL;
+            } else {
+              Serial.printf("[BOOT] stage=aqi free=%lu maxblk=%lu\n",
+                            (unsigned long)ESP.getFreeHeap(),
+                            (unsigned long)curMaxBlk);
+              if (!fetchAqiAsync()) {
+                s_bootPhaseDefers++;
+                s_bootBgDeferUntil = nowMs + 30000UL;
+              } else {
+                s_bootPhaseDefers = 0;
+              }
+              s_bootBgPhase = 2;
+            }
+          } else {
+            s_bootPhaseDefers = 0;
+            s_bootBgPhase = 2;
+          }
+        } else if (s_bootBgPhase == 2) {
+          if (isAqiFetchRunning() || isWeatherFetchRunning()) {
+            // Wait for background fetch before prewarming voice TLS
+          } else {
+            if (curMaxBlk >= KIWI_VOICE_MIN_MAXBLK) {
+              Serial.printf("[BOOT] stage=prewarm free=%lu maxblk=%lu\n",
+                            (unsigned long)ESP.getFreeHeap(),
+                            (unsigned long)curMaxBlk);
+              prewarmVoiceTlsSequentialAsync();
+            } else {
+              Serial.printf("[BOOT] stage=prewarm skipped (maxblk=%lu < %lu)\n",
+                            (unsigned long)curMaxBlk,
+                            (unsigned long)KIWI_VOICE_MIN_MAXBLK);
+            }
+            Serial.printf("[BOOT] heap stage=bg_done free=%lu maxblk=%lu\n",
+                          (unsigned long)ESP.getFreeHeap(),
+                          (unsigned long)ESP.getMaxAllocHeap());
+            {
+              if (sttProvider == "gnani" && ttsProvider == "gnani") {
+                int wShared = isSttTlsWarm() ? 1 : 0;
+                int wLlm = isGeminiTlsWarm() ? 1 : 0;
+                int wTotal = wShared + wLlm;
+                Serial.printf("[HEAP] Resting: free=%lu maxblk=%lu warm_shared=%d warm_llm=%d (~%dKB TLS)\n",
+                              (unsigned long)ESP.getFreeHeap(),
+                              (unsigned long)ESP.getMaxAllocHeap(),
+                              wShared, wLlm, wTotal * 6);
+              } else {
+                int wStt = isSttTlsWarm() ? 1 : 0;
+                int wTts = isSelectedTtsTlsWarm() ? 1 : 0;
+                int wGem = isGeminiTlsWarm() ? 1 : 0;
+                int wTotal = wStt + wTts + wGem;
+                Serial.printf("[HEAP] Resting: free=%lu maxblk=%lu warm_stt=%d warm_tts=%d warm_gem=%d (~%dKB TLS)\n",
+                              (unsigned long)ESP.getFreeHeap(),
+                              (unsigned long)ESP.getMaxAllocHeap(),
+                              wStt, wTts, wGem, wTotal * 6);
+              }
+            }
+            s_bootBgPhase = 3;
+          }
         }
       }
     }
     uint32_t wakeExitAt = getSleepLightExitAt();
     bool wakeCooldownDone =
         (wakeExitAt == 0) || ((uint32_t)(nowMs - wakeExitAt) >= 60000UL);
-    if (bootCompleted && !busyProcessing && !startRecording &&
-        !isSpeechPlaying() && !isBootGreetingPending() &&
+    if (s_bootBgPhase >= 3 && bootCompleted && !busyProcessing &&
+        !startRecording && !isSpeechPlaying() && !isBootGreetingPending() &&
         !isSleepLightActive() && wakeCooldownDone && nowMs > 8000) {
       uint32_t weatherRetryMs = showWeatherScreen ? 10000UL : 60000UL;
       if (lastWeatherAttempt == 0 ||
           (uint32_t)(nowMs - lastWeatherAttempt) > weatherRetryMs) {
-        bool startedAny = false;
-        bool needWeather = shouldRefreshWeather(30UL * 60UL * 1000UL);
-        if (needWeather) {
-          if (fetchWeatherAsync()) {
-            startedAny = true;
+        if (!isWeatherFetchRunning() && !isAqiFetchRunning()) {
+          bool needWeather = shouldRefreshWeather(30UL * 60UL * 1000UL);
+          bool needAqi = shouldRefreshAqi(30UL * 60UL * 1000UL);
+          bool attemptedAny = false;
+          if (needWeather && needAqi) {
+            if (s_preferAqiNext) {
+              attemptedAny = true;
+              (void)fetchAqiAsync();
+            } else {
+              attemptedAny = true;
+              (void)fetchWeatherAsync();
+            }
+            s_preferAqiNext = !s_preferAqiNext;
+          } else if (needWeather) {
+            attemptedAny = true;
+            (void)fetchWeatherAsync();
+            s_preferAqiNext = true;
+          } else if (needAqi) {
+            attemptedAny = true;
+            (void)fetchAqiAsync();
+            s_preferAqiNext = false;
           }
-        } else if (!isWeatherFetchRunning() &&
-                   shouldRefreshAqi(30UL * 60UL * 1000UL)) {
-          if (fetchAqiAsync()) {
-            startedAny = true;
+          if (attemptedAny) {
+            lastWeatherAttempt = nowMs;
           }
-        }
-        if (startedAny) {
-          lastWeatherAttempt = nowMs;
         }
       }
     }

@@ -66,7 +66,7 @@ static String sanitizeReminderLabel(const String &raw) {
   out.reserve(43);
   for (size_t i = 0; i < raw.length(); i++) {
     uint8_t c = (uint8_t)raw[i];
-    if (c >= 32) {
+    if (c >= 32 && c != '[' && c != ']') {
       out += (char)c;
     }
   }
@@ -77,6 +77,16 @@ static String sanitizeReminderLabel(const String &raw) {
     out = "Reminder";
   }
   return out;
+}
+
+static uint32_t fallbackMsForDelaySec(uint32_t nowMs, uint32_t delaySec) {
+  if (delaySec > 0 && delaySec <= 20UL * 86400UL) {
+    return nowMs + delaySec * 1000UL;
+  }
+  if (delaySec > 20UL * 86400UL) {
+    Serial.println("[REMINDER] Long horizon (>20d): relying on dueEpoch, no millis fallback");
+  }
+  return 0;
 }
 
 static bool saveRemindersToNvs() {
@@ -177,7 +187,7 @@ void initReminders() {
     if (s_reminders[i].repeatSec > 0) {
       // Recurring reminder: ALWAYS survive reboots!
       if (s_reminders[i].dueEpoch <= 0) {
-        s_reminders[i].fallbackMs = nowMs + s_reminders[i].repeatSec * 1000UL;
+        s_reminders[i].fallbackMs = fallbackMsForDelaySec(nowMs, s_reminders[i].repeatSec);
       } else if (synced && s_reminders[i].dueEpoch <= (int64_t)nowT) {
         recordMissedReminder(s_reminders[i].label);
         int64_t step = (int64_t)s_reminders[i].repeatSec;
@@ -187,7 +197,7 @@ void initReminders() {
         refreshWallTimeFields(s_reminders[i], (time_t)s_reminders[i].dueEpoch);
         changed = true;
       } else if (!synced) {
-        s_reminders[i].fallbackMs = nowMs + s_reminders[i].repeatSec * 1000UL;
+        s_reminders[i].fallbackMs = fallbackMsForDelaySec(nowMs, s_reminders[i].repeatSec);
       }
     } else {
       // One-shot reminder
@@ -271,7 +281,7 @@ bool addReminderInSeconds(uint32_t delaySec, const String &label,
   } else {
     s_reminders[idx].dueEpoch = 0;
   }
-  s_reminders[idx].fallbackMs = millis() + delaySec * 1000UL;
+  s_reminders[idx].fallbackMs = fallbackMsForDelaySec(millis(), delaySec);
 
   String clean = sanitizeReminderLabel(label);
   strlcpy(s_reminders[idx].label, clean.c_str(), sizeof(s_reminders[idx].label));
@@ -351,11 +361,8 @@ bool addReminderAtClockTime(uint8_t hh, uint8_t mm, const String &label,
   s_reminders[idx].dueEpoch = (int64_t)targetT;
   // Item 0 (F67 gap): only set fallbackMs when delta fits safely inside uint32_t (~24 days signed)
   int64_t deltaSec = (int64_t)targetT - (int64_t)nowT;
-  if (deltaSec > 0 && deltaSec <= (int64_t)(86400LL * 20LL)) {
-    s_reminders[idx].fallbackMs = millis() + (uint32_t)(deltaSec * 1000LL);
-  } else {
-    s_reminders[idx].fallbackMs = 0; // Rely on dueEpoch for long-horizon clock reminders
-  }
+  s_reminders[idx].fallbackMs =
+      (deltaSec > 0) ? fallbackMsForDelaySec(millis(), (uint32_t)deltaSec) : 0;
 
   String clean = sanitizeReminderLabel(label);
   strlcpy(s_reminders[idx].label, clean.c_str(), sizeof(s_reminders[idx].label));
@@ -535,13 +542,15 @@ String getRemindersSummary(bool hindi) {
                        ? (String("daily ") + buf)
                        : (dayTag + buf);
       out += String(s_reminders[i].label) + " (" + tag + ")";
-    } else {
+    } else if (s_reminders[i].fallbackMs > 0) {
       uint32_t remSec =
           (uint32_t)(((int32_t)(s_reminders[i].fallbackMs - millis()) > 0)
                          ? ((s_reminders[i].fallbackMs - millis()) / 1000UL)
                          : 0UL);
       uint32_t mins = (remSec + 59) / 60;
       out += String(s_reminders[i].label) + " (" + String(mins) + " min)";
+    } else {
+      out += String(s_reminders[i].label) + " (scheduled)";
     }
   }
   return out;
@@ -771,11 +780,11 @@ void checkReminders() {
           s_reminders[dueIdx].dueEpoch = nextDue;
           refreshWallTimeFields(s_reminders[dueIdx], (time_t)nextDue);
           int64_t deltaSec = nextDue - (int64_t)nowT;
-          s_reminders[dueIdx].fallbackMs =
-              nowMs + (uint32_t)((deltaSec > 0 ? deltaSec : (int64_t)rep) * 1000LL);
+          uint32_t dSec = (deltaSec > 0) ? (uint32_t)deltaSec : rep;
+          s_reminders[dueIdx].fallbackMs = fallbackMsForDelaySec(nowMs, dSec);
         } else {
           s_reminders[dueIdx].dueEpoch = 0;
-          s_reminders[dueIdx].fallbackMs = nowMs + rep * 1000UL;
+          s_reminders[dueIdx].fallbackMs = fallbackMsForDelaySec(nowMs, rep);
         }
       } else {
         s_reminders[dueIdx].active = 0;
@@ -849,9 +858,11 @@ uint32_t getNextReminderSeconds() {
     if (s_reminders[i].dueEpoch > 0 && synced) {
       int64_t diff = s_reminders[i].dueEpoch - (int64_t)nowT;
       remSec = (diff > 1) ? (uint32_t)diff : 1UL;
-    } else if (s_reminders[i].dueEpoch == 0) {
+    } else if (s_reminders[i].dueEpoch == 0 && s_reminders[i].fallbackMs > 0) {
       int32_t diffMs = (int32_t)(s_reminders[i].fallbackMs - nowMs);
       remSec = (diffMs > 1000) ? (uint32_t)(diffMs / 1000L) : 1UL;
+    } else {
+      continue;
     }
     if (remSec > 0 && (minSec == 0 || remSec < minSec)) {
       minSec = remSec;

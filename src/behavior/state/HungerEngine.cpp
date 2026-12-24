@@ -215,6 +215,9 @@ static String getTargetName() {
 }
 
 static bool hasActiveLlmKey() {
+  if (llmProvider == "gnani") {
+    return gnaniApiKey.length() > 0;
+  }
   if (llmProvider == "openrouter") {
     return openrouterKey.length() > 0;
   }
@@ -412,14 +415,19 @@ static void applyPostSpeechEmotion(HungerEvent event, bool spoken) {
       returnIdleAt = 0;
     }
   } else if (event == H_EVENT_FED) {
+    if (idleCameoType.load() == CAMEO_COOKIE &&
+        idleCameoStartAt.load() != 0) {
+      // Cookie cameo is still playing; do not interrupt it with happy face
+      return;
+    }
     if (spoken) {
-      // Kiwi already munched the cookie while waiting for LLM and thanked the user
+      // Kiwi already munched the cookie and thanked the user
       setEmotion(EMOTION_HAPPY);
       setFlourish(FL_SPARKLE);
       returnIdleAt = millis() + 2500;
       emotionAutoReturnAt = returnIdleAt.load();
     } else if (idleCameoType.load() != CAMEO_COOKIE) {
-      triggerIdleCameo(CAMEO_COOKIE, false);
+      triggerIdleCameo(CAMEO_COOKIE, false, true);
       returnIdleAt = 0;
       emotionAutoReturnAt = 0;
     }
@@ -454,6 +462,21 @@ static void deliverHungerSpeech(HungerEvent event, MealType meal, bool alreadyBu
 
     bool cancelled = cancelRequest || startRecording ||
                      inCircadianSleep || manualSleep;
+    if (!cancelled && event == H_EVENT_FED) {
+      // Let the full cookie cameo play before starting thank-you speech
+      uint32_t maxWaitMs = getIdleCameoDurationMs(CAMEO_COOKIE) + 500UL;
+      uint32_t waitStart = millis();
+      while (idleCameoType.load() == CAMEO_COOKIE &&
+             idleCameoStartAt.load() != 0 &&
+             (uint32_t)(millis() - waitStart) < maxWaitMs &&
+             !cancelRequest && !startRecording &&
+             !inCircadianSleep && !manualSleep) {
+        lastProgressAt = millis();
+        delay(25);
+      }
+      cancelled = cancelRequest || startRecording ||
+                  inCircadianSleep || manualSleep;
+    }
     if (!cancelled) {
       String speech = dyn.length() > 0 ? dyn : fallback;
       spoken = speakText(speech);
@@ -672,7 +695,9 @@ bool feedKiwi(bool deferSpeech) {
     Serial.println("[HUNGER] Kiwi fed! Hunger satisfied.");
     addTerminalLog("[HUNGER] Kiwi fed! Full and happy.");
 
-    triggerIdleCameo(CAMEO_COOKIE, speakerVolume > 0);
+    if (!triggerIdleCameo(CAMEO_COOKIE, speakerVolume > 0, true)) {
+      Serial.println("[HUNGER] WARN: Cookie face could not be started on feedKiwi");
+    }
     returnIdleAt = 0;
     emotionAutoReturnAt = 0;
 

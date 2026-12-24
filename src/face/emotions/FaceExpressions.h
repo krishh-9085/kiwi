@@ -22,9 +22,9 @@ struct FaceRenderState {
 extern FaceState faceNow, faceTgt;
 extern std::atomic<uint32_t> emotionStartedAt;
 
-void faceStateLock();
+bool faceStateLock();
 void faceStateUnlock();
-void faceStateSnapshot(FaceRenderState &out);
+bool faceStateSnapshot(FaceRenderState &out);
 
 // Shared EMOTION_IDLE baseline geometry (pre-SH1106 scaling)
 static constexpr float IDLE_EYE_RAW_W = 34.0f;
@@ -51,10 +51,17 @@ inline void getIdleEyeScaledGeometry(bool sh1106, float &w, float &h,
 
 class FaceStateGuard {
 public:
-  FaceStateGuard() { faceStateLock(); }
-  ~FaceStateGuard() { faceStateUnlock(); }
+  FaceStateGuard() : m_locked(faceStateLock()) {}
+  ~FaceStateGuard() {
+    if (m_locked)
+      faceStateUnlock();
+  }
+  bool locked() const { return m_locked; }
   FaceStateGuard(const FaceStateGuard &) = delete;
   FaceStateGuard &operator=(const FaceStateGuard &) = delete;
+
+private:
+  bool m_locked;
 };
 
 enum EmotionPriority : uint8_t {

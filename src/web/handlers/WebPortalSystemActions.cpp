@@ -1,4 +1,5 @@
 #include "commands/actions/ActionExecutor.h"
+#include "behavior/state/FestivalCalendar.h"
 #include "commands/actions/ReminderService.h"
 #include "behavior/state/HungerEngine.h"
 #include "config/AppConfig.h"
@@ -260,6 +261,56 @@ bool handleWebSystemAndSettingsAction() {
     server.send(200, "application/json",
                 "{\"ok\":true,\"greet_en\":" +
                     String(greetingsEnabled ? "true" : "false") + "}");
+    return true;
+  }
+
+  // Live Master Festival Cameo Toggle (xmas_en kept as legacy alias)
+  if (server.hasArg("fest_en") || server.hasArg("xmas_en")) {
+    bool nextVal = server.hasArg("fest_en")
+                       ? parsePortalBool(server.arg("fest_en"))
+                       : parsePortalBool(server.arg("xmas_en"));
+    festivalCameoEnabled = nextVal;
+    if (!nextVal) {
+      cancelIdleCameoIf(CAMEO_FESTIVAL);
+      cancelIdleCameoIf(CAMEO_CHRISTMAS);
+    }
+    saveConfig();
+    Serial.printf("[PORTAL] Festival cameo toggle live set to: %d\n",
+                  (int)nextVal);
+    String bStr = nextVal ? "true" : "false";
+    server.send(200, "application/json",
+                "{\"ok\":true,\"fest_en\":" + bStr + ",\"xmas_en\":" + bStr + "}");
+    return true;
+  }
+
+  // Live Owner Birthday (MM-DD, or empty/"0" to clear)
+  if (server.hasArg("bday")) {
+    String raw = server.arg("bday");
+    raw.trim();
+    if (raw.length() == 0 || raw == "0") {
+      birthdayMonth = 0;
+      birthdayDay = 0;
+      saveConfig();
+      Serial.println("[PORTAL] Birthday cleared");
+      server.send(200, "application/json", "{\"ok\":true,\"birthday\":null}");
+      return true;
+    }
+    int dash = raw.indexOf('-');
+    int bm = (dash > 0) ? raw.substring(0, dash).toInt() : 0;
+    int bd = (dash > 0) ? raw.substring(dash + 1).toInt() : 0;
+    if (!festivalIsValidMonthDay(bm, bd)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"invalid_birthday\"}");
+      return true;
+    }
+    birthdayMonth = (uint8_t)bm;
+    birthdayDay = (uint8_t)bd;
+    saveConfig();
+    char bbuf[8];
+    snprintf(bbuf, sizeof(bbuf), "%02d-%02d", bm, bd);
+    Serial.printf("[PORTAL] Birthday set to %s\n", bbuf);
+    server.send(200, "application/json",
+                String("{\"ok\":true,\"birthday\":\"") + bbuf + "\"}");
     return true;
   }
 

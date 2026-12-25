@@ -419,6 +419,9 @@ bool greetingsEnabled = false;
 bool aqiAlertsEnabled = true;      // NVS: aqi_en (default true)
 bool hungerEnabled = true;         // NVS: hunger_en (default true)
 std::atomic<bool> reducedMotionEnabled{false}; // NVS: red_mot
+std::atomic<bool> festivalCameoEnabled{true};  // NVS: fest_en (default true; migrated from xmas_en)
+std::atomic<uint8_t> birthdayMonth{0};         // NVS: bday_m (1..12, 0 = unset)
+std::atomic<uint8_t> birthdayDay{0};           // NVS: bday_d (1..31, 0 = unset)
 std::atomic<bool> wakeWordEnabled{true}; // NVS: ww_en (default true)
 bool followUpOnQuestion = true;   // NVS: fup_q (default true)
 float wakeWordCutoff = 0.86f; // NVS: ww_cutoff (default 0.86 for Kiwi)

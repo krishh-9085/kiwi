@@ -1,5 +1,6 @@
 #include "config/ConfigManager.h"
 #include "ai/llm/AiChatHistory.h"
+#include "behavior/state/FestivalCalendar.h"
 #include "config/AppConfig.h"
 #include "core/NvsHelpers.h"
 #include "hardware/audio/AudioEngine.h"
@@ -123,6 +124,9 @@ static uint32_t calcConfigCrc() {
                      (uint8_t)touchFeedbackSound,
                      (uint8_t)yawnSound,
                      (uint8_t)reducedMotionEnabled.load(),
+                     (uint8_t)festivalCameoEnabled.load(),
+                     birthdayMonth.load(),
+                     birthdayDay.load(),
                      (uint8_t)micSlotLocked,
                      (uint8_t)gnaniThinking};
   crc = esp_rom_crc32_le(crc, flags, sizeof(flags));
@@ -760,6 +764,21 @@ void loadConfig() {
   aqiAlertsEnabled = prefs.getBool("aqi_en", true);
   hungerEnabled = prefs.getBool("hunger_en", true);
   reducedMotionEnabled = prefs.getBool("red_mot", false);
+  // Migrate legacy xmas_en choice into master fest_en on first boot after update.
+  festivalCameoEnabled = prefs.getBool("fest_en", prefs.getBool("xmas_en", true));
+  uint8_t bm = prefs.getUChar("bday_m", 0);
+  uint8_t bd = prefs.getUChar("bday_d", 0);
+  if (!festivalIsValidMonthDay((int)bm, (int)bd)) {
+    bm = 0;
+    bd = 0;
+  }
+  birthdayMonth = bm;
+  birthdayDay = bd;
+  if (bm > 0 && bd > 0) {
+    Serial.printf("[CONFIG] Birthday loaded %02u-%02u\n", (unsigned)bm, (unsigned)bd);
+  } else {
+    Serial.println("[CONFIG] Birthday not set");
+  }
   wakeWordEnabled = prefs.getBool("ww_en", true);
   followUpOnQuestion = prefs.getBool("fup_q", true);
   gnaniThinking = prefs.getBool("gn_think", false);
@@ -1380,6 +1399,11 @@ bool saveConfigImmediate() {
   }
 
   nvsSyncU8(h, "red_mot", reducedMotionEnabled.load() ? 1 : 0, ok, wroteAny);
+  uint8_t festEn = festivalCameoEnabled.load() ? 1 : 0;
+  nvsSyncU8(h, "fest_en", festEn, ok, wroteAny);
+  nvsSyncU8(h, "xmas_en", festEn, ok, wroteAny); // mirror for one-release rollback safety
+  nvsSyncU8(h, "bday_m", birthdayMonth.load(), ok, wroteAny);
+  nvsSyncU8(h, "bday_d", birthdayDay.load(), ok, wroteAny);
   nvsSyncU8(h, "ww_en", wakeWordEnabled.load() ? 1 : 0, ok, wroteAny);
   uint8_t activeWw = wakeWordIsInitialized() ? wakeWordGetModel() : wakeWordModel;
   nvsSyncU8(h, "ww_model", activeWw, ok, wroteAny);

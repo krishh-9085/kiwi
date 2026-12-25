@@ -308,6 +308,59 @@ export default function DesktopHome({
             </div>
           </div>
 
+          <div className="kv-subcard">
+            <div className="kv-row-between u110">
+              <label className="flux-toggle" style={{ '--toggle-accent': '#DC2626' }}>
+                <input type="checkbox" checked={controls.festivalEnabled} onChange={(e) => controls.handleFestivalToggle(e.target.checked)} />
+                <span className="flux-toggle-slider" />
+                <span className="u11 u3 u4">Festival Cameos</span>
+              </label>
+              <span style={{
+                fontSize: '10px', fontWeight: 800, padding: '2px 6px', borderRadius: '999px',
+                background: status?.festival?.today ? 'rgba(220,38,38,0.15)' : 'var(--card-muted)',
+                color: status?.festival?.today ? '#DC2626' : 'var(--text-muted)'
+              }}>
+                {status?.festival?.today ? `Today: ${status.festival.today}` : 'No festival today'}
+              </span>
+            </div>
+            <div className="u18 u2 u101 u38">
+              Har festival par Kiwi khud design karke face dikhayega — Diwali, Holi, Christmas, birthday sab.
+            </div>
+            <form
+              className="u0 u1 u7"
+              style={{ marginTop: '8px', gap: '6px' }}
+              onSubmit={(e) => {
+                e.preventDefault()
+                const val = new FormData(e.currentTarget).get('bday') || ''
+                controls.handleBirthdaySave(val)
+              }}
+            >
+              <label htmlFor="home-bday" className="u18 u13 u2 u16">Birthday (MM-DD):</label>
+              <input
+                id="home-bday"
+                name="bday"
+                type="text"
+                key={controls.birthdayValue || 'empty'}
+                defaultValue={controls.birthdayValue || ''}
+                placeholder="e.g. 08-15"
+                maxLength={5}
+                className="flux-input"
+                style={{ width: '86px', padding: '4px 8px', fontSize: '11.5px' }}
+              />
+              <button type="submit" className="flux-btn-sm" style={{ padding: '4px 8px', fontSize: '11px' }}>Save</button>
+              {controls.birthdayValue && (
+                <button
+                  type="button"
+                  className="flux-btn-sm"
+                  style={{ padding: '4px 8px', fontSize: '11px' }}
+                  onClick={() => controls.handleBirthdaySave('')}
+                >
+                  Clear
+                </button>
+              )}
+            </form>
+          </div>
+
           <HungerPanel {...hungerProps} compact={true} />
           <TimerPanel {...timerProps} compact={true} />
           <RemindersPanel {...reminderProps} compact={true} />

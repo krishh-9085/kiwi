@@ -37,6 +37,8 @@ struct CameoPose {
   int slideY = 0;
   uint8_t bitesTaken = 0;
   bool showAfterSparkle = false;
+  uint8_t festivalId = 0;
+  uint16_t festivalProps = 0;
 };
 
 CameoPose computeCameoPose(Emotion em, uint32_t now);

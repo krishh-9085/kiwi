@@ -1,4 +1,6 @@
 #include "ai/llm/AiLlmService.h"
+#include "behavior/state/FestivalCalendar.h"
+#include "config/BehaviorConfig.h"
 #include "face/emotions/MoodState.h"
 
 #include "ai/shared/AiTransport.h"
@@ -41,19 +43,123 @@ static String getLlmTimeContextPrompt() {
   struct tm ti;
   if (timeSynced && getLocalTime(&ti, 5)) {
     const char *DAYS[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    const char *MONTHS[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
     const char *dayStr = (ti.tm_wday >= 0 && ti.tm_wday < 7) ? DAYS[ti.tm_wday] : "";
+    const char *monStr = (ti.tm_mon >= 0 && ti.tm_mon < 12) ? MONTHS[ti.tm_mon] : "";
     const char *period = "Night";
     if (ti.tm_hour >= 5 && ti.tm_hour < 12) period = "Morning";
     else if (ti.tm_hour >= 12 && ti.tm_hour < 17) period = "Afternoon";
     else if (ti.tm_hour >= 17 && ti.tm_hour < 21) period = "Evening";
     int h12 = ti.tm_hour % 12;
     if (h12 == 0) h12 = 12;
-    char buf[48];
-    snprintf(buf, sizeof(buf), "%02d:%02d %s (%s, %s)", h12, ti.tm_min,
-             (ti.tm_hour >= 12) ? "PM" : "AM", period, dayStr);
+    char buf[72];
+    snprintf(buf, sizeof(buf), "%02d:%02d %s (%s, %s) DATE:%d %s %d",
+             h12, ti.tm_min, (ti.tm_hour >= 12) ? "PM" : "AM",
+             period, dayStr, ti.tm_mday, monStr, ti.tm_year + 1900);
     return String(" [CLOCK:") + buf + "]";
   }
   return " [CLOCK:unknown]";
+}
+
+static String getLlmBirthdayContextPrompt() {
+  uint8_t bm = birthdayMonth.load();
+  uint8_t bd = birthdayDay.load();
+  if (!festivalIsValidMonthDay((int)bm, (int)bd)) {
+    return " [OWNER BIRTHDAY: not set. If asked when the owner's birthday is, honestly say it is not set yet and ask to set it in the portal. Never guess or invent a date.]";
+  }
+  char head[96];
+  snprintf(head, sizeof(head), " [OWNER BIRTHDAY: %u %s (%02u-%02u); authoritative fact.",
+           (unsigned)bd, festivalMonthName((int)bm), (unsigned)bm, (unsigned)bd);
+  String out = head;
+  struct tm ti;
+  if (timeSynced && getLocalTime(&ti, 5) && ti.tm_year > (2016 - 1900)) {
+    int ny = 0, nm = 0, nd = 0;
+    int days = festivalDaysUntilBirthday(ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday,
+                                         bm, bd, &ny, &nm, &nd);
+    if (days == 0) {
+      out += " today is the owner's birthday;";
+    } else if (days == 1) {
+      char nb[72];
+      snprintf(nb, sizeof(nb), " tomorrow is the owner's birthday; next=%d %s %d, in 1 day;",
+               nd, festivalMonthName(nm), ny);
+      out += nb;
+    } else if (days > 1) {
+      char nb[72];
+      snprintf(nb, sizeof(nb), " next=%d %s %d, in %d days;",
+               nd, festivalMonthName(nm), ny, days);
+      out += nb;
+    }
+  }
+  out += " If asked when the owner's birthday is, answer this exact date. Never say you do not know it, never guess a different date.]";
+  return out;
+}
+
+static String getLlmFestivalContextPrompt() {
+  struct tm ti;
+  if (!timeSynced || !getLocalTime(&ti, 5) || ti.tm_year <= (2016 - 1900))
+    return "";
+  int y = ti.tm_year + 1900;
+  int m = ti.tm_mon + 1;
+  int d = ti.tm_mday;
+  uint8_t bm = birthdayMonth.load();
+  uint8_t bd = birthdayDay.load();
+  FestivalId f1 = festivalOnDate(y, m, d, bm, bd);
+  FestivalId f2 = festivalSecondOnDate(y, m, d, bm, bd);
+  String out = " [FESTIVAL:";
+  if (f1 != FEST_NONE) {
+    const FestivalInfo *i1 = festivalInfo(f1);
+    out += "today=";
+    out += i1->name;
+    if (i1->expected)
+      out += " (expected, moon sighting may shift by a day)";
+    if (f2 != FEST_NONE) {
+      const FestivalInfo *i2 = festivalInfo(f2);
+      out += " + ";
+      out += i2->name;
+      if (i2->expected)
+        out += " (expected)";
+    }
+    out += "; wish=\"";
+    out += i1->greeting;
+    if (f2 != FEST_NONE) {
+      out += " + ";
+      out += festivalInfo(f2)->greeting;
+    }
+    out += "\"";
+  } else {
+    out += "today=none";
+    int nextDays = -1;
+    FestivalId nextF = festivalNextAfter(y, m, d, bm, bd, 45, &nextDays);
+    if (nextF != FEST_NONE && nextDays == 1) {
+      out += "; tomorrow=";
+      out += festivalInfo(nextF)->name;
+      int next2Days = -1;
+      int d2 = d + 1, m2 = m, y2 = y;
+      static const uint8_t kDim[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+      int maxD = kDim[m2 - 1] + ((m2 == 2 && ((y2 % 4 == 0 && y2 % 100 != 0) || y2 % 400 == 0)) ? 1 : 0);
+      if (d2 > maxD) { d2 = 1; m2++; if (m2 > 12) { m2 = 1; y2++; } }
+      FestivalId next2 = festivalNextAfter(y2, m2, d2, bm, bd, 44, &next2Days);
+      if (next2 != FEST_NONE && next2Days > 0) {
+        out += "; next=";
+        out += festivalInfo(next2)->name;
+        out += " in ";
+        out += String(next2Days + 1);
+        out += " days";
+      }
+    } else if (nextF != FEST_NONE && nextDays > 0) {
+      out += "; next=";
+      out += festivalInfo(nextF)->name;
+      out += " in ";
+      out += String(nextDays);
+      out += " days";
+    }
+  }
+  if (!festivalTableCoversYear(y)) {
+    out += "; moving-date festival table ended 2036, do not guess lunar/Hijri dates";
+  }
+  out += "; authoritative calendar fact]";
+  return out;
 }
 
 static String sanitizePromptField(const String &raw, size_t maxLen) {
@@ -261,9 +367,11 @@ const PsramString &buildLlmSystemPromptPsram() {
   if (!s_promptBuiltSys.lastAssignOk()) {
     return s_promptBuiltSys;
   }
-  String dyn = " [CONTEXT: background only; mention time/weather/AQI/reminders only if asked.]";
+  String dyn = " [CONTEXT: background only; mention time/weather/AQI/reminders only if asked; FESTIVAL and OWNER BIRTHDAY are authoritative: if asked about today's date/festival or owner's birthday, answer from them exactly, never deny a listed festival or birthday, never invent one not listed; on a festival day you may wish once naturally, do not force it into every reply.]";
   dyn += getFormattedMemoryPrompt();
   dyn += getLlmTimeContextPrompt();
+  dyn += getLlmBirthdayContextPrompt();
+  dyn += getLlmFestivalContextPrompt();
   dyn += getLlmWeatherContextPrompt();
   dyn += getLlmRemindersContextPrompt();
   {

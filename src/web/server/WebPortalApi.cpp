@@ -15,6 +15,7 @@
 #include "memory/MemoryService.h"
 #include "power/PowerManager.h"
 #include "web/server/WebPortal.h"
+#include "behavior/state/FestivalCalendar.h"
 #include "web/server/WebPortalApiInternal.h"
 #include <WebServer.h>
 #include <WiFi.h>
@@ -201,8 +202,52 @@ void handleStatus() {
     }
     j += "]}";
   }
+  auto buildFestivalJson = []() -> String {
+    bool en = festivalCameoEnabled.load();
+    uint8_t bm = birthdayMonth.load();
+    uint8_t bd = birthdayDay.load();
+    String out = "{\"enabled\":";
+    out += en ? "true" : "false";
+    struct tm ti;
+    if (timeSynced && getLocalTime(&ti, 5) && ti.tm_year > (2016 - 1900)) {
+      int y = ti.tm_year + 1900;
+      int m = ti.tm_mon + 1;
+      int d = ti.tm_mday;
+      FestivalId f1 = festivalOnDate(y, m, d, bm, bd);
+      FestivalId f2 = festivalSecondOnDate(y, m, d, bm, bd);
+      int nextDays = -1;
+      FestivalId nf = festivalNextAfter(y, m, d, bm, bd, 45, &nextDays);
+      out += ",\"today\":";
+      out += (f1 != FEST_NONE) ? (String("\"") + festivalInfo(f1)->name + "\"") : "null";
+      out += ",\"today_second\":";
+      out += (f2 != FEST_NONE) ? (String("\"") + festivalInfo(f2)->name + "\"") : "null";
+      out += ",\"tomorrow\":";
+      out += (nf != FEST_NONE && nextDays == 1)
+                 ? (String("\"") + festivalInfo(nf)->name + "\"")
+                 : "null";
+      out += ",\"next\":";
+      out += (nf != FEST_NONE) ? (String("\"") + festivalInfo(nf)->name + "\"") : "null";
+      out += ",\"next_in_days\":";
+      out += (nf != FEST_NONE && nextDays > 0) ? String(nextDays) : "null";
+    } else {
+      out += ",\"today\":null,\"today_second\":null,\"tomorrow\":null,\"next\":null,\"next_in_days\":null";
+    }
+    out += ",\"birthday\":";
+    if (festivalIsValidMonthDay((int)bm, (int)bd)) {
+      char bbuf[8];
+      snprintf(bbuf, sizeof(bbuf), "%02u-%02u", (unsigned)bm, (unsigned)bd);
+      out += String("\"") + bbuf + "\"";
+    } else {
+      out += "null";
+    }
+    out += "}";
+    return out;
+  };
   j += ",\"greetings\":{\"enabled\":" +
        String(greetingsEnabled ? "true" : "false") + "}";
+  j += ",\"christmas\":{\"enabled\":" +
+       String(festivalCameoEnabled.load() ? "true" : "false") + "}";
+  j += ",\"festival\":" + buildFestivalJson();
   // Contract: wakeWord.cutoff is the active model's mirror;
   // wakeWord.cutoffs[0..3] holds per-model cutoffs [Alexa, Hey Kiwi, Kiwi, Hey Kiwi 2.0].
   auto buildWakeWordCutoffsJson = []() -> String {
@@ -508,6 +553,24 @@ void handleConfigApi() {
   j += "\"tzMin\":" + String(tzOffsetMin) + ",";
   j += "\"greetings\":{\"enabled\":" +
        String(greetingsEnabled ? "true" : "false") + "},";
+  j += "\"christmas\":{\"enabled\":" +
+       String(festivalCameoEnabled.load() ? "true" : "false") + "},";
+  {
+    bool en = festivalCameoEnabled.load();
+    uint8_t bm = birthdayMonth.load();
+    uint8_t bd = birthdayDay.load();
+    j += "\"festival\":{\"enabled\":";
+    j += en ? "true" : "false";
+    j += ",\"birthday\":";
+    if (festivalIsValidMonthDay((int)bm, (int)bd)) {
+      char bbuf[8];
+      snprintf(bbuf, sizeof(bbuf), "%02u-%02u", (unsigned)bm, (unsigned)bd);
+      j += String("\"") + bbuf + "\"";
+    } else {
+      j += "null";
+    }
+    j += "},";
+  }
   j += "\"hunger\":{\"enabled\":" + String(hungerEnabled ? "true" : "false") +
        "},";
   // Contract: wakeWord.cutoff is the active model's mirror;

@@ -106,6 +106,8 @@ export function useHomeControls(status, config, connected, isListeningProp, onMi
   const [sendingPrompt, setSendingPrompt] = useState(false)
   const [localSleeping, setLocalSleeping] = useState(null)
   const [localGreetings, setLocalGreetings] = useState(null)
+  const [localFestival, setLocalFestival] = useState(null)
+  const [localBirthday, setLocalBirthday] = useState(null)
   const [localHungerEnabled, setLocalHungerEnabled] = useState(null)
   const [localWwEnabled, setLocalWwEnabled] = useState(null)
   const [localWwModel, setLocalWwModel] = useState(null)
@@ -134,6 +136,8 @@ export function useHomeControls(status, config, connected, isListeningProp, onMi
   const boredomEnabled = localBoredomEnabled ?? status?.boredom ?? config?.boredom?.enabled ?? false
   const boredomMins = String(localBoredomMins ?? status?.boredom_mins ?? config?.boredom?.minutes ?? 2)
   const greetingsEnabled = localGreetings ?? status?.greetings?.enabled ?? config?.greetings?.enabled ?? false
+  const festivalEnabled = localFestival ?? status?.festival?.enabled ?? config?.festival?.enabled ?? status?.christmas?.enabled ?? true
+  const birthdayValue = localBirthday !== null ? localBirthday : (status?.festival?.birthday ?? config?.festival?.birthday ?? '')
   const hungerEnabled = localHungerEnabled ?? status?.hunger_en ?? config?.hunger?.enabled ?? true
   const hungerState = status?.hunger || 'satisfied'
   const timerRinging = Boolean(status?.timer_ringing)
@@ -257,6 +261,23 @@ export function useHomeControls(status, config, connected, isListeningProp, onMi
   const handleGreetingsToggle = (checked) =>
     runOptimisticToggle(setLocalGreetings, `/do?greet_en=${checked ? '1' : '0'}`, checked, 'greet_en', 'Device offline — Greetings not changed', `Greetings ${checked ? 'Enabled' : 'Disabled'}`)
 
+  const handleFestivalToggle = (checked) =>
+    runOptimisticToggle(setLocalFestival, `/do?fest_en=${checked ? '1' : '0'}`, checked, 'fest_en', 'Device offline — Festival Cameos not changed', `Festival Cameos ${checked ? 'Enabled' : 'Disabled'}`)
+
+  const handleBirthdaySave = async (mmdd) => {
+    const clean = String(mmdd || '').trim()
+    const res = await onTriggerAction(`/do?bday=${encodeURIComponent(clean)}`)
+    if (!res || res.ok === false) {
+      onToast(res?.error === 'invalid_birthday' ? 'Use valid MM-DD (e.g. 08-15)' : 'Device offline — Birthday not saved')
+      return false
+    }
+    setLocalBirthday(res.birthday || '')
+    setTimeout(() => setLocalBirthday(null), 500)
+    onToast(res.birthday ? `Birthday saved: ${res.birthday}` : 'Birthday cleared')
+    onRefresh?.()
+    return true
+  }
+
   const handleHungerToggle = (checked) =>
     runOptimisticToggle(setLocalHungerEnabled, `/do?hunger_en=${checked ? '1' : '0'}`, checked, 'hunger_en', 'Device offline — Hunger Routine not changed', `Meal & Hunger Routine ${checked ? 'Enabled' : 'Disabled'}`)
 
@@ -327,11 +348,11 @@ export function useHomeControls(status, config, connected, isListeningProp, onMi
     promptText, setPromptText, sendingPrompt,
     isListening, isSpeaking, isSleeping,
     wwEnabled, wwModel, currentWakeWordName,
-    boredomEnabled, boredomMins, greetingsEnabled, hungerEnabled,
+    boredomEnabled, boredomMins, greetingsEnabled, festivalEnabled, birthdayValue, hungerEnabled,
     currentPersonality,
     handleToggleMute, handleSpeakerPreset, handleMicToggle, handleSendPrompt, handleQuickSoundFx,
     handleSleepToggle, handleWakeWordToggle, handleWakeWordModelChange,
-    handleBoredomToggle, handleBoredomInterval, handleGreetingsToggle, handleHungerToggle,
+    handleBoredomToggle, handleBoredomInterval, handleGreetingsToggle, handleFestivalToggle, handleBirthdaySave, handleHungerToggle,
     handleFeedKiwi, handleApologizeKiwi, handleTriggerSnack,
     handleStartTimer, handleStopTimer, handlePersonalitySelect, handleSnooze,
     handleClearConversation: () => simpleAction('/do?e=clear', 'Device offline — could not clear chat', 'Started a fresh topic!'),

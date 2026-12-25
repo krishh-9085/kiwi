@@ -72,6 +72,8 @@ static float vibPhase = 0.0f;
 static float tremPhase = 0.0f;
 static float s_breathLp = 0.0f;
 static float s_breathHpPrev = 0.0f;
+static std::atomic<bool> s_burstVocalOverlay{false};
+static float s_burstVocalPhase = 0.0f;
 
 static inline uint32_t toneMsToSamples(int ms) {
   if (ms <= 0)
@@ -90,6 +92,7 @@ void clearTonePlayerState() {
   toneTailUntilMs = 0;
   s_toneFadeStartMs.store(0);
   s_toneFadeDurMs.store(0);
+  s_burstVocalOverlay.store(false);
   portEXIT_CRITICAL(&s_toneMux);
   s_toneMouthAmplitude.store(0.0f);
 }
@@ -145,6 +148,8 @@ void playToneQueue(const Tone *tones, int count, bool lipSync, float gainScale) 
   tremPhase = 0.0f;
   s_breathLp = 0.0f;
   s_breathHpPrev = 0.0f;
+  s_burstVocalOverlay.store(false);
+  s_burstVocalPhase = 0.0f;
   txPos = 0;
   s_toneMoveMouth = lipSync;
   s_toneGainScale = gainScale;
@@ -158,6 +163,16 @@ void playToneQueue(const Tone *tones, int count, bool lipSync, float gainScale) 
   if (!startRecording) {
     wakeWordSuppressUntil(now + 400UL);
   }
+}
+
+void playSneezeBurstWithVoice(float gainScale) {
+  // Layer 1: breath noise 3400->900Hz (~480ms, fast attack, exp decay)
+  // Layer 2: warm vocal "achoo" body 620->360Hz with harmonics mixed at ~half noise gain
+  static const Tone burstTone[] = {
+      {3400.0f, 480, 900.0f, SHAPE_BREATH, 0, 0, 0.78f, 1}};
+  playToneQueue(burstTone, 1, false, gainScale);
+  s_burstVocalPhase = 0.0f;
+  s_burstVocalOverlay.store(true);
 }
 
 bool isTonePlaying() { return tonePlaying.load(); }
@@ -638,6 +653,20 @@ void updateTonePlayer() {
         float airy = s_breathLp - 0.55f * s_breathHpPrev;
         s_breathHpPrev = s_breathLp;
         raw = airy * 0.94f + (s1 * 0.75f + s2 * 0.25f) * 0.06f;
+        if (s_burstVocalOverlay.load()) {
+          // Layered vocal body ("achoo") falling 620 -> 360 Hz at ~half the breath gain
+          float vFreq = 620.0f + (360.0f - 620.0f) * noteProg;
+          s_burstVocalPhase += kTwoPiOverSr * vFreq;
+          if (s_burstVocalPhase >= 2.0f * (float)M_PI)
+            s_burstVocalPhase -= 2.0f * (float)M_PI;
+          float vs1 = fastSinRad(s_burstVocalPhase);
+          float vs2 = fastSinRad(2.0f * s_burstVocalPhase);
+          float vs3 = vs1 * (3.0f - 4.0f * vs1 * vs1);
+          float vocal = vs1 * 0.68f + vs2 * 0.22f + vs3 * 0.10f;
+          // Fast attack (<15ms) + exponential decay matching breath burst
+          float vEnv = (noteProg < 0.03f) ? (noteProg / 0.03f) : expf(-3.2f * (noteProg - 0.03f));
+          raw = raw * 0.72f + vocal * 0.44f * vEnv;
+        }
         break;
       }
       default: // SHAPE_SINE

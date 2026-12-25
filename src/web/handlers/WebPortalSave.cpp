@@ -3,6 +3,7 @@
 #include "behavior/state/HungerEngine.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
+#include "behavior/state/FestivalCalendar.h"
 #include "ai/llm/AiChatHistory.h"
 #include "ai/llm/AiLlmService.h"
 #include "ai/tts/AiTtsService.h"
@@ -548,6 +549,8 @@ void handleSave() {
     int circadianSleepStart, circadianSleepStartMin;
     int circadianSleepEnd, circadianSleepEndMin, tzOffsetMin;
     bool greetingsEnabled, aqiAlertsEnabled, hungerEnabled;
+    bool festivalCameoEnabled;
+    uint8_t birthdayMonth, birthdayDay;
     bool boredomEnabled;
     int boredomMinutes;
     bool wakeWordEnabled, wakeWordSpikeTrigger, followUpOnQuestion;
@@ -635,6 +638,9 @@ void handleSave() {
   snap.circadianSleepEndMin = circadianSleepEndMin;
   snap.tzOffsetMin = tzOffsetMin;
   snap.greetingsEnabled = greetingsEnabled;
+  snap.festivalCameoEnabled = festivalCameoEnabled.load();
+  snap.birthdayMonth = birthdayMonth.load();
+  snap.birthdayDay = birthdayDay.load();
   snap.aqiAlertsEnabled = aqiAlertsEnabled;
   snap.hungerEnabled = hungerEnabled;
   snap.boredomEnabled = boredomEnabled;
@@ -744,6 +750,9 @@ void handleSave() {
     circadianSleepEndMin = snap.circadianSleepEndMin;
     tzOffsetMin = snap.tzOffsetMin;
     greetingsEnabled = snap.greetingsEnabled;
+    festivalCameoEnabled = snap.festivalCameoEnabled;
+    birthdayMonth = snap.birthdayMonth;
+    birthdayDay = snap.birthdayDay;
     aqiAlertsEnabled = snap.aqiAlertsEnabled;
     hungerEnabled = snap.hungerEnabled;
     boredomEnabled = snap.boredomEnabled;
@@ -1193,6 +1202,41 @@ void handleSave() {
   }
   if (in.has("greet_en")) {
     greetingsEnabled = parsePortalBool(in.arg("greet_en"));
+  }
+  if (in.has("fest_en")) {
+    festivalCameoEnabled = parsePortalBool(in.arg("fest_en"));
+  } else if (in.has("xmas_en")) {
+    festivalCameoEnabled = parsePortalBool(in.arg("xmas_en"));
+  }
+  if (in.has("bday")) {
+    String raw = in.arg("bday");
+    raw.trim();
+    if (raw.length() == 0 || raw == "0") {
+      birthdayMonth = 0;
+      birthdayDay = 0;
+      Serial.println("[CONFIG] Birthday cleared");
+    } else {
+      int dash = raw.indexOf('-');
+      int bm = (dash > 0) ? raw.substring(0, dash).toInt() : 0;
+      int bd = (dash > 0) ? raw.substring(dash + 1).toInt() : 0;
+      if (festivalIsValidMonthDay(bm, bd)) {
+        birthdayMonth = (uint8_t)bm;
+        birthdayDay = (uint8_t)bd;
+        Serial.printf("[CONFIG] Birthday saved %02d-%02d\n", bm, bd);
+      }
+    }
+  } else if (in.has("bday_m") && in.has("bday_d")) {
+    int bm = in.arg("bday_m").toInt();
+    int bd = in.arg("bday_d").toInt();
+    if (bm == 0 && bd == 0) {
+      birthdayMonth = 0;
+      birthdayDay = 0;
+      Serial.println("[CONFIG] Birthday cleared");
+    } else if (festivalIsValidMonthDay(bm, bd)) {
+      birthdayMonth = (uint8_t)bm;
+      birthdayDay = (uint8_t)bd;
+      Serial.printf("[CONFIG] Birthday saved %02d-%02d\n", bm, bd);
+    }
   }
   if (in.has("aqi_en")) {
     aqiAlertsEnabled = parsePortalBool(in.arg("aqi_en"));

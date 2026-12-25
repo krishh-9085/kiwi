@@ -13,6 +13,7 @@
 #include "face/idle/NightYawnLogic.h"
 #include "face/core/Noise1D.h"
 #include "face/screens/SleepyWakeAnim.h"
+#include "games/GamesMenu.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/touch/TouchController.h"
 #include "hardware/wakeword/SoundLevel.h"
@@ -126,6 +127,39 @@ float idleCameoWeight = 0.0f;
 static float s_rawCameoWeight = 0.0f;
 static uint32_t nextIdleCameoAt = 0;
 static uint8_t s_lastAutonomousCameo = CAMEO_NONE;
+static uint32_t s_festNextCheckAt = 0;
+static std::atomic<uint8_t> s_todayFestival{FEST_NONE};
+static std::atomic<uint8_t> s_todayFestivalSecond{FEST_NONE};
+static std::atomic<int> s_todayYear{2026};
+static std::atomic<uint8_t> s_previewFestivalId{FEST_NONE};
+static uint32_t s_armedFestKey = 0;
+static bool s_lastArmedCameoOn = false;
+
+FestivalId todayFestival() {
+  return (FestivalId)s_todayFestival.load(std::memory_order_acquire);
+}
+
+FestivalId todayFestivalSecond() {
+  return (FestivalId)s_todayFestivalSecond.load(std::memory_order_acquire);
+}
+
+int todayYear() {
+  return s_todayYear.load(std::memory_order_acquire);
+}
+
+bool festivalCameoActiveToday() {
+  return festivalCameoEnabled.load(std::memory_order_acquire) &&
+         todayFestival() != FEST_NONE;
+}
+
+FestivalId previewFestivalId() {
+  return (FestivalId)s_previewFestivalId.load(std::memory_order_acquire);
+}
+
+bool isChristmasDayActive() {
+  return festivalCameoEnabled.load(std::memory_order_acquire) &&
+         todayFestival() == FEST_CHRISTMAS;
+}
 
 uint32_t getIdleCameoDurationMs(IdleCameoType t) {
   switch (t) {
@@ -134,9 +168,9 @@ uint32_t getIdleCameoDurationMs(IdleCameoType t) {
   case CAMEO_COOKIE:
     return 7200UL;
   case CAMEO_SNEEZE:
-    return 4200UL;
+    return SNEEZE_TOTAL_MS;
   case CAMEO_BUBBLE:
-    return 6400UL;
+    return BUBBLE_TOTAL_MS;
   case CAMEO_BOOK:
     return 8000UL;
   case CAMEO_LOFI:
@@ -145,6 +179,9 @@ uint32_t getIdleCameoDurationMs(IdleCameoType t) {
     return 4500UL;
   case CAMEO_WHISTLE:
     return 4800UL;
+  case CAMEO_CHRISTMAS:
+  case CAMEO_FESTIVAL:
+    return 9000UL;
   default:
     return 0;
   }
@@ -297,9 +334,16 @@ bool triggerIdleCameo(IdleCameoType type, bool withSound, bool force) {
     Serial.println("[IDLE] Cameo skipped: busy or non-idle state");
     return false;
   }
+  if (gamesIsActive() && !(force && type == CAMEO_COOKIE))
+    return false;
   if (force && type == CAMEO_COOKIE) {
     bannerActive = false;
     Serial.println("[HUNGER] Cookie face started");
+  } else if (type == CAMEO_CHRISTMAS) {
+    Serial.println("[IDLE] Christmas cameo started");
+  } else if (type == CAMEO_FESTIVAL) {
+    FestivalId pf = previewFestivalId();
+    Serial.printf("[IDLE] Festival cameo started: %s\n", festivalInfo(pf)->name);
   }
   uint32_t now = millis();
   if (now == 0)
@@ -355,15 +399,16 @@ bool triggerIdleCameo(IdleCameoType type, bool withSound, bool force) {
       scheduleSoundAt(now + 5500UL, soundCookieNom, "cookie_nom", 2);
       break;
     case CAMEO_SNEEZE:
-      scheduleSoundAt(now + 250UL, soundSneezeInhale1, "sneeze_in1", 2);
-      scheduleSoundAt(now + 800UL, soundSneezeInhale2, "sneeze_in2", 2);
-      scheduleSoundAt(now + 1450UL, soundSneezeBurst, "sneeze_burst", 2);
-      scheduleSoundAt(now + 2000UL, soundSneezeSniff, "sneeze_sniff", 2);
+      scheduleSoundAt(now + SNEEZE_INHALE1_MS, soundSneezeInhale1, "sneeze_in1", 2);
+      scheduleSoundAt(now + SNEEZE_INHALE2_MS, soundSneezeInhale2, "sneeze_in2", 2);
+      scheduleSoundAt(now + SNEEZE_BURST_MS,   soundSneezeBurst,   "sneeze_burst", 2);
+      scheduleSoundAt(now + SNEEZE_PUFF_MS,    soundSneezePuff,    "sneeze_puff", 2);
+      scheduleSoundAt(now + SNEEZE_SNIFF_MS,   soundSneezeSniff,   "sneeze_sniff", 2);
       break;
     case CAMEO_BUBBLE:
-      scheduleSoundAt(now + 3050UL, soundBubbleInflate, "bubble_inf", 2);
-      scheduleSoundAt(now + 3949UL, soundBubblePopOnly, "bubble_pop", 2);
-      scheduleSoundAt(now + 4500UL, soundBubbleWink, "bubble_wink", 2);
+      scheduleSoundAt(now + BUBBLE_START_MS, soundBubbleInflate, "bubble_inf", 2);
+      scheduleSoundAt(now + BUBBLE_POP_MS,   soundBubblePopOnly, "bubble_pop", 2);
+      scheduleSoundAt(now + BUBBLE_WINK_MS,  soundBubbleWink,    "bubble_wink", 2);
       break;
     case CAMEO_BOOK:
       scheduleSoundAt(now + 3760UL, soundBookSwish, "book_swish", 2);
@@ -384,6 +429,17 @@ bool triggerIdleCameo(IdleCameoType type, bool withSound, bool force) {
       break;
     }
   }
+  return true;
+}
+
+bool cancelIdleCameoIf(IdleCameoType t) {
+  if (idleCameoType.load() != (uint8_t)t)
+    return false;
+  idleCameoStartAt.store(0);
+  idleCameoType.store(CAMEO_NONE);
+  s_rawCameoWeight = 0.0f;
+  idleCameoWeight = 0.0f;
+  cancelScheduledSounds();
   return true;
 }
 
@@ -412,6 +468,38 @@ bool tryTriggerCameoByName(const String &name, bool withSound) {
     return triggerIdleCameo(CAMEO_STRETCH, withSound);
   if (s == "whistle" || s == "wisil" || s == "siti" || s == "seeti")
     return triggerIdleCameo(CAMEO_WHISTLE, withSound);
+  if (s == "christmas" || s == "santa" || s == "xmas")
+    return triggerIdleCameo(CAMEO_CHRISTMAS, withSound);
+  FestivalId prevF = FEST_NONE;
+  if (s == "newyear" || s == "new_year") prevF = FEST_NEW_YEAR;
+  else if (s == "lohri") prevF = FEST_LOHRI;
+  else if (s == "sankranti" || s == "kite" || s == "makarsankranti") prevF = FEST_MAKAR_SANKRANTI;
+  else if (s == "republic" || s == "republicday") prevF = FEST_REPUBLIC_DAY;
+  else if (s == "valentine" || s == "valentines") prevF = FEST_VALENTINE;
+  else if (s == "holi" || s == "rang") prevF = FEST_HOLI;
+  else if (s == "ramnavami") prevF = FEST_RAM_NAVAMI;
+  else if (s == "eid" || s == "eidfitr") prevF = FEST_EID_FITR;
+  else if (s == "mahavir") prevF = FEST_MAHAVIR_JAYANTI;
+  else if (s == "goodfriday") prevF = FEST_GOOD_FRIDAY;
+  else if (s == "buddha") prevF = FEST_BUDDHA_PURNIMA;
+  else if (s == "bakrid" || s == "eidadha") prevF = FEST_EID_ADHA;
+  else if (s == "independence" || s == "independenceday") prevF = FEST_INDEPENDENCE_DAY;
+  else if (s == "rakhi" || s == "rakshabandhan") prevF = FEST_RAKSHA_BANDHAN;
+  else if (s == "janmashtami") prevF = FEST_JANMASHTAMI;
+  else if (s == "ganesh" || s == "ganeshchaturthi") prevF = FEST_GANESH_CHATURTHI;
+  else if (s == "gandhi" || s == "gandhijayanti") prevF = FEST_GANDHI_JAYANTI;
+  else if (s == "navratri") prevF = FEST_NAVRATRI_START;
+  else if (s == "dussehra" || s == "vijayadashami") prevF = FEST_DUSSEHRA;
+  else if (s == "karwachauth") prevF = FEST_KARWA_CHAUTH;
+  else if (s == "diwali" || s == "deepavali") prevF = FEST_DIWALI;
+  else if (s == "chhath" || s == "chhathpuja") prevF = FEST_CHHATH;
+  else if (s == "gurpurab" || s == "gurunanak") prevF = FEST_GURU_NANAK_JAYANTI;
+  else if (s == "newyearseve" || s == "nye") prevF = FEST_NEW_YEARS_EVE;
+  else if (s == "birthday" || s == "cake" || s == "bday") prevF = FEST_BIRTHDAY;
+  if (prevF != FEST_NONE) {
+    s_previewFestivalId.store((uint8_t)prevF, std::memory_order_release);
+    return triggerIdleCameo(CAMEO_FESTIVAL, withSound);
+  }
   return false;
 }
 
@@ -431,6 +519,39 @@ void updateIdleVariety() {
   s_lastVarietyAt = now;
   if (dt < 0.001f) dt = 0.001f;
   if (dt > 0.1f) dt = 0.1f;
+
+  // Shared festival date check runs before !allowIdle so arming happens even during sleep/voice/game.
+  if ((int32_t)(now - s_festNextCheckAt) >= 0) {
+    s_festNextCheckAt = now + 30000UL;
+    struct tm ti;
+    bool valid = timeSynced.load(std::memory_order_acquire) && getCachedLocalTm(ti);
+    if (!valid) {
+      s_todayFestival.store((uint8_t)FEST_NONE, std::memory_order_release);
+      s_todayFestivalSecond.store((uint8_t)FEST_NONE, std::memory_order_release);
+      s_armedFestKey = 0;
+    } else {
+      int y = ti.tm_year + 1900;
+      int m = ti.tm_mon + 1;
+      int d = ti.tm_mday;
+      uint8_t bm = birthdayMonth.load(std::memory_order_acquire);
+      uint8_t bd = birthdayDay.load(std::memory_order_acquire);
+      FestivalId f1 = festivalOnDate(y, m, d, bm, bd);
+      FestivalId f2 = festivalSecondOnDate(y, m, d, bm, bd);
+      s_todayYear.store(y, std::memory_order_release);
+      s_todayFestival.store((uint8_t)f1, std::memory_order_release);
+      s_todayFestivalSecond.store((uint8_t)f2, std::memory_order_release);
+      uint32_t key = ((uint32_t)y << 16) | ((uint32_t)m << 12) | ((uint32_t)d << 7) | (uint32_t)f1;
+      bool cameoOn = festivalCameoEnabled.load(std::memory_order_acquire);
+      if (f1 != FEST_NONE && (key != s_armedFestKey || cameoOn != s_lastArmedCameoOn)) {
+        s_armedFestKey = key;
+        s_lastArmedCameoOn = cameoOn;
+        Serial.printf("[IDLE] Festival today: %s (cameo %s)\n",
+                      festivalInfo(f1)->name, cameoOn ? "on" : "off");
+      } else if (f1 == FEST_NONE) {
+        s_armedFestKey = 0;
+      }
+    }
+  }
 
   uint32_t infoUntil = bootInfoUntil.load();
   bool bootBlocking = (infoUntil != 0 && (int32_t)(now - infoUntil) < 0);
@@ -1016,13 +1137,16 @@ void updateIdleVariety() {
       showEmotionFor(EMOTION_SURPRISED, 1100UL);
       return;
     }
+    // All-day festival overlay is rendered automatically in computeCameoPose().
+    // Autonomous rotation stays strictly non-festival: [CAMEO_CHAI, CAMEO_CHRISTMAS).
     if (cameoT0 == 0 && (int32_t)(now - nextIdleCameoAt) >= 0 && !eyeBlinking &&
-        idleSqueezeEnd == 0 && deskSighStartAt == 0 && idleYawnStartAt == 0
+        idleSqueezeEnd == 0 && deskSighStartAt == 0 && idleYawnStartAt == 0 &&
+        !gamesIsActive()
 #if FACE_NIGHT_YAWN
         && nightYawnStartAt == 0
 #endif
     ) {
-      uint8_t nextT = (uint8_t)random((int)CAMEO_CHAI, (int)CAMEO_COUNT);
+      uint8_t nextT = (uint8_t)random((int)CAMEO_CHAI, (int)CAMEO_CHRISTMAS);
       struct tm cTm;
       int curHour = (timeSynced && getCachedLocalTm(cTm)) ? cTm.tm_hour : -1;
       if (hasValidWeatherData() && weatherCode >= 51 && random(0, 100) < 65) {
@@ -1038,11 +1162,11 @@ void updateIdleVariety() {
       } else if (hasValidWeatherData() && weatherCode <= 1 && random(0, 100) < 50) {
         nextT = (random(0, 2) == 0) ? (uint8_t)CAMEO_STRETCH : (uint8_t)CAMEO_BUBBLE;
       }
-      if ((CAMEO_COUNT - 1) > 1 && nextT == s_lastAutonomousCameo) {
+      if ((CAMEO_CHRISTMAS - 1) > 1 && nextT == s_lastAutonomousCameo) {
         nextT = (uint8_t)(CAMEO_CHAI +
                           ((nextT - CAMEO_CHAI + 1 +
-                            random(0, (int)CAMEO_COUNT - 2)) %
-                           ((int)CAMEO_COUNT - 1)));
+                            random(0, (int)CAMEO_CHRISTMAS - 2)) %
+                           ((int)CAMEO_CHRISTMAS - 1)));
       }
       s_lastAutonomousCameo = nextT;
       bool allowSnd = !(inCircadianSleep || manualSleep || isSpeechPlaying() || busyProcessing);

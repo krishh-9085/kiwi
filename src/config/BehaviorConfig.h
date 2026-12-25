@@ -10,6 +10,9 @@ extern bool greetingsEnabled;
 extern bool aqiAlertsEnabled;
 extern bool hungerEnabled;
 extern std::atomic<bool> reducedMotionEnabled;
+extern std::atomic<bool> festivalCameoEnabled;
+extern std::atomic<uint8_t> birthdayMonth; // 1..12, 0 = unset
+extern std::atomic<uint8_t> birthdayDay;   // 1..31, 0 = unset
 
 extern int circadianSleepStart;
 extern int circadianSleepStartMin;

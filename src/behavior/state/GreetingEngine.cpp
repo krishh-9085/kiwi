@@ -1,4 +1,5 @@
 #include "behavior/state/GreetingEngine.h"
+#include "behavior/state/FestivalCalendar.h"
 #include "core/KiwiLog.h"
 #include "games/GamesMenu.h"
 #include "behavior/state/CircadianEngine.h"
@@ -142,6 +143,41 @@ static int s_recentGreetCount = 0;
 
 static int lastGreetPeriod = -1;
 static int lastGreetLogicalDay = -1;
+static int s_lastFestGreetDayKey = -1;
+
+static const char *festivalWishHi(FestivalId id) {
+  switch (id) {
+  case FEST_CHRISTMAS:        return "मेरी क्रिसमस!";
+  case FEST_DIWALI:           return "शुभ दीपावली!";
+  case FEST_HOLI:             return "होली मुबारक!";
+  case FEST_NEW_YEAR:         return "नया साल मुबारक!";
+  case FEST_NEW_YEARS_EVE:    return "नए साल की शुभकामनाएँ!";
+  case FEST_BIRTHDAY:         return "जन्मदिन मुबारक!";
+  case FEST_EID_FITR:
+  case FEST_EID_ADHA:         return "ईद मुबारक!";
+  case FEST_RAKSHA_BANDHAN:   return "रक्षाबंधन मुबारक!";
+  case FEST_JANMASHTAMI:      return "शुभ जन्माष्टमी!";
+  case FEST_DUSSEHRA:         return "शुभ दशहरा!";
+  case FEST_INDEPENDENCE_DAY: return "स्वतंत्रता दिवस की शुभकामनाएँ!";
+  case FEST_REPUBLIC_DAY:     return "गणतंत्र दिवस की शुभकामनाएँ!";
+  default:                    return festivalInfo(id)->greeting;
+  }
+}
+
+static bool getTodayFestivalPair(FestivalId &f1, FestivalId &f2, int &dayKey) {
+  f1 = FEST_NONE;
+  f2 = FEST_NONE;
+  dayKey = -1;
+  struct tm ti;
+  if (!timeSynced || !getLocalTime(&ti, 5) || ti.tm_year <= (2016 - 1900))
+    return false;
+  uint8_t bm = birthdayMonth.load();
+  uint8_t bd = birthdayDay.load();
+  f1 = festivalOnDate(ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday, bm, bd);
+  f2 = festivalSecondOnDate(ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday, bm, bd);
+  dayKey = ti.tm_year * 400 + ti.tm_yday;
+  return (f1 != FEST_NONE);
+}
 
 static inline int getGreetPeriod(int hour) {
   return (int)getKiwiDayPeriod(hour);
@@ -351,6 +387,73 @@ String generateLlmGreeting(int hour, int minute, int wday, const String &ownerNa
   prompt += F(")\nVerified Current Local Time: ");
   prompt += timeLabel;
   {
+    uint8_t bm = birthdayMonth.load();
+    uint8_t bd = birthdayDay.load();
+    if (festivalIsValidMonthDay((int)bm, (int)bd)) {
+      char bbuf[96];
+      snprintf(bbuf, sizeof(bbuf), "\nOwner Birthday: %u %s (%02u-%02u)",
+               (unsigned)bd, festivalMonthName((int)bm), (unsigned)bm, (unsigned)bd);
+      prompt += bbuf;
+      struct tm ti;
+      if (timeSynced && getLocalTime(&ti, 5) && ti.tm_year > (2016 - 1900)) {
+        int ny = 0, nm = 0, nd = 0;
+        int days = festivalDaysUntilBirthday(ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday,
+                                             bm, bd, &ny, &nm, &nd);
+        if (days == 0) {
+          prompt += F(" (today is the owner's birthday!)");
+        } else if (days == 1) {
+          prompt += F(" (tomorrow is the owner's birthday — you may mention it naturally)");
+        } else if (days > 1 && days <= 7) {
+          char db[64];
+          snprintf(db, sizeof(db), " (next=%d %s %d, in %d days — may mention briefly if natural)",
+                   nd, festivalMonthName(nm), ny, days);
+          prompt += db;
+        } else if (days > 7) {
+          char db[72];
+          snprintf(db, sizeof(db), " (next=%d %s %d, in %d days; background only, do not mention)",
+                   nd, festivalMonthName(nm), ny, days);
+          prompt += db;
+        }
+      } else {
+        prompt += F(" (background fact only, do not force mention)");
+      }
+      prompt += '.';
+    }
+  }
+  {
+    FestivalId f1 = FEST_NONE, f2 = FEST_NONE;
+    int festDayKey = -1;
+    if (getTodayFestivalPair(f1, f2, festDayKey)) {
+      const FestivalInfo *i1 = festivalInfo(f1);
+      if (f1 == FEST_BIRTHDAY) {
+        prompt += F("\nVerified Festival Today: owner's Birthday (wish: Happy Birthday).");
+      } else {
+        prompt += F("\nVerified Festival Today: ");
+        prompt += i1->name;
+        if (i1->expected)
+          prompt += F(" (expected date, moon sighting may shift)");
+        prompt += F(" (wish: ");
+        prompt += i1->greeting;
+        prompt += ')';
+      }
+      if (f2 != FEST_NONE) {
+        const FestivalInfo *i2 = festivalInfo(f2);
+        prompt += F(" + ");
+        prompt += i2->name;
+        if (i2->expected)
+          prompt += F(" (expected date, moon sighting may shift)");
+        prompt += F(" (wish: ");
+        prompt += i2->greeting;
+        prompt += ')';
+      }
+      if (s_lastFestGreetDayKey != festDayKey) {
+        prompt += F(" This is a calendar fact. Naturally include the festival wish in your one sentence.");
+      } else {
+        prompt += F(" This is a calendar fact. You may mention it briefly if natural.");
+      }
+    }
+  }
+  {
     Mood curM = moodGetCurrent();
     uint16_t streak = moodGetInteractionStreak();
     if (streak >= 2) {
@@ -487,8 +590,27 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
 
     cancelled = cancelRequest || startRecording || inCircadianSleep || manualSleep;
     if (!cancelled && !deadlineHit) {
+      FestivalId f1 = FEST_NONE, f2 = FEST_NONE;
+      int festDayKey = -1;
+      bool hasFestToday = getTodayFestivalPair(f1, f2, festDayKey);
+      bool firstFestGreet = hasFestToday && (s_lastFestGreetDayKey != festDayKey);
       if (greeting.length() == 0) {
         greeting = fallbackText;
+        if (firstFestGreet) {
+          String wish = isGnaniTtsSelected()
+                            ? String(festivalWishHi(f1))
+                            : (String(festivalInfo(f1)->greeting) + "!");
+          if (f2 != FEST_NONE) {
+            wish += " ";
+            wish += isGnaniTtsSelected()
+                        ? String(festivalWishHi(f2))
+                        : (String(festivalInfo(f2)->greeting) + "!");
+          }
+          greeting = wish + " " + greeting;
+        }
+      }
+      if (firstFestGreet) {
+        s_lastFestGreetDayKey = festDayKey;
       }
       setGreetingRtcStage(GREET_STAGE_TTS);
       logGreetingStage("tts");

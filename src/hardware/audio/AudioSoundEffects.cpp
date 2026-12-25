@@ -683,16 +683,14 @@ void soundCookieMunch() {
 }
 
 void soundSneeze() {
-  // Realistic sneeze (~1.13s): soft inhales -> catch -> loud decaying burst -> soft sniff
-  static const Tone t[] = {
-      {700.0f, 160, 1500.0f, SHAPE_BREATH, 0, 0, 0.20f, 2},
-      {0, 70, 0, SHAPE_SINE, 0, 0, 0.0f, 0},
-      {900.0f, 190, 2100.0f, SHAPE_BREATH, 0, 0, 0.30f, 2},
-      {0, 150, 0, SHAPE_SINE, 0, 0, 0.0f, 0},
-      {3400.0f, 320, 900.0f, SHAPE_BREATH, 0, 0, 0.60f, 1},
-      {0, 130, 0, SHAPE_SINE, 0, 0, 0.0f, 0},
-      {1600.0f, 110, 800.0f, SHAPE_BREATH, 0, 0, 0.16f, 2}};
-  playPresetTones(t, ARRAY_COUNT(t), false, 0.70f);
+  // Full preset matches the keyframe-synced split cues:
+  // inhale1 (80ms, 260ms) -> inhale2 (430ms, 320ms) -> catch (90ms) -> burst (910ms, 480ms) -> puff (1400ms, 240ms) -> sniff (1750ms, 300ms)
+  soundSneezeInhale1();
+  uint32_t t0 = millis();
+  scheduleSoundAt(t0 + 350UL, soundSneezeInhale2, "snz_in2", 2);
+  scheduleSoundAt(t0 + 830UL, soundSneezeBurst,   "snz_bst", 2);
+  scheduleSoundAt(t0 + 1320UL, soundSneezePuff,   "snz_puf", 2);
+  scheduleSoundAt(t0 + 1670UL, soundSneezeSniff,  "snz_snf", 2);
 }
 
 void soundBubblePop() {
@@ -966,24 +964,34 @@ bool playShinchanDanceAudio(bool (*onTick)(uint32_t elapsedMs, void *ctx),
 // Exact same recipes split into individual beats for visual sync
 // ============================================================
 void soundSneezeInhale1() {
-  static const Tone t[] = {{700.0f, 160, 1500.0f, SHAPE_BREATH, 0, 0, 0.20f, 2}};
+  static const Tone t[] = {{750.0f, 260, 1650.0f, SHAPE_BREATH, 0, 0, 0.28f, 2}};
   playPresetTones(t, ARRAY_COUNT(t), false, 0.85f, false);
 }
 void soundSneezeInhale2() {
-  static const Tone t[] = {{900.0f, 190, 2100.0f, SHAPE_BREATH, 0, 0, 0.30f, 2}};
+  static const Tone t[] = {{950.0f, 320, 2300.0f, SHAPE_BREATH, 0, 0, 0.42f, 2}};
   playPresetTones(t, ARRAY_COUNT(t), false, 0.85f, false);
 }
 void soundSneezeBurst() {
-  static const Tone t[] = {{3400.0f, 320, 900.0f, SHAPE_BREATH, 0, 0, 0.60f, 1}};
-  playPresetTones(t, ARRAY_COUNT(t), false, 0.70f, false);
+  if (!audioIsMuted()) {
+    playSneezeBurstWithVoice(0.85f);
+  }
+}
+void soundSneezePuff() {
+  static const Tone t[] = {{2200.0f, 240, 1000.0f, SHAPE_BREATH, 0, 0, 0.38f, 1}};
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.80f, false);
 }
 void soundSneezeSniff() {
-  static const Tone t[] = {{1600.0f, 110, 800.0f, SHAPE_BREATH, 0, 0, 0.16f, 2}};
+  static const Tone t[] = {{1600.0f, 300, 800.0f, SHAPE_BREATH, 0, 0, 0.22f, 2}};
   playPresetTones(t, ARRAY_COUNT(t), false, 0.85f, false);
 }
 void soundBubbleInflate() {
-  static const Tone t[] = {{420.0f, 820, 760.0f, SHAPE_SINE, 0, 0, 0.22f, 2}};
-  playPresetTones(t, ARRAY_COUNT(t), false, 0.60f, false);
+  // Continuous rising swell covering the entire grow (700->3400ms) + strain (3400->3900ms)
+  static const Tone t[] = {
+      {340.0f, 950, 500.0f, SHAPE_SINE, 0, 0, 0.16f, 2},
+      {500.0f, 950, 680.0f, SHAPE_SINE, 0, 0, 0.21f, 2},
+      {680.0f, 800, 860.0f, SHAPE_SINE, 0, 0, 0.25f, 2},
+      {860.0f, 500, 1120.0f, SHAPE_SINE, 0, 0, 0.28f, 1}};
+  playPresetTones(t, ARRAY_COUNT(t), false, 0.65f, false);
 }
 void soundBubblePopOnly() {
   static const Tone t[] = {{1500.0f, 90, 300.0f, SHAPE_SINE, 0, 0, 0.60f, 1}};

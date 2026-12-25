@@ -35,6 +35,7 @@ void makeWavHeader(uint8_t *h, uint32_t dataSize);
 // ---------- Tone Synthesis Engine ----------
 void playToneQueue(const Tone *tones, int count, bool lipSync = false,
                    float gainScale = 1.0f);
+void playSneezeBurstWithVoice(float gainScale = 0.85f);
 void scheduleSoundAt(uint32_t atMs, void (*fn)(), const char *tag = nullptr,
                      uint8_t prio = 1);
 void cancelScheduledSounds();
@@ -138,6 +139,7 @@ void soundOta();
 void soundSneezeInhale1();
 void soundSneezeInhale2();
 void soundSneezeBurst();
+void soundSneezePuff();
 void soundSneezeSniff();
 void soundBubbleInflate();
 void soundBubblePopOnly();

@@ -166,16 +166,26 @@ export default function SettingsView({
         />
       )}
 
-      {/* Save Bar */}
+      {/* Save Bar (sticky at bottom so mobile AP setup never forces scrolling past all sections) */}
       <div
         className="u77"
         style={{
-          padding: '10px 0 30px',
+          position: 'sticky',
+          bottom: 0,
+          zIndex: 25,
+          padding: '12px 10px calc(14px + env(safe-area-inset-bottom, 0px))',
+          background: 'linear-gradient(to top, var(--app-bg) 78%, transparent)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
           gap: '12px',
           flexWrap: 'wrap'
+        }}
+        onPointerDown={() => {
+          const el = document.activeElement
+          if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+            el.blur()
+          }
         }}
       >
         {dirtyCount > 0 && !saving && (

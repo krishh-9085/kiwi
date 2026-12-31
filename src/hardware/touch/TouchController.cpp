@@ -21,6 +21,7 @@
 #include "hardware/peripherals/RgbLed.h"
 #include "hardware/touch/TouchGestureLogic.h"
 #include "hardware/wakeword/WakeWordEngine.h"
+#include "integrations/MusicStreamService.h"
 #include "integrations/WeatherService.h"
 #include "net/WifiManager.h"
 #include "power/PowerManager.h"
@@ -72,10 +73,15 @@ static uint32_t s_topSwipeEdgeAt = 0;
 
 // Simultaneous Left+Right mute gesture state (Core 1 only)
 static constexpr uint32_t kMuteSyncWindowMs = 250UL;
-static constexpr uint32_t kMuteHoldMinMs = 150UL;
+static constexpr uint32_t kMuteHoldMinMs = 1000UL;
 static uint32_t s_muteLeftDownAt = 0;
 static uint32_t s_muteRightDownAt = 0;
 static bool s_muteHoldLatched = false;
+
+// Music playback touch state (Core 1 only): Left=Vol-, Right=Vol+, Center hold 1s=Stop
+static constexpr uint32_t kMusicStopHoldMs = 1000UL;
+static uint32_t s_musicTopDownAt = 0;
+static bool s_musicStopHoldLatched = false;
 
 static void clearAllPendingTaps() {
   portENTER_CRITICAL(&s_touchMux);
@@ -153,15 +159,24 @@ static volatile uint8_t s_touchEdgeHead = 0;
 static volatile uint8_t s_touchEdgeTail = 0;
 static volatile uint32_t s_touchEdgeOverflows = 0;
 
+static volatile uint32_t s_lastIsrEdgeAtMs = 0;
+
 static void IRAM_ATTR onTouchTopEdgeIsr() {
-  uint8_t next = (uint8_t)((s_touchEdgeHead + 1U) % kTouchEdgeCap);
-  if (next == s_touchEdgeTail) {
-    s_touchEdgeOverflows = s_touchEdgeOverflows + 1U;
-    return;
+  uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000ULL);
+  portENTER_CRITICAL_ISR(&s_touchMux);
+  // Drop rapid bounce glitches (<8ms) so the 8-slot ring does not overflow
+  if ((uint32_t)(nowMs - s_lastIsrEdgeAtMs) >= 8U) {
+    s_lastIsrEdgeAtMs = nowMs;
+    uint8_t next = (uint8_t)((s_touchEdgeHead + 1U) % kTouchEdgeCap);
+    if (next == s_touchEdgeTail) {
+      s_touchEdgeOverflows = s_touchEdgeOverflows + 1U;
+    } else {
+      s_touchEdgeBuf[s_touchEdgeHead].level = (uint8_t)digitalRead(PIN_TOUCH_TOP);
+      s_touchEdgeBuf[s_touchEdgeHead].atMs = nowMs;
+      s_touchEdgeHead = next;
+    }
   }
-  s_touchEdgeBuf[s_touchEdgeHead].level = (uint8_t)digitalRead(PIN_TOUCH_TOP);
-  s_touchEdgeBuf[s_touchEdgeHead].atMs = (uint32_t)(esp_timer_get_time() / 1000ULL);
-  s_touchEdgeHead = next;
+  portEXIT_CRITICAL_ISR(&s_touchMux);
 }
 
 static void tickleWorkerTask(void *params) {
@@ -320,6 +335,11 @@ void triggerTickleMode() {
   constexpr size_t kTickleReplyCount =
       sizeof(tickleReplies) / sizeof(tickleReplies[0]);
 
+  if (speakerVolume <= 0 || audioIsMuted()) {
+    Serial.println("[TICKLE] Muted/vol=0 -> silent laughing face only (skipping LLM/TTS)");
+    return;
+  }
+
   String reply;
   // Use LLM only occasionally (1 in 4) to save latency & API cost
   if (WiFi.status() == WL_CONNECTED && !cancelRequest && random(0, 4) == 0) {
@@ -405,51 +425,44 @@ void initTouch() {
   }
 }
 
-static void resyncOneTouch(TouchSensor &ts, uint32_t now) {
+static void resyncOneTouch(TouchSensor &ts, TouchGestureState &gs, uint32_t now) {
   bool raw = (digitalRead(ts.pin) != 0);
   portENTER_CRITICAL(&s_touchMux);
-  s_gestureState = TouchGestureState{};
-  s_gestureState.lastRaw = raw;
-  s_gestureState.state = raw;
-  s_gestureState.holdHandled = raw;
-  s_gestureState.sleepHandled = raw;
-  s_gestureState.sleepReadyHandled = raw;
-  s_gestureState.powerHandled = raw;
-  s_gestureState.changedAt = now;
-  s_gestureState.startedAt = raw ? now : 0;
-  syncSensorFromGestureLocked(ts, s_gestureState);
+  gs = TouchGestureState{};
+  gs.lastRaw = raw;
+  gs.state = raw;
+  gs.holdHandled = raw;
+  gs.sleepHandled = raw;
+  gs.sleepReadyHandled = raw;
+  gs.powerHandled = raw;
+  gs.changedAt = now;
+  gs.startedAt = raw ? now : 0;
+  syncSensorFromGestureLocked(ts, gs);
   portEXIT_CRITICAL(&s_touchMux);
 }
 
 void resyncTouch() {
   uint32_t now = millis();
-  resyncOneTouch(touchT, now);
-  s_leftGestureState = TouchGestureState{};
-  s_rightGestureState = TouchGestureState{};
-  bool rawL = (digitalRead(touchL.pin) != 0);
-  bool rawR = (digitalRead(touchR.pin) != 0);
+  portENTER_CRITICAL(&s_touchMux);
+  // Drop stale pre-resync ISR edges so closed games/menus never leak a tap
+  s_touchEdgeTail = s_touchEdgeHead;
+  s_touchEdgeOverflows = 0;
+  portEXIT_CRITICAL(&s_touchMux);
+
+  resyncOneTouch(touchT, s_gestureState, now);
+  resyncOneTouch(touchL, s_leftGestureState, now);
+  resyncOneTouch(touchR, s_rightGestureState, now);
+
+  portENTER_CRITICAL(&s_touchMux);
   s_muteLeftDownAt = 0;
   s_muteRightDownAt = 0;
   s_muteHoldLatched = false;
-  s_leftGestureState.lastRaw = rawL;
-  s_leftGestureState.state = rawL;
-  s_leftGestureState.holdHandled = rawL;
-  s_leftGestureState.changedAt = now;
-  s_rightGestureState.lastRaw = rawR;
-  s_rightGestureState.state = rawR;
-  s_rightGestureState.holdHandled = rawR;
-  s_rightGestureState.changedAt = now;
-  touchL.state = rawL;
-  touchL.lastRaw = rawL;
-  touchL.changedAt = now;
-  touchL.holdHandled = rawL;
-  touchR.state = rawR;
-  touchR.lastRaw = rawR;
-  touchR.changedAt = now;
-  touchR.holdHandled = rawR;
+  s_musicTopDownAt = 0;
+  s_musicStopHoldLatched = false;
   s_swipeCount = 0;
   s_lastReleasedPin = 0;
   s_lastReleasedAt = 0;
+  portEXIT_CRITICAL(&s_touchMux);
 }
 
 TouchAction getSingleTapAction(uint8_t pin) {
@@ -550,10 +563,12 @@ void executeTouchAction(TouchAction act, uint8_t pin) {
     }
   }
 
-  // Feeding Kiwi works on a tap from ANY of the 3 sensors when hungry
+  // Feeding Kiwi works on a Top tap, or any sensor mapped to LISTEN/PET when hungry
+  // (side utility actions like CLOCK/WEATHER/CAMEO/VOL keep working)
   if (isKiwiHungry() && !busyProcessing && !startRecording &&
-      !isSpeechPlaying() && act != TOUCH_ACT_VOL_UP &&
-      act != TOUCH_ACT_VOL_DOWN && act != TOUCH_ACT_DISMISS) {
+      !isSpeechPlaying() &&
+      (pin == PIN_TOUCH_TOP || act == TOUCH_ACT_LISTEN ||
+       act == TOUCH_ACT_PET)) {
     Serial.printf("[TOUCH] Pin %d tap while hungry -> Feed Kiwi!\n", (int)pin);
     feedKiwi();
     return;
@@ -807,6 +822,11 @@ static void dispatchTopMultiTap(uint8_t taps) {
   }
 
   if (taps == 3) {
+    if (apMode) {
+      Serial.println("[TOUCH] Top TRIPLE TAP in AP mode -> Show Wi-Fi QR!");
+      showApQrScreen(30000UL);
+      return;
+    }
     TouchAction tplAct = getTripleTapAction(PIN_TOUCH_TOP);
     Serial.printf("[TOUCH] Top TRIPLE TAP confirmed (act=%d)\n", (int)tplAct);
     if (tplAct != TOUCH_ACT_NONE) {
@@ -862,7 +882,8 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now, int rawOverride = -1) 
 
   bool isAsleep =
       (inCircadianSleep || manualSleep || sleepyFallAsleepIsActive());
-  bool isHungryOrAngry = (isKiwiHungry() || isKiwiAngry());
+  bool isHungryOrAngry =
+      !gamesIsActive() && (isKiwiHungry() || isKiwiAngry());
   bool isBusyOrOutputting =
       (busyProcessing || startRecording || isSpeechPlaying() ||
        currentEmotion == EMOTION_SPEAKING);
@@ -931,19 +952,8 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now, int rawOverride = -1) 
     Serial.printf("[TOUCH] Pin %d PRESSED (feedback=%d, busy=%d)\n", ts.pin,
                   touchFeedbackSound, (int)(bool)busyProcessing);
 
-    if (isReminderRinging()) {
-      Serial.printf("[TOUCH] Pin %d touched -> Reminder Alarm Dismissed!\n",
-                    ts.pin);
-      stopReminderAlarm();
-      setTouchHandledFlags(ts, true, true);
-      portENTER_CRITICAL(&s_touchMux);
-      s_gestureState.tapCount = 0;
-      ts.tapCount = 0;
-      portEXIT_CRITICAL(&s_touchMux);
-      return;
-    }
-    if (isRobotTimerRinging()) {
-      // Wait for tap (+5m snooze) or hold (dismiss)
+    if (isReminderRinging() || isRobotTimerRinging()) {
+      // Wait for tap (+5m snooze) or hold 1s (dismiss)
       return;
     }
 
@@ -1080,6 +1090,10 @@ static void updateOneTouch(TouchSensor &ts, uint32_t now, int rawOverride = -1) 
   }
 
   if (out.event == GESTURE_HOLD_CUE) {
+    if (isReminderRinging()) {
+      stopReminderAlarm();
+      return;
+    }
     if (isRobotTimerRinging()) {
       stopRobotTimerAlarm();
       return;
@@ -1237,6 +1251,7 @@ static void updateSideTouch(TouchSensor &ts, TouchGestureState &gs,
   bool isAsleep =
       (inCircadianSleep || manualSleep || sleepyFallAsleepIsActive());
   bool isBusyOrOutputting =
+      !isMusicStreaming() &&
       (busyProcessing || startRecording || isSpeechPlaying() ||
        currentEmotion == EMOTION_SPEAKING);
 
@@ -1279,13 +1294,17 @@ static void updateSideTouch(TouchSensor &ts, TouchGestureState &gs,
   if (out.event == GESTURE_PRESS) {
     powerNotifyActivity();
     returnIdleAt = 0;
-    if (isReminderRinging()) {
-      Serial.printf("[TOUCH] %s pin %d -> Reminder Alarm Dismissed!\n", label,
-                    (int)ts.pin);
-      stopReminderAlarm();
-      gs.holdHandled = true;
-      gs.tapCount = 0;
+    if (isReminderRinging() || isRobotTimerRinging()) {
+      // Wait for tap (+5m snooze) or hold 1s (dismiss)
       return;
+    }
+    static uint32_t lastSideTouchBlipAt = 0;
+    if (!isVolTap && !isMusicStreaming() && touchFeedbackSound &&
+        !busyProcessing && !isSpeechPlaying() && !isRobotTimerRinging() &&
+        !isReminderRinging() && (uint32_t)(now - lastSideTouchBlipAt) >= 200UL) {
+      lastSideTouchBlipAt = now;
+      soundTouchBlip();
+      updateTonePlayer();
     }
     return;
   }
@@ -1336,18 +1355,29 @@ static void updateSideTouch(TouchSensor &ts, TouchGestureState &gs,
         Serial.printf("[TOUCH] %s VOL instant tap (pin %d, act=%d)\n", label,
                       (int)ts.pin, (int)tapAct);
         executeTouchAction(tapAct, ts.pin);
+        updateTonePlayer();
       }
     }
     return;
   }
 
-  if (out.event == GESTURE_HOLD_CUE && isVolHold) {
-    if ((effectiveHold == TOUCH_ACT_VOL_UP && speakerVolume < 100) ||
-        (effectiveHold == TOUCH_ACT_VOL_DOWN && speakerVolume > 0)) {
-      Serial.printf("[TOUCH] %s VOL HOLD start (pin %d)\n", label,
-                    (int)ts.pin);
+  if (out.event == GESTURE_HOLD_CUE) {
+    if (isReminderRinging()) {
+      stopReminderAlarm();
+      return;
     }
-    executeTouchAction(effectiveHold, ts.pin);
+    if (isRobotTimerRinging()) {
+      stopRobotTimerAlarm();
+      return;
+    }
+    if (isVolHold) {
+      if ((effectiveHold == TOUCH_ACT_VOL_UP && speakerVolume < 100) ||
+          (effectiveHold == TOUCH_ACT_VOL_DOWN && speakerVolume > 0)) {
+        Serial.printf("[TOUCH] %s VOL HOLD start (pin %d)\n", label,
+                      (int)ts.pin);
+      }
+      executeTouchAction(effectiveHold, ts.pin);
+    }
     return;
   }
 
@@ -1400,6 +1430,12 @@ void updateTouch() {
     s_pendingSkinSaveAt.store(0);
     saveConfig();
   }
+  // Check music ownership BEFORE draining ISR edge queue so music mode never
+  // double-fires normal gesture state machine actions.
+  bool musicOwnsTop = isMusicStreaming() && !gamesIsActive() &&
+                      !inCircadianSleep && !manualSleep &&
+                      !sleepyFallAsleepIsActive();
+
   // H20-gap: drain & consume all ISR edge events in timestamp order so busy-loop taps register
   TouchEdgeEvent pendingEdges[kTouchEdgeCap];
   uint8_t edgeCount = 0;
@@ -1418,8 +1454,10 @@ void updateTouch() {
     Serial.printf("[TOUCH] WARN: edge latch queue overflow=%lu\n",
                   (unsigned long)edgeOvf);
   }
-  for (uint8_t e = 0; e < edgeCount; e++) {
-    updateOneTouch(touchT, pendingEdges[e].atMs, pendingEdges[e].level);
+  if (!musicOwnsTop) {
+    for (uint8_t e = 0; e < edgeCount; e++) {
+      updateOneTouch(touchT, pendingEdges[e].atMs, pendingEdges[e].level);
+    }
   }
   uint32_t now = millis();
   bool rawT = (digitalRead(touchT.pin) != 0);
@@ -1516,29 +1554,96 @@ void updateTouch() {
     }
   }
 
+  // Music mode center controls: short tap toggles Pause/Resume, 1s hold stops song.
+  if (musicOwnsTop) {
+    uint32_t musicTapMinMs =
+        (touchDebounceMs >= 40) ? (uint32_t)touchDebounceMs : 40UL;
+    if (rawT) {
+      if (s_musicTopDownAt == 0 && !rawL && !rawR) {
+        s_musicTopDownAt = now;
+      }
+      if (s_musicTopDownAt != 0 && !s_musicStopHoldLatched &&
+          (uint32_t)(now - s_musicTopDownAt) >= kMusicStopHoldMs) {
+        s_musicStopHoldLatched = true;
+        clearAllPendingTaps();
+        setTouchHandledFlags(touchT, true, false);
+        portENTER_CRITICAL(&s_touchMux);
+        s_gestureState.state = true;
+        s_gestureState.lastRaw = true;
+        touchT.state = true;
+        touchT.lastRaw = true;
+        portEXIT_CRITICAL(&s_touchMux);
+        Serial.println("[TOUCH] Music stopped (center hold 1s)");
+        stopMusicStream();
+        soundDismiss();
+        return;
+      }
+    } else {
+      if (s_musicTopDownAt != 0 && !s_musicStopHoldLatched) {
+        uint32_t heldMs = (uint32_t)(now - s_musicTopDownAt);
+        if (heldMs >= musicTapMinMs && heldMs < kMusicStopHoldMs) {
+          clearAllPendingTaps();
+          setTouchHandledFlags(touchT, true, false);
+          if (isMusicPaused()) {
+            resumeMusicStream();
+            Serial.println("[TOUCH] Music resumed (center tap)");
+          } else {
+            pauseMusicStream();
+            Serial.println("[TOUCH] Music paused (center tap)");
+          }
+        }
+        s_lastReleasedPin = PIN_TOUCH_TOP;
+        s_lastReleasedAt = now;
+      }
+      s_musicTopDownAt = 0;
+      s_musicStopHoldLatched = false;
+      portENTER_CRITICAL(&s_touchMux);
+      s_gestureState.state = false;
+      s_gestureState.lastRaw = false;
+      touchT.state = false;
+      touchT.lastRaw = false;
+      portEXIT_CRITICAL(&s_touchMux);
+    }
+    if (s_musicStopHoldLatched) {
+      return;
+    }
+  } else {
+    s_musicTopDownAt = 0;
+    s_musicStopHoldLatched = false;
+  }
+
   // Mutual-exclusion guard on Centre when a side sensor is actively held
-  bool topGuard = (touchL.state || touchR.state) ||
-                  (s_lastReleasedPin != 0 && s_lastReleasedPin != PIN_TOUCH_TOP &&
-                   (uint32_t)(now - s_lastReleasedAt) < kNeighborGuardMs);
-  bool wasTopPressed = touchT.state;
-  updateOneTouch(touchT, now, (rawT && !touchT.state && topGuard) ? 0 : (rawT ? 1 : 0));
-  if (wasTopPressed && !touchT.state) {
-    s_lastReleasedPin = PIN_TOUCH_TOP;
-    s_lastReleasedAt = now;
+  if (!musicOwnsTop) {
+    bool topGuard = (touchL.state || touchR.state) ||
+                    (s_lastReleasedPin != 0 && s_lastReleasedPin != PIN_TOUCH_TOP &&
+                     (uint32_t)(now - s_lastReleasedAt) < kNeighborGuardMs);
+    bool wasTopPressed = touchT.state;
+    updateOneTouch(touchT, now, (rawT && !touchT.state && topGuard) ? 0 : (rawT ? 1 : 0));
+    if (wasTopPressed && !touchT.state) {
+      s_lastReleasedPin = PIN_TOUCH_TOP;
+      s_lastReleasedAt = now;
+    }
   }
 
   // Left & Right multi-tap + hold-to-repeat polling (or instant GamesMenu nav)
   if (gamesMenuIsOpen()) {
-    auto pollMenuSide = [&](TouchSensor &ts, uint32_t sensorDeb, bool isUp) {
-      if (rawL && rawR)
-        return;
+    auto pollMenuSide = [&](TouchSensor &ts, TouchGestureState &gs,
+                            uint32_t sensorDeb, bool isUp) {
       bool raw = (ts.pin == PIN_TOUCH_LEFT) ? rawL : rawR;
-      if (raw != ts.lastRaw) {
-        ts.lastRaw = raw;
-        ts.changedAt = now;
+      // Only suppress fresh presses when both side sensors are held; always allow release
+      if (raw && !gs.state && rawL && rawR)
+        return;
+      if (raw != gs.lastRaw) {
+        gs.lastRaw = raw;
+        gs.changedAt = now;
       }
-      if ((uint32_t)(now - ts.changedAt) >= sensorDeb && raw != ts.state) {
+      if ((uint32_t)(now - gs.changedAt) >= sensorDeb && raw != gs.state) {
+        gs.state = raw;
+        gs.holdHandled = raw;
         ts.state = raw;
+        ts.lastRaw = raw;
+        ts.changedAt = gs.changedAt;
+        ts.holdHandled = raw;
         if (raw) {
           if (isUp) {
             gamesMenuMoveUp(now);
@@ -1551,13 +1656,41 @@ void updateTouch() {
       }
     };
     if (touchLeftEnabled)
-      pollMenuSide(touchL, (uint32_t)touchLeftDebounceMs, true);
+      pollMenuSide(touchL, s_leftGestureState, (uint32_t)touchLeftDebounceMs, true);
     if (touchRightEnabled)
-      pollMenuSide(touchR, (uint32_t)touchRightDebounceMs, false);
+      pollMenuSide(touchR, s_rightGestureState, (uint32_t)touchRightDebounceMs, false);
   } else if (!gamesIsActive()) {
     if (touchLeftEnabled)
       updateSideTouch(touchL, s_leftGestureState, "Left", now, rawL);
     if (touchRightEnabled)
       updateSideTouch(touchR, s_rightGestureState, "Right", now, rawR);
+  } else if (isMusicStreaming()) {
+    // Allow side volume adjustments even while playing a game with music on
+    auto pollGameSideVol = [&](TouchSensor &ts, TouchGestureState &gs,
+                               uint32_t sensorDeb, TouchAction act) {
+      if (act != TOUCH_ACT_VOL_UP && act != TOUCH_ACT_VOL_DOWN)
+        return;
+      bool raw = (ts.pin == PIN_TOUCH_LEFT) ? rawL : rawR;
+      if (raw != gs.lastRaw) {
+        gs.lastRaw = raw;
+        gs.changedAt = now;
+      }
+      if ((uint32_t)(now - gs.changedAt) >= sensorDeb && raw != gs.state) {
+        gs.state = raw;
+        ts.state = raw;
+        ts.lastRaw = raw;
+        ts.changedAt = gs.changedAt;
+        if (raw) {
+          executeTouchAction(act, ts.pin);
+          updateTonePlayer();
+        }
+      }
+    };
+    if (touchLeftEnabled)
+      pollGameSideVol(touchL, s_leftGestureState, (uint32_t)touchLeftDebounceMs,
+                      getSingleTapAction(PIN_TOUCH_LEFT));
+    if (touchRightEnabled)
+      pollGameSideVol(touchR, s_rightGestureState, (uint32_t)touchRightDebounceMs,
+                      getSingleTapAction(PIN_TOUCH_RIGHT));
   }
 }

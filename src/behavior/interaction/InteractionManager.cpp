@@ -17,6 +17,7 @@
 #include "hardware/peripherals/RgbLed.h"
 #include "hardware/touch/TouchController.h"
 #include "integrations/MusicStreamService.h"
+#include "memory/MemoryService.h"
 #include "power/PowerManager.h"
 #include "web/server/WebPortal.h"
 
@@ -427,13 +428,50 @@ void handleQuestion(const String &qIn) {
   String qCmd = q;
   qCmd.toLowerCase();
   qCmd.trim();
+  auto isMultiPartInfoQuery = [](const String &s) -> bool {
+    int qMarks = 0;
+    for (size_t i = 0; i < s.length(); i++) {
+      if (s[i] == '?') qMarks++;
+    }
+    bool hasConj =
+        (qMarks >= 2) ||
+        s.indexOf(" aur ") >= 0 || s.indexOf(" and ") >= 0 ||
+        s.indexOf(" और ") >= 0 || s.indexOf(" तथा ") >= 0 ||
+        s.indexOf(" also ") >= 0 || s.indexOf(" bhi bata") >= 0 ||
+        s.indexOf(" भी बता") >= 0 || s.indexOf(" saath ") >= 0;
+    if (!hasConj) return false;
+    int topics = 0;
+    if (s.indexOf("time") >= 0 || s.indexOf("samay") >= 0 ||
+        s.indexOf("baje") >= 0 || s.indexOf("baja") >= 0 ||
+        s.indexOf("clock") >= 0 || s.indexOf("टाइम") >= 0 ||
+        s.indexOf("समय") >= 0 || s.indexOf("बजे") >= 0) topics++;
+    if (s.indexOf("weather") >= 0 || s.indexOf("mausam") >= 0 ||
+        s.indexOf("temperature") >= 0 || s.indexOf("temp") >= 0 ||
+        s.indexOf("barish") >= 0 || s.indexOf("rain") >= 0 ||
+        s.indexOf("मौसम") >= 0 || s.indexOf("वेदर") >= 0 ||
+        s.indexOf("बारिश") >= 0 || s.indexOf("तापमान") >= 0) topics++;
+    if (s.indexOf("aqi") >= 0 || s.indexOf("pollution") >= 0 ||
+        s.indexOf("air quality") >= 0 || s.indexOf("hawa") >= 0 ||
+        s.indexOf("एक्यूआई") >= 0 || s.indexOf("प्रदूषण") >= 0) topics++;
+    if (s.indexOf("joke") >= 0 || s.indexOf("kahani") >= 0 ||
+        s.indexOf("story") >= 0 || s.indexOf("चुटकुला") >= 0 ||
+        s.indexOf("कहानी") >= 0 || s.indexOf("स्टोरी") >= 0 ||
+        s.indexOf("festival") >= 0 || s.indexOf("tyohar") >= 0 ||
+        s.indexOf("mood") >= 0 || s.indexOf("मूड") >= 0 ||
+        s.indexOf("reminder") >= 0 || s.indexOf("रिमाइंडर") >= 0) topics++;
+    return (topics >= 2) || (qMarks >= 2 && topics >= 1);
+  };
+  const bool multiPartInfo = isMultiPartInfoQuery(qCmd);
+  if (multiPartInfo) {
+    Serial.println("[CMD] Multi-part question detected -> routing to LLM for full answer");
+  }
   if (handleReminderCommand(qCmd))
     return;
   if (handleMusicStreamCommand(qCmd))
     return;
   if (handleTimerCommand(qCmd))
     return;
-  if (handleTimeCommand(qCmd))
+  if (!multiPartInfo && handleTimeCommand(qCmd))
     return;
   if (handleVolumeCommand(qCmd))
     return;
@@ -445,12 +483,15 @@ void handleQuestion(const String &qIn) {
     return;
   if (handleSleepCommand(qCmd))
     return;
-  if (handleAqiCommand(qCmd))
+  if (!multiPartInfo && handleAqiCommand(qCmd))
     return;
-  if (handleWeatherCommand(qCmd))
+  if (!multiPartInfo && handleWeatherCommand(qCmd))
     return;
   if (handleGameCommand(qCmd))
     return;
+  if (!multiPartInfo && handleLocalInfoCommand(qCmd))
+    return;
+  setActiveMemoryQuery(qCmd);
   if (handlePersonalityCommand(qCmd))
     return;
   if (handleEmotionCommand(qCmd))

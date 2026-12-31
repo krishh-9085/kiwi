@@ -15,6 +15,7 @@ enum PowerUiMode : uint8_t {
 };
 void showPowerHoldScreen(PowerUiMode mode, const char *subLine, uint32_t ms);
 void showBootInfo(uint32_t holdMs);
+void showApQrScreen(uint32_t holdMs = 30000UL);
 void triggerVolumeOverlay(int volPercent, int delta);
 bool isVolumeOverlayActive();
 void drawVolumeOverlay();

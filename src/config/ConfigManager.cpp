@@ -1,5 +1,6 @@
 #include "config/ConfigManager.h"
 #include "ai/llm/AiChatHistory.h"
+#include "ai/tts/AiTtsService.h"
 #include "behavior/state/FestivalCalendar.h"
 #include "config/AppConfig.h"
 #include "core/NvsHelpers.h"
@@ -55,6 +56,9 @@ static uint32_t calcConfigCrc() {
   crc = crcFeedStr(crc, fishKey);
   crc = crcFeedStr(crc, gnaniApiKey);
   crc = crcFeedStr(crc, gnaniVoice);
+  crc = crcFeedStr(crc, azureApiKey);
+  crc = crcFeedStr(crc, azureRegion);
+  crc = crcFeedStr(crc, azureVoice);
   crc = crcFeedStr(crc, geminiTtsEndpoint);
   crc = crcFeedStr(crc, geminiTtsModel);
   crc = crcFeedStr(crc, geminiTtsVoice);
@@ -201,8 +205,9 @@ String normalizeTtsProvider(const String &v) {
 
   s.toLowerCase();
 
-  if (s == "sarvam" || s == "gnani" || s == "fish" || s == "fishaudio" ||
-      s == "gemini" || s == "google" || s == "openrouter" || s == "or") {
+  if (s == "sarvam" || s == "gnani" || s == "gnani_realtime" || s == "azure" ||
+      s == "fish" || s == "fishaudio" || s == "gemini" || s == "google" ||
+      s == "openrouter" || s == "or") {
     if (s == "fishaudio")
       return "fish";
     if (s == "google")
@@ -389,11 +394,10 @@ static bool isValidApPassword(const String &pw) {
 }
 
 static void generateRandomApPassword(char out[32], size_t len) {
-  static const char kAlphabet[] =
-      "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  static const char kAlphabet[] = "0123456789";
   constexpr size_t kAlphaLen = sizeof(kAlphabet) - 1;
-  if (len < 10)
-    len = 12;
+  if (len < 8)
+    len = 8;
   if (len > 31)
     len = 31;
   for (size_t i = 0; i < len; i++) {
@@ -678,6 +682,17 @@ void loadConfig() {
   if (gnaniVoice.length() == 0 || !isValidGnaniVoice(gnaniVoice)) {
     gnaniVoice = "Shivani";
   }
+  azureApiKey = sanitizeField(prefs.getString("azurekey", azureApiKey));
+  azureRegion = sanitizeField(prefs.getString("azurereg", "centralindia"));
+  azureRegion.trim();
+  azureRegion.toLowerCase();
+  if (azureRegion.length() == 0) {
+    azureRegion = "centralindia";
+  }
+  azureVoice = sanitizeField(prefs.getString("azurevox", "hi-IN-SwaraNeural"));
+  if (!azureIsValidVoice(azureVoice)) {
+    azureVoice = "hi-IN-SwaraNeural";
+  }
 
   geminiTtsEndpoint = sanitizeUrl(
       prefs.getString("gemttsurl", DEFAULT_GEMINI_TTS_URL),
@@ -783,7 +798,7 @@ void loadConfig() {
   followUpOnQuestion = prefs.getBool("fup_q", true);
   gnaniThinking = prefs.getBool("gn_think", false);
   wakeWordModel = prefs.getUChar("ww_model", WAKE_WORD_KIWI);
-  if (wakeWordModel > WAKE_WORD_HEY_KIWI_2)
+  if (wakeWordModel > WAKE_WORD_HEY_KIWI_V6)
     wakeWordModel = WAKE_WORD_KIWI;
 
   wakeWordCutoff = prefs.getFloat("ww_cutoff", 0.86f);
@@ -832,12 +847,12 @@ void loadConfig() {
     if (!prefs.getBool("ww_cut_fix2", false)) {
       prefs.end();
       if (prefs.begin("myrobot", false)) {
-        for (uint8_t idx = 0; idx <= WAKE_WORD_HEY_KIWI_2; idx++) {
+        for (uint8_t idx = 0; idx <= WAKE_WORD_HEY_KIWI_V6; idx++) {
           char k[12];
           snprintf(k, sizeof(k), "ww_cut_%u", (unsigned)idx);
           float defC = wakeWordGetDefaultCutoff(idx);
           // Per-model repair target: Hey Kiwi (idx 1) repairs to user's 0.90;
-          // Alexa (0), Kiwi (2), Hey Kiwi 2.0 (3) repair to manifest default.
+          // Alexa (0), Kiwi (2), Hey Kiwi 4.0 (3), Hey Kiwi 6.0 (4) repair to manifest default.
           float repairTarget =
               (idx == WAKE_WORD_HEY_KIWI) ? 0.90f : defC;
           if (prefs.isKey(k)) {
@@ -897,6 +912,8 @@ void loadConfig() {
   circadianSleepEndMin = constrain(prefs.getInt("circ_emin", 0), 0, 59);
 
   boredomEnabled = prefs.getBool("boredom", false);
+  serialLogsEnabled.store(prefs.getBool("ser_logs", true),
+                          std::memory_order_relaxed);
 
   boredomMinutes = prefs.getInt("boredom_mins", 2);
 
@@ -1053,7 +1070,7 @@ void loadConfig() {
                   (unsigned)savedApPass.length());
   }
   if (!isValidApPassword(savedApPass) || isLegacyDefaultApPassword(savedApPass)) {
-    generateRandomApPassword(apPasswordBuf, 12);
+    generateRandomApPassword(apPasswordBuf, 8);
     prefs.end();
     if (prefs.begin("myrobot", false)) {
       prefs.putString("ap_pass", apPasswordBuf);
@@ -1295,6 +1312,9 @@ bool saveConfigImmediate() {
       {"fishkey", &fishKey},
       {"gnanikey", &gnaniApiKey},
       {"gnanivoice", &gnaniVoice},
+      {"azurekey", &azureApiKey},
+      {"azurereg", &azureRegion},
+      {"azurevox", &azureVoice},
       {"gemttsurl", &geminiTtsEndpoint},
       {"gemttsmodel", &geminiTtsModel},
       {"gemttsvoice", &geminiTtsVoice},
@@ -1501,7 +1521,7 @@ void clearConfig() {
     wifiSsidList[i] = "";
     wifiPassList[i] = "";
   }
-  generateRandomApPassword(apPasswordBuf, 12);
+  generateRandomApPassword(apPasswordBuf, 8);
   mdnsHostname = "kiwi";
 
   // Providers, endpoints, models, voices & keys
@@ -1538,6 +1558,9 @@ void clearConfig() {
   gnaniApiKey = "";
   gnaniVoice = "Shivani";
   gnaniThinking = false;
+  azureApiKey = "";
+  azureRegion = "centralindia";
+  azureVoice = "hi-IN-SwaraNeural";
   geminiTtsEndpoint = DEFAULT_GEMINI_TTS_URL;
   geminiTtsModel = DEFAULT_GEMINI_TTS_MODEL;
   geminiTtsVoice = DEFAULT_GEMINI_TTS_VOICE;

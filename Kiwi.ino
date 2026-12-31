@@ -181,6 +181,9 @@ void setup() {
 #endif
   bootStartAt = millis();
   Serial.begin(115200);
+#if ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(0); // Never block Core 1 when Serial Monitor is closed
+#endif
   kiwiLogInit();
   // Early power-off wake gate: returns immediately on normal boot; re-sleeps before init on short tap.
   powerOffWakeGateEarly();
@@ -702,6 +705,8 @@ void loop() {
 
     setEmotion(EMOTION_LISTENING);
     pumpUI();
+    prewarmSelectedLlmOnWakeAsync();
+    gnaniRtPrewarmOnWakeAsync();
 
     if (cancelRequest) {
       Serial.println("[ROBOT] Cancelled before recording");

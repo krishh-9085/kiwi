@@ -31,6 +31,8 @@ bool syncMemoryFacts(const String *facts, int count);
 bool clearAllMemory();
 
 String getFormattedMemoryPrompt();
+String getFormattedMemoryPromptForQuery(const String &query, int maxFacts = 6);
+void setActiveMemoryQuery(const String &query);
 void parseAndSaveMemoriesFromLlm(String &response);
 
 bool hasPendingFollowUp();

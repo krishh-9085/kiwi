@@ -10,6 +10,7 @@
 #include "core/Timing.h"
 #include "face/core/FaceDisplay.h"
 #include "face/idle/FaceIdle.h"
+#include "face/idle/FaceEyeBlinkGaze.h"
 #include "face/screens/FaceScreens.h"
 #include "face/emotions/MoodState.h"
 #include "face/screens/SleepyWakeAnim.h"
@@ -324,12 +325,20 @@ bool requestEmotion(const EmotionRequest &reqIn) {
     }
   }
   moodSetTargetForEmotion(e, intensity);
-  // A quick blink hides the face morph, exactly like a person changing
-  // expression (only when tweening is disabled).
+  // A quick 45ms blink hides the face morph on big emotion jumps (like a person
+  // changing expression) — even when smooth tweening is active.
   if (e != prev && prev != EMOTION_SLEEPING &&
-      !emotionSkipsTransitionBlink(e) && !eyeBlinking &&
-      faceTweenMs.load() == 0) {
-    triggerTouchBlink(now);
+      !emotionSkipsTransitionBlink(e) && !eyeBlinking) {
+    bool isMajorJump =
+        (faceTweenMs.load() == 0) ||
+        (prev == EMOTION_IDLE || prev == EMOTION_THINKING ||
+         prev == EMOTION_SAD || prev == EMOTION_ANGRY ||
+         e == EMOTION_ANGRY || e == EMOTION_EXCITED ||
+         e == EMOTION_SURPRISED || e == EMOTION_SCARED ||
+         e == EMOTION_HAPPY || e == EMOTION_SAD);
+    if (isMajorJump) {
+      triggerTransitionBlink(now);
+    }
   }
   if (e != EMOTION_IDLE && !isTriggeringIdleMood()) {
     resetIdleMoodTimer();

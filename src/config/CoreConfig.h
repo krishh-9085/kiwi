@@ -57,6 +57,7 @@ enum LogLevel {
   LOG_LEVEL_DEBUG = 3
 };
 extern LogLevel currentLogLevel;
+extern std::atomic<bool> serialLogsEnabled;
 #define addTerminalLog(msg) ((void)0)
 
 #if defined(KIWI_DISABLE_SERIAL_LOGS) && KIWI_DISABLE_SERIAL_LOGS

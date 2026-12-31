@@ -632,31 +632,36 @@ static bool fetchAqiImpl() {
 
   char urlBuf[256];
   snprintf(urlBuf, sizeof(urlBuf),
-           "https://air-quality-api.open-meteo.com/v1/air-quality"
+           "http://air-quality-api.open-meteo.com/v1/air-quality"
            "?latitude=%.6f&longitude=%.6f&hourly=pm2_5,pm10"
            "&timezone=auto&past_days=1&forecast_days=1",
            latVal, lonVal);
 
-  WiFiClientSecure client;
-  client.setCACert(kKiwiCloudRootCas);
+  if (!ensureDns("air-quality-api.open-meteo.com")) {
+    Serial.println("[AQI] DNS resolution failed for air-quality-api.open-meteo.com");
+    return false;
+  }
+
+  WiFiClient client;
   client.setTimeout(6000);
-  client.setHandshakeTimeout(8);
-  client.setNoDelay(true);
 
   HTTPClient http;
   http.setReuse(false);
   http.setAcceptEncoding("identity");
   http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
-  http.setConnectTimeout(5000);
+  http.setConnectTimeout(6000);
   http.setTimeout(6000);
-  if (!http.begin(client, urlBuf)) {
-    Serial.println("[AQI] Failed to begin HTTPS");
-    return false;
+
+  int code = -1;
+  if (http.begin(client, urlBuf)) {
+    code = http.GET();
+  } else {
+    Serial.println("[AQI] Failed to begin HTTP");
   }
 
-  int code = http.GET();
   if (code != 200) {
-    Serial.printf("[AQI] HTTP response: %d\n", code);
+    Serial.printf("[AQI] HTTP error: %d (%s)\n", code,
+                  code < 0 ? HTTPClient::errorToString(code).c_str() : "status");
     http.end();
     client.stop();
     return false;
@@ -951,7 +956,8 @@ void maybeSpeakMorningAqiLine(int hour) {
     return;
   if (!hasValidAqiData())
     return;
-  if (WiFi.status() != WL_CONNECTED || speakerVolume <= 0 || !isTtsKeyConfigured(false))
+  if (WiFi.status() != WL_CONNECTED || speakerVolume <= 0 || audioIsMuted() ||
+      !isTtsKeyConfigured(false))
     return;
 
   int aqi = getAqiValue();
@@ -997,7 +1003,8 @@ void checkAqiAlert() {
       isRobotTimerRinging() || isReminderRinging()) {
     return;
   }
-  if (WiFi.status() != WL_CONNECTED || speakerVolume <= 0 || !isTtsKeyConfigured(false))
+  if (WiFi.status() != WL_CONNECTED || speakerVolume <= 0 || audioIsMuted() ||
+      !isTtsKeyConfigured(false))
     return;
 
   int aqi = s_pendingAlertAqi.load();

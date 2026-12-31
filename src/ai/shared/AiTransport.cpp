@@ -6,6 +6,9 @@
 #include "behavior/interaction/InteractionManager.h"
 #include <esp_heap_caps.h>
 #include <esp_netif.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <mbedtls/platform.h>
 
 // ============================================================
@@ -316,6 +319,48 @@ bool ensureDns(const String &host) {
   return false;
 }
 
+struct Core0TlsConnectArgs {
+  WiFiClientSecure *client;
+  const char *host;
+  uint32_t timeoutMs;
+  std::atomic<bool> ok{false};
+  SemaphoreHandle_t done;
+};
+
+static void core0TlsConnectTask(void *arg) {
+  auto *a = (Core0TlsConnectArgs *)arg;
+  bool res = a->client->connect(a->host, 443, a->timeoutMs);
+  a->ok.store(res, std::memory_order_release);
+  xSemaphoreGive(a->done);
+  vTaskDelete(nullptr);
+}
+
+static bool tlsConnectOffload(WiFiClientSecure &c, const String &host,
+                              uint32_t connectTimeoutMs) {
+  // Already on Core 0 (WiFi/lwIP/prewarm tasks) -> run directly.
+  if (xPortGetCoreID() == 0) {
+    return c.connect(host.c_str(), 443, connectTimeoutMs);
+  }
+  SemaphoreHandle_t done = xSemaphoreCreateBinary();
+  if (!done) {
+    return c.connect(host.c_str(), 443, connectTimeoutMs);
+  }
+  Core0TlsConnectArgs args{&c, host.c_str(), connectTimeoutMs, {false}, done};
+  BaseType_t rc = xTaskCreatePinnedToCore(core0TlsConnectTask, "tls_conn", 6144,
+                                          &args, 2, nullptr, 0);
+  if (rc != pdPASS) {
+    vSemaphoreDelete(done);
+    return c.connect(host.c_str(), 443, connectTimeoutMs);
+  }
+  // Keep Core 1 free for uiDisplayTask while Core 0 runs the TLS handshake.
+  while (xSemaphoreTake(done, pdMS_TO_TICKS(15)) != pdTRUE) {
+    serviceUi();
+  }
+  bool ok = args.ok.load(std::memory_order_acquire);
+  vSemaphoreDelete(done);
+  return ok;
+}
+
 bool tlsConnect(WiFiClientSecure &c, const String &host, const char *tag) {
   for (int attempt = 1; attempt <= 2; attempt++) {
     if (cancelRequest)
@@ -327,7 +372,7 @@ bool tlsConnect(WiFiClientSecure &c, const String &host, const char *tag) {
                   (unsigned)ESP.getMaxAllocHeap());
     uint32_t t0 = millis();
     uint32_t connectTimeoutMs = (attempt == 1) ? 3000 : 2500;
-    bool ok = c.connect(host.c_str(), 443, connectTimeoutMs);
+    bool ok = tlsConnectOffload(c, host, connectTimeoutMs);
     serviceUi();
     Serial.printf("[%s] connect()=%d after %lu ms\n", tag, ok ? 1 : 0,
                   (unsigned long)(millis() - t0));

@@ -1,8 +1,12 @@
-﻿#include "commands/voice/CommandHandler.h"
+#include "commands/voice/CommandHandler.h"
 #include "games/GamesMenu.h"
 #include "commands/actions/ActionExecutor.h"
+#include "commands/actions/ReminderService.h"
+#include "behavior/state/FestivalCalendar.h"
 #include "behavior/state/HungerEngine.h"
 #include "behavior/interaction/InteractionManager.h"
+#include "face/emotions/MoodState.h"
+#include "memory/MemoryService.h"
 #include "config/AppConfig.h"
 #include "config/ConfigManager.h"
 #include "core/Timing.h"
@@ -273,6 +277,125 @@ bool handleAqiCommand(const String &qIn) {
   return true;
 }
 
+static String mapHindiCityToEnglish(const String &raw) {
+  static const struct {
+    const char *hi;
+    const char *en;
+  } kMap[] = {
+      {"मुंबई", "Mumbai"},         {"बॉम्बे", "Mumbai"},
+      {"दिल्ली", "Delhi"},         {"नई दिल्ली", "New Delhi"},
+      {"कोलकाता", "Kolkata"},      {"चेन्नई", "Chennai"},
+      {"बेंगलुरु", "Bengaluru"},   {"बैंगलोर", "Bengaluru"},
+      {"बंगलौर", "Bengaluru"},     {"हैदराबाद", "Hyderabad"},
+      {"पुणे", "Pune"},            {"जयपुर", "Jaipur"},
+      {"अहमदाबाद", "Ahmedabad"},   {"लखनऊ", "Lucknow"},
+      {"नोएडा", "Noida"},          {"गुड़गांव", "Gurgaon"},
+      {"गुरुग्राम", "Gurugram"},    {"चंडीगढ़", "Chandigarh"},
+      {"भोपाल", "Bhopal"},         {"इंदौर", "Indore"},
+      {"पटना", "Patna"},           {"गोवा", "Goa"},
+      {"आगरा", "Agra"},            {"वाराणसी", "Varanasi"},
+      {"बनारस", "Varanasi"},       {"सूरत", "Surat"},
+      {"कानपुर", "Kanpur"},        {"नागपुर", "Nagpur"},
+      {"शिमला", "Shimla"},         {"मनाली", "Manali"},
+      {"देहरादून", "Dehradun"},    {"लंदन", "London"},
+      {"दुबई", "Dubai"},           {"टोक्यो", "Tokyo"},
+      {"न्यूयॉर्क", "New York"},    {"पेरिस", "Paris"},
+      {"सिंगापुर", "Singapore"},   {"बैंकॉक", "Bangkok"},
+  };
+  for (size_t i = 0; i < sizeof(kMap) / sizeof(kMap[0]); i++) {
+    if (raw == kMap[i].hi)
+      return String(kMap[i].en);
+  }
+  return raw;
+}
+
+static String extractRequestedCity(const String &q) {
+  String city = "";
+  auto cleanCity = [](String s) -> String {
+    s.trim();
+    // Strip trailing punctuation / helper words
+    while (s.endsWith("?") || s.endsWith("!") || s.endsWith(".") ||
+           s.endsWith(",") || s.endsWith("।")) {
+      s.remove(s.length() - 1);
+      s.trim();
+    }
+    static const char *const kStripPrefixes[] = {
+        "bhai ", "yaar ", "are ", "hey kiwi ", "kiwi ", "batao ", "tell me ",
+        "what is ", "whats ", "what's ", "how is ", "aaj ", "abhi ", "currently ",
+        " भाई ", "भाई ", "यार ", "अरे ", "आज ", "अभी "};
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (const char *p : kStripPrefixes) {
+        if (s.startsWith(p)) {
+          s = s.substring(strlen(p));
+          s.trim();
+          changed = true;
+        }
+      }
+    }
+    static const char *const kStripSuffixes[] = {
+        " today", " now", " right now", " currently", " aaj", " abhi",
+        " kya hai", " kaisa hai", " kitna hai", " batao", " mein", " me"};
+    changed = true;
+    while (changed) {
+      changed = false;
+      for (const char *sfx : kStripSuffixes) {
+        if (s.endsWith(sfx)) {
+          s = s.substring(0, s.length() - strlen(sfx));
+          s.trim();
+          changed = true;
+        }
+      }
+    }
+    if (s.length() < 2 || s.length() > 36)
+      return "";
+    // Ignore generic non-city words
+    if (s == "bahar" || s == "outside" || s == "here" || s == "aaj" ||
+        s == "today" || s == "abhi" || s == "now" || s == "city" ||
+        s == "mera" || s == "mere" || s == "yaha" || s == "yahan" ||
+        s == "wahan" || s == "ghar" || s == "room" || s == "kamre" ||
+        s == "बाहर" || s == "आज" || s == "अभी" || s == "यहाँ" || s == "शहर") {
+      return "";
+    }
+    return mapHindiCityToEnglish(s);
+  };
+
+  // Pattern 1: English "weather/temp/temperature in/of <city>"
+  static const char *const kInMarkers[] = {
+      "weather in ", "temperature in ", "temp in ", "mausam in ",
+      "weather of ", "temperature of ", "temp of ", "weather at ",
+      "temperature at ", "temp at "};
+  for (const char *m : kInMarkers) {
+    int idx = q.indexOf(m);
+    if (idx >= 0) {
+      city = cleanCity(q.substring(idx + (int)strlen(m)));
+      if (city.length())
+        return city;
+    }
+  }
+
+  // Pattern 2: Hinglish/Hindi "<city> ka/me/mein मौसम/temperature/..."
+  static const char *const kKaMarkers[] = {
+      " ka mausam", " ka mosam", " ka weather", " ka temperature", " ka temp",
+      " ka taapmaan", " me mausam", " mein mausam", " me temperature",
+      " mein temperature", " me temp", " mein temp", " me weather",
+      " mein weather", " का मौसम", " का वेदर", " का तापमान",
+      " का टेंपरेचर", " का टेंप्रेचर", " का टेम्परेचर",
+      " का weather", " का temp", " का temperature",
+      " में मौसम", " में तापमान", " में टेंपरेचर", " में वेदर",
+      " में weather", " में temp", " में temperature"};
+  for (const char *m : kKaMarkers) {
+    int idx = q.indexOf(m);
+    if (idx > 0) {
+      city = cleanCity(q.substring(0, idx));
+      if (city.length())
+        return city;
+    }
+  }
+  return "";
+}
+
 // ============================================================
 // COMMAND: WEATHER
 // ============================================================
@@ -306,8 +429,10 @@ bool handleWeatherCommand(const String &qIn) {
     return false;
   }
 
+  String requestedCity = extractRequestedCity(q);
+
   // Strong weather triggers
-  bool isWeather = hasAny(
+  bool isWeather = (requestedCity.length() > 0) || hasAny(
       q, {"weather", "mausam", "mosam", "मौसम", "forecast", "aaj ka mausam",
           "how is the weather", "current weather", "outside weather",
           "weather update", "weather report", "weather forecast", "वेदर",
@@ -317,7 +442,8 @@ bool handleWeatherCommand(const String &qIn) {
   if (!isWeather) {
     if (hasWord(q, {"temp", "temperature", "taapmaan", "barish", "rain",
                     "garmi", "thand"}) ||
-        hasAny(q, {"तापमान", "बारिश", "गर्मी", "ठंड", "ठंडी"})) {
+        hasAny(q, {"तापमान", "बारिश", "गर्मी", "ठंड", "ठंडी", "टेंपरेचर",
+                   "टेंप्रेचर", "टेम्परेचर"})) {
       if (hasWord(q, {"outside", "today", "aaj", "bahar", "current", "now",
                       "city", "forecast", "degree", "here"}) ||
           hasAny(q, {"आज", "अभी", "बाहर", "शहर", "डिग्री"}) ||
@@ -338,6 +464,47 @@ bool handleWeatherCommand(const String &qIn) {
     speakText(hi ? "Abhi mere paas sirf current mausam ka data hai, kal ka forecast available nahi hai."
                  : "I only have current weather right now; tomorrow's forecast is not available.");
     return true;
+  }
+
+  bool isHindi = (sttLang == "hi" || containsDevanagari(qIn) ||
+                  hasAny(q, {"mausam", "mosam", "मौसम", "वेदर", "ka ", "kya"}));
+
+  // If user asked about a specific city other than the home city, fetch it live
+  if (requestedCity.length() > 0) {
+    String homeLower = weatherCity;
+    homeLower.toLowerCase();
+    String reqLower = requestedCity;
+    reqLower.toLowerCase();
+    if (homeLower.length() == 0 || homeLower.indexOf(reqLower) < 0) {
+      Serial.printf("[CMD] live weather requested for city: '%s'\n",
+                    requestedCity.c_str());
+      setEmotion(EMOTION_THINKING);
+      String foundCity, foundDesc;
+      float foundTemp = 0.0f;
+      if (fetchWeatherForCity(requestedCity, foundCity, foundTemp, foundDesc)) {
+        String voiceReply = isHindi
+            ? (foundCity + " mein mausam " + foundDesc + " hai, aur taapmaan " +
+               String((int)round(foundTemp)) + " degree Celsius hai.")
+            : ("The weather in " + foundCity + " is " + foundDesc + " and " +
+               String((int)round(foundTemp)) + " degrees Celsius.");
+        setEmotion(EMOTION_SPEAKING);
+        speakText(voiceReply);
+        setEmotion(EMOTION_IDLE);
+        returnIdleAt = 0;
+        return true;
+      }
+      // City lookup failed -> give an honest helpful message instead of wrong city
+      String failReply = (WiFi.status() != WL_CONNECTED)
+          ? (isHindi ? "Abhi Wi-Fi connected nahi hai, isliye weather nahi dekh paa raha."
+                     : "Wi-Fi is offline, so I cannot fetch that city's weather right now.")
+          : (isHindi ? (requestedCity + " ka live mausam abhi nahi mil paya.")
+                     : ("I could not fetch the live weather for " + requestedCity + " right now."));
+      setEmotion(EMOTION_CONFUSED);
+      speakText(failReply);
+      setEmotion(EMOTION_IDLE);
+      returnIdleAt = 0;
+      return true;
+    }
   }
 
   Serial.println("[CMD] weather requested");
@@ -398,6 +565,133 @@ bool handleGameCommand(const String &qIn) {
     return true;
   }
   return false;
+}
+
+// ============================================================
+// COMMAND: ZERO-LLM INSTANT LOCAL ANSWERS (<50ms, works offline)
+// ============================================================
+bool handleLocalInfoCommand(const String &qIn) {
+  KIWI_NORMALIZE_CMD_QUERY(qIn, q)
+  bool useDev = (ttsProvider == "gnani" || ttsProvider == "gnani_realtime" ||
+                 ttsProvider == "azure");
+  bool isHi = containsDevanagari(qIn) || sttLang == "hi" ||
+              hasAny(q, {"mera", "meri", "mere", "tumhara", "kya hai", "kitne",
+                         "kaunsa", "kab hai", "agla", "naam", "मूड", "रिमाइंडर",
+                         "त्योहार", "नाम"});
+
+  String reply = "";
+
+  // 1. Owner name
+  if (hasAny(q, {"mera naam kya", "what is my name", "whats my name",
+                 "who am i", "मेरा नाम क्या", "मेरा नाम बताओ"})) {
+    String owner = getOwnerName();
+    owner.trim();
+    if (owner.length() > 0) {
+      reply = useDev ? ("तुम्हारा नाम " + owner + " है!")
+                     : (isHi ? ("Tumhara naam " + owner + " hai!")
+                             : ("Your name is " + owner + "!"));
+    } else {
+      reply = useDev ? "मुझे अभी तुम्हारा नाम पता नहीं है, बता दो!"
+                     : (isHi ? "Mujhe abhi tumhara naam nahi pata, bata do!"
+                             : "I do not know your name yet. Tell me!");
+    }
+  }
+  // 1b. Who built / created Kiwi -> always credit ownerName (never LLM vendor)
+  else if (hasAny(q, {"kisne banaya", "kisne build", "kisne create",
+                      "who made you", "who built you", "who created you",
+                      "your creator", "your maker", "तुम्हे किसने",
+                      "तुम्हें किसने", "किसने बनाया", "किसने बिल्ड"})) {
+    String owner = getOwnerName();
+    owner.trim();
+    if (owner.length() > 0) {
+      reply = useDev ? ("मुझे " + owner + " ने बनाया है!")
+                     : (isHi ? ("Mujhe " + owner + " ne banaya hai!")
+                             : (owner + " built and created me!"));
+    } else {
+      reply = useDev ? "मुझे मेरे मालिक ने बनाया है!"
+                     : (isHi ? "Mujhe mere owner ne banaya hai!"
+                             : "My owner built and created me!");
+    }
+  }
+  // 2. Active mood
+  else if (hasAny(q, {"mera mood", "tumhara mood", "how are you feeling",
+                      "what is your mood", "whats your mood", "your mood",
+                      "मूड कैसा", "कैसा महसूस"})) {
+    MoodBucket b = moodGetBucket();
+    const char *mName = moodBucketName(b);
+    reply = useDev ? ("अभी मेरा मूड " + String(mName) + " है।")
+                   : (isHi ? ("Abhi mera mood " + String(mName) + " hai.")
+                           : ("Right now my mood is " + String(mName) + "."));
+  }
+  // 3. Active reminders count / summary
+  else if (hasAny(q, {"kitne reminder", "how many reminder", "my reminders",
+                      "list reminder", "reminders batao", "कितने रिमाइंडर",
+                      "कौन से रिमाइंडर"})) {
+    int cnt = getActiveReminderCount();
+    if (cnt <= 0) {
+      reply = useDev ? "अभी कोई रिमाइंडर सेट नहीं है।"
+                     : (isHi ? "Abhi koi reminder set nahi hai."
+                             : "You have no active reminders right now.");
+    } else {
+      String summary = getRemindersSummary(isHi);
+      reply = useDev
+                  ? ("अभी " + String(cnt) + " रिमाइंडर सेट हैं। " + summary)
+                  : (isHi ? ("Abhi " + String(cnt) + " reminder set hain. " + summary)
+                          : ("You have " + String(cnt) + " active reminders. " + summary));
+    }
+  }
+  // 4. Next festival
+  else if (hasAny(q, {"next festival", "agla festival", "agla tyohar",
+                      "agle tyohar", "अगला त्योहार", "त्योहार कब है",
+                      "festival kab hai"})) {
+    struct tm ti;
+    if (timeSynced && getLocalTime(&ti, 10)) {
+      int daysAway = -1;
+      FestivalId f = festivalNextAfter(ti.tm_year + 1900, ti.tm_mon + 1,
+                                       ti.tm_mday, 0, 0, 365, &daysAway);
+      if (f != FEST_NONE && daysAway >= 0) {
+        const FestivalInfo *info = festivalInfo(f);
+        String fname = info ? String(info->name) : String("Festival");
+        reply = useDev
+                    ? ("अगला त्योहार " + fname + " है, " + String(daysAway) +
+                       " दिन बाद।")
+                    : (isHi ? ("Agla tyohar " + fname + " hai, " +
+                               String(daysAway) + " din baad.")
+                            : ("The next festival is " + fname + ", in " +
+                               String(daysAway) + " days."));
+      }
+    }
+    if (reply.length() == 0) {
+      reply = useDev ? "अभी समय सिंक नहीं है, त्योहार नहीं देख पा रहा।"
+                     : (isHi ? "Abhi time sync nahi hai, festival nahi dekh paa raha."
+                             : "Time is not synced yet, so I cannot check the next festival.");
+    }
+  }
+  // 5. Active AI stack / provider status
+  else if (hasAny(q, {"kaunsa llm", "kaunsa tts", "kaunsa model", "which llm",
+                      "which tts", "which model", "provider status",
+                      "कौन सा मॉडल", "कौन सा प्रोवाइडर"})) {
+    reply = useDev
+                ? ("अभी एलएलएम " + llmProvider + ", एसटीटी " + sttProvider +
+                   ", और टीटीएस " + ttsProvider + " चल रहा है।")
+                : (isHi ? ("Abhi LLM " + llmProvider + ", STT " + sttProvider +
+                           ", aur TTS " + ttsProvider + " chal raha hai.")
+                        : ("I am using " + llmProvider + " for LLM, " +
+                           sttProvider + " for STT, and " + ttsProvider +
+                           " for TTS."));
+  }
+
+  if (reply.length() == 0)
+    return false;
+
+  Serial.printf("[CMD] local_info instant reply len=%u\n", (unsigned)reply.length());
+  if (speakerVolume > 0 && !audioIsMuted()) {
+    setEmotion(EMOTION_HAPPY);
+    speakText(reply);
+    setEmotion(EMOTION_IDLE);
+  }
+  returnIdleAt = 0;
+  return true;
 }
 
 // ============================================================

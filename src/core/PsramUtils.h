@@ -54,6 +54,13 @@ inline void *kiwiPsramAlloc(size_t bytes, bool *outInPsram = nullptr) {
       return p;
     }
   }
+  if (bytes >= 4096U) {
+    Serial.printf("[HEAP] psram alloc fail bytes=%u action=disabled\n",
+                  (unsigned)bytes);
+    return nullptr;
+  }
+  Serial.printf("[HEAP] psram alloc fail bytes=%u action=fallback_internal\n",
+                (unsigned)bytes);
   void *p = malloc(bytes);
   if (p) {
     kiwiRecordSramFallback(bytes, hasPsram);

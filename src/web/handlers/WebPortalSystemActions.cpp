@@ -19,6 +19,7 @@
 #include "net/WifiManager.h"
 #include "web/server/WebPortal.h"
 #include "web/server/WebPortalApiInternal.h"
+#include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
 
@@ -58,11 +59,33 @@ bool handleWebSystemAndSettingsAction() {
     return true;
   }
 
+  // Runtime USB Serial Logs Live Toggle
+  if (server.hasArg("ser_logs")) {
+    bool en = parsePortalBool(server.arg("ser_logs"));
+    serialLogsEnabled.store(en, std::memory_order_relaxed);
+    Preferences p;
+    if (p.begin("myrobot", false)) {
+      p.putBool("ser_logs", en);
+      p.end();
+    }
+    if (en) {
+      Serial.println("[PORTAL] Serial logs ENABLED via UI");
+    }
+    server.send(200, "application/json",
+                en ? "{\"ok\":true,\"ser_logs\":true}"
+                   : "{\"ok\":true,\"ser_logs\":false}");
+    return true;
+  }
+
   // Autonomous Boredom Live Toggle
   if (server.hasArg("boredom")) {
     boredomEnabled = parsePortalBool(server.arg("boredom"));
+    if (boredomEnabled) {
+      resetBoredomInterval();
+    }
     saveConfig();
-    Serial.printf("[PORTAL] Boredom toggle live set to: %d\n", boredomEnabled);
+    Serial.printf("[PORTAL] Boredom toggle live set to: %d (interval=%d min)\n",
+                  boredomEnabled, boredomMinutes);
     server.send(200, "application/json",
                 boredomEnabled ? "{\"ok\":true,\"boredom\":true}"
                                : "{\"ok\":true,\"boredom\":false}");

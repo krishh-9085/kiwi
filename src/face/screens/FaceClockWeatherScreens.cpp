@@ -354,7 +354,11 @@ void drawWeatherScreen() {
   } else {
     struct tm ti;
     if (timeSynced && getLocalTime(&ti, 0)) {
-      snprintf(badgeStr, sizeof(badgeStr), "%02d:%02d", ti.tm_hour, ti.tm_min);
+      int hr12 = ti.tm_hour % 12;
+      if (hr12 == 0)
+        hr12 = 12;
+      snprintf(badgeStr, sizeof(badgeStr), "%d:%02d%s", hr12, ti.tm_min,
+               (ti.tm_hour >= 12) ? "PM" : "AM");
     } else {
       snprintf(badgeStr, sizeof(badgeStr), "LIVE");
     }

@@ -128,7 +128,7 @@ export function useHomeControls(status, config, connected, isListeningProp, onMi
   const wwEnabled = localWwEnabled ?? status?.wakeWord?.enabled ?? config?.wakeWord?.enabled ?? true
   const serverWwModel = status?.wakeWord?.model ?? config?.wakeWord?.model ?? 1
   const wwModel = localWwModel !== null ? Number(localWwModel) : Number(serverWwModel)
-  const wakeWordNameFor = (m) => (m === 3 ? 'Hey Kiwi 2.0' : m === 2 ? 'Kiwi' : m === 1 ? 'Hey Kiwi' : 'Alexa')
+  const wakeWordNameFor = (m) => (m === 4 ? 'Hey Kiwi 6.0' : m === 3 ? 'Hey Kiwi 4.0' : m === 2 ? 'Kiwi' : m === 1 ? 'Hey Kiwi' : 'Alexa')
   const currentWakeWordName = localWwModel !== null
     ? wakeWordNameFor(wwModel)
     : (status?.wakeWord?.name || config?.wakeWord?.name || wakeWordNameFor(wwModel))

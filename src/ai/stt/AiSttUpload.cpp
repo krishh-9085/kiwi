@@ -11,6 +11,7 @@
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/wakeword/SoundLevel.h"
 #include "hardware/wakeword/WakeWordEngine.h"
+#include "memory/MemoryService.h"
 #include "net/WifiManager.h"
 #include "power/PowerManager.h"
 #include "web/server/WebPortal.h"
@@ -51,7 +52,7 @@ String sttMakeBoundary() {
 // ============================================================
 static const char *gnaniSttLangCode() {
   if (sttLang == "hi")
-    return "hi-IN,en-IN";
+    return "hi-IN";
   if (sttLang == "en")
     return "en-IN,hi-IN";
   return "indic-auto";
@@ -148,7 +149,7 @@ void sttBuildMultipartParts(const SttCfg &cfg, const String &boundary,
             "\r\n--" + boundary +
             "\r\n"
             "Content-Disposition: form-data; name=\"keyterms\"\r\n\r\n"
-            "[\"Kiwi\",\"Krishna\"]\r\n";
+            "[\"Kiwi\"]\r\n";
   } else if (cfg.sarvam) {
     String sarvamLang = sarvamSttLangCode();
     String safeModel = sanitizeMultipartField(cfg.model, boundary);
@@ -191,8 +192,38 @@ void sttBuildMultipartParts(const SttCfg &cfg, const String &boundary,
                "Content-Disposition: form-data; name=\"language\"\r\n\r\n" +
                wl + "\r\n";
     }
-    String sttPrompt =
-        "Hey Kiwi, Kiwi, Kiwi, Alexa, suno, kya haal hai, mausam, time, gaana chalao, reminder";
+    // Keep Whisper prompt short (prevents silence prompt-echo hallucinations)
+    // while hinting owner/friend names so names like "Yunay" aren't misheard.
+    String sttPrompt = "Kiwi";
+    String owner = getOwnerName();
+    owner.trim();
+    if (owner.length() > 0) {
+      sttPrompt += ", ";
+      sttPrompt += owner;
+    }
+    String ff = getFriendsFamily();
+    ff.trim();
+    if (ff.length() > 0) {
+      int start = 0;
+      while (start < (int)ff.length() && sttPrompt.length() < 120) {
+        int sep = ff.indexOf(',', start);
+        if (sep < 0)
+          sep = ff.indexOf('\n', start);
+        String item = (sep >= 0) ? ff.substring(start, sep) : ff.substring(start);
+        start = (sep >= 0) ? (sep + 1) : (int)ff.length();
+        int cut = item.indexOf('(');
+        if (cut >= 0) item = item.substring(0, cut);
+        cut = item.indexOf(':');
+        if (cut >= 0) item = item.substring(0, cut);
+        cut = item.indexOf('-');
+        if (cut >= 0) item = item.substring(0, cut);
+        item.trim();
+        if (item.length() >= 2 && item.length() <= 24) {
+          sttPrompt += ", ";
+          sttPrompt += item;
+        }
+      }
+    }
     sttPrompt = sanitizeMultipartField(sttPrompt, boundary) + "\r\n";
 
     part2 += "--" + boundary +
@@ -507,20 +538,50 @@ int sttUploadReplay(const SttCfg &cfg, const String &host,
                     const String &path, const int16_t *pcm,
                     size_t count, String &responseOut,
                     String &retryAfterOut) {
-  static constexpr uint32_t kSttReplayReuseWindowMs = 45000UL;
   // Primary Gnani reuses warm s_sttTls under lock with keep-alive; fallback stays fresh + Connection: close
   if (cfg.isGnani()) {
+    extern bool gnaniGateAcquire(const char *holder, uint32_t maxWaitMs);
+    extern void gnaniGateRelease(const char *holder);
+    struct SttGnaniGateGuard {
+      bool held = false;
+      SttGnaniGateGuard() { held = gnaniGateAcquire("stt", 15000UL); }
+      ~SttGnaniGateGuard() {
+        if (held)
+          gnaniGateRelease("stt");
+      }
+    } sttGateGuard;
     SemaphoreHandle_t mux = getSttTlsMux();
-    if (mux && xSemaphoreTake(mux, pdMS_TO_TICKS(1500)) == pdTRUE) {
+    uint32_t muxWaitStart = millis();
+    bool gotMux = false;
+    while (mux && !cancelRequest &&
+           (uint32_t)(millis() - muxWaitStart) < 6000UL) {
+      if (xSemaphoreTake(mux, pdMS_TO_TICKS(250)) == pdTRUE) {
+        gotMux = true;
+        break;
+      }
+      serviceUi();
+    }
+    uint32_t muxWaitedMs = (uint32_t)(millis() - muxWaitStart);
+    if (muxWaitedMs > 250UL || !gotMux) {
+      Serial.printf("[STT] mux wait_ms=%lu outcome=%s\n",
+                    (unsigned long)muxWaitedMs,
+                    gotMux ? "acquired" : "timeout_no_fallback");
+    }
+    if (!gotMux) {
+      return 0;
+    }
+    {
       bool reused = false;
-      uint32_t idleMs = 0;
-      uint32_t connectMs = 0;
       uint32_t now = millis();
+      uint32_t idleMs = (s_sttTls.lastUsedAt != 0)
+                            ? (uint32_t)(now - s_sttTls.lastUsedAt)
+                            : 0UL;
+      uint32_t connectMs = 0;
       if (s_sttTls.host == host && s_sttTls.client.connected() &&
           s_sttTls.client.available() == 0 &&
-          (uint32_t)(now - s_sttTls.lastUsedAt) < kSttReplayReuseWindowMs) {
+          s_sttTls.lastUsedAt != 0 &&
+          idleMs <= KIWI_GNANI_TLS_IDLE_REFRESH_MS) {
         reused = true;
-        idleMs = (uint32_t)(now - s_sttTls.lastUsedAt);
       } else {
         s_sttTls.reset();
         if (!ensureDns(host)) {
@@ -540,6 +601,8 @@ int sttUploadReplay(const SttCfg &cfg, const String &host,
         connectMs = millis() - t0;
         s_sttTls.host = host;
       }
+      Serial.printf("[TLS] path=gnani_stt idle_ms=%lu action=%s\n",
+                    (unsigned long)idleMs, reused ? "reuse" : "refresh");
       Serial.printf("[STT] tls reused=%d connect=%lums idle=%lums\n",
                     reused ? 1 : 0, (unsigned long)connectMs,
                     (unsigned long)idleMs);

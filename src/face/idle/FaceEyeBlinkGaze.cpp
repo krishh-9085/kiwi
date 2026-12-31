@@ -17,6 +17,7 @@
 #include "face/screens/SleepyWakeAnim.h"
 #include "hardware/audio/AudioEngine.h"
 #include "hardware/wakeword/SoundLevel.h"
+#include "hardware/wakeword/WakeWordEngine.h"
 #include <math.h>
 #include <time.h>
 
@@ -223,6 +224,12 @@ void triggerTouchBlink(uint32_t now) {
   tryTriggerBlink(now, false, false);
 }
 
+void triggerTransitionBlink(uint32_t now) {
+  if (reducedMotionEnabled.load())
+    return;
+  tryTriggerBlink(now, false, true);
+}
+
 void eyesInit(uint32_t now) {
   gazeX = gazeY = gazeTgtX = gazeTgtY = 0;
   gazeMicroX = gazeMicroY = 0;
@@ -422,6 +429,37 @@ void eyesUpdateAnim(uint32_t now) {
   }
 
   if ((int32_t)(now - eyeNextGaze) >= 0) {
+    // Loud-sound / clap surprised micro-reaction while idle (silent, 12s cooldown)
+    static uint32_t s_lastSeenLoudAt = 0;
+    static uint32_t s_lastLoudReactAt = 0;
+    if (!redMot && !busyProcessing && !startRecording &&
+        !inCircadianSleep && !manualSleep &&
+        currentEmotion.load() == EMOTION_IDLE) {
+      uint32_t ambAt = wakeAmbientLastActiveAt();
+      if (ambAt != 0 && ambAt != s_lastSeenLoudAt &&
+          (uint32_t)(now - ambAt) < 350UL &&
+          (s_lastLoudReactAt == 0 ||
+           (uint32_t)(now - s_lastLoudReactAt) >= 12000UL)) {
+        s_lastSeenLoudAt = ambAt;
+        s_lastLoudReactAt = now;
+        float glanceDir = (random(0, 2) == 0) ? -5.0f : 5.0f;
+        {
+          FaceStateGuard guard;
+          if (!guard.locked())
+            return;
+          gazeTgtX = glanceDir;
+          gazeTgtY = -2.2f; // Subtle surprised brow-lift glance
+        }
+        lastGazeShiftAt = now;
+        eyeNextGaze = now + 1100UL;
+        tryTriggerBlink(now, false, true);
+        return;
+      }
+      if (ambAt != 0) {
+        s_lastSeenLoudAt = ambAt;
+      }
+    }
+
     uint32_t lockUntil = gazeLockUntil.load();
     if (lockUntil != 0 && (int32_t)(lockUntil - now) > 0) {
       // Hold current gaze position instead of forcing +-8px extreme

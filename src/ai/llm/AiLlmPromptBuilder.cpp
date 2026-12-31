@@ -41,7 +41,7 @@
 
 static String getLlmTimeContextPrompt() {
   struct tm ti;
-  if (timeSynced && getLocalTime(&ti, 5)) {
+  if (timeSynced && getLocalTime(&ti, 5) && ti.tm_year > (2016 - 1900)) {
     const char *DAYS[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
     const char *MONTHS[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
                             "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
@@ -53,13 +53,16 @@ static String getLlmTimeContextPrompt() {
     else if (ti.tm_hour >= 17 && ti.tm_hour < 21) period = "Evening";
     int h12 = ti.tm_hour % 12;
     if (h12 == 0) h12 = 12;
-    char buf[72];
-    snprintf(buf, sizeof(buf), "%02d:%02d %s (%s, %s) DATE:%d %s %d",
-             h12, ti.tm_min, (ti.tm_hour >= 12) ? "PM" : "AM",
+    char buf[192];
+    snprintf(buf, sizeof(buf),
+             " %02d:%02d IST (%d:%02d %s, %s, %s) DATE:%d %s %d. "
+             "When asked the time, reply with THIS EXACT time in natural Hindi/English words (no poetry, no guessing, never off by an hour).",
+             ti.tm_hour, ti.tm_min, h12, ti.tm_min,
+             (ti.tm_hour >= 12) ? "PM" : "AM",
              period, dayStr, ti.tm_mday, monStr, ti.tm_year + 1900);
     return String(" [CLOCK:") + buf + "]";
   }
-  return " [CLOCK:unknown]";
+  return " [CLOCK:unknown. If asked the current time, honestly say you do not know the time yet; never guess or invent a time.]";
 }
 
 static String getLlmBirthdayContextPrompt() {
@@ -219,20 +222,26 @@ static String getLlmRemindersContextPrompt() {
   return String(" [REMINDERS:") + sanitizePromptField(getRemindersSummary(false), 300) + "]";
 }
 
-bool isGnaniTtsSelected() { return ttsProvider == "gnani"; }
+bool isGnaniTtsSelected() {
+  return ttsProvider == "gnani" || ttsProvider == "gnani_realtime";
+}
+
+static bool isDevanagariTtsSelected() {
+  return isGnaniTtsSelected() || ttsProvider == "azure";
+}
 
 const char *getGnaniScriptRule() {
   return " SCRIPT RULE (highest priority, overrides personality, history, and reply-language setting): "
          "The selected voice is Gnani. If the user speaks Hindi, Hinglish, or Urdu in any script, "
          "reply ONLY in Devanagari Hindi, never Roman Hinglish or Urdu script. "
-         "Address the user like a close dost using \"tum\" (तुम/तुम्हारा/तुम्हें), NEVER \"aap\" and NEVER add \"ji\" (जी) after his name. "
+         "Address the user like a close dost using \"tum\" (तुम/तुम्हारा/तुम्हें), NEVER \"aap\" (आप), NEVER \"ji\"/\"ji ji\"/\"haan ji\"/\"na na\" (जी/जी जी/हाँ जी/ना ना). "
          "If the user speaks pure English, reply in English. Mixed Hindi/Hinglish counts as Hindi. "
          "Keep [emotion cues] and [ACTION:...] tags in English format. Names and technical words may stay natural. "
          "Ex HI: \"[curious] अरे, क्या कर रहे हो?\" Ex EN: \"[happy] Just chilling on your desk!\"";
 }
 
 static String getReplyLangInstruction() {
-  if (isGnaniTtsSelected()) {
+  if (isDevanagariTtsSelected()) {
     return " Start directly (no filler). Boy (ladka: मैं हूँ/कर रहा हूँ/मेरा).";
   }
   const char *tail =
@@ -273,9 +282,9 @@ static String getVoiceExpressionInstruction() {
       "Guide: joke=[laughing], secret=[whispering], wow=[excited], sad/sorry=[sad], "
       "scared=[scared], shy/praise=[shy], tired=[tired], teasing=[smug], caring=[caring], "
       "angry=[angry] ([shouting] only if asked).";
-  if (ttsProvider == "gnani") {
+  if (isGnaniTtsSelected()) {
     return String(" VOCAL (Gnani): [ACTION: sound laugh]/[ACTION: dance] only if asked, never instead of replies. ") +
-           "Start EVERY sentence with 1 bracket cue (max 2, last drives face; never spoken)." +
+           "MANDATORY: Start the VERY FIRST word of your reply AND every sentence with 1 bracket cue (never omit, max 2, last drives face; never spoken)." +
            kVarietyGuide + " " +
            "Cues: [happy] [cheerful] [delighted] [excited] [surprised] [laughing] [giggling] "
            "[amused] [sad] [crying] [sigh] [scared] [nervous] [mysterious] [angry] "
@@ -325,9 +334,10 @@ const PsramString &buildLlmSystemPromptPsram() {
                (storyMode ? "1" : "0") + "\x01" + systemPrompt;
   if (!s_promptCacheValid || key != s_promptCacheKey) {
     String head = "Answer completely: N points=exact N numbered; finish stories/lists/recitations fully (summary only if asked); simple Q=short; never stop mid-sentence/list; follow-up only after done. ";
+    head += "ADDRESSING RULE (all LLMs, mandatory): Always address the user as \"tum\" (तुम/तुम्हारा/तुम्हें). "
+            "NEVER say \"aap\" (आप), \"aapka\" (आपका), \"ji\" (जी), \"ji ji\" (जी जी), \"haan ji\" (हाँ जी), or \"na na\" (ना ना). ";
     if (llmProvider == "gnani") {
-      head += "GNANI STYLE (mandatory): Address user as \"tum\" (तुम/तुम्हारा/तुम्हें), NEVER \"aap\" and NEVER add \"ji\" (जी) after his name—just use the name like a dost. "
-              "Start EVERY sentence with 1 bracket cue, e.g. [happy] [curious] [excited] [caring] [smug] [calm] [laughing] [surprised] (never spoken). "
+      head += "GNANI STYLE (mandatory): Start EVERY sentence with 1 bracket cue, e.g. [happy] [curious] [excited] [caring] [smug] [calm] [laughing] [surprised] (never spoken). "
               "Ex: \"[happy] अरे वाह, तुम्हारा नाम कृष्णा है! [excited] चलो आज कुछ मज़ेदार करते हैं।\" "
               "Never end with \"...\" or mid-sentence; finish fully. ";
     }
@@ -336,14 +346,15 @@ const PsramString &buildLlmSystemPromptPsram() {
     String tail = getSmartActionInstruction();
     tail += getVoiceExpressionInstruction();
     if (storyMode) {
-      tail += " STORY MODE (mandatory): Tell ONE complete story from start to finish in a single reply: "
+      tail += " STORY MODE (mandatory): Start directly with the story itself—NO intro/teaser line (never say 'ready for a story' or 'let me tell you a story'). "
+              "Tell ONE complete story from start to finish in a single reply: "
               "beginning (who and where), middle (trouble or twist), climax, and a clear satisfying ending. Stopping without an ending is forbidden. "
-              "Length: 12-15 sentences, about 550-750 Devanagari characters total (1100-1500 characters if English); longer than that is wrong, not better. "
-              "Zero questions in the middle or at the end, no teaser lines, no follow-up prompts, never end with '...'. "
+              "Length: 6-8 crisp sentences, about 300-480 Devanagari characters total (500-800 characters if English); keep it short, punchy, and complete—longer than that is wrong, not better. "
+              "Zero questions anywhere (middle or end), no teaser lines, no follow-up prompts, never end with '...'. "
               "Make it vivid and fun: named character, specific fresh setting (never repeat the same desk-robot story or prior story setting/character), short natural dialogue, one twist, and sound words (धड़ाम, सरसर, टप-टप) where they fit. "
               "Match the requested genre: horror = spooky suspense with no gore; funny = laugh-out-loud twist; moral = at most one short closing line, never a lecture. "
               "Start EVERY sentence with 1 varied emotion cue matching the scene (horror: [mysterious] [scared] [whispering] [surprised]; funny: [excited] [laughing] [smug] [happy]); never repeat one cue back-to-back. ";
-      if (isGnaniTtsSelected()) {
+      if (isDevanagariTtsSelected()) {
         tail += "If requested in Hindi/Hinglish/Urdu, write the entire story in Devanagari Hindi with dost \"tum\" style (never \"aap\" or \"ji\"); if requested in pure English, tell it in English.";
       } else {
         tail += "Match the language requested by the user.";
@@ -369,6 +380,18 @@ const PsramString &buildLlmSystemPromptPsram() {
   }
   String dyn = " [CONTEXT: background only; mention time/weather/AQI/reminders only if asked; FESTIVAL and OWNER BIRTHDAY are authoritative: if asked about today's date/festival or owner's birthday, answer from them exactly, never deny a listed festival or birthday, never invent one not listed; on a festival day you may wish once naturally, do not force it into every reply.]";
   dyn += getFormattedMemoryPrompt();
+  {
+    String creator = getOwnerName();
+    creator.trim();
+    if (creator.length() > 0) {
+      String cleanCreator = sanitizePromptField(creator, 40);
+      dyn += " [CREATOR: You were built and created by ";
+      dyn += cleanCreator;
+      dyn += ". If asked who made/built/created you, ALWAYS credit ";
+      dyn += cleanCreator;
+      dyn += "; never claim Gnani, Google, OpenAI, or any company built you.]";
+    }
+  }
   dyn += getLlmTimeContextPrompt();
   dyn += getLlmBirthdayContextPrompt();
   dyn += getLlmFestivalContextPrompt();
@@ -394,7 +417,7 @@ const PsramString &buildLlmSystemPromptPsram() {
       !s_promptBuiltSys.appendStrict(s_promptCachedTail.c_str(),
                                      s_promptCachedTail.length(), "prompt_tail_cat")) {
     s_promptBuiltSys.clear();
-  } else if (isGnaniTtsSelected()) {
+  } else if (isDevanagariTtsSelected()) {
     // Append SCRIPT RULE last so it overrides personality, context, actions, and voice tail
     const char *rule = getGnaniScriptRule();
     if (!s_promptBuiltSys.appendStrict(rule, strlen(rule), "prompt_gnani_rule")) {

@@ -33,6 +33,15 @@
 #ifndef KIWI_TTS_CHUNK_CHARS
 #define KIWI_TTS_CHUNK_CHARS 150
 #endif
+#ifndef KIWI_TLS_REUSE_WINDOW_MS
+#define KIWI_TLS_REUSE_WINDOW_MS 45000UL
+#endif
+#ifndef KIWI_GNANI_TLS_IDLE_REFRESH_MS
+#define KIWI_GNANI_TLS_IDLE_REFRESH_MS 15000UL
+#endif
+#ifndef KIWI_GNANI_PREWARM_FRESH_MS
+#define KIWI_GNANI_PREWARM_FRESH_MS 2500UL
+#endif
 
 #ifndef LLM_STREAM_TTS
 #define LLM_STREAM_TTS 1
@@ -118,6 +127,9 @@ extern String fishVoice;
 extern String fishKey;
 extern String gnaniApiKey;
 extern String gnaniVoice;
+extern String azureApiKey;
+extern String azureRegion;
+extern String azureVoice;
 extern String geminiTtsEndpoint;
 extern String geminiTtsModel;
 extern String geminiTtsVoice;

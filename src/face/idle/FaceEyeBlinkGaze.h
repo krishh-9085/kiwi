@@ -22,3 +22,4 @@ bool emotionSuppressesBlink(Emotion e);
 void eyesInit(uint32_t now);
 void eyesUpdateAnim(uint32_t now);
 void triggerTouchBlink(uint32_t now);
+void triggerTransitionBlink(uint32_t now);

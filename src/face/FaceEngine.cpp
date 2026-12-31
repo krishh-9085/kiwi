@@ -1,19 +1,19 @@
 #include "face/FaceEngine.h"
-#include "core/KiwiLog.h"
-#include "games/GamesMenu.h"
 #include "commands/actions/ActionExecutor.h"
 #include "commands/actions/ReminderService.h"
 #include "config/BehaviorConfig.h"
 #include "config/HardwareConfig.h"
 #include "config/NetworkConfig.h"
-#include "face/screens/BootWakeAnim.h"
+#include "core/KiwiLog.h"
 #include "face/core/FaceDisplay.h"
-#include "face/idle/FaceIdle.h"
 #include "face/emotions/MoodState.h"
+#include "face/idle/FaceIdle.h"
+#include "face/screens/BootWakeAnim.h"
 #include "face/screens/SleepyWakeAnim.h"
+#include "games/GamesMenu.h"
 #include "hardware/audio/AudioEngine.h"
-#include "hardware/wakeword/SoundLevel.h"
 #include "hardware/touch/TouchController.h"
+#include "hardware/wakeword/SoundLevel.h"
 #include "web/server/WebPortal.h"
 
 std::atomic<uint32_t> clockScreenUntil{0};
@@ -74,7 +74,8 @@ void updateFaceFrameRate() {
   const uint32_t activeMs = activeFaceStepMs();
   const uint32_t idleMs = activeMs * 2UL;
 
-  // Run lip-sync & expressions smoothly at full rate during active speech/output
+  // Run lip-sync & expressions smoothly at full rate during active
+  // speech/output
   if (currentEmotion == EMOTION_SPEAKING ||
       (kiwiIsOutputting() && !isTonePlaying()) || active) {
     gFaceFrameMs = activeMs;
@@ -95,11 +96,11 @@ void updateFaceFrameRate() {
 #endif
 }
 
-#include "hardware/peripherals/RgbLed.h"
-#include "power/PowerManager.h"
-#include "behavior/state/CircadianEngine.h"
 #include "ai/stt/AiSttService.h"
+#include "behavior/state/CircadianEngine.h"
+#include "hardware/peripherals/RgbLed.h"
 #include "hardware/wakeword/WakeWordEngine.h"
+#include "power/PowerManager.h"
 
 static std::atomic<bool> s_degradedNextTick{false};
 
@@ -129,19 +130,21 @@ void tickFace() {
   const bool fallingNow = sleepyFallAsleepTick(now);
   if (!oledOK || otaInProgress)
     return;
-  // H36: run updateIdleVariety() OUTSIDE displayLock() so heavy idle logic/random/time never hold the bus lock
+  // H36: run updateIdleVariety() OUTSIDE displayLock() so heavy idle
+  // logic/random/time never hold the bus lock
   const bool sleepBreathingOnly =
       isSleepLightActive() &&
       currentEmotion.load(std::memory_order_relaxed) == EMOTION_SLEEPING &&
-      !showClockScreen && !showWeatherScreen &&
-      !showReminderScreen && !bannerActive && !wakingNow && !fallingNow;
+      !showClockScreen && !showWeatherScreen && !showReminderScreen &&
+      !bannerActive && !wakingNow && !fallingNow;
   if (sleepBreathingOnly) {
     static uint32_t s_lastSleepLightFrameAt = 0;
     if ((uint32_t)(now - s_lastSleepLightFrameAt) < 200UL)
       return;
     s_lastSleepLightFrameAt = now;
   }
-  const bool degraded = s_degradedNextTick.exchange(false, std::memory_order_relaxed);
+  const bool degraded =
+      s_degradedNextTick.exchange(false, std::memory_order_relaxed);
   if (uiTaskRunning.load() && !degraded && !wakingNow && !fallingNow &&
       !sleepBreathingOnly) {
     updateIdleVariety();
@@ -170,8 +173,8 @@ void tickFace() {
   flushPendingDisplayControlsLocked();
   if (!displayPowerState.load()) {
     bool wakeNeeded = isRobotTimerRinging() || isReminderRinging() ||
-                      showReminderScreen ||
-                      showClockScreen || showWeatherScreen || bannerActive;
+                      showReminderScreen || showClockScreen ||
+                      showWeatherScreen || bannerActive;
     displayUnlock();
     if (wakeNeeded) {
       updateDisplayBrightnessMode();
@@ -216,14 +219,13 @@ void tickFace() {
     markDisplayDirty();
   }
   static uint8_t s_prevScreenMode = 0; // 0=Face, 1=Clock, 2=Weather, 3=Reminder
-  uint8_t curScreenMode = showReminderScreen
-                              ? 3
-                              : (showClockScreen
-                                     ? 1
-                                     : (showWeatherScreen ? 2 : 0));
+  uint8_t curScreenMode =
+      showReminderScreen ? 3
+                         : (showClockScreen ? 1 : (showWeatherScreen ? 2 : 0));
   if (!bannerActive && !sleepyWakeIsActive() && !sleepyFallAsleepIsActive() &&
       curScreenMode != s_prevScreenMode) {
-    // Carousel order: [Weather (-1)] <- [Face (0)] -> [Clock (+1)] -> [Reminder (+2)]
+    // Carousel order: [Weather (-1)] <- [Face (0)] -> [Clock (+1)] -> [Reminder
+    // (+2)]
     static constexpr int8_t kScreenPos[4] = {0, 1, -1, 2};
     int8_t dir =
         (kScreenPos[curScreenMode] > kScreenPos[s_prevScreenMode]) ? 1 : -1;
@@ -290,7 +292,8 @@ void tickFace() {
   const uint32_t targetMs = gFaceFrameMs.load();
   if (!transActive && uiTaskRunning.load()) {
     // uiDisplayTask already wakes at exact stepMs via vTaskDelayUntil;
-    // when idle (targetMs >= 2 * stepMs), draw every 2nd tick without jitter drops.
+    // when idle (targetMs >= 2 * stepMs), draw every 2nd tick without jitter
+    // drops.
     static bool s_idleSkipTick = false;
     if (targetMs > stepMs) {
       s_idleSkipTick = !s_idleSkipTick;
@@ -341,49 +344,87 @@ static TaskHandle_t s_uiTaskHandle = NULL;
 
 static const char *faceEmotionLabel(Emotion e) {
   switch (e) {
-  case EMOTION_IDLE: return "idle";
-  case EMOTION_LISTENING: return "listening";
-  case EMOTION_THINKING: return "thinking";
-  case EMOTION_SPEAKING: return "speaking";
-  case EMOTION_HAPPY: return "happy";
-  case EMOTION_EXCITED: return "excited";
-  case EMOTION_SAD: return "sad";
-  case EMOTION_CONFUSED: return "confused";
-  case EMOTION_ANGRY: return "angry";
-  case EMOTION_SLEEPING: return "sleeping";
-  case EMOTION_ERROR: return "error";
-  case EMOTION_SURPRISED: return "surprised";
-  case EMOTION_WINK: return "wink";
-  case EMOTION_SMUG: return "smug";
-  case EMOTION_CURIOUS: return "curious";
-  case EMOTION_BORED: return "bored";
-  case EMOTION_LAUGHING: return "laughing";
-  case EMOTION_SCARED: return "scared";
-  case EMOTION_SUSPICIOUS: return "suspicious";
-  case EMOTION_PROUD: return "proud";
-  case EMOTION_DIZZY: return "dizzy";
-  case EMOTION_HEARTS: return "hearts";
-  case EMOTION_EVIL: return "evil";
-  case EMOTION_CRYING: return "crying";
-  case EMOTION_DEAD: return "dead";
-  case EMOTION_COOL: return "cool";
-  case EMOTION_SINGING: return "singing";
-  case EMOTION_PARTY: return "party";
-  case EMOTION_NERVOUS: return "nervous";
-  case EMOTION_CUTE: return "cute";
-  case EMOTION_WHISPER: return "whisper";
-  case EMOTION_CALM: return "calm";
-  case EMOTION_TIRED: return "tired";
-  case EMOTION_SHY: return "shy";
-  case EMOTION_CARING: return "caring";
-  case EMOTION_SHIVER: return "shiver";
-  default: return "unknown";
+  case EMOTION_IDLE:
+    return "idle";
+  case EMOTION_LISTENING:
+    return "listening";
+  case EMOTION_THINKING:
+    return "thinking";
+  case EMOTION_SPEAKING:
+    return "speaking";
+  case EMOTION_HAPPY:
+    return "happy";
+  case EMOTION_EXCITED:
+    return "excited";
+  case EMOTION_SAD:
+    return "sad";
+  case EMOTION_CONFUSED:
+    return "confused";
+  case EMOTION_ANGRY:
+    return "angry";
+  case EMOTION_SLEEPING:
+    return "sleeping";
+  case EMOTION_ERROR:
+    return "error";
+  case EMOTION_SURPRISED:
+    return "surprised";
+  case EMOTION_WINK:
+    return "wink";
+  case EMOTION_SMUG:
+    return "smug";
+  case EMOTION_CURIOUS:
+    return "curious";
+  case EMOTION_BORED:
+    return "bored";
+  case EMOTION_LAUGHING:
+    return "laughing";
+  case EMOTION_SCARED:
+    return "scared";
+  case EMOTION_SUSPICIOUS:
+    return "suspicious";
+  case EMOTION_PROUD:
+    return "proud";
+  case EMOTION_DIZZY:
+    return "dizzy";
+  case EMOTION_HEARTS:
+    return "hearts";
+  case EMOTION_EVIL:
+    return "evil";
+  case EMOTION_CRYING:
+    return "crying";
+  case EMOTION_DEAD:
+    return "dead";
+  case EMOTION_COOL:
+    return "cool";
+  case EMOTION_SINGING:
+    return "singing";
+  case EMOTION_PARTY:
+    return "party";
+  case EMOTION_NERVOUS:
+    return "nervous";
+  case EMOTION_CUTE:
+    return "cute";
+  case EMOTION_WHISPER:
+    return "whisper";
+  case EMOTION_CALM:
+    return "calm";
+  case EMOTION_TIRED:
+    return "tired";
+  case EMOTION_SHY:
+    return "shy";
+  case EMOTION_CARING:
+    return "caring";
+  case EMOTION_SHIVER:
+    return "shiver";
+  default:
+    return "unknown";
   }
 }
 
 static void uiDisplayTask(void *params) {
   const uint32_t stepMs = activeFaceStepMs();
-  KLOG_DEBUG("[UI_TASK] Dedicated Display & NeoPixel worker running on Core %d (%lu Hz max)\n",
+  KLOG_DEBUG("[UI_TASK] Dedicated Display & NeoPixel worker running on Core %d "
+             "(%lu Hz max)\n",
              (int)xPortGetCoreID(), (unsigned long)(1000UL / stepMs));
   TickType_t xLastWakeTime = xTaskGetTickCount();
   const TickType_t xFrequency = pdMS_TO_TICKS(stepMs);
@@ -423,8 +464,10 @@ static void uiDisplayTask(void *params) {
       static bool s_uiStackLoggedOnce = false;
       if (!s_uiStackLoggedOnce) {
         s_uiStackLoggedOnce = true;
-        Serial.printf("[UI_TASK] stack high-water mark=%u bytes (free of 5120)\n",
-                      (unsigned)(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t)));
+        Serial.printf(
+            "[UI_TASK] stack high-water mark=%u bytes (free of 5120)\n",
+            (unsigned)(uxTaskGetStackHighWaterMark(nullptr) *
+                       sizeof(StackType_t)));
       }
 
       const bool overrun = (faceDur > 33UL);
@@ -437,15 +480,17 @@ static void uiDisplayTask(void *params) {
 
       if (frameGap > 100UL && (uint32_t)(t1 - lastGapWarnAt) >= 1000UL) {
         lastGapWarnAt = t1;
-        kiwiLogPrint(LOG_LEVEL_WARN, "!", "FACE", "\x1b[33m",
-                     "Frame gap %lums render=%lums push=%lums lock_fails=%lu i2c_err=%lu cpu=%luMHz emotion=%s",
-                     (unsigned long)frameGap,
-                     (unsigned long)renderDur,
-                     (unsigned long)pushDur,
-                     (unsigned long)gPerfDisplayLockFails.load(std::memory_order_relaxed),
-                     (unsigned long)gPerfI2cErrTotal.load(std::memory_order_relaxed),
-                     (unsigned long)getCpuFrequencyMhz(),
-                     faceEmotionLabel(currentEmotion.load(std::memory_order_relaxed)));
+        kiwiLogPrint(
+            LOG_LEVEL_WARN, "!", "FACE", "\x1b[33m",
+            "Frame gap %lums render=%lums push=%lums lock_fails=%lu "
+            "i2c_err=%lu cpu=%luMHz emotion=%s",
+            (unsigned long)frameGap, (unsigned long)renderDur,
+            (unsigned long)pushDur,
+            (unsigned long)gPerfDisplayLockFails.load(
+                std::memory_order_relaxed),
+            (unsigned long)gPerfI2cErrTotal.load(std::memory_order_relaxed),
+            (unsigned long)getCpuFrequencyMhz(),
+            faceEmotionLabel(currentEmotion.load(std::memory_order_relaxed)));
       }
     }
     TickType_t nowTick = xTaskGetTickCount();
@@ -460,13 +505,12 @@ void startUiDisplayTask() {
   if (s_uiTaskHandle != NULL)
     return;
   BaseType_t res = xTaskCreatePinnedToCore(
-      uiDisplayTask,
-      "ui_disp_task",
+      uiDisplayTask, "ui_disp_task",
       5120, // 5KB stack
       NULL,
-      5,    // Priority 5 (preempts Core 1 loopTask=1 during TLS/mux waits)
+      5, // Priority 5 (preempts Core 1 loopTask=1 during TLS/mux waits)
       &s_uiTaskHandle,
-      1     // Core 1 (dedicated from Core 0 WiFi/lwIP/wakeword/STT prewarm!)
+      1 // Core 1 (dedicated from Core 0 WiFi/lwIP/wakeword/STT prewarm!)
   );
   if (res == pdPASS) {
     uiTaskRunning = true;

@@ -184,6 +184,32 @@ export const PROVIDERS = {
       endpointFor: (m) =>
         `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`
     },
+    azure: {
+      label: 'Azure (Microsoft)',
+      keyField: 'azureApiKey',
+      modelField: 'azureregion',
+      voiceField: 'azurevoice',
+      urlField: 'azureurl',
+      models: [
+        { val: 'centralindia', lbl: 'centralindia (Default)' },
+        { val: 'eastasia', lbl: 'eastasia' },
+        { val: 'southeastasia', lbl: 'southeastasia' },
+        { val: 'eastus', lbl: 'eastus' }
+      ],
+      voices: [
+        { val: 'hi-IN-SwaraNeural', lbl: 'Swara (hi-IN, F, Default)' },
+        { val: 'hi-IN-MadhurNeural', lbl: 'Madhur (hi-IN, M)' },
+        { val: 'hi-IN-AaravNeural', lbl: 'Aarav (hi-IN, M)' },
+        { val: 'hi-IN-AnanyaNeural', lbl: 'Ananya (hi-IN, F)' },
+        { val: 'hi-IN-AartiNeural', lbl: 'Aarti (hi-IN, F)' },
+        { val: 'hi-IN-ArjunNeural', lbl: 'Arjun (hi-IN, M)' },
+        { val: 'hi-IN-KavyaNeural', lbl: 'Kavya (hi-IN, F)' },
+        { val: 'hi-IN-KunalNeural', lbl: 'Kunal (hi-IN, M)' },
+        { val: 'hi-IN-RehaanNeural', lbl: 'Rehaan (hi-IN, M)' },
+        { val: 'en-IN-NeerjaNeural', lbl: 'Neerja (en-IN, F)' }
+      ],
+      endpointFor: (r) => `https://${r || 'centralindia'}.tts.speech.microsoft.com/cognitiveservices/v1`
+    },
     gnani: {
       label: 'Gnani',
       keyField: 'gnaniApiKey',
@@ -231,6 +257,54 @@ export const PROVIDERS = {
         { val: 'Yashraj', lbl: 'Yashraj' }
       ],
       endpointFor: () => 'https://api.vachana.ai/api/v1/tts/inference'
+    },
+    gnani_realtime: {
+      label: 'Gnani Realtime (WebSocket)',
+      keyField: 'gnaniApiKey',
+      modelField: 'gnanimodel',
+      voiceField: 'gnanivoice',
+      urlField: 'gnaniurl',
+      models: [
+        { val: 'timbre-v3.0', lbl: 'timbre-v3.0 (Emotion tags)' }
+      ],
+      // Shares the exact same 34 Gnani Timbre v3.0 voices as old Gnani
+      voices: [
+        { val: 'Anitasingh', lbl: 'Anitasingh' },
+        { val: 'Arko', lbl: 'Arko' },
+        { val: 'Avinash', lbl: 'Avinash' },
+        { val: 'Chetana', lbl: 'Chetana' },
+        { val: 'Devansh', lbl: 'Devansh' },
+        { val: 'Harshad', lbl: 'Harshad' },
+        { val: 'Kalpana', lbl: 'Kalpana' },
+        { val: 'Lakshmi', lbl: 'Lakshmi' },
+        { val: 'Lakshmidevi', lbl: 'Lakshmidevi' },
+        { val: 'Mahendra', lbl: 'Mahendra' },
+        { val: 'Manjunath', lbl: 'Manjunath' },
+        { val: 'Neelam', lbl: 'Neelam' },
+        { val: 'Nitin', lbl: 'Nitin' },
+        { val: 'Prakash', lbl: 'Prakash' },
+        { val: 'Priyasharm', lbl: 'Priyasharm' },
+        { val: 'Rahulmehta', lbl: 'Rahulmehta' },
+        { val: 'Rajeev', lbl: 'Rajeev' },
+        { val: 'Rajni', lbl: 'Rajni' },
+        { val: 'Rakesh', lbl: 'Rakesh' },
+        { val: 'Rekha', lbl: 'Rekha' },
+        { val: 'Riyaa', lbl: 'Riyaa' },
+        { val: 'Santosh', lbl: 'Santosh' },
+        { val: 'Shivani', lbl: 'Shivani (Default)' },
+        { val: 'Shruthi', lbl: 'Shruthi' },
+        { val: 'Shubham', lbl: 'Shubham' },
+        { val: 'Sneha', lbl: 'Sneha' },
+        { val: 'Sohini', lbl: 'Sohini' },
+        { val: 'Sunaina', lbl: 'Sunaina' },
+        { val: 'Swathi', lbl: 'Swathi' },
+        { val: 'Tarika', lbl: 'Tarika' },
+        { val: 'Vasudha', lbl: 'Vasudha' },
+        { val: 'Vikramdasu', lbl: 'Vikramdasu' },
+        { val: 'Vinod', lbl: 'Vinod' },
+        { val: 'Yashraj', lbl: 'Yashraj' }
+      ],
+      endpointFor: () => 'wss://api.vachana.ai/api/v1/tts'
     },
     fish: {
       label: 'Fish Audio',
@@ -289,6 +363,7 @@ export const API_KEY_FIELDS = [
   { name: 'groqsttkey', label: 'GROQ STT API (OPTIONAL)', placeholder: 'Shares Groq Cloud key if blank' },
   { name: 'fishkey', label: 'FISH AUDIO API', placeholder: 'fa_...' },
   { name: 'gnaniApiKey', label: 'Gnani API Key', placeholder: 'Gnani Vachana API key...' },
+  { name: 'azureApiKey', label: 'Azure Speech API Key', placeholder: 'Azure Ocp-Apim-Subscription-Key...' },
   { name: 'geminittskey', label: 'GEMINI TTS API (OPTIONAL)', placeholder: 'Shares Google Gemini key if blank' }
 ]
 
@@ -307,8 +382,7 @@ export const MIC_MODE_OPTIONS = [
 
 export const WAKE_WORD_MODEL_OPTIONS = [
   { val: '2', lbl: 'Kiwi (Custom · 0.86)' },
-  { val: '1', lbl: 'Hey Kiwi (0.94)' },
-  { val: '3', lbl: 'Hey Kiwi 2.0 (0.94)' },
+  { val: '4', lbl: 'Hey Kiwi 6.0 (0.95)' },
   { val: '0', lbl: 'Alexa (0.90)' }
 ]
 

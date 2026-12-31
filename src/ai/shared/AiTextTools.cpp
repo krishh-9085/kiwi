@@ -1249,8 +1249,29 @@ bool nextSentenceSpeechChunk(const String &s, size_t &offset,
         bool decimalDot = (c == '.' && i > from &&
                            isdigit((unsigned char)s[i - 1]) &&
                            nextI < len && isdigit((unsigned char)s[nextI]));
-        bool numListDot = (c == '.' && i > from &&
-                           isdigit((unsigned char)s[i - 1]) && chars < 5);
+        bool numListDot = false;
+        if (c == '.' && i > from && isdigit((unsigned char)s[i - 1]) &&
+            nextI < len && (s[nextI] == ' ' || s[nextI] == '\t')) {
+          size_t dStart = i;
+          int digitCount = 0;
+          while (dStart > from && isdigit((unsigned char)s[dStart - 1]) &&
+                 digitCount < 4) {
+            dStart--;
+            digitCount++;
+          }
+          if (digitCount >= 1 && digitCount <= 2) {
+            if (dStart == from) {
+              numListDot = true;
+            } else {
+              unsigned char prev = (unsigned char)s[dStart - 1];
+              if (prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' ||
+                  prev == ':' || prev == ',' || prev == ';' || prev == '(' ||
+                  prev == '-' || prev == ']') {
+                numListDot = true;
+              }
+            }
+          }
+        }
         if (!decimalDot && !numListDot) {
           outEnd = nextI;
           return true;

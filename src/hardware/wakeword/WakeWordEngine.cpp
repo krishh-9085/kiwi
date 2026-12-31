@@ -24,18 +24,25 @@
 #ifndef KIWI_WW_MODEL_KIWI
 #define KIWI_WW_MODEL_KIWI 1
 #endif
-#ifndef KIWI_WW_MODEL_HEY_KIWI_2
-#define KIWI_WW_MODEL_HEY_KIWI_2 1
+#ifndef KIWI_WW_MODEL_HEY_KIWI_V4
+#define KIWI_WW_MODEL_HEY_KIWI_V4 1
+#endif
+#ifndef KIWI_WW_MODEL_HEY_KIWI_V6
+#define KIWI_WW_MODEL_HEY_KIWI_V6 1
 #endif
 static_assert((KIWI_WW_MODEL_ALEXA + KIWI_WW_MODEL_HEY_KIWI +
-               KIWI_WW_MODEL_KIWI + KIWI_WW_MODEL_HEY_KIWI_2) >= 1,
+               KIWI_WW_MODEL_KIWI + KIWI_WW_MODEL_HEY_KIWI_V4 +
+               KIWI_WW_MODEL_HEY_KIWI_V6) >= 1,
               "At least one wakeword model must be enabled");
 
 #if KIWI_WW_MODEL_ALEXA
 #include "hardware/wakeword/models/alexa_model_z.h"
 #endif
-#if KIWI_WW_MODEL_HEY_KIWI_2
-#include "hardware/wakeword/models/hey_kiwi_2_model_z.h"
+#if KIWI_WW_MODEL_HEY_KIWI_V4
+#include "hardware/wakeword/models/hey_kiwi_v4_model_z.h"
+#endif
+#if KIWI_WW_MODEL_HEY_KIWI_V6
+#include "hardware/wakeword/models/hey_kiwi_v6_model_z.h"
 #endif
 #if KIWI_WW_MODEL_HEY_KIWI
 #include "hardware/wakeword/models/hey_kiwi_model_z.h"
@@ -122,11 +129,18 @@ static const WakeWordModelEntry WAKE_WORD_MODELS[] = {
 #else
     {"kiwi", "Kiwi", nullptr, 0, 0, 0.86f, 0.10f, 0.99f, 7, true},
 #endif
-#if KIWI_WW_MODEL_HEY_KIWI_2
-    {"hey_kiwi_2", "Hey Kiwi 2.0", hey_kiwi_2_model_z, HEY_KIWI_2_MODEL_Z_LEN,
-     HEY_KIWI_2_MODEL_RAW_LEN, 0.94f, 0.10f, 0.99f, 5, true}};
+#if KIWI_WW_MODEL_HEY_KIWI_V4
+    {"hey_kiwi_v4", "Hey Kiwi 4.0", hey_kiwi_v4_model_z, HEY_KIWI_V4_MODEL_Z_LEN,
+     HEY_KIWI_V4_MODEL_RAW_LEN, 0.94f, 0.10f, 0.99f, 5, true},
 #else
-    {"hey_kiwi_2", "Hey Kiwi 2.0", nullptr, 0, 0, 0.94f, 0.10f, 0.99f, 5,
+    {"hey_kiwi_v4", "Hey Kiwi 4.0", nullptr, 0, 0, 0.94f, 0.10f, 0.99f, 5,
+     true},
+#endif
+#if KIWI_WW_MODEL_HEY_KIWI_V6
+    {"hey_kiwi_v6", "Hey Kiwi 6.0", hey_kiwi_v6_model_z, HEY_KIWI_V6_MODEL_Z_LEN,
+     HEY_KIWI_V6_MODEL_RAW_LEN, 0.95f, 0.10f, 0.99f, 5, true}};
+#else
+    {"hey_kiwi_v6", "Hey Kiwi 6.0", nullptr, 0, 0, 0.95f, 0.10f, 0.99f, 5,
      true}};
 #endif
 static const size_t NUM_WAKE_WORD_MODELS =
@@ -216,8 +230,22 @@ static bool s_dcPrimed = false;
 static float s_voicePeakEnv = 0.0f;
 static float s_voiceMeanEnv = 0.0f;
 static float s_noiseMeanEnv = 20.0f;
+static float s_sttAmbientEnv = 20.0f;
+static std::atomic<uint32_t> s_ambientLastActiveAt{0};
 
-float wakeAmbientSttLevel() { return s_noiseMeanEnv * MIC_GAIN; }
+float wakeAmbientSttLevel() { return s_sttAmbientEnv * MIC_GAIN; }
+uint32_t wakeAmbientLastActiveAt() {
+  uint32_t t = s_ambientLastActiveAt.load(std::memory_order_relaxed);
+  return t;
+}
+float wakeAmbientVolumeScale() {
+  float amb = wakeAmbientSttLevel();
+  if (amb < 40.0f) return 0.85f;
+  if (amb < 80.0f) return 0.95f;
+  if (amb > 220.0f) return 1.12f;
+  if (amb > 150.0f) return 1.06f;
+  return 1.0f;
+}
 static float s_voiceHfPeakEnv = 0.0f;
 static float s_prevDcSample = 0.0f;
 
@@ -700,6 +728,7 @@ static void wakeWordResetLocked() {
   s_voicePeakEnv = 0.0f;
   s_voiceMeanEnv = 0.0f;
   s_noiseMeanEnv = 20.0f;
+  s_sttAmbientEnv = 20.0f;
   s_voiceHfPeakEnv = 0.0f;
   s_prevDcSample = 0.0f;
   if (s_frontend_initialized) {
@@ -854,18 +883,25 @@ bool wakeWordParseModelIndex(const String &arg, uint8_t &outIdx) {
     outIdx = WAKE_WORD_KIWI;
     return true;
   }
-  if (s == "3" || s == "hey_kiwi_2" || s == "hey kiwi 2" ||
-      s == "hey kiwi 2.0" || s == "heykiwi2") {
-    outIdx = WAKE_WORD_HEY_KIWI_2;
+  if (s == "3" || s == "hey_kiwi_v4" || s == "hey kiwi v4" ||
+      s == "hey kiwi 4" || s == "hey kiwi 4.0" || s == "heykiwiv4" ||
+      s == "heykiwi4") {
+    outIdx = WAKE_WORD_HEY_KIWI_V4;
+    return true;
+  }
+  if (s == "4" || s == "hey_kiwi_v6" || s == "hey kiwi v6" ||
+      s == "hey kiwi 6" || s == "hey kiwi 6.0" || s == "heykiwiv6" ||
+      s == "heykiwi6") {
+    outIdx = WAKE_WORD_HEY_KIWI_V6;
     return true;
   }
   return false;
 }
 
 static float s_cachedCutoffs[NUM_WAKE_WORD_MODELS] = {0.90f, 0.94f, 0.86f,
-                                                      0.94f};
+                                                      0.94f, 0.95f};
 static bool s_cachedCutoffLoaded[NUM_WAKE_WORD_MODELS] = {false, false, false,
-                                                          false};
+                                                          false, false};
 
 static void formatWakeWordCutKey(uint8_t modelIndex, char *buf, size_t len) {
   snprintf(buf, len, "ww_cut_%u", (unsigned)modelIndex);
@@ -1318,7 +1354,7 @@ void wakeWordProcessSerialCommand(const String &cmd) {
     uint8_t mIdx = WAKE_WORD_ALEXA;
     if (!wakeWordParseModelIndex(c.substring(c.indexOf(' ', 3) + 1), mIdx)) {
       Serial.println("[WAKEWORD] Invalid model! Available: 0 (Alexa), 1 (Hey "
-                     "Kiwi), 2 (Kiwi), 3 (Hey Kiwi 2.0).");
+                     "Kiwi), 2 (Kiwi), 3 (Hey Kiwi 4.0), 4 (Hey Kiwi 6.0).");
       return;
     }
     if (wakeWordSetModel(mIdx)) {
@@ -1746,17 +1782,29 @@ static void wakeWordTask(void *params) {
     static uint32_t s_lastAboveCutoffAt = 0;
     s_voicePeakEnv = fmaxf(s_voicePeakEnv * 0.965f, frameMaxAbs);
     s_voiceMeanEnv = fmaxf(s_voiceMeanEnv * 0.980f, frameMeanAbs);
+    if (frameMeanAbs > s_noiseMeanEnv * 2.2f + 15.0f && frameSumAbs > 1.0f) {
+      s_ambientLastActiveAt.store(millis(), std::memory_order_relaxed);
+    }
     if (frameMeanAbs > s_noiseMeanEnv * 1.1f + 4.0f && frameSumAbs > 1.0f) {
       float hfRatio = frameDiffSum / frameSumAbs;
       s_voiceHfPeakEnv = fmaxf(s_voiceHfPeakEnv * 0.975f, hfRatio);
     } else {
       s_voiceHfPeakEnv *= 0.975f;
     }
-    // Hissa 2: never learn noise from loud frames; cap pre-gain noise env at
-    // 120.0f
+    // Hissa 2: never learn wake-gate noise from loud frames; cap pre-gain noise env at 120.0f.
     if (s_lastProbRaw <= 0.3f && frameMeanAbs < s_noiseMeanEnv * 1.6f + 12.0f) {
       s_noiseMeanEnv =
           fminf(120.0f, s_noiseMeanEnv * 0.990f + frameMeanAbs * 0.010f);
+    }
+    // Separate ambient tracker for STT noise-floor seeding (does NOT affect wake-word gate).
+    // Adapts down quickly on quiet frames and slowly upward on steady fan/room noise.
+    if (s_lastProbRaw <= 0.3f) {
+      if (frameMeanAbs <= s_sttAmbientEnv) {
+        s_sttAmbientEnv = s_sttAmbientEnv * 0.985f + frameMeanAbs * 0.015f;
+      } else {
+        float target = fminf(frameMeanAbs, 220.0f);
+        s_sttAmbientEnv = fminf(220.0f, s_sttAmbientEnv * 0.996f + target * 0.004f);
+      }
     }
 
     // Process all `frames` samples by advancing pcm pointer and remaining count

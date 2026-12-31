@@ -286,118 +286,148 @@ class MusicBridgeHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "error": "Song not found"})
                 return
 
-            log(f"[MUSIC] Streaming (pipe): {title}")
-            ytdlp_cmd = find_ytdlp() + [
-                "--no-playlist",
-                "--no-warnings",
-                "--no-progress",
-                "--quiet",
-                "-f",
+            format_attempts = [
                 "bestaudio/best",
-                "-o",
-                "-",
-                watch_url,
+                "bestaudio[ext=m4a]/18/bestaudio/best",
             ]
-            ff_cmd = [
-                ffmpeg_exe,
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-i",
-                "pipe:0",
-                "-vn",
-                "-acodec",
-                "pcm_s16le",
-                "-f",
-                "s16le",
-                "-ac",
-                "1",
-                "-ar",
-                str(SAMPLE_RATE),
-                "-af",
-                (
-                    "highpass=f=180,"
-                    "equalizer=f=300:t=q:w=1.0:g=3.5,"
-                    "equalizer=f=1500:t=q:w=0.9:g=2.0,"
-                    "equalizer=f=5200:t=q:w=1.0:g=4.5,"
-                    "lowpass=f=7600,"
-                    "acompressor=threshold=-16dB:ratio=3.5:attack=4:release=50:makeup=3dB,"
-                    "alimiter=limit=0.92:attack=2:release=25"
-                ),
-                "pipe:1",
-            ]
+            first_chunk: bytes | None = None
+            pcm_q: queue.Queue[bytes | None] | None = None
+            stop_ev: threading.Event | None = None
+            last_fail_reason = "stream_failed"
 
-            ytdlp_proc = subprocess.Popen(
-                ytdlp_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                **_subproc_kwargs(),
-            )
-            ytdlp_err = _start_stderr_drain(ytdlp_proc, "YTDLP")
-            ff_proc = subprocess.Popen(
-                ff_cmd,
-                stdin=ytdlp_proc.stdout,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=8192,
-                **_subproc_kwargs(with_stdin=False),
-            )
-            ff_err = _start_stderr_drain(ff_proc, "FFMPEG")
-            # Close parent's copy of ytdlp stdout so ytdlp receives broken-pipe if ffmpeg exits
-            if ytdlp_proc.stdout is not None:
-                ytdlp_proc.stdout.close()
+            for attempt_idx, fmt in enumerate(format_attempts, start=1):
+                remaining = 24.0 - (time.monotonic() - req_start)
+                if remaining < 1.5:
+                    break
+                if attempt_idx == 1:
+                    log(f"[MUSIC] Streaming (pipe): {title}")
+                else:
+                    log(f"[MUSIC] Retrying stream (attempt {attempt_idx}/{len(format_attempts)}, fmt={fmt}) for '{query}'")
 
-            assert ff_proc.stdout is not None
-            pcm_q: queue.Queue[bytes | None] = queue.Queue(maxsize=16)
-            stop_ev = threading.Event()
+                ytdlp_cmd = find_ytdlp() + [
+                    "--no-playlist",
+                    "--no-warnings",
+                    "--no-progress",
+                    "--quiet",
+                    "-f",
+                    fmt,
+                    "-o",
+                    "-",
+                    watch_url,
+                ]
+                ff_cmd = [
+                    ffmpeg_exe,
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    "pipe:0",
+                    "-vn",
+                    "-acodec",
+                    "pcm_s16le",
+                    "-f",
+                    "s16le",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    str(SAMPLE_RATE),
+                    "-af",
+                    (
+                        "highpass=f=180,"
+                        "equalizer=f=300:t=q:w=1.0:g=3.5,"
+                        "equalizer=f=1500:t=q:w=0.9:g=2.0,"
+                        "equalizer=f=5200:t=q:w=1.0:g=4.5,"
+                        "lowpass=f=7600,"
+                        "acompressor=threshold=-16dB:ratio=3.5:attack=4:release=50:makeup=3dB,"
+                        "alimiter=limit=0.92:attack=2:release=25"
+                    ),
+                    "pipe:1",
+                ]
 
-            def _pump_stdout() -> None:
-                try:
-                    while not stop_ev.is_set():
-                        data = ff_proc.stdout.read(4096)  # type: ignore[union-attr]
-                        if not data:
-                            break
-                        while not stop_ev.is_set():
-                            try:
-                                pcm_q.put(data, timeout=0.5)
-                                break
-                            except queue.Full:
-                                continue
-                except Exception:
-                    pass
-                finally:
+                ytdlp_proc = subprocess.Popen(
+                    ytdlp_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    **_subproc_kwargs(),
+                )
+                ytdlp_err = _start_stderr_drain(ytdlp_proc, "YTDLP")
+                ff_proc = subprocess.Popen(
+                    ff_cmd,
+                    stdin=ytdlp_proc.stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=8192,
+                    **_subproc_kwargs(with_stdin=False),
+                )
+                ff_err = _start_stderr_drain(ff_proc, "FFMPEG")
+                # Close parent's copy of ytdlp stdout so ytdlp receives broken-pipe if ffmpeg exits
+                if ytdlp_proc.stdout is not None:
+                    ytdlp_proc.stdout.close()
+
+                assert ff_proc.stdout is not None
+                pcm_q = queue.Queue(maxsize=16)
+                stop_ev = threading.Event()
+
+                def _pump_stdout(proc=ff_proc, q=pcm_q, ev=stop_ev) -> None:
                     try:
-                        pcm_q.put(None, timeout=0.5)
-                    except queue.Full:
+                        while not ev.is_set():
+                            data = proc.stdout.read(4096)  # type: ignore[union-attr]
+                            if not data:
+                                break
+                            while not ev.is_set():
+                                try:
+                                    q.put(data, timeout=0.5)
+                                    break
+                                except queue.Full:
+                                    continue
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            q.put(None, timeout=0.5)
+                        except queue.Full:
+                            pass
+
+                threading.Thread(target=_pump_stdout, daemon=True).start()
+
+                first_wait = min(10.0, max(1.0, 24.0 - (time.monotonic() - req_start)))
+                try:
+                    chunk = pcm_q.get(timeout=first_wait)
+                except queue.Empty:
+                    last_fail_reason = f"timeout ({first_wait:.1f}s)"
+                    log(f"[MUSIC] First PCM chunk timeout ({first_wait:.1f}s) on attempt {attempt_idx} for '{query}'")
+                    chunk = None
+
+                if chunk and len(chunk) == 1:
+                    try:
+                        more = pcm_q.get(timeout=2.0)
+                        if more:
+                            chunk += more
+                    except queue.Empty:
                         pass
 
-            threading.Thread(target=_pump_stdout, daemon=True).start()
+                if chunk and len(chunk) >= 2:
+                    first_chunk = chunk
+                    break
 
-            # Shared deadline: search (<=12s) + first PCM (<=10s), headers always < 25s
-            remaining = max(1.0, 24.0 - (time.monotonic() - req_start))
-            first_wait = min(10.0, remaining)
-            try:
-                first_chunk = pcm_q.get(timeout=first_wait)
-            except queue.Empty:
-                log(f"[MUSIC] First PCM chunk timeout ({first_wait:.1f}s) for '{query}'")
-                self._send_json(502, {"ok": False, "error": "stream_failed"})
-                return
+                if chunk is not None and len(chunk) < 2:
+                    last_fail_reason = "insufficient PCM"
+                else:
+                    last_fail_reason = "no PCM before exit"
+                log(f"[MUSIC] Stream failed ({last_fail_reason}) on attempt {attempt_idx} for '{query}'")
+                stop_ev.set()
+                for proc in (ff_proc, ytdlp_proc):
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                ytdlp_proc = None
+                ff_proc = None
+                pcm_q = None
+                stop_ev = None
 
-            if not first_chunk:
-                log(f"[MUSIC] Stream failed before first PCM byte for '{query}'")
-                self._send_json(502, {"ok": False, "error": "stream_failed"})
-                return
-
-            if len(first_chunk) == 1:
-                try:
-                    more = pcm_q.get(timeout=2.0)
-                    if more:
-                        first_chunk += more
-                except queue.Empty:
-                    pass
-
-            if len(first_chunk) < 2:
-                log(f"[MUSIC] Stream failed (insufficient PCM) for '{query}'")
+            if not first_chunk or pcm_q is None or stop_ev is None:
+                log(f"[MUSIC] Stream failed after retries ({last_fail_reason}) for '{query}'")
                 self._send_json(502, {"ok": False, "error": "stream_failed"})
                 return
 

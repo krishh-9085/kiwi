@@ -1,10 +1,10 @@
 #include "face/core/FaceDisplay.h"
-#include "core/KiwiLog.h"
 #include "commands/actions/ActionExecutor.h"
 #include "commands/actions/ReminderService.h"
 #include "config/BehaviorConfig.h"
 #include "config/HardwareConfig.h"
 #include "config/NetworkConfig.h"
+#include "core/KiwiLog.h"
 #include "core/PsramUtils.h"
 #include "web/server/WebPortal.h"
 #include <Adafruit_GFX.h>
@@ -24,7 +24,8 @@
 #define FACE_I2C_CLK_AFTER FACE_I2C_CLK_DURING
 #endif
 
-// Oscillator / clock divide (0x80 = nominal ~100Hz with full row charge time on SH1106, 0xF0 = fast SSD1306).
+// Oscillator / clock divide (0x80 = nominal ~100Hz with full row charge time on
+// SH1106, 0xF0 = fast SSD1306).
 #ifndef FACE_OLED_OSC
 #if OLED_DRIVER_SH1106
 #define FACE_OLED_OSC 0x80
@@ -62,8 +63,9 @@
 #endif
 #endif
 
-// Pre-charge period (0xD9): 0xF2 = 2-DCLK discharge + 15-DCLK full pre-charge on SH1106
-// (maximizes uniformity on wide white lower-eye rows without 0xF1 1-DCLK crosstalk).
+// Pre-charge period (0xD9): 0xF2 = 2-DCLK discharge + 15-DCLK full pre-charge
+// on SH1106 (maximizes uniformity on wide white lower-eye rows without 0xF1
+// 1-DCLK crosstalk).
 #ifndef FACE_OLED_PRECHARGE
 #if OLED_DRIVER_SH1106
 #define FACE_OLED_PRECHARGE 0xF2
@@ -104,8 +106,8 @@ static std::atomic<uint8_t> s_i2cErrStreak{0};
 static uint32_t s_lastI2cRecoveryAt = 0;
 static uint32_t s_lastI2cLogAt = 0;
 static std::atomic<uint32_t> s_i2cLoggedErrTotal{0};
-static std::atomic<int> s_pendingPower{-1};       // -1=none, 0=off, 1=on
-static std::atomic<int> s_pendingBrightness{-1};  // -1=none, 0..100
+static std::atomic<int> s_pendingPower{-1};      // -1=none, 0=off, 1=on
+static std::atomic<int> s_pendingBrightness{-1}; // -1=none, 0..100
 static std::atomic<bool> s_pendingDim{false};
 static std::atomic<bool> s_pendingModeSync{false};
 static portMUX_TYPE s_oledMirrorMux = portMUX_INITIALIZER_UNLOCKED;
@@ -166,21 +168,21 @@ static bool clearSh1106Gdram() {
 
 static bool initSh1106Panel() {
   const uint8_t initCmds[] = {
-      0xAE,                                // Display OFF
-      0xD5, (uint8_t)FACE_OLED_OSC,        // Display clock divide / oscillator
-      0xA8, 0x3F,                          // Multiplex ratio = 64
-      0xD3, 0x00,                          // Display offset = 0
-      0x40,                                // Display start line = 0
-      0xAD, 0x8B,                          // Internal DC-DC charge pump ON
-      0x33,                                // Charge pump VPP 9.0V (prevents sag on wide solid eye rows)
-      0xA1,                                // Segment remap (normal X)
-      0xC8,                                // COM scan direction (normal Y)
-      0xDA, 0x12,                          // COM pins hardware config (128x64)
-      0x81, 0xCF,                          // Default contrast
-      0xD9, (uint8_t)FACE_OLED_PRECHARGE,  // Pre-charge period
-      0xDB, (uint8_t)FACE_OLED_VCOMH,      // VCOMH deselect level
-      0xA4,                                // Resume display from RAM
-      0xA6,                                // Normal (non-inverted) display
+      0xAE,                         // Display OFF
+      0xD5, (uint8_t)FACE_OLED_OSC, // Display clock divide / oscillator
+      0xA8, 0x3F,                   // Multiplex ratio = 64
+      0xD3, 0x00,                   // Display offset = 0
+      0x40,                         // Display start line = 0
+      0xAD, 0x8B,                   // Internal DC-DC charge pump ON
+      0x33,       // Charge pump VPP 9.0V (prevents sag on wide solid eye rows)
+      0xA1,       // Segment remap (normal X)
+      0xC8,       // COM scan direction (normal Y)
+      0xDA, 0x12, // COM pins hardware config (128x64)
+      0x81, 0xCF, // Default contrast
+      0xD9, (uint8_t)FACE_OLED_PRECHARGE, // Pre-charge period
+      0xDB, (uint8_t)FACE_OLED_VCOMH,     // VCOMH deselect level
+      0xA4,                               // Resume display from RAM
+      0xA6,                               // Normal (non-inverted) display
   };
   if (!sh1106WriteCmdList(initCmds, sizeof(initCmds)))
     return false;
@@ -326,7 +328,8 @@ bool presentDisplay(bool force) {
     return false;
   if (otaInProgress && !force)
     return false;
-  // Single-owner I2C bus discipline (H28): skip frame push while deferred recovery owns the bus.
+  // Single-owner I2C bus discipline (H28): skip frame push while deferred
+  // recovery owns the bus.
   if (s_i2cRecoveryActive.load(std::memory_order_acquire)) {
     uint32_t nowMs = millis();
     uint32_t lastLog = s_i2cRecoverySkipLogAt.load(std::memory_order_relaxed);
@@ -411,7 +414,8 @@ bool presentDisplay(bool force) {
   }
 
   bool unchanged = frameHashValid && (hsh == lastFrameHash);
-  if (!force && !s_transActive && unchanged && (uint32_t)(now - lastPresentAt) < 1000)
+  if (!force && !s_transActive && unchanged &&
+      (uint32_t)(now - lastPresentAt) < 1000)
     return false;
 #else
   uint32_t hsh = 0;
@@ -434,7 +438,8 @@ bool presentDisplay(bool force) {
     uint32_t nowW = millis();
     if ((uint32_t)(nowW - s_lastSlowPushWarnAt) >= 1000UL) {
       s_lastSlowPushWarnAt = nowW;
-      Serial.printf("[OLED] WARN: slow frame push=%lums (cpu=%luMHz i2c=%luHz full=%d cause=i2c_or_preempt)\n",
+      Serial.printf("[OLED] WARN: slow frame push=%lums (cpu=%luMHz i2c=%luHz "
+                    "full=%d cause=i2c_or_preempt)\n",
                     (unsigned long)pushDur, (unsigned long)getCpuFrequencyMhz(),
                     (unsigned long)Wire.getClock(), fullRefresh ? 1 : 0);
     }
@@ -552,8 +557,8 @@ void oledServiceDeferredRecovery() {
     s_i2cLoggedErrTotal.store(total, std::memory_order_relaxed);
     uint8_t streak = s_i2cErrStreak.load(std::memory_order_relaxed);
     kiwiLogPrint(LOG_LEVEL_WARN, "!", "OLED", "\x1b[33m",
-                 "I2C frame error streak=%u total=%lu",
-                 (unsigned)streak, (unsigned long)total);
+                 "I2C frame error streak=%u total=%lu", (unsigned)streak,
+                 (unsigned long)total);
   }
 
   if (!s_pendingI2cRecovery.load(std::memory_order_acquire))
@@ -581,10 +586,30 @@ void oledServiceDeferredRecovery() {
 #if OLED_DRIVER_SH1106
   clearSh1106Gdram();
   const uint8_t initCmds[] = {
-      0xAE, 0xD5, (uint8_t)FACE_OLED_OSC, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
-      0xAD, 0x8B, 0x33, 0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF,
-      0xD9, (uint8_t)FACE_OLED_PRECHARGE, 0xDB, (uint8_t)FACE_OLED_VCOMH,
-      0xA4, 0xA6, 0xAF,
+      0xAE,
+      0xD5,
+      (uint8_t)FACE_OLED_OSC,
+      0xA8,
+      0x3F,
+      0xD3,
+      0x00,
+      0x40,
+      0xAD,
+      0x8B,
+      0x33,
+      0xA1,
+      0xC8,
+      0xDA,
+      0x12,
+      0x81,
+      0xCF,
+      0xD9,
+      (uint8_t)FACE_OLED_PRECHARGE,
+      0xDB,
+      (uint8_t)FACE_OLED_VCOMH,
+      0xA4,
+      0xA6,
+      0xAF,
   };
   sh1106WriteCmdList(initCmds, sizeof(initCmds));
   s_sh1106ShadowValid = false;
@@ -710,8 +735,7 @@ static void updateDisplayBrightnessModeLocked() {
     return;
   }
   uint32_t wakeUntil = circadianTempWakeUntil.load();
-  bool isTemporarilyAwake =
-      (wakeUntil > 0 && (int32_t)(wakeUntil - now) > 0);
+  bool isTemporarilyAwake = (wakeUntil > 0 && (int32_t)(wakeUntil - now) > 0);
   bool isNight =
       (inCircadianSleep.load() || manualSleep.load()) && !isTemporarilyAwake;
 

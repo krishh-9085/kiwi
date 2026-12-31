@@ -9,6 +9,7 @@ set "LNK_PATH=%STARTUP_DIR%\KiwiMusicBridge.lnk"
 set "VBS_PATH=%~dp0launch_silent.vbs"
 
 powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('%LNK_PATH%'); $s.TargetPath = 'wscript.exe'; $s.Arguments = '\"%VBS_PATH%\"'; $s.WorkingDirectory = '%~dp0'; $s.WindowStyle = 7; $s.Save()"
+powershell -NoProfile -Command "$p='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder'; if(-not (Test-Path $p)){New-Item -Path $p -Force|Out-Null}; Set-ItemProperty -Path $p -Name 'KiwiMusicBridge.lnk' -Type Binary -Value ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0))"
 
 echo.
 echo [OK] Auto-start enabled in Windows Startup:

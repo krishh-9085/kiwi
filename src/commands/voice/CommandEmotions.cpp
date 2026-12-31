@@ -46,7 +46,7 @@ bool handleEmotionCommand(const String &qIn) {
   auto executeCryAction = [&]() -> bool {
     const uint32_t CRY_TARGET_MS = 4600UL;
     const bool wifiOk = (WiFi.status() == WL_CONNECTED);
-    const bool isGnaniSel = (ttsProvider == "gnani");
+    const bool isGnaniSel = (ttsProvider == "gnani" || ttsProvider == "gnani_realtime");
     const bool isFishSel = (ttsProvider == "fish" || ttsProvider == "fishaudio");
     const int activeKeyLen = isGnaniSel ? (int)gnaniApiKey.length()
                              : isFishSel ? (int)fishKey.length()
@@ -115,7 +115,7 @@ bool handleEmotionCommand(const String &qIn) {
   auto executeLaughAction = [&]() -> bool {
     const uint32_t LAUGH_TARGET_MS = 5000UL; // Strictly 5 seconds
     const bool wifiOk = (WiFi.status() == WL_CONNECTED);
-    const bool isGnaniSel = (ttsProvider == "gnani");
+    const bool isGnaniSel = (ttsProvider == "gnani" || ttsProvider == "gnani_realtime");
     const bool isFishSel = (ttsProvider == "fish" || ttsProvider == "fishaudio");
     const int activeKeyLen = isGnaniSel ? (int)gnaniApiKey.length()
                              : isFishSel ? (int)fishKey.length()

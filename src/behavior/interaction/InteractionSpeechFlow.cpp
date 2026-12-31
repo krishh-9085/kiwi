@@ -94,14 +94,16 @@ static void ttsQueueAppend(const String &s) {
     return;
   ensureTtsWorkBuffers();
   if (!s_ttsQueueBufMux || !s_ttsWorkBuf[0] || !s_ttsWorkBuf[1]) {
-    Serial.printf("[STREAM] WARN: TTS queue unavailable, dropped bytes=%u\n",
+    ttsAddDroppedBytes((uint32_t)s.length());
+    Serial.printf("[TTS] queue drop bytes=%u reason=queue_timeout\n",
                   (unsigned)s.length());
     return;
   }
 
   // F46: chunked backpressure append — never truncate or drop a long sentence.
   // Consumer never waits on producer, so waiting for space cannot deadlock.
-  static constexpr uint32_t kQueueAppendTimeoutMs = 15000UL;
+  static constexpr uint32_t kQueueAppendTimeoutMs = 30000UL;
+  static constexpr uint32_t kLlmDeadlineMarginMs = 80000UL; // 90s deadline - 10s margin
   const size_t maxBytes = StreamSpeakerState::kMaxPendingBytes;
   const uint32_t tStart = millis();
   size_t pos = 0;
@@ -109,21 +111,28 @@ static void ttsQueueAppend(const String &s) {
 
   while (pos < totalLen) {
     const bool stopped =
-        cancelRequest || s_ttsWorkerStop.load(std::memory_order_acquire);
+        cancelRequest || s_ttsWorkerStop.load(std::memory_order_acquire) ||
+        !s_ttsWorkerActive.load(std::memory_order_acquire);
     if (stopped) {
-      Serial.printf(
-          "[STREAM] WARN: ttsQueueAppend cancelled remainingBytes=%u\n",
-          (unsigned)(totalLen - pos));
+      uint32_t remBytes = (uint32_t)(totalLen - pos);
+      ttsAddDroppedBytes(remBytes);
+      Serial.printf("[TTS] queue drop bytes=%u reason=queue_timeout\n",
+                    (unsigned)remBytes);
       return;
     }
-    if ((uint32_t)(millis() - tStart) >= kQueueAppendTimeoutMs) {
-      Serial.printf(
-          "[STREAM] WARN: ttsQueueAppend timeout (%lums) remainingBytes=%u\n",
-          (unsigned long)kQueueAppendTimeoutMs, (unsigned)(totalLen - pos));
+    const bool nearLlmDeadline =
+        (streamSpk.questionStartedAt != 0) &&
+        ((uint32_t)(millis() - streamSpk.questionStartedAt) >= kLlmDeadlineMarginMs);
+    if (nearLlmDeadline ||
+        (uint32_t)(millis() - tStart) >= kQueueAppendTimeoutMs) {
+      uint32_t remBytes = (uint32_t)(totalLen - pos);
+      ttsAddDroppedBytes(remBytes);
+      Serial.printf("[TTS] queue drop bytes=%u reason=queue_timeout\n",
+                    (unsigned)remBytes);
       return;
     }
 
-    if (xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(50)) != pdTRUE) {
+    if (xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(250)) != pdTRUE) {
       serviceUi();
       vTaskDelay(pdMS_TO_TICKS(5));
       continue;
@@ -210,33 +219,6 @@ static void ttsQueueAppend(const String &s) {
       pos++;
     }
   }
-}
-
-static void appendBoundedText(String &dst, const String &s, size_t maxBytes) {
-  if (s.length() == 0)
-    return;
-  size_t curLen = dst.length();
-  size_t sep = (curLen > 0) ? 1 : 0;
-  if (curLen + sep >= maxBytes) {
-    Serial.printf("[STREAM] DROPPED bytes=%u queueFull\n", (unsigned)s.length());
-    return;
-  }
-  size_t avail = maxBytes - curLen - sep;
-  if (s.length() > avail) {
-    size_t origAvail = avail;
-    while (avail > 0 && (((uint8_t)s[avail] & 0xC0) == 0x80)) {
-      avail--;
-    }
-    Serial.printf("[STREAM] DROPPED bytes=%u queueFull\n",
-                  (unsigned)(s.length() - avail));
-    if (avail == 0) {
-      (void)origAvail;
-      return;
-    }
-  }
-  if (sep)
-    dst += " ";
-  dst += (s.length() <= avail) ? s : s.substring(0, avail);
 }
 
 void resetInteractionTurnState() {
@@ -446,7 +428,7 @@ bool speakExpressiveSegments(const String &rawText,
   int segCount = 0;
 
   bool useFish = (ttsProvider == "fish" || ttsProvider == "fishaudio");
-  bool useGnani = (ttsProvider == "gnani");
+  bool useGnani = (ttsProvider == "gnani" || ttsProvider == "gnani_realtime");
   auto keepCueForTts = [&](const String &lowerTag) -> bool {
     if (useGnani)
       return true;
@@ -827,33 +809,77 @@ void StreamSpeakerState::reset(uint32_t startedAt) {
 }
 
 void StreamSpeakerState::appendPending(const String &s) {
+  if (s.length() == 0)
+    return;
   ensureTtsWorkBuffers();
   if (!s_ttsQueueBufMux) {
-    Serial.printf("[STREAM] ERROR: pending mutex unavailable, dropping %u chars\n",
+    ttsAddDroppedBytes((uint32_t)s.length());
+    Serial.printf("[TTS] queue drop bytes=%u reason=pending_cap\n",
                   (unsigned)s.length());
     ttsFailed.store(true, std::memory_order_release);
     return;
   }
-  bool gotLock = (xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(50)) == pdTRUE);
-  if (!gotLock) {
-    vTaskDelay(pdMS_TO_TICKS(5));
-    gotLock = (xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(50)) == pdTRUE);
-  }
-  if (gotLock) {
-    if (s.length() > 0) {
-      if (pending.length() > 0) {
-        pending.appendStrict(" ", 1, "stream_pending_sep", kMaxPendingBytes);
+  static constexpr size_t kAppendPieceMaxBytes = 4096U;
+  size_t pos = 0;
+  const size_t totalLen = s.length();
+  while (pos < totalLen) {
+    size_t pieceLen = totalLen - pos;
+    if (pieceLen > kAppendPieceMaxBytes) {
+      pieceLen = kAppendPieceMaxBytes;
+      while (pieceLen > 0 && (((uint8_t)s[pos + pieceLen] & 0xC0) == 0x80))
+        pieceLen--;
+      if (pieceLen == 0)
+        pieceLen = 1;
+    }
+    bool gotLock = (xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(50)) == pdTRUE);
+    if (!gotLock) {
+      vTaskDelay(pdMS_TO_TICKS(5));
+      gotLock = (xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(50)) == pdTRUE);
+    }
+    if (!gotLock) {
+      uint32_t rem = (uint32_t)(totalLen - pos);
+      ttsAddDroppedBytes(rem);
+      Serial.printf("[TTS] queue drop bytes=%u reason=pending_cap\n",
+                    (unsigned)rem);
+      ttsFailed.store(true, std::memory_order_release);
+      return;
+    }
+    size_t sep = (pending.length() > 0) ? 1U : 0U;
+    if (pending.length() + sep + pieceLen > kMaxPendingBytes) {
+      String toFlush;
+      bool canFlush = s_ttsWorkerActive.load(std::memory_order_acquire) &&
+                      pending.length() > 0;
+      if (canFlush) {
+        toFlush = pending.c_str();
+        pending.clear();
       }
-      pending.appendStrict(s.c_str(), s.length(), "stream_pending", kMaxPendingBytes);
-      if (!pending.lastAssignOk()) {
-        Serial.println("[STREAM] WARN: PSRAM pending append failed");
+      xSemaphoreGive(s_ttsQueueBufMux);
+      if (canFlush) {
+        ttsQueueAppend(toFlush);
+        if (s_ttsWorkSem)
+          xSemaphoreGive(s_ttsWorkSem);
+        continue;
       }
+      uint32_t rem = (uint32_t)(totalLen - pos);
+      ttsAddDroppedBytes(rem);
+      Serial.printf("[TTS] queue drop bytes=%u reason=pending_cap\n",
+                    (unsigned)rem);
+      return;
+    }
+    if (sep) {
+      pending.appendStrict(" ", 1, "stream_pending_sep", kMaxPendingBytes);
+    }
+    pending.appendStrict(s.c_str() + pos, pieceLen, "stream_pending", kMaxPendingBytes);
+    if (!pending.lastAssignOk()) {
+      uint32_t rem = (uint32_t)(totalLen - pos);
+      ttsAddDroppedBytes(rem);
+      Serial.printf("[TTS] queue drop bytes=%u reason=pending_cap\n",
+                    (unsigned)rem);
+      xSemaphoreGive(s_ttsQueueBufMux);
+      return;
     }
     xSemaphoreGive(s_ttsQueueBufMux);
-  } else {
-    Serial.printf("[STREAM] ERROR: pending lock timeout on appendPending, dropping %u chars\n",
-                  (unsigned)s.length());
-    ttsFailed.store(true, std::memory_order_release);
+    pos += pieceLen;
   }
 }
 
@@ -931,6 +957,64 @@ bool ttsIsFetchWorkerActive() {
 
 static std::atomic<bool> s_firstBatchDispatched{false};
 
+static size_t countUtf8CpBuf(const char *buf, size_t len) {
+  size_t count = 0;
+  for (size_t i = 0; i < len; i++) {
+    if (((uint8_t)buf[i] & 0xC0) != 0x80)
+      count++;
+  }
+  return count;
+}
+
+static size_t findUtf8CutForMaxCp(const char *buf, size_t len, size_t maxCp) {
+  size_t seenCp = 0;
+  size_t maxCut = 0;
+  for (size_t i = 0; i < len;) {
+    uint8_t b = (uint8_t)buf[i];
+    size_t cpLen = 1;
+    if ((b & 0xE0) == 0xC0)
+      cpLen = 2;
+    else if ((b & 0xF0) == 0xE0)
+      cpLen = 3;
+    else if ((b & 0xF8) == 0xF0)
+      cpLen = 4;
+    if (i + cpLen > len)
+      cpLen = len - i;
+    if (seenCp + 1 > maxCp)
+      break;
+    i += cpLen;
+    seenCp++;
+    maxCut = i;
+  }
+  if (maxCut == 0 && len > 0) {
+    uint8_t b = (uint8_t)buf[0];
+    size_t cpLen = 1;
+    if ((b & 0xE0) == 0xC0)
+      cpLen = 2;
+    else if ((b & 0xF0) == 0xE0)
+      cpLen = 3;
+    else if ((b & 0xF8) == 0xF0)
+      cpLen = 4;
+    maxCut = (cpLen <= len) ? cpLen : len;
+  }
+  if (maxCut < len) {
+    size_t bestSpace = 0;
+    for (size_t i = maxCut; i > maxCut / 2; i--) {
+      char c = buf[i - 1];
+      if (c == ' ' || c == ',' || c == ';' || c == ':' || c == '.' ||
+          c == '!' || c == '?') {
+        bestSpace = i;
+        break;
+      }
+    }
+    if (bestSpace > 0)
+      maxCut = bestSpace;
+    while (maxCut > 0 && (((uint8_t)buf[maxCut] & 0xC0) == 0x80))
+      maxCut--;
+  }
+  return maxCut;
+}
+
 static void ttsFetchWorkerTask(void *arg) {
   const uint32_t workerTurnId = (uint32_t)(uintptr_t)arg;
   s_firstBatchDispatched.store(false, std::memory_order_release);
@@ -946,37 +1030,76 @@ static void ttsFetchWorkerTask(void *arg) {
     String batch;
     bool shouldExit = false;
     bool isFirstBatch = false;
+    const char *batchReason = nullptr;
+    size_t batchChars = 0;
+    uint32_t batchRingMs = 0;
     char *swapBuf = nullptr;
     size_t swapLen = 0;
 
+    static constexpr size_t kBatchMinChars = 100U;
+    static constexpr size_t kBatchMaxChars = 220U;
+    static constexpr uint32_t kBatchUrgentRingMs = 2500UL;
+    static constexpr uint32_t kBatchStaleMs = 400UL;
+
     // Fish TLS is warmed sequentially at Wi-Fi connect/endpoint/turn-end; avoid
     // racing a background prewarm task against chunk 1 inside the fetch worker.
-    const size_t batchFlushLimit = KIWI_TTS_CHUNK_CHARS;
     if (s_ttsQueueBufMux && xSemaphoreTake(s_ttsQueueBufMux, pdMS_TO_TICKS(10)) == pdTRUE) {
       taskENTER_CRITICAL(&s_ttsWorkMux);
       const bool stopReq = s_ttsWorkerStop.load(std::memory_order_acquire);
       const size_t qLen = s_ttsProdLen;
       if (!streamSpk.ttsFailed.load(std::memory_order_acquire) && qLen > 0) {
+        const uint32_t curRingMs = ttsIsTurnStreamOpen() ? ttsTurnBufferedMs() : 0;
+        const size_t qChars = countUtf8CpBuf(s_ttsWorkBuf[s_ttsProdIdx], qLen);
         if (!s_firstBatchDispatched.load(std::memory_order_acquire)) {
           swapBuf = s_ttsWorkBuf[s_ttsProdIdx];
           swapLen = qLen;
           s_ttsProdIdx ^= 1U;
           s_ttsProdLen = 0;
+          s_ttsOldestQueuedAt = 0;
           s_firstBatchDispatched.store(true, std::memory_order_release);
           isFirstBatch = true;
+          batchReason = "first";
+          batchRingMs = curRingMs;
         } else {
-          const bool ringLow = ttsIsTurnStreamOpen() &&
-                               (ttsTurnBufferedMs() < 9000UL) && (qLen >= 20);
+          const bool urgent = ttsIsTurnStreamOpen() &&
+                              (curRingMs < kBatchUrgentRingMs);
           const bool staleQueue =
               (s_ttsOldestQueuedAt != 0) &&
-              ((uint32_t)(millis() - s_ttsOldestQueuedAt) > 400UL);
-          if (stopReq || ringLow || staleQueue || qLen >= batchFlushLimit) {
+              ((uint32_t)(millis() - s_ttsOldestQueuedAt) > kBatchStaleMs);
+          const bool full = (qChars >= kBatchMinChars);
+          if (full || staleQueue || urgent || stopReq) {
             swapBuf = s_ttsWorkBuf[s_ttsProdIdx];
             swapLen = qLen;
             s_ttsProdIdx ^= 1U;
             s_ttsProdLen = 0;
             s_ttsOldestQueuedAt = 0;
+            batchRingMs = curRingMs;
+            if (full)
+              batchReason = "full";
+            else if (staleQueue)
+              batchReason = "stale";
+            else if (urgent)
+              batchReason = "urgent";
+            else
+              batchReason = "stop";
           }
+        }
+        if (swapBuf && swapLen > 0) {
+          size_t sendLen = swapLen;
+          if (qChars > kBatchMaxChars) {
+            size_t cut = findUtf8CutForMaxCp(swapBuf, swapLen, kBatchMaxChars);
+            if (cut > 0 && cut < swapLen) {
+              size_t remLen = swapLen - cut;
+              if (remLen <= StreamSpeakerState::kMaxPendingBytes) {
+                memcpy(s_ttsWorkBuf[s_ttsProdIdx], swapBuf + cut, remLen);
+                s_ttsProdLen = remLen;
+                s_ttsOldestQueuedAt = millis();
+                sendLen = cut;
+              }
+            }
+          }
+          swapLen = sendLen;
+          batchChars = countUtf8CpBuf(swapBuf, swapLen);
         }
       }
       if (stopReq && s_ttsProdLen == 0 && swapLen == 0) {
@@ -1004,6 +1127,9 @@ static void ttsFetchWorkerTask(void *arg) {
     }
 
     if (batch.length() > 0 && !cancelRequest) {
+      Serial.printf("[TTS] batch chars=%u ring_ms=%lu reason=%s\n",
+                    (unsigned)batchChars, (unsigned long)batchRingMs,
+                    batchReason ? batchReason : "unknown");
       static int s_consecutiveWorkerFails = 0;
       if (isFirstBatch)
         s_consecutiveWorkerFails = 0;
@@ -1105,11 +1231,16 @@ void finishStreamSpeakerTurn() {
     if (curPushed != lastPushed) {
       lastPushed = curPushed;
       lastAdvanceMs = now;
-    } else if (!cancelRequest && (uint32_t)(now - lastAdvanceMs) >= kStallAbortMs) {
-      Serial.println("[TTS] WARN: finishStreamSpeakerTurn stalled 20s without progress; cancelling");
-      cancelRequest = true;
+    } else if (!cancelRequest && !ttsIsCancelOnly() &&
+               (uint32_t)(now - lastAdvanceMs) >= kStallAbortMs) {
+      Serial.println("[TTS] stall cancel scope=tts_only");
+      ttsSetCancelOnly(true);
+      s_ttsWorkerStop.store(true, std::memory_order_release);
+      if (s_ttsWorkSem)
+        xSemaphoreGive(s_ttsWorkSem);
       lastAdvanceMs = now;
-    } else if (cancelRequest && (uint32_t)(now - lastAdvanceMs) >= kStallAbortMs) {
+    } else if ((cancelRequest || ttsIsCancelOnly()) &&
+               (uint32_t)(now - lastAdvanceMs) >= kStallAbortMs) {
       Serial.println("[TTS] WARN: fetch worker did not exit after cancel");
       break;
     }
@@ -1168,10 +1299,12 @@ void streamSentenceCallback(const String &sentence, bool isFinal) {
     return;
   }
 
-  // On Gemini TTS (generative LLM-TTS), accumulate the complete LLM reply
-  // before opening Gemini TTS SSE so the entire reply speaks in one steady voice.
+  // On Gemini TTS (generative LLM-TTS) OR story/long answers, finish the full LLM
+  // reply (including any continuation) before starting TTS so requests never collide.
   const bool isGeminiTts = (ttsProvider == "gemini" || ttsProvider == "google");
-  if (isGeminiTts) {
+  const bool serializeFullReply =
+      isGeminiTts || isLlmStoryMode() || isLlmLongMode();
+  if (serializeFullReply) {
     streamSpk.appendPending(sentence);
     return;
   }

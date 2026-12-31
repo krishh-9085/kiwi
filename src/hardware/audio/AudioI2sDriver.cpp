@@ -647,6 +647,7 @@ constexpr uint16_t SPEECH_FADE_OUT_SAMPLES = 192;  // 12 ms @ 16 kHz
 constexpr uint16_t SPEECH_TAIL_ZERO_SAMPLES = 128; // 8 ms silence tail @ 16 kHz
 static uint16_t s_speechFadeInIdx = 0;
 static float s_lastSpeechOut = 0.0f;
+static std::atomic<bool> s_spkSpeechContinuation{false};
 // Compress only excessive leading/runaway silence while keeping natural comma/sentence pauses intact
 constexpr int32_t TTS_SILENCE_THRESH = 40;          // ~ -58 dBFS
 constexpr uint32_t TTS_LEADING_KEEP_SAMPLES = 640;  // 40 ms @ 16 kHz
@@ -779,6 +780,23 @@ void spkBeginMusic() {
   s_spkMusicMode.store(true, std::memory_order_relaxed);
 }
 
+void spkSetSpeechContinuation(bool on) {
+  s_spkSpeechContinuation.store(on, std::memory_order_relaxed);
+}
+
+bool spkTryClaimSpeechOwner() {
+  SpkOwner expected = SPK_NONE;
+  return spkOwner.compare_exchange_strong(expected, SPK_SPEECH,
+                                          std::memory_order_acq_rel) ||
+         spkOwner.load(std::memory_order_acquire) == SPK_SPEECH;
+}
+
+void spkReleaseSpeechOwner() {
+  SpkOwner expected = SPK_SPEECH;
+  spkOwner.compare_exchange_strong(expected, SPK_NONE,
+                                   std::memory_order_acq_rel);
+}
+
 void toneStop() {
   clearTonePlayerState();
   if (spkOwner.load() == SPK_TONE) {
@@ -851,6 +869,7 @@ void spkEndSpeech() {
   resetLipSyncState();
   s_speechFadeInIdx = 0;
   s_lastSpeechOut = 0.0f;
+  s_spkSpeechContinuation.store(false, std::memory_order_relaxed);
   s_spkMusicMode.store(false, std::memory_order_relaxed);
   s_spkWhisperMode.store(false, std::memory_order_relaxed);
   if (spkOwner.load() == SPK_SPEECH) {
@@ -874,6 +893,7 @@ void spkAbortSpeech() {
   resetLipSyncState();
   s_speechFadeInIdx = 0;
   s_lastSpeechOut = 0.0f;
+  s_spkSpeechContinuation.store(false, std::memory_order_relaxed);
   s_spkMusicMode.store(false, std::memory_order_relaxed);
   s_spkWhisperMode.store(false, std::memory_order_relaxed);
   spkOwner.store(SPK_NONE);
@@ -1102,7 +1122,8 @@ void spkPushSample(int16_t s) {
   }
 
   float gain = audioVolumeGain();
-  if (s_speechFadeInIdx < SPEECH_FADE_IN_SAMPLES) {
+  if (!s_spkSpeechContinuation.load(std::memory_order_relaxed) &&
+      s_speechFadeInIdx < SPEECH_FADE_IN_SAMPLES) {
     float t = (float)s_speechFadeInIdx / (float)SPEECH_FADE_IN_SAMPLES;
     gain *= (t * t * (3.0f - 2.0f * t));
     s_speechFadeInIdx++;

@@ -2138,3 +2138,24 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .u128{gap:0}
 .u129{min-height:0}
 .u130{color:var(--text-muted, #6B7280)}
+
+/* Prevent mobile browser auto-zoom & double-tap zoom across ALL inputs/pages */
+html,
+body {
+  touch-action: manipulation;
+  overscroll-behavior-y: contain;
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  input[type="text"],
+  input[type="password"],
+  input[type="url"],
+  input[type="number"],
+  input[type="email"],
+  input[type="search"],
+  input:not([type]),
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}

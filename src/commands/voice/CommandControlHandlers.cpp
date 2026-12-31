@@ -362,9 +362,12 @@ bool handleHungerCommand(const String &qIn) {
     }
   }
 
-  // 4. Apology / Reconciliation
+  // 4. Apology / Reconciliation (Roman Hinglish + Devanagari Hindi)
   if (hasAny(q, {"maaf kardo", "maaf kar do", "sorry kiwi", "maan jao",
-                 "man jao", "gussa mat ho", "gussa thook do"})) {
+                 "man jao", "gussa mat ho", "gussa thook do",
+                 "माफ कर दो", "माफ़ कर दो", "माफ करो", "माफ़ करो",
+                 "सॉरी कीवी", "सॉरी", "मान जाओ", "गुस्सा मत हो",
+                 "नाराज मत हो", "नाराज़ मत हो"})) {
     if (isKiwiAngry()) {
       reconcileKiwi(false);
       return true;

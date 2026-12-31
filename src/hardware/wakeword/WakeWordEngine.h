@@ -27,7 +27,7 @@ float wakeWordGetSensitivity();
 bool wakeWordIsEnabled();
 void wakeWordSetEnabled(bool en);
 
-// Set / switch wake word model (0=Alexa, 1=Hey Kiwi, 2=Kiwi, 3=Hey Kiwi 2.0)
+// Set / switch wake word model (0=Alexa, 1=Hey Kiwi, 2=Kiwi, 3=Hey Kiwi 4.0, 4=Hey Kiwi 6.0)
 bool wakeWordSetModel(uint8_t modelIndex);
 bool wakeWordParseModelIndex(const String &arg, uint8_t &outIdx);
 uint8_t wakeWordGetModel();
@@ -45,6 +45,10 @@ bool wakeWordIsListening();
 
 // Current ambient noise level scaled to STT post-gain units
 float wakeAmbientSttLevel();
+// Last millis() when room audio showed activity (typing/voice/movement)
+uint32_t wakeAmbientLastActiveAt();
+// Non-destructive adaptive TTS volume scale [0.80..1.15] based on room noise
+float wakeAmbientVolumeScale();
 
 // Reset audio priming & probability buffers
 void wakeWordReset();

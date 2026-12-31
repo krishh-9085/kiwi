@@ -1,4 +1,6 @@
 #include "commands/actions/ReminderService.h"
+#include "behavior/state/ProactiveRules.h"
+#include "ai/llm/AiLlmService.h"
 #include "ai/shared/AiService.h"
 #include "ai/shared/AiTextTools.h"
 #include "behavior/state/CircadianEngine.h"
@@ -663,13 +665,16 @@ void checkReminders() {
     String labels = s_missedBootLabels;
     s_missedBootCount = 0;
     s_missedBootLabels = "";
-    String msg = (sttLang == "hi")
-                     ? (String(missed) + " reminder miss hue: " + labels)
-                     : (String(missed) + " reminder(s) missed: " + labels);
+    String msg = isGnaniTtsSelected()
+                     ? (String(missed) + " रिमाइंडर छूट गए: " + labels)
+                     : ((sttLang == "hi")
+                            ? (String(missed) + " reminder miss hue: " + labels)
+                            : (String(missed) + " reminder(s) missed: " + labels));
     addTerminalLog("[REMINDER] " + msg);
-    if (WiFi.status() == WL_CONNECTED && isTtsKeyConfigured(true) &&
-        speakerVolume > 0) {
+    if (WiFi.status() == WL_CONNECTED && isTtsKeyConfigured(false) &&
+        speakerVolume > 0 && !audioIsMuted()) {
       busyProcessing = true;
+      lastProgressAt = millis();
       timerAlarmCancel.store(false, std::memory_order_release);
       speakText(msg);
       timerAlarmCancel.store(false, std::memory_order_release);
@@ -827,13 +832,20 @@ void checkReminders() {
       if (!s_remRinging)
         return;
 
-      bool hasTtsKey = isTtsKeyConfigured(true);
-      if (WiFi.status() == WL_CONNECTED && hasTtsKey && speakerVolume > 0) {
-        String msg = (sttLang == "hi")
-                         ? ("Reminder! " + s_remRingLabel +
-                            ". Band karne ke liye touch karo.")
-                         : ("Reminder! " + s_remRingLabel +
-                            ". Tap me to dismiss.");
+      bool hasTtsKey = isTtsKeyConfigured(false);
+      if (WiFi.status() == WL_CONNECTED && hasTtsKey && speakerVolume > 0 &&
+          !audioIsMuted()) {
+        String msg = isGnaniTtsSelected()
+                         ? ("रिमाइंडर! " + s_remRingLabel +
+                            "। बंद करने के लिए टच करो।")
+                         : ((sttLang == "hi")
+                                ? ("Reminder! " + s_remRingLabel +
+                                   ". Band karne ke liye touch karo.")
+                                : ("Reminder! " + s_remRingLabel +
+                                   ". Tap me to dismiss."));
+        bool useDev = isGnaniTtsSelected() || ttsProvider == "azure";
+        bool useEn = !useDev && (sttLang != "hi");
+        msg += buildProactiveReminderHint(s_remRingLabel, useDev, useEn);
         timerAlarmCancel.store(false, std::memory_order_release);
         speakText(msg);
         timerAlarmCancel.store(false, std::memory_order_release);

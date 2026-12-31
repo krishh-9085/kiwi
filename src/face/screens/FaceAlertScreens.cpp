@@ -19,6 +19,7 @@
 #include <Adafruit_SSD1306.h>
 #include <WiFi.h>
 #include <math.h>
+#include <qrcode.h>
 #include <time.h>
 
 #include "face/screens/FaceScreensCommon.h"
@@ -153,95 +154,78 @@ void drawTimerRingingScreen() {
   display.setTextColor(SSD1306_WHITE);
   uint32_t now = millis();
   bool beat = ((now / 420UL) & 1) == 0;
+  int wig = (int)lroundf(sinf((float)(now % 240UL) / 240.0f * 6.283185f) * 1.4f);
 
-  // Header: [TIMER] pill left + pulsing [TIME UP!] pill right
-  display.fillRoundRect(2, 1, 42, 10, 2, SSD1306_WHITE);
-  display.setTextSize(1);
-  display.setTextColor(SSD1306_BLACK);
-  display.setCursor(8, 2);
-  display.print("TIMER");
-
+  // Subtle side pulse bars synced with alarm ring
+  int waveH = beat ? 18 : 10;
+  int waveY = 27 - waveH / 2;
+  display.fillRoundRect(3, waveY, 2, waveH, 1, SSD1306_WHITE);
+  display.fillRoundRect(123, waveY, 2, waveH, 1, SSD1306_WHITE);
   if (beat) {
-    display.fillRoundRect(74, 1, 52, 10, 2, SSD1306_WHITE);
-    display.setTextColor(SSD1306_BLACK);
-  } else {
-    display.drawRoundRect(74, 1, 52, 10, 2, SSD1306_WHITE);
-    display.setTextColor(SSD1306_WHITE);
-  }
-  display.setCursor(77, 2);
-  display.print("TIME UP!");
-  display.setTextColor(SSD1306_WHITE);
-
-  // Left: Hero Alarm Card (x=2..44, y=13..49) with ringing alarm clock & sound waves
-  display.drawRoundRect(2, 13, 42, 36, 5, SSD1306_WHITE);
-  if (beat) {
-    display.drawRoundRect(3, 14, 40, 34, 4, SSD1306_WHITE);
-  }
-  int wig = (int)lroundf(sinf((float)(now % 240UL) / 240.0f * 6.283185f) * 1.8f);
-  int cx = 23 + wig;
-  int cy = 32;
-  // Two top alarm bells + hammer
-  display.fillCircle(cx - 7, cy - 9, 3, SSD1306_WHITE);
-  display.fillCircle(cx + 7, cy - 9, 3, SSD1306_WHITE);
-  display.drawFastVLine(cx, cy - 12, 3, SSD1306_WHITE);
-  // Clock body + wiggling hands
-  display.drawCircle(cx, cy, 9, SSD1306_WHITE);
-  display.drawFastVLine(cx, cy - 5, 5, SSD1306_WHITE);
-  display.drawFastHLine(cx, cy, 5, SSD1306_WHITE);
-  // Radiating ring waves on left & right
-  if (((now / 180UL) & 1) == 0) {
-    display.drawFastVLine(cx - 12, cy - 3, 6, SSD1306_WHITE);
-    display.drawFastVLine(cx + 12, cy - 3, 6, SSD1306_WHITE);
-  } else {
-    display.drawFastVLine(cx - 14, cy - 5, 10, SSD1306_WHITE);
-    display.drawFastVLine(cx + 14, cy - 5, 10, SSD1306_WHITE);
+    display.fillRoundRect(7, 22, 2, 10, 1, SSD1306_WHITE);
+    display.fillRoundRect(119, 22, 2, 10, 1, SSD1306_WHITE);
   }
 
-  // Right: Big elapsed overtime (+MM:SS) + Timer Label (x=48..126)
-  uint32_t overSec = getRobotTimerRingingDurationMs() / 1000UL;
-  uint32_t om = overSec / 60UL;
-  uint32_t os = overSec % 60UL;
-  char overStr[12];
-  if (om >= 100) {
-    snprintf(overStr, sizeof(overStr), "DONE!");
-  } else {
-    snprintf(overStr, sizeof(overStr), "+%02lu:%02lu",
-             (unsigned long)om, (unsigned long)os);
-  }
-  display.setTextSize(2);
-  int16_t x1, y1;
-  uint16_t tw, th;
-  display.getTextBounds(overStr, 0, 0, &x1, &y1, &tw, &th);
-  int ox = 48 + ((78 - (int)tw) > 0 ? (78 - (int)tw) / 2 : 0);
-  display.setCursor(ox, 17);
-  display.print(overStr);
-
-  // Label centered below overtime (H41: cached fixed buffer)
+  // Top center: tiny wiggling bell icon + clean label
   static char s_timerLblFit[20] = "Timer";
   static uint32_t s_timerLblAt = 0;
   if (s_timerLblAt == 0 || (uint32_t)(now - s_timerLblAt) >= 500UL) {
     s_timerLblAt = now;
     String lbl = getRobotTimerLabel();
     lbl.trim();
-    fitTextBuf(lbl.length() ? lbl.c_str() : "Timer", 76, s_timerLblFit,
+    fitTextBuf(lbl.length() ? lbl.c_str() : "Timer", 84, s_timerLblFit,
                sizeof(s_timerLblFit));
   }
+  const char *hdr = beat ? "TIME UP!" : s_timerLblFit;
+  int16_t x1, y1;
+  uint16_t tw, th;
   display.setTextSize(1);
-  display.getTextBounds(s_timerLblFit, 0, 0, &x1, &y1, &tw, &th);
-  int lx = 48 + ((78 - (int)tw) > 0 ? (78 - (int)tw) / 2 : 0);
-  display.setCursor(lx, 38);
-  display.print(s_timerLblFit);
+  display.getTextBounds(hdr, 0, 0, &x1, &y1, &tw, &th);
+  int hdrTotalW = 12 + (int)tw; // 9px bell + 3px gap + text
+  int hdrX = (SCREEN_WIDTH - hdrTotalW) / 2;
+  // Tiny bell icon
+  int bx = hdrX + 4 + wig;
+  display.fillCircle(bx, 6, 3, SSD1306_WHITE);
+  display.fillRect(bx - 4, 7, 9, 2, SSD1306_WHITE);
+  display.drawPixel(bx, 10, SSD1306_WHITE);
+  display.drawPixel(bx, 2, SSD1306_WHITE);
+  // Header text
+  display.setCursor(hdrX + 12, 3);
+  display.print(hdr);
 
-  // Bottom: Pulsing interactive dismiss pill (y=51..63)
-  if (beat) {
-    display.fillRoundRect(8, 51, 112, 12, 3, SSD1306_WHITE);
-    display.setTextColor(SSD1306_BLACK);
+  // Hero center: large crisp elapsed overtime (+M:SS / +MM:SS)
+  uint32_t overSec = getRobotTimerRingingDurationMs() / 1000UL;
+  uint32_t om = overSec / 60UL;
+  uint32_t os = overSec % 60UL;
+  char overStr[12];
+  if (om >= 100) {
+    snprintf(overStr, sizeof(overStr), "DONE!");
+  } else if (om >= 10) {
+    snprintf(overStr, sizeof(overStr), "%02lu:%02lu",
+             (unsigned long)om, (unsigned long)os);
   } else {
-    display.drawRoundRect(8, 51, 112, 12, 3, SSD1306_WHITE);
-    display.setTextColor(SSD1306_WHITE);
+    snprintf(overStr, sizeof(overStr), "+%lu:%02lu",
+             (unsigned long)om, (unsigned long)os);
   }
+  display.setTextSize(3);
+  display.getTextBounds(overStr, 0, 0, &x1, &y1, &tw, &th);
+  int ox = (SCREEN_WIDTH - (int)tw) / 2 - (int)x1;
+  display.setCursor(ox, 17);
+  display.print(overStr);
+
+  // Thin centered hairline divider below time
+  display.drawFastHLine(28, 45, 72, SSD1306_WHITE);
+
+  // Bottom: clean subtle pulsing hint (no thick flashing box)
   display.setTextSize(1);
-  printCenteredBuf("TAP TOP TO STOP", 53);
+  if (beat) {
+    display.setTextColor(SSD1306_WHITE);
+    printCenteredBuf("tap to stop", 52);
+  } else {
+    display.setTextColor(SSD1306_WHITE);
+    printCenteredBuf("- tap to stop -", 52);
+  }
+
   display.setTextColor(SSD1306_WHITE);
   display.setTextWrap(true);
   presentDisplay();
@@ -365,20 +349,10 @@ void drawVolumeOverlay() {
   if (!oledOK)
     return;
 
-  // Persistent tiny mute badge in top-right corner whenever muted
+  // Mute state is now shown on the face as a finger-on-the-lips pose;
+  // only draw the bottom capsule pill while the volume overlay is active.
   const bool isMuted = audioIsMuted();
   if (!isVolumeOverlayActive()) {
-    if (isMuted) {
-      const int ix = 115;
-      const int iy = 4;
-      display.fillRect(ix - 2, iy - 2, 13, 11, SSD1306_BLACK);
-      display.fillRect(ix, iy + 2, 2, 3, SSD1306_WHITE);
-      display.drawLine(ix + 2, iy + 2, ix + 4, iy, SSD1306_WHITE);
-      display.drawLine(ix + 2, iy + 4, ix + 4, iy + 6, SSD1306_WHITE);
-      display.drawFastVLine(ix + 4, iy, 7, SSD1306_WHITE);
-      display.drawLine(ix + 6, iy + 1, ix + 10, iy + 5, SSD1306_WHITE);
-      display.drawLine(ix + 6, iy + 5, ix + 10, iy + 1, SSD1306_WHITE);
-    }
     return;
   }
 
@@ -394,40 +368,44 @@ void drawVolumeOverlay() {
   const int vol = isMuted ? 0 : s_volOverlayLevel;
   const bool muted = (vol <= 0) || isMuted;
 
-  // Sleek Windows 11-style full-capsule pill along bottom (eyes stay 100% live)
-  const int cardX = 4;
-  const int cardY = 48;
-  const int cardW = 120;
-  const int cardH = 16;
-  const int midY = cardY + cardH / 2; // 56
+  // Minimal borderless floating volume HUD (compact, no outline, 3x5 micro digits)
+  static const uint8_t kMicroDigits[10][5] = {
+      {0b111, 0b101, 0b101, 0b101, 0b111}, // 0
+      {0b010, 0b110, 0b010, 0b010, 0b111}, // 1
+      {0b111, 0b001, 0b111, 0b100, 0b111}, // 2
+      {0b111, 0b001, 0b111, 0b001, 0b111}, // 3
+      {0b101, 0b101, 0b111, 0b001, 0b001}, // 4
+      {0b111, 0b100, 0b111, 0b001, 0b111}, // 5
+      {0b111, 0b100, 0b111, 0b101, 0b111}, // 6
+      {0b111, 0b001, 0b010, 0b010, 0b010}, // 7
+      {0b111, 0b101, 0b111, 0b101, 0b111}, // 8
+      {0b111, 0b101, 0b111, 0b001, 0b111}, // 9
+  };
 
-  // Solid black capsule halo + thin white capsule outline
-  display.fillRoundRect(cardX, cardY, cardW, cardH, 8, SSD1306_BLACK);
-  display.drawRoundRect(cardX, cardY, cardW, cardH, 8, SSD1306_WHITE);
+  const int midY = 59; // y=57..61 (1px clean bottom margin)
+  const int spkX = 33;
+  const int barX = 42;
+  const int barW = 36; // x=42..77
+  const int numStartX = 81;
 
-  // Left: compact speaker icon (x=12..21)
-  const int spkX = cardX + 8; // 12
+  // Tight borderless black halo so the tiny HUD pops cleanly over the mouth
+  display.fillRoundRect(spkX - 3, midY - 4, 65, 9, 4, SSD1306_BLACK);
+
+  // Micro speaker icon (x=33..39, 5px tall)
   display.fillRect(spkX, midY - 1, 2, 3, SSD1306_WHITE);
-  display.drawLine(spkX + 2, midY - 1, spkX + 4, midY - 3, SSD1306_WHITE);
-  display.drawLine(spkX + 2, midY + 1, spkX + 4, midY + 3, SSD1306_WHITE);
-  display.drawFastVLine(spkX + 4, midY - 3, 7, SSD1306_WHITE);
-  display.drawFastVLine(spkX + 3, midY - 2, 5, SSD1306_WHITE);
+  display.drawFastVLine(spkX + 2, midY - 2, 5, SSD1306_WHITE);
   if (muted) {
-    display.drawLine(spkX + 6, midY - 2, spkX + 9, midY + 1, SSD1306_WHITE);
-    display.drawLine(spkX + 6, midY + 1, spkX + 9, midY - 2, SSD1306_WHITE);
+    display.drawLine(spkX + 4, midY - 1, spkX + 6, midY + 1, SSD1306_WHITE);
+    display.drawLine(spkX + 4, midY + 1, spkX + 6, midY - 1, SSD1306_WHITE);
   } else {
-    display.drawFastVLine(spkX + 6, midY - 1, 3, SSD1306_WHITE);
-    if (vol >= 40) {
-      display.drawPixel(spkX + 8, midY - 2, SSD1306_WHITE);
-      display.drawFastVLine(spkX + 9, midY - 1, 3, SSD1306_WHITE);
-      display.drawPixel(spkX + 8, midY + 2, SSD1306_WHITE);
+    display.drawFastVLine(spkX + 4, midY - 1, 3, SSD1306_WHITE);
+    if (vol >= 50) {
+      display.drawPixel(spkX + 6, midY - 1, SSD1306_WHITE);
+      display.drawPixel(spkX + 6, midY + 1, SSD1306_WHITE);
     }
   }
 
-  // Center: sleek thin track line (unfilled) + bold white rounded filled bar
-  const int barX = cardX + 23; // 27
-  const int barW = 70;         // ends at x = 97
-  // Subtle dotted grey-feel track line across full width
+  // Ultra-slim 1px dotted track + 3px rounded fill bar
   for (int x = barX; x < barX + barW; x += 2) {
     display.drawPixel(x, midY, SSD1306_WHITE);
   }
@@ -440,19 +418,23 @@ void drawVolumeOverlay() {
     display.fillRoundRect(barX, midY - 1, fillW, 3, 1, SSD1306_WHITE);
   }
 
-  // Right: plain crisp number ("0", "30", "100") centered in right slot
+  // Tiny 3x5 pixel number right beside the bar
   char numBuf[6];
   snprintf(numBuf, sizeof(numBuf), "%d", vol);
-  display.setTextSize(1);
-  display.setTextWrap(false);
-  display.setTextColor(SSD1306_WHITE);
-  int16_t tx = 0, ty = 0;
-  uint16_t tw = 0, th = 0;
-  display.getTextBounds(numBuf, 0, 0, &tx, &ty, &tw, &th);
-  int numX = (cardX + cardW - 7) - (int)tw; // right-aligned inside capsule
-  display.setCursor(numX, midY - 3);
-  display.print(numBuf);
-  display.setTextWrap(true);
+  int dx = numStartX;
+  int dy = midY - 2; // y=57..61, exact center on midY=59
+  for (const char *p = numBuf; *p; ++p) {
+    if (*p >= '0' && *p <= '9') {
+      const uint8_t *rows = kMicroDigits[*p - '0'];
+      for (int r = 0; r < 5; r++) {
+        uint8_t bits = rows[r];
+        if (bits & 0b100) display.drawPixel(dx, dy + r, SSD1306_WHITE);
+        if (bits & 0b010) display.drawPixel(dx + 1, dy + r, SSD1306_WHITE);
+        if (bits & 0b001) display.drawPixel(dx + 2, dy + r, SSD1306_WHITE);
+      }
+      dx += 4; // 3px digit + 1px spacing
+    }
+  }
 }
 
 void drawMessage(const char *l1, const char *l2) {
@@ -535,9 +517,98 @@ void showPowerHoldScreen(PowerUiMode mode, const char *subLine, uint32_t ms) {
   markDisplayDirty();
 }
 
+static String escapeWifiQrField(const String &in) {
+  String out;
+  out.reserve(in.length() + 4);
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '\\' || c == ';' || c == ',' || c == ':' || c == '"') {
+      out += '\\';
+    }
+    out += c;
+  }
+  return out;
+}
+
+void showApQrScreen(uint32_t holdMs) {
+  if (!oledOK || !apMode)
+    return;
+  DisplayLockGuard guard(100);
+  if (!guard.locked())
+    return;
+
+  String ssid = apSSID.length() ? apSSID : String("Kiwi");
+  String pass = String(AP_PASSWORD ? AP_PASSWORD : "");
+  String payload = "WIFI:T:WPA;S:" + escapeWifiQrField(ssid) +
+                   ";P:" + escapeWifiQrField(pass) + ";;";
+
+  // QR Version 3 (29x29 modules) fits up to 53 bytes at ECC_LOW (34-char Kiwi Wi-Fi fits easily).
+  // Use Version 4 (33x33) fallback only if a custom longer SSID/password ever exceeds 53 bytes.
+  uint8_t qrVer = (payload.length() <= 53) ? 3 : 4;
+  uint8_t qrcodeData[qrcode_getBufferSize(4)];
+  QRCode qrcode;
+  qrcode_initText(&qrcode, qrcodeData, qrVer, ECC_LOW, payload.c_str());
+
+  display.clearDisplay();
+
+  // Left half: crisp 64x64 WHITE quiet-zone square with BLACK QR modules for reliable phone scanning.
+  const int boxSize = 64;
+  const int scale = (qrcode.size * 2 <= boxSize - 4) ? 2 : 1;
+  const int qrPx = qrcode.size * scale;
+  const int ox = (boxSize - qrPx) / 2;
+  const int oy = (boxSize - qrPx) / 2;
+  display.fillRect(0, 0, boxSize, boxSize, SSD1306_WHITE);
+  for (uint8_t y = 0; y < qrcode.size; y++) {
+    for (uint8_t x = 0; x < qrcode.size; x++) {
+      if (qrcode_getModule(&qrcode, x, y)) {
+        display.fillRect(ox + x * scale, oy + y * scale, scale, scale,
+                         SSD1306_BLACK);
+      }
+    }
+  }
+
+  // Right half: readable fallback credentials + hint.
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(67, 2);
+  display.print("SCAN WIFI");
+  display.drawFastHLine(67, 11, 59, SSD1306_WHITE);
+
+  String shortSsid = ssid;
+  if (shortSsid.length() > 9)
+    shortSsid = shortSsid.substring(0, 9);
+  display.setCursor(67, 15);
+  display.print(shortSsid);
+
+  display.setCursor(67, 25);
+  display.print("PW:");
+  if (pass.length() > 9) {
+    display.setCursor(67, 34);
+    display.print(pass.substring(0, 9));
+    display.setCursor(67, 43);
+    display.print(pass.substring(9));
+  } else {
+    display.setCursor(67, 34);
+    display.print(pass);
+  }
+
+  display.setCursor(67, 54);
+  display.print("3x tap:QR");
+
+  bootInfoUntil = millis() + holdMs;
+  presentDisplay(true);
+  Serial.printf("[AP] QR shown (ver=%u size=%u len=%u hold=%lums)\n",
+                (unsigned)qrVer, (unsigned)qrcode.size,
+                (unsigned)payload.length(), (unsigned long)holdMs);
+}
+
 void showBootInfo(uint32_t holdMs) {
   if (!oledOK)
     return;
+  if (WiFi.status() != WL_CONNECTED && apMode) {
+    showApQrScreen(holdMs);
+    return;
+  }
   DisplayLockGuard lock;
   if (!lock.locked())
     return;

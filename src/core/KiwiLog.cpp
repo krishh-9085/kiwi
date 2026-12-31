@@ -144,6 +144,8 @@ void kiwiLogPrint(LogLevel level, const char *icon, const char *stage,
 #else
   if (xPortInIsrContext())
     return;
+  if (!serialLogsEnabled.load(std::memory_order_relaxed))
+    return;
   if (level == LOG_LEVEL_DEBUG && currentLogLevel < LOG_LEVEL_DEBUG)
     return;
 

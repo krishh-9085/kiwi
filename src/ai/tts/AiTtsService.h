@@ -25,7 +25,20 @@ bool speakText(const String &text, bool alreadyCleaned = false,
                size_t *outSpokenOffset = nullptr);
 int ttsSarvam(const String &text);
 int ttsGnani(const String &text);
+int ttsGnaniRealtime(const String &text);
+void gnaniRtPrewarmAsync();
+void gnaniRtPrewarmOnWakeAsync();
+bool gnaniRtIsWarm();
+bool gnaniRtIsPrewarmInFlight();
+void gnaniRtCloseIdle();
+void gnaniRtCloseIfLowHeap();
+void gnaniRtClearCooldown();
+bool gnaniRtIsHealthy();
 String gnaniTagPreview(const String &rawTagToken);
+int ttsAzure(const String &text);
+String azureBuildHost(const String &region);
+String azureBuildEndpointUrl(const String &region);
+bool azureIsValidVoice(const String &voice);
 int ttsFishAudio(const String &text, uint32_t maxPlayMs = 0,
                  Emotion playEmotion = EMOTION_SPEAKING);
 int ttsGemini(const String &text);

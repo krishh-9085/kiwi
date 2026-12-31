@@ -31,6 +31,7 @@ void handleStatus();
 void handleFaceFrame();
 void handleConfigApi();
 void handleScanNetworks();
+void handleMusicBridgePing();
 void handleRemoveSavedWifi();
 void handleOtaStatus();
 void handleOtaInstall();

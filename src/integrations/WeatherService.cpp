@@ -526,7 +526,7 @@ static bool fetchWeatherImpl() {
 
   char urlBuf[280];
   snprintf(urlBuf, sizeof(urlBuf),
-           "https://api.open-meteo.com/v1/forecast?latitude=%.6f&longitude=%.6f"
+           "http://api.open-meteo.com/v1/forecast?latitude=%.6f&longitude=%.6f"
            "&current=temperature_2m,relative_humidity_2m,apparent_temperature,"
            "weather_code,wind_speed_10m"
            "&daily=temperature_2m_max,temperature_2m_min,"
@@ -535,31 +535,31 @@ static bool fetchWeatherImpl() {
   // Privacy: log city name only, never raw GPS coordinates
   Serial.printf("[WEATHER] Fetching forecast for %s...\n", citySnap.c_str());
 
-  WiFiClientSecure client;
-  client.setCACert(kKiwiCloudRootCas);
+  if (!ensureDns("api.open-meteo.com")) {
+    Serial.println("[WEATHER] DNS resolution failed for api.open-meteo.com");
+    return false;
+  }
+
+  WiFiClient client;
   client.setTimeout(6000);
-  client.setHandshakeTimeout(8);
-  client.setNoDelay(true);
 
   HTTPClient http;
   http.setReuse(false);
   http.setAcceptEncoding("identity");
   http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
-  http.setConnectTimeout(5000);
+  http.setConnectTimeout(6000);
   http.setTimeout(6000);
-  if (!http.begin(client, urlBuf)) {
-    Serial.println("[WEATHER] Failed to begin HTTPS");
-    return false;
+
+  int code = -1;
+  if (http.begin(client, urlBuf)) {
+    code = http.GET();
+  } else {
+    Serial.println("[WEATHER] Failed to begin HTTP");
   }
 
-  int code = http.GET();
   if (code != 200) {
-    if (code < 0) {
-      Serial.printf("[WEATHER] HTTP GET error: %d (%s)\n", code,
-                    HTTPClient::errorToString(code).c_str());
-    } else {
-      Serial.printf("[WEATHER] HTTP response: %d\n", code);
-    }
+    Serial.printf("[WEATHER] HTTP error: %d (%s)\n", code,
+                  code < 0 ? HTTPClient::errorToString(code).c_str() : "status");
     http.end();
     client.stop();
     return false;
@@ -773,6 +773,173 @@ static void weatherFetchTask(void *param) {
 
 static constexpr uint32_t kWeatherLowHeapBackoffMs = 60UL * 1000UL;
 static constexpr uint32_t kWeatherLowHeapScreenBackoffMs = 30UL * 1000UL;
+
+static bool extractJsonString(const char *p, size_t len, const char *key,
+                              String &outVal) {
+  if (!p || !key || !key[0] || len == 0)
+    return false;
+  const char *endAll = p + len;
+  size_t klen = strlen(key);
+  const char *scan = p;
+  while (scan < endAll && (scan = strstr(scan, key)) != nullptr && scan < endAll) {
+    if (scan > p && scan[-1] == '"' && (scan + klen) < endAll && scan[klen] == '"') {
+      const char *q = scan + klen + 1;
+      while (q < endAll && isspace((unsigned char)*q)) q++;
+      if (q < endAll && *q == ':') {
+        q++;
+        while (q < endAll && isspace((unsigned char)*q)) q++;
+        if (q < endAll && *q == '"') {
+          q++;
+          const char *start = q;
+          while (q < endAll && *q != '"') q++;
+          if (q > start && q < endAll) {
+            outVal = "";
+            outVal.concat(start, (unsigned int)(q - start));
+            return true;
+          }
+        }
+      }
+    }
+    scan += klen;
+  }
+  return false;
+}
+
+static String urlEncodeParam(const String &s) {
+  static const char *kHex = "0123456789ABCDEF";
+  String out;
+  out.reserve(s.length() * 2);
+  for (size_t i = 0; i < s.length(); i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      out += (char)c;
+    } else if (c == ' ') {
+      out += "%20";
+    } else {
+      out += '%';
+      out += kHex[(c >> 4) & 0x0F];
+      out += kHex[c & 0x0F];
+    }
+  }
+  return out;
+}
+
+bool fetchWeatherForCity(const String &cityQuery, String &outCityName,
+                         float &outTemp, String &outDesc) {
+  String trimmed = cityQuery;
+  trimmed.trim();
+  if (trimmed.length() < 2 || WiFi.status() != WL_CONNECTED)
+    return false;
+
+  if (!ensureDns("geocoding-api.open-meteo.com")) {
+    Serial.println("[WEATHER] Geocoding DNS failed");
+    return false;
+  }
+
+  String enc = urlEncodeParam(trimmed);
+  char geoUrl[220];
+  snprintf(geoUrl, sizeof(geoUrl),
+           "http://geocoding-api.open-meteo.com/v1/search?name=%s&count=1&format=json",
+           enc.c_str());
+
+  WiFiClient client;
+  client.setTimeout(6000);
+  HTTPClient http;
+  http.setReuse(false);
+  http.setAcceptEncoding("identity");
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+  http.setConnectTimeout(6000);
+  http.setTimeout(6000);
+  if (!http.begin(client, geoUrl))
+    return false;
+
+  int code = http.GET();
+  if (code != 200) {
+    Serial.printf("[WEATHER] Geocode error for '%s': %d\n", trimmed.c_str(), code);
+    http.end();
+    client.stop();
+    return false;
+  }
+
+  BoundedPsramStream geoSink(2048, "weather_geo");
+  if (!geoSink.ok()) {
+    http.end();
+    client.stop();
+    return false;
+  }
+  int gw = http.writeToStream(&geoSink);
+  http.end();
+  client.stop();
+  if (gw <= 0 || geoSink.length() == 0)
+    return false;
+
+  double lat = 0.0, lon = 0.0;
+  if (!extractJsonNumber(geoSink.data(), geoSink.length(), "latitude", lat) ||
+      !extractJsonNumber(geoSink.data(), geoSink.length(), "longitude", lon)) {
+    Serial.printf("[WEATHER] City not found in geocoding: '%s'\n", trimmed.c_str());
+    return false;
+  }
+
+  String resolvedName = trimmed;
+  extractJsonString(geoSink.data(), geoSink.length(), "name", resolvedName);
+
+  if (!ensureDns("api.open-meteo.com"))
+    return false;
+
+  char urlBuf[200];
+  snprintf(urlBuf, sizeof(urlBuf),
+           "http://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f"
+           "&current=temperature_2m,weather_code&timezone=auto",
+           lat, lon);
+
+  WiFiClient wxClient;
+  wxClient.setTimeout(6000);
+  http.setReuse(false);
+  http.setAcceptEncoding("identity");
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+  http.setConnectTimeout(6000);
+  http.setTimeout(6000);
+  if (!http.begin(wxClient, urlBuf))
+    return false;
+
+  code = http.GET();
+  if (code != 200) {
+    Serial.printf("[WEATHER] City fetch error for '%s': %d\n",
+                  resolvedName.c_str(), code);
+    http.end();
+    wxClient.stop();
+    return false;
+  }
+
+  BoundedPsramStream wxSink(1536, "weather_city");
+  if (!wxSink.ok()) {
+    http.end();
+    wxClient.stop();
+    return false;
+  }
+  int ww = http.writeToStream(&wxSink);
+  http.end();
+  wxClient.stop();
+  if (ww <= 0 || wxSink.length() == 0)
+    return false;
+
+  const char *curPtr = nullptr;
+  size_t curLen = 0;
+  if (!extractJsonSection(wxSink.data(), wxSink.length(), "\"current\"", curPtr, curLen))
+    return false;
+
+  double tempVal = 0.0, codeVal = 0.0;
+  if (!extractJsonNumber(curPtr, curLen, "temperature_2m", tempVal))
+    return false;
+  extractJsonNumber(curPtr, curLen, "weather_code", codeVal);
+
+  outCityName = resolvedName;
+  outTemp = (float)tempVal;
+  outDesc = getWeatherCodeDescription((int)round(codeVal));
+  Serial.printf("[WEATHER] City query %s: %.1f C, %s\n",
+                outCityName.c_str(), outTemp, outDesc.c_str());
+  return true;
+}
 
 bool fetchWeatherAsync() {
   if (WiFi.status() != WL_CONNECTED)

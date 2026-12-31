@@ -12,6 +12,7 @@ export const INITIAL_FORM = {
   groqsttkey: '',
   fishkey: '',
   gnaniApiKey: '',
+  azureApiKey: '',
   geminittskey: '',
   sttprovider: 'sarvam',
   sttlang: 'auto',
@@ -31,6 +32,7 @@ export const INITIAL_FORM = {
   ww_gain: 8.0,
   ww_spike: '0',
   fup_q: '1',
+  ser_logs: '1',
   mic_mode: 'auto',
   llmprovider: 'gemini',
   replang: '',
@@ -54,6 +56,9 @@ export const INITIAL_FORM = {
   fishvoice: '',
   gnanimodel: 'timbre-v3.0',
   gnanivoice: 'Shivani',
+  azureregion: 'centralindia',
+  azurevoice: 'hi-IN-SwaraNeural',
+  azureurl: PROVIDERS.tts.azure.endpointFor('centralindia'),
   geminittsurl: PROVIDERS.tts.gemini.endpointFor('gemini-3.8-flash-lite-tts'),
   geminittsmodel: 'gemini-3.8-flash-lite-tts',
   geminittsvoice: 'Puck',
@@ -109,7 +114,7 @@ export function mapConfigToForm(config, prev, dirty) {
   }
 
   // Contract: wakeWord.cutoff is the active model's mirror;
-  // wakeWord.cutoffs[0..3] holds per-model cutoffs [Alexa, Hey Kiwi, Kiwi, Hey Kiwi 2.0].
+  // wakeWord.cutoffs[0..4] holds per-model cutoffs [Alexa, Hey Kiwi, Kiwi, Hey Kiwi 4.0, Hey Kiwi 6.0].
   const loadedWwModel = config.wakeWord?.model != null ? String(config.wakeWord.model) : prev.ww_model
   const wwCutoffs = Array.isArray(config.wakeWord?.cutoffs) ? config.wakeWord.cutoffs : null
   const loadedWwCutoff = (wwCutoffs && wwCutoffs[Number(loadedWwModel)] != null)
@@ -127,6 +132,7 @@ export function mapConfigToForm(config, prev, dirty) {
     groqsttkey: config.stt?.groqKey || config.groqSttKey || prev.groqsttkey,
     fishkey: config.tts?.fishKey || config.fishKey || prev.fishkey,
     gnaniApiKey: config.tts?.gnaniApiKey || config.gnaniApiKey || prev.gnaniApiKey,
+    azureApiKey: config.tts?.azureApiKey || config.azureApiKey || prev.azureApiKey,
     geminittskey: config.tts?.geminiKey || prev.geminittskey,
     sttprovider: config.stt?.provider || config.sttProvider || prev.sttprovider,
     sttlang: config.stt?.lang || config.sttLang || prev.sttlang,
@@ -144,6 +150,7 @@ export function mapConfigToForm(config, prev, dirty) {
     ww_gain: config.wakeWord?.gain ?? prev.ww_gain,
     ww_spike: config.wakeWord?.spike != null ? (config.wakeWord.spike ? '1' : '0') : prev.ww_spike,
     fup_q: config.wakeWord?.listenOnQ != null ? (config.wakeWord.listenOnQ ? '1' : '0') : prev.fup_q,
+    ser_logs: config.ser_logs != null ? (config.ser_logs ? '1' : '0') : prev.ser_logs,
     mic_mode: config.mic ? (config.mic.locked ? String(config.mic.slot ?? 0) : 'auto') : prev.mic_mode,
     llmprovider: config.llm?.provider || config.llmProvider || prev.llmprovider,
     replang: config.replyLang ?? prev.replang,
@@ -164,6 +171,9 @@ export function mapConfigToForm(config, prev, dirty) {
     fishmodel: config.tts?.fishModel || config.fishModel || prev.fishmodel,
     fishvoice: normalizeFishVoice(config.tts?.fishVoice ?? config.fishVoice ?? prev.fishvoice),
     gnanivoice: config.tts?.gnaniVoice || config.gnaniVoice || prev.gnanivoice,
+    azureregion: config.tts?.azureRegion || config.azureRegion || prev.azureregion,
+    azurevoice: config.tts?.azureVoice || config.azureVoice || prev.azurevoice,
+    azureurl: PROVIDERS.tts.azure.endpointFor(config.tts?.azureRegion || config.azureRegion || prev.azureregion),
     geminittsurl: loadedGemTtsUrl,
     geminittsmodel: loadedGemTtsModel,
     geminittsvoice: config.tts?.geminiVoice || prev.geminittsvoice,
@@ -258,7 +268,7 @@ export function buildSavePayload({ form, dirtyFields, facts, dirtyFacts, config 
   if (dirtyFields.has('pass') && nextPass === '') {
     payload.append('pass_clear', '1')
   }
-  const apiKeyFields = ['sttkey', 'groqsttkey', 'llmkey', 'groqkey', 'orkey', 'ttskey', 'fishkey', 'gnaniApiKey', 'geminittskey']
+  const apiKeyFields = ['sttkey', 'groqsttkey', 'llmkey', 'groqkey', 'orkey', 'ttskey', 'fishkey', 'gnaniApiKey', 'azureApiKey', 'geminittskey']
   for (const kf of apiKeyFields) {
     if (dirtyFields.has(kf) && String(form[kf] || '').trim() === '') {
       payload.append(`${kf}_clear`, '1')

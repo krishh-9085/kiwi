@@ -13,6 +13,7 @@ String askLLM(const String &prompt, SentenceCallback onSentence = nullptr,
               bool allowFailover = true);
 String getLastLlmError();
 void prewarmGeminiTlsAsync();
+void prewarmSelectedLlmOnWakeAsync();
 void prewarmVoiceTlsSequentialAsync();
 bool closeIdleGeminiTls();
 void resetGeminiTlsCloseLatch();

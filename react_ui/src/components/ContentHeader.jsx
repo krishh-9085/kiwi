@@ -6,6 +6,8 @@ import ThemeToggle from './ThemeToggle'
 function formatProviderBadge(p) {
   const k = String(p || '').toLowerCase()
   if (k === 'fish' || k === 'fishaudio') return 'Fish Audio'
+  if (k === 'gnani_realtime') return 'Gnani RT'
+  if (k === 'azure') return 'Azure'
   if (k === 'gnani') return 'Gnani'
   if (k === 'gemini') return 'Gemini'
   if (k === 'groq') return 'Groq'

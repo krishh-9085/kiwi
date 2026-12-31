@@ -93,7 +93,8 @@ enum WakeWordModelType : uint8_t {
   WAKE_WORD_ALEXA = 0,
   WAKE_WORD_HEY_KIWI = 1,
   WAKE_WORD_KIWI = 2,
-  WAKE_WORD_HEY_KIWI_2 = 3
+  WAKE_WORD_HEY_KIWI_V4 = 3,
+  WAKE_WORD_HEY_KIWI_V6 = 4
 };
 extern std::atomic<bool> wakeWordEnabled;
 extern float wakeWordCutoff;

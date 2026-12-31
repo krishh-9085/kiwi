@@ -213,29 +213,43 @@ static void resetRun(bool fromMenu) {
   Serial.println("[GAME] dino start");
 }
 
+struct DinoInputEvent {
+  bool isPress;
+  uint32_t atMs;
+};
+static constexpr size_t kDinoInputCap = 8;
 static std::atomic<bool> s_dinoPendingStart{false};
 static std::atomic<bool> s_dinoPendingStartFromMenu{false};
-static std::atomic<bool> s_dinoPendingPress{false};
-static std::atomic<uint32_t> s_dinoPendingPressAt{0};
-static std::atomic<bool> s_dinoPendingRelease{false};
-static std::atomic<uint32_t> s_dinoPendingReleaseAt{0};
+static DinoInputEvent s_dinoInputBuf[kDinoInputCap];
+static size_t s_dinoInputHead = 0;
+static size_t s_dinoInputTail = 0;
+static portMUX_TYPE s_dinoInputMux = portMUX_INITIALIZER_UNLOCKED;
+
+static void pushDinoInput(bool isPress, uint32_t nowMs) {
+  portENTER_CRITICAL(&s_dinoInputMux);
+  size_t next = (s_dinoInputHead + 1U) % kDinoInputCap;
+  if (next != s_dinoInputTail) {
+    s_dinoInputBuf[s_dinoInputHead] = {isPress, nowMs};
+    s_dinoInputHead = next;
+  }
+  portEXIT_CRITICAL(&s_dinoInputMux);
+}
 
 void dinoGameStart(bool fromMenu) {
   dinoGameLoadHiScore();
-  s_dinoPendingPress.store(false, std::memory_order_relaxed);
-  s_dinoPendingRelease.store(false, std::memory_order_relaxed);
+  portENTER_CRITICAL(&s_dinoInputMux);
+  s_dinoInputTail = s_dinoInputHead;
+  portEXIT_CRITICAL(&s_dinoInputMux);
   s_dinoPendingStartFromMenu.store(fromMenu, std::memory_order_relaxed);
   s_dinoPendingStart.store(true, std::memory_order_release);
 }
 
 void dinoGameHandlePress(uint32_t nowMs) {
-  s_dinoPendingPressAt.store(nowMs, std::memory_order_relaxed);
-  s_dinoPendingPress.store(true, std::memory_order_release);
+  pushDinoInput(true, nowMs);
 }
 
 void dinoGameHandleRelease(uint32_t nowMs) {
-  s_dinoPendingReleaseAt.store(nowMs, std::memory_order_relaxed);
-  s_dinoPendingRelease.store(true, std::memory_order_release);
+  pushDinoInput(false, nowMs);
 }
 
 static void applyDinoPress(uint32_t nowMs) {
@@ -338,11 +352,20 @@ void dinoGameTick(uint32_t nowMs) {
   if (s_dinoPendingStart.exchange(false, std::memory_order_acq_rel)) {
     resetRun(s_dinoPendingStartFromMenu.load(std::memory_order_relaxed));
   }
-  if (s_dinoPendingPress.exchange(false, std::memory_order_acq_rel)) {
-    applyDinoPress(s_dinoPendingPressAt.load(std::memory_order_relaxed));
+  DinoInputEvent evts[kDinoInputCap];
+  size_t evtCount = 0;
+  portENTER_CRITICAL(&s_dinoInputMux);
+  while (s_dinoInputTail != s_dinoInputHead && evtCount < kDinoInputCap) {
+    evts[evtCount++] = s_dinoInputBuf[s_dinoInputTail];
+    s_dinoInputTail = (s_dinoInputTail + 1U) % kDinoInputCap;
   }
-  if (s_dinoPendingRelease.exchange(false, std::memory_order_acq_rel)) {
-    applyDinoRelease(s_dinoPendingReleaseAt.load(std::memory_order_relaxed));
+  portEXIT_CRITICAL(&s_dinoInputMux);
+  for (size_t i = 0; i < evtCount; i++) {
+    if (evts[i].isPress) {
+      applyDinoPress(evts[i].atMs);
+    } else {
+      applyDinoRelease(evts[i].atMs);
+    }
   }
   uint32_t gap = (s_d.lastTickAt == 0) ? 33UL : (uint32_t)(nowMs - s_d.lastTickAt);
   s_d.lastTickAt = nowMs;
@@ -378,12 +401,8 @@ void dinoGameTick(uint32_t nowMs) {
     return;
   }
 
-  if (s_d.holding && (uint32_t)(nowMs - s_d.pressAt) >= kPlayHoldExitMs) {
-    Serial.printf("[GAME] dino exit (hold) max_gap=%lums\n",
-                  (unsigned long)s_d.maxFrameGapMs);
-    gamesOnExitGame(s_d.fromMenu);
-    return;
-  }
+  // Do NOT exit on hold during active gameplay — hold controls higher jump / fast-fall.
+  // Exit cleanly by holding 1s on the Game Over screen (or auto-exit after 60s idle).
 
   // Speed & distance
   if (s_d.speed < kSpeedMax) {

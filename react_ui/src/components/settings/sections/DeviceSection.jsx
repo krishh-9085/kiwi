@@ -31,7 +31,7 @@ export default function DeviceSection({ form, setField, handleChange }) {
 
         <div className="u43">
           <span style={{ ...fieldLabelStyle, display: 'block', marginBottom: '6px', fontWeight: 600 }}>Wake Word Phrase (ww_model)</span>
-          <div className="u63 u7" style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}>
+          <div className="u63 u7" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
             {WAKE_WORD_MODEL_OPTIONS.map((opt) => {
               const active = String(form.ww_model) === opt.val
               return (
@@ -53,7 +53,7 @@ export default function DeviceSection({ form, setField, handleChange }) {
                     transition: 'all 0.14s ease'
                   }}
                 >
-                  {opt.val === '3' ? 'Hey Kiwi 2.0' : opt.val === '2' ? 'Kiwi' : opt.val === '1' ? 'Hey Kiwi' : 'Alexa'}
+                  {opt.val === '4' ? 'Hey Kiwi 6.0' : opt.val === '3' ? 'Hey Kiwi 4.0' : opt.val === '2' ? 'Kiwi' : opt.val === '1' ? 'Hey Kiwi' : 'Alexa'}
                 </button>
               )
             })}
@@ -452,6 +452,29 @@ export default function DeviceSection({ form, setField, handleChange }) {
               ))}
             </div>
           </div>
+        </div>
+
+        <div className="flux-subcard u43" style={{ marginTop: '12px', padding: '10px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+          <div>
+            <div style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-dark)' }}>USB Serial Logs</div>
+            <div style={{ fontSize: '10.5px', color: 'var(--text-muted)' }}>
+              Turn OFF when Serial Monitor is closed for cleaner, faster USB operation.
+            </div>
+          </div>
+          <label className="flux-toggle" style={{ '--toggle-accent': '#0EA5E9', flexShrink: 0 }}>
+            <input
+              type="checkbox"
+              checked={String(form.ser_logs ?? '1') === '1'}
+              onChange={async (e) => {
+                const next = e.target.checked ? '1' : '0'
+                setField('ser_logs', next)
+                try {
+                  await fetch(`/do?ser_logs=${next}`, { method: 'POST' })
+                } catch {}
+              }}
+            />
+            <span className="flux-toggle-slider" />
+          </label>
         </div>
       </div>
     </>

@@ -232,7 +232,8 @@ static bool hasActiveTtsKey() {
 }
 
 static bool canSpeakHunger() {
-  return (WiFi.status() == WL_CONNECTED) && (speakerVolume > 0) && hasActiveTtsKey();
+  return (WiFi.status() == WL_CONNECTED) && (speakerVolume > 0) &&
+         !audioIsMuted() && hasActiveTtsKey();
 }
 
 static String buildFallbackHungerText(HungerEvent event, MealType meal,
@@ -323,13 +324,13 @@ static String generateHungerSpeechLlm(HungerEvent event, MealType meal,
   case H_EVENT_REMINDER:
     scenario = F("Kiwi has been waiting for ");
     scenario += mealStr;
-    scenario += F(" for almost a minute and is getting restless. Remind ");
+    scenario += F(" for over a minute and is getting restless. Remind ");
     scenario += target;
     scenario += F(" cutely and urgently that Kiwi is starving and the food will get cold.");
     break;
 
   case H_EVENT_ANGRY:
-    scenario = F("Kiwi waited for 2 whole minutes for ");
+    scenario = F("Kiwi waited for 5 whole minutes for ");
     scenario += mealStr;
     scenario += F(" and ");
     scenario += target;
@@ -370,9 +371,11 @@ static String generateHungerSpeechLlm(HungerEvent event, MealType meal,
     return "";
   }
 
-  const char *hungerLang = (replyLang == "en")
-      ? "natural, expressive conversational English."
-      : "natural, expressive, modern Hinglish (Hindi + English) in Roman script.";
+  const char *hungerLang = isGnaniTtsSelected()
+      ? "natural, expressive Devanagari Hindi (dost \"tum\" tone, never \"aap\" or \"ji\")."
+      : ((replyLang == "en")
+             ? "natural, expressive conversational English."
+             : "natural, expressive, modern Hinglish (Hindi + English) in Roman script.");
   String prompt;
   prompt.reserve(512);
   prompt += F("You are Kiwi, a living boy desktop robot companion (he/him).\n");
@@ -472,7 +475,8 @@ static void deliverHungerSpeech(HungerEvent event, MealType meal, bool alreadyBu
              !cancelRequest && !startRecording &&
              !inCircadianSleep && !manualSleep) {
         lastProgressAt = millis();
-        delay(25);
+        serviceUi();
+        vTaskDelay(pdMS_TO_TICKS(25));
       }
       cancelled = cancelRequest || startRecording ||
                   inCircadianSleep || manualSleep;
@@ -517,8 +521,10 @@ static void deliverHungerSpeech(HungerEvent event, MealType meal, bool alreadyBu
   }
 
   if (!canSpeak || !spoken) {
-    // Keep pleading/angry face visible with a brief chime (skip for H_EVENT_FED which plays cookie munch)
-    if (event != H_EVENT_FED) {
+    // Keep pleading/angry face visible with a brief chime
+    // (skip for H_EVENT_FED which plays cookie munch, and angry events which already play soundError)
+    if (event != H_EVENT_FED && event != H_EVENT_ANGRY &&
+        event != H_EVENT_ANGRY_FEED && event != H_EVENT_ANGRY_REJECT) {
       soundPetShy();
     }
   }
@@ -539,6 +545,18 @@ static void queueOrDeliverHungerSpeech(HungerEvent event, MealType meal,
     if (s_pendingEvent == H_EVENT_NONE) {
       s_pendingEvent = event;
       s_pendingMeal = meal;
+    } else if (event == H_EVENT_ANGRY_REJECT || event == H_EVENT_ANGRY_FEED ||
+               event == H_EVENT_REMINDER) {
+      // Deduplicate repeatable mood reminders/rejections so tapping repeatedly
+      // doesn't queue up 4 back-to-back spoken lines.
+      bool dup = (s_pendingEvent == event);
+      for (int i = 0; !dup && i < s_hungerQCount; i++) {
+        if (s_hungerQ[i].event == event)
+          dup = true;
+      }
+      if (!dup && s_hungerQCount < kMaxHungerQueue) {
+        s_hungerQ[s_hungerQCount++] = {event, meal};
+      }
     } else if (s_hungerQCount < kMaxHungerQueue) {
       s_hungerQ[s_hungerQCount++] = {event, meal};
     } else {
@@ -646,7 +664,7 @@ void triggerHunger(MealType meal) {
                      : 0;
   saveHungerActiveStateToNvs(HUNGER_HUNGRY, meal, curDay, dlEp, 0);
 
-  if (speakerVolume > 0) {
+  if (speakerVolume > 0 && !audioIsMuted()) {
     setEmotion(EMOTION_SAD);
     soundSadViolin();
   } else {
@@ -658,16 +676,16 @@ void triggerHunger(MealType meal) {
   queueOrDeliverHungerSpeech(H_EVENT_TRIGGER, meal, true);
 
   if (meal == MEAL_BREAKFAST) {
-    addTerminalLog("[HUNGER] Breakfast time! Kiwi feels hungry (2-min feed countdown).");
+    addTerminalLog("[HUNGER] Breakfast time! Kiwi feels hungry (5-min feed countdown).");
     Serial.println("[HUNGER] Triggered Breakfast hunger!");
   } else if (meal == MEAL_LUNCH) {
-    addTerminalLog("[HUNGER] Lunch time! Kiwi feels hungry (2-min feed countdown).");
+    addTerminalLog("[HUNGER] Lunch time! Kiwi feels hungry (5-min feed countdown).");
     Serial.println("[HUNGER] Triggered Lunch hunger!");
   } else if (meal == MEAL_DINNER) {
-    addTerminalLog("[HUNGER] Dinner time! Kiwi feels hungry (2-min feed countdown).");
+    addTerminalLog("[HUNGER] Dinner time! Kiwi feels hungry (5-min feed countdown).");
     Serial.println("[HUNGER] Triggered Dinner hunger!");
   } else {
-    addTerminalLog("[HUNGER] Kiwi feels hungry! 2-min feed countdown started.");
+    addTerminalLog("[HUNGER] Kiwi feels hungry! 5-min feed countdown started.");
     Serial.println("[HUNGER] Triggered generic hunger!");
   }
 }
@@ -961,8 +979,8 @@ void checkHungerBehavior() {
       saveHungerActiveStateToNvs(HUNGER_ANGRY, s_currentMeal, curDay, 0,
                                  (nowEp > 1700000000L) ? (int64_t)nowEp : 0);
 
-      Serial.println("[HUNGER] 2 minutes passed! Kiwi is now ANGRY!");
-      addTerminalLog("[HUNGER] 2 min expired! Kiwi became angry.");
+      Serial.println("[HUNGER] 5 minutes passed! Kiwi is now ANGRY!");
+      addTerminalLog("[HUNGER] 5 min expired! Kiwi became angry.");
 
       setEmotion(EMOTION_ANGRY);
       emotionAutoReturnAt = 0;
@@ -974,7 +992,7 @@ void checkHungerBehavior() {
       return;
     }
 
-    // Cute whimper reminder every 45s if still waiting
+    // Cute whimper reminder every 90s if still waiting
     if (now - s_lastReminderAt >= HUNGER_REMINDER_MS && !busyProcessing &&
         !startRecording && !isSpeechPlaying() && !isTonePlaying() &&
         !inCircadianSleep && !manualSleep) {
@@ -1004,12 +1022,14 @@ void checkHungerBehavior() {
     return;
   }
 
-  // 3. While angry, auto-cool after 15 mins or maintain angry face
+  // 3. While angry, auto-cool after 5 mins or maintain angry face
   if (s_hungerState == HUNGER_ANGRY) {
     if (s_angryAt != 0 && (now - s_angryAt >= ANGRY_COOLDOWN_MS)) {
-      Serial.println("[HUNGER] Angry cooldown (15 min) elapsed -> calming down automatically.");
+      Serial.println("[HUNGER] Angry cooldown (5 min) elapsed -> calming down automatically.");
       addTerminalLog("[HUNGER] Angry cooldown elapsed -> Kiwi calmed down.");
-      clearHungerState(true);
+      // Mark this meal resolved so Kiwi doesn't immediately re-trigger hungry
+      // inside the same meal window (fixes infinite hungry->angry->calm loop).
+      clearHungerState(true, true);
       return;
     }
 

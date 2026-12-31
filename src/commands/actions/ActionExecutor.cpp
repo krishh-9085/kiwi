@@ -928,16 +928,6 @@ static bool isExpressiveOnlyAction(const String &cmd) {
 
 // F63: removed duplicate hasNegationOrQuestion(); using shared hasNegationIntent() from CommandHandler.h.
 
-static bool isBlockingAction(const String &cmd) {
-  int sp = cmd.indexOf(' ');
-  String act = (sp > 0) ? cmd.substring(0, sp) : cmd;
-  act.trim();
-  act.toLowerCase();
-  return act == "music" || act == "song" || act == "dance" ||
-         act == "shinchan" || act == "balle" || act == "sleep" ||
-         act == "night";
-}
-
 bool executeRobotAction(const String &actionCmd, ActionSource src,
                         const String &userUtterance) {
   if (src == ACT_SRC_BOREDOM &&

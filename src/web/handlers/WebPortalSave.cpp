@@ -17,6 +17,7 @@
 #include "net/WifiManager.h"
 #include "web/server/WebPortal.h"
 #include "web/server/WebPortalApiInternal.h"
+#include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <vector>
@@ -538,6 +539,7 @@ void handleSave() {
     float ttsPace;
     String fishEndpoint, fishKey, fishModel, fishVoice;
     String gnaniApiKey, gnaniVoice;
+    String azureApiKey, azureRegion, azureVoice;
   bool gnaniThinking;
     String geminiTtsEndpoint, geminiTtsKey, geminiTtsModel, geminiTtsVoice;
     String openrouterTtsEndpoint, openrouterTtsModel, openrouterTtsVoice;
@@ -610,6 +612,9 @@ void handleSave() {
   snap.fishKey = fishKey;
   snap.gnaniApiKey = gnaniApiKey;
   snap.gnaniVoice = gnaniVoice;
+  snap.azureApiKey = azureApiKey;
+  snap.azureRegion = azureRegion;
+  snap.azureVoice = azureVoice;
   snap.gnaniThinking = gnaniThinking;
   snap.fishModel = fishModel;
   snap.fishVoice = fishVoice;
@@ -722,6 +727,9 @@ void handleSave() {
     fishKey = snap.fishKey;
     gnaniApiKey = snap.gnaniApiKey;
     gnaniVoice = snap.gnaniVoice;
+    azureApiKey = snap.azureApiKey;
+    azureRegion = snap.azureRegion;
+    azureVoice = snap.azureVoice;
     gnaniThinking = snap.gnaniThinking;
     fishModel = snap.fishModel;
     fishVoice = snap.fishVoice;
@@ -1048,6 +1056,28 @@ void handleSave() {
       return;
     }
     gnaniVoice = gv;
+  }
+  if (in.has("azureApiKey_clear") && in.arg("azureApiKey_clear") == "1") {
+    azureApiKey = "";
+  } else if (in.has("azureApiKey") && in.arg("azureApiKey").length() > 0 &&
+             !isMaskedSecret(in.arg("azureApiKey"))) {
+    azureApiKey = sanitizeField(in.arg("azureApiKey"));
+  }
+  if (in.has("azureregion")) {
+    String ar = sanitizeField(in.arg("azureregion"));
+    ar.trim();
+    ar.toLowerCase();
+    azureRegion = (ar.length() > 0) ? ar : String("centralindia");
+  }
+  if (in.has("azurevoice")) {
+    String av = sanitizeField(in.arg("azurevoice"));
+    av.trim();
+    if (azureIsValidVoice(av)) {
+      azureVoice = av;
+    } else {
+      saveWarnings.push_back("Invalid azurevoice; kept current value");
+      Serial.printf("[PORTAL] WARN: rejected invalid azurevoice '%s'\n", av.c_str());
+    }
   }
   if (in.has("fishmodel")) {
     fishModel = sanitizeField(in.arg("fishmodel"), DEFAULT_FISH_TTS_MODEL);
@@ -1432,6 +1462,18 @@ void handleSave() {
   if (in.has("boredom")) {
     boredomEnabled = parsePortalBool(in.arg("boredom"));
   }
+  if (in.has("ser_logs")) {
+    bool en = parsePortalBool(in.arg("ser_logs"));
+    serialLogsEnabled.store(en, std::memory_order_relaxed);
+    Preferences p;
+    if (p.begin("myrobot", false)) {
+      p.putBool("ser_logs", en);
+      p.end();
+    }
+    if (en) {
+      Serial.println("[PORTAL] Serial logs ENABLED via save");
+    }
+  }
   if (in.has("boredom_mins")) {
     int bm = 0;
     if (!parseStrictInt(in.arg("boredom_mins"), bm)) {
@@ -1743,6 +1785,9 @@ void handleSave() {
   fishKey.trim();
   gnaniApiKey.trim();
   gnaniVoice.trim();
+  azureApiKey.trim();
+  azureRegion.trim();
+  azureVoice.trim();
   fishModel.trim();
   fishVoice.trim();
   geminiTtsEndpoint.trim();

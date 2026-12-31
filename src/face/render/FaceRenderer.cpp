@@ -845,6 +845,48 @@ void drawFace(float soundLevel) {
     display.drawFastVLine(hx + 7, hy + 1, 4, SSD1306_BLACK);
   }
 
+  // MUTE "Shhh!" index-finger-on-lips prop: asymmetric side-hand silhouette
+  // (index finger on left edge + curled fingers to the right so it never reads
+  // as a middle finger). Hides smoothly during cameos (chai, cookie, etc.),
+  // any non-idle emotion, or while the volume pill is shown.
+  static float s_muteFingerP = 0.0f;
+  const float muteTarget =
+      ((audioIsMuted() || speakerVolume <= 0) && !cameo.active &&
+       rs.emotion == EMOTION_IDLE && !isVolumeOverlayActive())
+          ? 1.0f
+          : 0.0f;
+  const float muteStep = dt / 0.180f;
+  if (s_muteFingerP < muteTarget) {
+    s_muteFingerP = fminf(1.0f, s_muteFingerP + muteStep);
+  } else if (s_muteFingerP > muteTarget) {
+    s_muteFingerP = fmaxf(0.0f, s_muteFingerP - muteStep);
+  }
+  if (s_muteFingerP > 0.001f) {
+    float p = s_muteFingerP;
+    float ease = 1.0f - (1.0f - p) * (1.0f - p);
+    int slideY = (int)lroundf((1.0f - ease) * 18.0f);
+    // Index finger centered on lips (x = mx-2..mx+1); fist extends to the right
+    int fx = mx - 2;
+    int fy = myBase - 6 + slideY;
+    int hx = fx;
+    int hy = myBase + 5 + slideY;
+    // Black halo outline for crisp separation across the lips
+    display.fillRoundRect(fx - 1, fy - 1, 6, 15, 3, SSD1306_BLACK);
+    display.fillRoundRect(hx - 1, hy - 1, 14, 10, 4, SSD1306_BLACK);
+    // Raised index finger on the LEFT edge of the hand
+    display.fillRoundRect(fx, fy, 4, 14, 2, SSD1306_WHITE);
+    // Palm / tucked fist to the RIGHT with stair-stepped curled fingers
+    display.fillRoundRect(hx, hy + 1, 12, 8, 3, SSD1306_WHITE);
+    display.fillRoundRect(hx + 4, hy, 3, 5, 1, SSD1306_WHITE);
+    display.fillRoundRect(hx + 7, hy + 1, 3, 4, 1, SSD1306_WHITE);
+    display.fillRoundRect(hx + 10, hy + 2, 2, 3, 1, SSD1306_WHITE);
+    // Dark fingernail tip on index finger + curled finger separator creases
+    display.drawFastHLine(fx + 1, fy + 1, 2, SSD1306_BLACK);
+    display.drawFastVLine(hx + 4, hy + 1, 5, SSD1306_BLACK);
+    display.drawFastVLine(hx + 7, hy + 2, 4, SSD1306_BLACK);
+    display.drawFastVLine(hx + 10, hy + 3, 3, SSD1306_BLACK);
+  }
+
   const int eyeLeftOuter = cxL - wL / 2;
   const int eyeRightOuter = cxR + wR / 2;
   const int eyeTopL = cyL - hL / 2;

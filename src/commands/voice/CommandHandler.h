@@ -92,6 +92,7 @@ bool handleTimeCommand(const String &qIn);
 bool handleAqiCommand(const String &qIn);
 bool handleWeatherCommand(const String &qIn);
 bool handleGameCommand(const String &qIn);
+bool handleLocalInfoCommand(const String &qIn);
 bool handleEmotionCommand(const String &qIn);
 bool handleSkinCommand(const String &qIn);
 bool handleVolumeCommand(const String &qIn);

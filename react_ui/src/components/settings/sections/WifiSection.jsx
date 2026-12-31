@@ -198,10 +198,21 @@ export default function WifiSection({
             name="ssid"
             value={form.ssid}
             onChange={handleChange}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                e.currentTarget.blur()
+              }
+            }}
+            enterKeyHint="done"
             autoComplete="off"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             maxLength={32}
             placeholder="Your 2.4GHz Wi-Fi Name"
             className="flux-field-input"
+            style={{ fontSize: '16px' }}
           />
         </SettingRow>
 
@@ -213,10 +224,18 @@ export default function WifiSection({
               name="pass"
               value={form.pass}
               onChange={handleChange}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  e.currentTarget.blur()
+                }
+              }}
+              enterKeyHint="done"
               autoComplete="new-password"
               maxLength={63}
               placeholder="Enter password"
               className="flux-field-input u115"
+              style={{ fontSize: '16px' }}
             />
             <PasswordEyeBtn
               visible={showPass}

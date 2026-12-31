@@ -1,4 +1,5 @@
 #include "behavior/state/GreetingEngine.h"
+#include "behavior/state/ProactiveRules.h"
 #include "behavior/state/FestivalCalendar.h"
 #include "core/KiwiLog.h"
 #include "games/GamesMenu.h"
@@ -21,6 +22,7 @@
 #include "integrations/AqiService.h"
 #include "memory/MemoryService.h"
 #include "face/core/FaceDisplay.h"
+#include "power/PowerManager.h"
 #include "web/server/WebPortal.h"
 #include <WiFi.h>
 #include <esp_system.h>
@@ -518,7 +520,7 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
                      const String &fallbackText, const char *logTag) {
   static constexpr uint32_t kGreetingDeadlineMs = 25000UL;
   bool wifiOk = (WiFi.status() == WL_CONNECTED);
-  bool canSpeak = wifiOk && (speakerVolume > 0) && hasActiveTtsKey();
+  bool canSpeak = wifiOk && (speakerVolume > 0) && !audioIsMuted() && hasActiveTtsKey();
   bool canLlm = canSpeak && hasActiveLlmKey();
 
   bool skipLlmForCrash = false;
@@ -563,6 +565,8 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
     }
     uint32_t greetStartAt = millis();
     lastProgressAt = greetStartAt;
+    powerRequestCpuFreq(240);
+    powerApplyPendingCpuFreq();
     cancelRequest = false;
     robotStateDesc = "Greeting...";
     // Stay in EMOTION_IDLE while LLM + TTS prepare; AiTtsService flips
@@ -611,6 +615,15 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
       }
       if (firstFestGreet) {
         s_lastFestGreetDayKey = festDayKey;
+      }
+      {
+        bool useDev = isGnaniTtsSelected() || ttsProvider == "azure";
+        bool useEn = !useDev && (replyLang == "en" || sttLang == "en");
+        String addon = buildProactiveGreetingAddon(hour, useDev, useEn);
+        if (addon.length() > 0) {
+          greeting += addon;
+        }
+        applyProactiveLateNightLed(hour);
       }
       setGreetingRtcStage(GREET_STAGE_TTS);
       logGreetingStage("tts");
@@ -663,35 +676,13 @@ bool deliverGreeting(int hour, int minute, int wday, const String &ownerName,
     }
   }
 
-  // Offline / Muted / Missing TTS key / TTS failure -> clean ASCII banner + sparkle fallback
-  if (bannerActive) {
-    // F59: do not overwrite an already-active banner
-    return false;
-  }
-  String visualText = fallbackText;
-  visualText.trim();
-  if (visualText.length() == 0) {
-    visualText = greeting;
-  }
-  Serial.printf("%s Firing banner greeting: %s\n", logTag, visualText.c_str());
+  // Offline / Muted / Missing TTS key / TTS failure -> sparkle happy fallback (no marquee banner)
+  Serial.printf("%s Skipping OLED banner greeting (disabled)\n", logTag);
   setEmotion(EMOTION_HAPPY);
   setFlourish(FL_STAR);
-  if (visualText.length() > 0) {
-    DisplayLockGuard lock(150);
-    if (lock.locked()) {
-      bannerText = visualText;
-      bannerScrollX = SCREEN_WIDTH + 10;
-      bannerLoops = 0;
-      bannerActive = true;
-    } else {
-      returnIdleAt = millis() + 1200;
-      emotionAutoReturnAt = returnIdleAt.load();
-    }
-  } else {
-    returnIdleAt = millis() + 1200;
-    emotionAutoReturnAt = returnIdleAt.load();
-  }
-  if (speakerVolume > 0) {
+  returnIdleAt = millis() + 1200;
+  emotionAutoReturnAt = returnIdleAt.load();
+  if (speakerVolume > 0 && !audioIsMuted()) {
     soundGreeting();
   }
   return true;

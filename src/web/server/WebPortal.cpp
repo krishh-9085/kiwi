@@ -372,6 +372,7 @@ void startWeb() {
     server.on("/face-frame", HTTP_GET, handleFaceFrame);
     server.on("/config", HTTP_GET, handleConfigApi);
     server.on("/scan", HTTP_GET, handleScanNetworks);
+    server.on("/api/music/ping", HTTP_GET, handleMusicBridgePing);
     server.on("/api/wifi/remove", HTTP_POST, handleRemoveSavedWifi);
 
     server.on("/ota/status", HTTP_GET, handleOtaStatus);

@@ -133,23 +133,38 @@ export default function AiModelsSection({
         </h3>
         <div className="flux-grid-2">
           <Select id="cfg-ttsprovider" name="ttsprovider" label="TTS PROVIDER" value={form.ttsprovider} onChange={handleChange} options={providerOptions('tts')} />
-          <Select
-            id={`cfg-${ttsProv.modelField}`}
-            name={ttsProv.modelField}
-            label="MODEL"
-            value={form[ttsProv.modelField]}
-            onChange={(e) => {
-              handleChange(e)
-              const nextModel = e.target.value
-              if (ttsProv.voicesByModel) {
-                const validVoices = ttsProv.voicesByModel[nextModel] || ttsProv.voices
-                if (validVoices && validVoices.length && !validVoices.some((v) => v.val === form[ttsProv.voiceField])) {
-                  setField(ttsProv.voiceField, validVoices[0].val)
+          {form.ttsprovider === 'azure' ? (
+            <div className="flux-field">
+              <label htmlFor="cfg-azureregion" className="flux-field-label">AZURE REGION</label>
+              <input
+                id="cfg-azureregion"
+                type="text"
+                name="azureregion"
+                value={form.azureregion || 'centralindia'}
+                onChange={handleChange}
+                placeholder="centralindia"
+                className="flux-field-input flux-field-input-card"
+              />
+            </div>
+          ) : (
+            <Select
+              id={`cfg-${ttsProv.modelField}`}
+              name={ttsProv.modelField}
+              label="MODEL"
+              value={form[ttsProv.modelField]}
+              onChange={(e) => {
+                handleChange(e)
+                const nextModel = e.target.value
+                if (ttsProv.voicesByModel) {
+                  const validVoices = ttsProv.voicesByModel[nextModel] || ttsProv.voices
+                  if (validVoices && validVoices.length && !validVoices.some((v) => v.val === form[ttsProv.voiceField])) {
+                    setField(ttsProv.voiceField, validVoices[0].val)
+                  }
                 }
-              }
-            }}
-            options={ttsProv.models}
-          />
+              }}
+              options={ttsProv.models}
+            />
+          )}
 
           {form.ttsprovider === 'fish' ? (
             <div style={{ gridColumn: '1 / -1' }}>

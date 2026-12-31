@@ -215,8 +215,10 @@ static void gamesHandleReleaseUi(uint32_t nowMs) {
       confirmMenuSelection();
       return;
     }
-    if (!alreadyConfirmed && held < 400UL) {
-      confirmMenuSelection();
+    if (!alreadyConfirmed && held < 450UL) {
+      // Match on-screen "TAP:NEXT  HOLD:OK" hint so single-sensor navigation works too
+      s_selected = nextSelectableIndex(s_selected);
+      soundTouchBlip();
     }
     s_holdConfirmed = false;
     return;

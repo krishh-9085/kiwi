@@ -13,6 +13,7 @@
 #include "ai/shared/AiService.h"
 #include "ai/shared/AiTextTools.h"
 #include "memory/MemoryService.h"
+#include "integrations/MusicStreamService.h"
 #include "power/PowerManager.h"
 #include "web/server/WebPortal.h"
 #include "behavior/state/FestivalCalendar.h"
@@ -181,6 +182,7 @@ void handleStatus() {
   j += ",\"skin\":\"" + String(eyeSkinId(currentEyeSkin.load())) + "\"";
   j += ",\"mouth\":" + String(showMouth ? "true" : "false");
   j += ",\"reducedMotion\":" + String(reducedMotionEnabled ? "true" : "false");
+  j += ",\"ser_logs\":" + String(serialLogsEnabled.load(std::memory_order_relaxed) ? "true" : "false");
   {
     Mood curM = moodGetCurrent();
     MoodBucket curB = moodGetBucket();
@@ -249,11 +251,11 @@ void handleStatus() {
        String(festivalCameoEnabled.load() ? "true" : "false") + "}";
   j += ",\"festival\":" + buildFestivalJson();
   // Contract: wakeWord.cutoff is the active model's mirror;
-  // wakeWord.cutoffs[0..3] holds per-model cutoffs [Alexa, Hey Kiwi, Kiwi, Hey Kiwi 2.0].
+  // wakeWord.cutoffs[0..4] holds per-model cutoffs [Alexa, Hey Kiwi, Kiwi, Hey Kiwi 4.0, Hey Kiwi 6.0].
   auto buildWakeWordCutoffsJson = []() -> String {
     uint8_t activeModel = wakeWordGetModel();
     String arr = "[";
-    for (uint8_t i = 0; i <= WAKE_WORD_HEY_KIWI_2; i++) {
+    for (uint8_t i = 0; i <= WAKE_WORD_HEY_KIWI_V6; i++) {
       if (i > 0)
         arr += ",";
       float c = (i == activeModel) ? wakeWordCutoff
@@ -533,6 +535,8 @@ void handleConfigApi() {
        escJson(fishModel) + "\",\"fishVoice\":\"" + escJson(fishVoice) + "\",";
   j += "\"gnaniApiKey\":\"" + escJson(maskSecret(gnaniApiKey)) + "\",\"gnaniVoice\":\"" +
        escJson(gnaniVoice) + "\",";
+  j += "\"azureApiKey\":\"" + escJson(maskSecret(azureApiKey)) + "\",\"azureRegion\":\"" +
+       escJson(azureRegion) + "\",\"azureVoice\":\"" + escJson(azureVoice) + "\",";
   j += "\"geminiUrl\":\"" + escJson(geminiTtsEndpoint) + "\",\"geminiKey\":\"" +
        escJson(maskSecret(geminiTtsKey)) + "\",\"geminiModel\":\"" +
        escJson(geminiTtsModel) + "\",\"geminiVoice\":\"" +
@@ -547,6 +551,7 @@ void handleConfigApi() {
   j += "\"brightness\":" + String(displayBrightness) +
        ",\"idleDim\":" + String(idleDimEnabled ? "true" : "false") +
        ",\"reducedMotion\":" + String(reducedMotionEnabled ? "true" : "false") +
+       ",\"ser_logs\":" + String(serialLogsEnabled.load(std::memory_order_relaxed) ? "true" : "false") +
        ",\"nightMode\":" + String(nightMode) +
        ",\"nightBrightness\":" + String(nightBrightness) + ",";
   j += "\"circadian\":" + buildCircadianJson(false) + ",";
@@ -574,10 +579,10 @@ void handleConfigApi() {
   j += "\"hunger\":{\"enabled\":" + String(hungerEnabled ? "true" : "false") +
        "},";
   // Contract: wakeWord.cutoff is the active model's mirror;
-  // wakeWord.cutoffs[0..3] holds per-model cutoffs [Alexa, Hey Kiwi, Kiwi, Hey Kiwi 2.0].
+  // wakeWord.cutoffs[0..4] holds per-model cutoffs [Alexa, Hey Kiwi, Kiwi, Hey Kiwi 4.0, Hey Kiwi 6.0].
   uint8_t activeWwModel = wakeWordGetModel();
   String wwCutoffs = "[";
-  for (uint8_t i = 0; i <= WAKE_WORD_HEY_KIWI_2; i++) {
+  for (uint8_t i = 0; i <= WAKE_WORD_HEY_KIWI_V6; i++) {
     if (i > 0)
       wwCutoffs += ",";
     float c = (i == activeWwModel) ? wakeWordCutoff
@@ -767,6 +772,25 @@ void handleScanNetworks() {
   WiFi.scanDelete();
   cachedScanJson = json;
   lastScanAt = now;
+  server.sendHeader("Connection", "close");
+  server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  server.send(200, "application/json", json);
+}
+
+void handleMusicBridgePing() {
+  notifyWebRequest();
+  bool configured = isMusicBridgeConfigured();
+  bool online = false;
+  bool busy = (busyProcessing || isMusicStreaming());
+  if (configured && !busy) {
+    online = pingMusicBridge();
+  } else if (configured && isMusicStreaming()) {
+    online = true;
+  }
+  String json = "{\"ok\":true,\"configured\":" +
+                String(configured ? "true" : "false") +
+                ",\"online\":" + String(online ? "true" : "false") +
+                ",\"busy\":" + String(busy ? "true" : "false") + "}";
   server.sendHeader("Connection", "close");
   server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   server.send(200, "application/json", json);

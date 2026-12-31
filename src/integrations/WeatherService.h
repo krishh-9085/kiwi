@@ -10,6 +10,8 @@ void resetWeatherRetryState();
 void loadWeatherCacheFromNvs();
 int getWeatherCacheAgeMinutes();
 bool fetchWeather();
+bool fetchWeatherForCity(const String &cityQuery, String &outCityName,
+                         float &outTemp, String &outDesc);
 bool fetchWeatherAsync();
 bool isWeatherFetchRunning();
 void setWeatherBootFetchPending(bool pending);

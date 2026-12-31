@@ -64,12 +64,21 @@ bool isSttTlsWarm() {
   return warm;
 }
 
+bool isSttPrewarmInFlight() {
+  return s_sttPrewarmInFlight.load(std::memory_order_acquire);
+}
+
 bool closeIdleSttTls() {
   if (sttConnecting.load(std::memory_order_acquire))
     return false;
   SemaphoreHandle_t mux = getSttTlsMux();
   if (!mux || xSemaphoreTake(mux, pdMS_TO_TICKS(50)) != pdTRUE)
     return false;
+  if (s_sttTls.lastUsedAt != 0 &&
+      (uint32_t)(millis() - s_sttTls.lastUsedAt) < 10000UL) {
+    xSemaphoreGive(mux);
+    return false;
+  }
   bool wasOpen = s_sttTls.client.connected() || s_sttTls.host.length() > 0;
   if (wasOpen) {
     s_sttTls.reset();
@@ -82,38 +91,52 @@ bool closeIdleSttTls() {
 static void prewarmSttTlsTask(void *param) {
   (void)param;
   if (WiFi.status() == WL_CONNECTED && !isSleepLightActive()) {
-    SttCfg cfg = resolveStt();
-    if (cfg.isGnani() && cfg.key.length() > 0) {
-      String host;
-      String dummyPath;
-      if (!parseUrl(cfg.url, host, dummyPath) || host.length() == 0) {
-        host = "api.vachana.ai";
-      }
-      SemaphoreHandle_t mux = getSttTlsMux();
-      if (mux && xSemaphoreTake(mux, pdMS_TO_TICKS(100)) == pdTRUE) {
-        uint32_t now = millis();
-        bool fresh = (s_sttTls.host == host && s_sttTls.client.connected() &&
-                      (uint32_t)(now - s_sttTls.lastUsedAt) < kSttTlsReuseWindowMs);
-        if (!fresh) {
-          s_sttTls.reset();
-          if (ensureDns(host)) {
-            s_sttTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
-            s_sttTls.client.setHandshakeTimeout(8);
-            s_sttTls.client.setNoDelay(true);
-            uint32_t tc0 = millis();
-            if (tlsConnect(s_sttTls.client, host, "STT-PRE")) {
-              s_sttTls.host = host;
-              s_sttTls.lastUsedAt = millis();
-              s_sttPrewarmSkipLogged.store(false, std::memory_order_release);
-              Serial.printf("[STT] Pre-warm selected provider=gnani host=%s ok in %lums\n",
-                            host.c_str(), (unsigned long)(millis() - tc0));
-            } else {
-              s_sttTls.reset();
-              Serial.println("[STT] Pre-warm TLS failed (non-fatal)");
-            }
-          }
+    if (busyProcessing || isSpeechPlaying() || ttsIsAsyncActive() ||
+        isLlmStreamActive()) {
+      Serial.println("[PREWARM] skip leg=stt reason=busy");
+    } else if (ESP.getFreeHeap() < 26000 ||
+               ESP.getMaxAllocHeap() < KIWI_VOICE_MIN_MAXBLK) {
+      Serial.println("[PREWARM] skip leg=stt reason=heap");
+    } else {
+      SttCfg cfg = resolveStt();
+      if (cfg.isGnani() && cfg.key.length() > 0) {
+        String host;
+        String dummyPath;
+        if (!parseUrl(cfg.url, host, dummyPath) || host.length() == 0) {
+          host = "api.vachana.ai";
         }
-        xSemaphoreGive(mux);
+        SemaphoreHandle_t mux = getSttTlsMux();
+        if (mux && xSemaphoreTake(mux, pdMS_TO_TICKS(100)) == pdTRUE) {
+          uint32_t now = millis();
+          bool fresh = (s_sttTls.host == host && s_sttTls.client.connected() &&
+                        (uint32_t)(now - s_sttTls.lastUsedAt) < kSttTlsReuseWindowMs);
+          if (!fresh) {
+            Serial.printf("[PREWARM] leg=stt phase=start free=%lu maxblk=%lu\n",
+                          (unsigned long)ESP.getFreeHeap(),
+                          (unsigned long)ESP.getMaxAllocHeap());
+            s_sttTls.reset();
+            if (ensureDns(host)) {
+              s_sttTls.client.setCACert(kiwiRootCasForHost(host.c_str()));
+              s_sttTls.client.setHandshakeTimeout(8);
+              s_sttTls.client.setNoDelay(true);
+              uint32_t tc0 = millis();
+              if (tlsConnect(s_sttTls.client, host, "STT-PRE")) {
+                s_sttTls.host = host;
+                s_sttTls.lastUsedAt = millis();
+                s_sttPrewarmSkipLogged.store(false, std::memory_order_release);
+                Serial.printf("[STT] Pre-warm selected provider=gnani host=%s ok in %lums\n",
+                              host.c_str(), (unsigned long)(millis() - tc0));
+              } else {
+                s_sttTls.reset();
+                Serial.println("[STT] Pre-warm TLS failed (non-fatal)");
+              }
+            }
+            Serial.printf("[PREWARM] leg=stt phase=done free=%lu maxblk=%lu\n",
+                          (unsigned long)ESP.getFreeHeap(),
+                          (unsigned long)ESP.getMaxAllocHeap());
+          }
+          xSemaphoreGive(mux);
+        }
       }
     }
   }
@@ -680,6 +703,10 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   uint32_t blkN = 0;
   float blkSum = 0, blkDiffSum = 0, prevYForHf = 0, maxBlkAvg = 0;
   bool speechStarted = false;
+  bool haveFirstSpeechSample = false;
+  bool haveLastSpeechSample = false;
+  size_t firstSpeechSample = 0;
+  size_t lastSpeechSample = 0;
   bool captureStopped = false;
   bool followUpWeakAbort = false;
   uint32_t consecutiveSpeechBlocks = 0;
@@ -697,10 +724,10 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   uint32_t liveSent = 0;
 
   // ---- Noise floor & gate ---------------------------------------------------
-  // Seed from wake-word ambient tracker (scaled to post-gain STT units, capped at 600).
+  // Seed from wake-word ambient tracker (scaled to post-gain STT units, capped at 1400).
   float ambientSeed = wakeAmbientSttLevel();
   float noiseFloor = (ambientSeed > 0.0f)
-                         ? constrain(ambientSeed, 50.0f, 600.0f)
+                         ? constrain(ambientSeed, 50.0f, 1400.0f)
                          : 200.0f;
   const float seedNoiseFloor = noiseFloor;
   uint32_t clippedSamples = 0;
@@ -708,7 +735,7 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   // Speech-entry gate: stricter on silent follow-up to ignore TV/background
   auto computeSpeechGate = [&]() -> float {
     return silentEntry ? max(320.0f, noiseFloor * 1.9f)
-                       : max(200.0f, noiseFloor * 1.55f);
+                       : max(260.0f, noiseFloor * 1.75f);
   };
   // Hissa 2: peak-relative silence gate decoupled from inflated noise floor
   auto computeSilenceGate = [&]() -> float {
@@ -741,8 +768,8 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
           consecutiveStrongEntryBlocks++;
         else
           consecutiveStrongEntryBlocks = 0;
-        const bool spikeEntry = (avg >= noiseFloor * 2.6f);
-        // Enter on 3 consecutive blocks >= gate, 2 >= bg*1.9, or 1 >= bg*2.6
+        const bool spikeEntry = (avg >= noiseFloor * 2.6f) && (consecutiveSpeechBlocks >= 2);
+        // Enter on 3 consecutive blocks >= gate, or 2 >= bg*1.9 (no 1-block fan/click trigger)
         if (consecutiveSpeechBlocks >= 3 ||
             consecutiveStrongEntryBlocks >= 2 ||
             spikeEntry) {
@@ -751,6 +778,14 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
           if (!inPreWake) {
             liveSpeechSamples += BLK * consecutiveSpeechBlocks;
             speechStartLiveSent = liveSent;
+            if (!haveFirstSpeechSample) {
+              uint32_t onsetSamples = BLK * consecutiveSpeechBlocks;
+              firstSpeechSample =
+                  (sent >= onsetSamples) ? (sent - onsetSamples) : 0;
+              haveFirstSpeechSample = true;
+            }
+            lastSpeechSample = sent;
+            haveLastSpeechSample = true;
           }
           peakSpeechEnergy = spikeEntry
               ? (avg * 0.7f)
@@ -769,9 +804,9 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
       } else {
         consecutiveSpeechBlocks = 0;
         consecutiveStrongEntryBlocks = 0;
-        // Adapt noise EMA only on genuinely quiet blocks so quiet speech never raises the gate
-        if (avg < noiseFloor * 1.25f) {
-          noiseFloor = min(600.0f, noiseFloor * 0.97f + avg * 0.03f);
+        // Adapt noise EMA only on genuinely quiet/steady-ambient blocks so quiet speech never raises the gate
+        if (avg < noiseFloor * 1.35f) {
+          noiseFloor = min(1400.0f, noiseFloor * 0.96f + avg * 0.04f);
         }
         speechActivityGate = computeSpeechGate();
 
@@ -820,6 +855,14 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
 
       if (strongSpeech) {
         weakPostSpeechBlocks = 0;
+        if (!inPreWake) {
+          if (!haveFirstSpeechSample) {
+            firstSpeechSample = (sent >= BLK) ? (sent - BLK) : 0;
+            haveFirstSpeechSample = true;
+          }
+          lastSpeechSample = sent;
+          haveLastSpeechSample = true;
+        }
         if (silenceSamples == 0) {
           speechSamples += BLK;
           if (!inPreWake) {
@@ -849,6 +892,10 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
         }
       } else if (avg >= silGate) {
         // Weak post-speech block: never count as speech; after 2 blocks count as silence (retro-credit).
+        if (!inPreWake && haveFirstSpeechSample) {
+          lastSpeechSample = sent;
+          haveLastSpeechSample = true;
+        }
         aboveGateSpikes = 0;
         weakPostSpeechBlocks++;
         if (weakPostSpeechBlocks == 2) {
@@ -867,8 +914,11 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
         const uint32_t liveSinceSpeech =
             (liveSent >= speechStartLiveSent) ? (liveSent - speechStartLiveSent) : 0;
 
-        // Follow-up guard: abort TV/noise-only follow-up after 1.2s without strong peak
-        if (silentEntry && liveSinceSpeech >= (SAMPLE_RATE * 12UL) / 10UL &&
+        // Weak-audio guard: abort fan/TV/noise-only audio if no real speech peak appears
+        const uint32_t weakGuardSamples =
+            silentEntry ? ((SAMPLE_RATE * 12UL) / 10UL)
+                        : ((SAMPLE_RATE * 15UL) / 10UL);
+        if (liveSinceSpeech >= weakGuardSamples &&
             peakSpeechEnergy < max(600.0f, noiseFloor * 2.0f)) {
           captureStopped = true;
           followUpWeakAbort = true;
@@ -980,17 +1030,18 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
           preWakeBlks[j] = key;
         }
         size_t p30Idx = (size_t)((float)(preWakeBlkCnt - 1) * 0.30f);
-        float p30Noise = constrain(preWakeBlks[p30Idx], 50.0f, 600.0f);
-        // Never let immediate post-wake speech push noise floor above 2x wake ambient seed
+        float p30Noise = constrain(preWakeBlks[p30Idx], 50.0f, 1400.0f);
+        // Never let immediate post-wake speech push noise floor far above wake ambient seed,
+        // while allowing steady fan noise rooms to calibrate above 260.
         if (ambientSeed > 0.0f) {
-          float ambientCap = constrain(ambientSeed * 2.0f, 50.0f, 600.0f);
+          float ambientCap = max(800.0f, constrain(ambientSeed * 3.0f, 50.0f, 1400.0f));
           if (p30Noise > ambientCap)
             p30Noise = ambientCap;
         }
         noiseFloor = p30Noise;
         speechActivityGate = computeSpeechGate();
-        KLOG_DEBUG("[STT] Pre-wake p30 noise floor %.0f (%u blks) -> speech gate %.0f\n",
-                      noiseFloor, (unsigned)preWakeBlkCnt, speechActivityGate);
+        Serial.printf("[STT] Pre-wake noise p30=%.0f (seed=%.0f, %u blks) -> gate=%.0f\n",
+                      noiseFloor, ambientSeed, (unsigned)preWakeBlkCnt, speechActivityGate);
       } else {
         speechActivityGate = computeSpeechGate();
       }
@@ -1060,6 +1111,10 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
 
       if (tailMaxBlkAvg < speechActivityGate) {
         speechStarted = false;
+        haveFirstSpeechSample = false;
+        haveLastSpeechSample = false;
+        firstSpeechSample = 0;
+        lastSpeechSample = 0;
         speechSamples = 0;
         silenceSamples = 0;
         sinceBestSamples = 0;
@@ -1218,21 +1273,21 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
                 seedNoiseFloor, noiseFloor, peakSpeechEnergy, maxBlkAvg,
                 (unsigned long)clippedSamples);
   if (followUpWeakAbort) {
-    Serial.printf("[STT] Follow-up guard aborted weak audio (peak=%.0f noise=%.0f)\n",
+    Serial.printf("[STT] Weak/background-noise guard aborted audio (peak=%.0f noise=%.0f)\n",
                   peakSpeechEnergy, noiseFloor);
     return bail("quiet");
   }
-  const bool strongBlkEvidence =
-      (maxBlkAvg >= max(650.0f, noiseFloor * 2.5f));
+  const bool strongLiveSpeech =
+      (liveSpeechSamples >= BLK * 2) &&
+      (peakSpeechEnergy >= max(650.0f, noiseFloor * 2.5f));
   const bool hasEnoughSpeech =
       (liveSpeechSamples >= BLK * 3) ||
-      (hasPreWake && speechSamples >= MIN_SPEECH_SAMPLES) ||
-      strongBlkEvidence;
+      (hasPreWake && speechSamples >= MIN_SPEECH_SAMPLES && strongLiveSpeech);
   const bool hadRealLiveSpeech =
-      (speechStarted && (speechSamples >= MIN_SPEECH_SAMPLES) &&
-       hasEnoughSpeech &&
-       (peakSpeechEnergy >= max(380.0f, noiseFloor * 1.6f))) ||
-      strongBlkEvidence;
+      speechStarted &&
+      (speechSamples >= MIN_SPEECH_SAMPLES) &&
+      hasEnoughSpeech &&
+      (peakSpeechEnergy >= max(420.0f, noiseFloor * 1.8f));
   if (!hadRealLiveSpeech) {
     Serial.printf("[STT] Silence/noise threshold not met (speech=%.2fs "
                   "live=%.2fs peak=%.0f noise=%.0f), aborting upload\n",
@@ -1321,14 +1376,75 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   lastLatRecMs = sttWaitStartAt - recTurnStartAt;
   bool keptAlive = false;
   int statusCode = 0;
+  // Compute trimmed upload window & normalize level ONCE before upload/retry/fallback.
+  int16_t *uploadPcm = replayBuf.pcm;
+  size_t uploadCount = replayBuf.count;
+  if (replayBuf.pcm != nullptr && replayBuf.count > 0) {
+    const size_t totalSamples = replayBuf.count;
+    const size_t padBefore = (size_t)((SAMPLE_RATE * 250UL) / 1000UL);
+    const size_t padAfter = (size_t)((SAMPLE_RATE * 300UL) / 1000UL);
+    const size_t minWindow = (size_t)((SAMPLE_RATE * 400UL) / 1000UL);
+    size_t winStart = 0;
+    size_t winEnd = totalSamples;
+    if (haveFirstSpeechSample && haveLastSpeechSample &&
+        lastSpeechSample >= firstSpeechSample) {
+      size_t s0 =
+          (firstSpeechSample > padBefore) ? (firstSpeechSample - padBefore) : 0;
+      size_t e0 = lastSpeechSample + padAfter;
+      if (e0 > totalSamples)
+        e0 = totalSamples;
+      if (e0 > s0 && (e0 - s0) >= minWindow) {
+        winStart = s0;
+        winEnd = e0;
+      }
+    }
+    uploadPcm = replayBuf.pcm + winStart;
+    uploadCount = winEnd - winStart;
+    Serial.printf("[STT] upload window start_ms=%lu end_ms=%lu total_ms=%lu trimmed_ms=%lu\n",
+                  (unsigned long)(((uint64_t)winStart * 1000ULL) / SAMPLE_RATE),
+                  (unsigned long)(((uint64_t)winEnd * 1000ULL) / SAMPLE_RATE),
+                  (unsigned long)(((uint64_t)totalSamples * 1000ULL) / SAMPLE_RATE),
+                  (unsigned long)(((uint64_t)uploadCount * 1000ULL) / SAMPLE_RATE));
+
+    int32_t peakBefore = 0;
+    for (size_t i = 0; i < uploadCount; i++) {
+      int32_t a =
+          (uploadPcm[i] < 0) ? -(int32_t)uploadPcm[i] : (int32_t)uploadPcm[i];
+      if (a > peakBefore)
+        peakBefore = a;
+    }
+    float gainX = 1.0f;
+    int32_t peakAfter = peakBefore;
+    if (peakBefore >= 500 && peakBefore <= 20000) {
+      gainX = 26000.0f / (float)peakBefore;
+      if (gainX > 6.0f)
+        gainX = 6.0f;
+      peakAfter = 0;
+      for (size_t i = 0; i < uploadCount; i++) {
+        float scaled = (float)uploadPcm[i] * gainX;
+        if (scaled > 32767.0f)
+          scaled = 32767.0f;
+        else if (scaled < -32768.0f)
+          scaled = -32768.0f;
+        int16_t v = (int16_t)scaled;
+        uploadPcm[i] = v;
+        int32_t a = (v < 0) ? -(int32_t)v : (int32_t)v;
+        if (a > peakAfter)
+          peakAfter = a;
+      }
+    }
+    Serial.printf("[STT] upload level peak_before=%ld peak_after=%ld gain_x=%.2f\n",
+                  (long)peakBefore, (long)peakAfter, gainX);
+  }
+
   if (uploadBroken) {
     if (!captureFirst && sttMux && xSemaphoreTake(sttMux, pdMS_TO_TICKS(50)) == pdTRUE) {
       s_sttTls.reset();
       xSemaphoreGive(sttMux);
     }
-    if (!cancelRequest && replayBuf.count > 0) {
-      statusCode = sttUploadReplay(cfg, host, path, replayBuf.pcm,
-                                   replayBuf.count, response, retryAfterVal);
+    if (!cancelRequest && uploadCount > 0) {
+      statusCode = sttUploadReplay(cfg, host, path, uploadPcm,
+                                   uploadCount, response, retryAfterVal);
     }
   } else {
     statusCode = sttReadHttpResponse(client, "STT", response, retryAfterVal,
@@ -1354,10 +1470,10 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
 
   // If a kept-alive TLS socket quietly dropped mid-upload, replay seamlessly on fresh primary TLS
   if (!uploadBroken && statusCode == 0 && reusedPrimary && !cancelRequest &&
-      replayBuf.count > 0) {
+      uploadCount > 0) {
     Serial.println("[STT] Kept-alive connection dropped -> retrying primary from PSRAM buffer");
-    statusCode = sttUploadReplay(cfg, host, path, replayBuf.pcm,
-                                 replayBuf.count, response, retryAfterVal);
+    statusCode = sttUploadReplay(cfg, host, path, uploadPcm,
+                                 uploadCount, response, retryAfterVal);
     if (statusCode == -2 || cancelRequest) {
       return bail("cancelled");
     }
@@ -1372,15 +1488,15 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
   }
   if ((statusCode == 0 || statusCode == 401 || statusCode == 403 ||
        statusCode == 429 || statusCode >= 500) &&
-      !triedFallback && altAvailable && replayBuf.count > 0) {
+      !triedFallback && altAvailable && uploadCount > 0) {
     Serial.printf("[STT] Primary HTTP %d -> falling back to %s\n", statusCode,
                   altCfg.provider.c_str());
     addTerminalLog("[STT] Primary failed (HTTP " + String(statusCode) +
                    ") -> fallback to " + altCfg.provider);
     triedFallback = true;
     String fbResp, fbRetry;
-    int fbStatus = sttUploadReplay(altCfg, altHost, altPath, replayBuf.pcm,
-                                   replayBuf.count, fbResp, fbRetry);
+    int fbStatus = sttUploadReplay(altCfg, altHost, altPath, uploadPcm,
+                                   uploadCount, fbResp, fbRetry);
     if (fbStatus == -2 || cancelRequest) {
       return bail("cancelled");
     }
@@ -1743,8 +1859,9 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     }
   }
 
-  // F38: Hallucination guard runs BEFORE kiwiLogYou() so dropped transcripts never appear as "You"
-  if (silentEntry && text.length() > 0) {
+  // F38: Hallucination guard runs on ALL turns BEFORE kiwiLogYou() so dropped
+  // transcripts never appear as "You" or hit the LLM.
+  if (text.length() > 0) {
     bool hasNoSpeech = false;
     bool hasLogprob = false;
     float noSpeechProb =
@@ -1769,9 +1886,21 @@ String recordAndTranscribe(uint32_t recordSeconds, uint32_t initialSilenceMs,
     }
     const char *dropReason = nullptr;
 
-    if (weakAudio && hasNoSpeech && noSpeechProb > 0.6f && hasLogprob && avgLogprob < -1.0f) {
+    if (hasNoSpeech || hasLogprob) {
+      Serial.printf("[STT] metrics: nsp=%.2f lp=%.2f peak=%.0f noise=%.0f words=%d\n",
+                    hasNoSpeech ? noSpeechProb : -1.0f,
+                    hasLogprob ? avgLogprob : 0.0f,
+                    peakSpeechEnergy, noiseFloor, wordCount);
+    }
+
+    if (hasNoSpeech && noSpeechProb > 0.70f) {
+      dropReason = "high_no_speech_prob";
+    } else if (hasNoSpeech && noSpeechProb > 0.50f && hasLogprob && avgLogprob < -0.90f) {
       dropReason = "no_speech_and_low_logprob";
-    } else if (weakEchoAudio && wordCount < 3 && lastLlmAnswer.length() > 0 &&
+    } else if (weakAudio && hasNoSpeech && noSpeechProb > 0.6f && hasLogprob && avgLogprob < -1.0f) {
+      dropReason = "no_speech_and_low_logprob_weak";
+    } else if (silentEntry && weakEchoAudio && wordCount < 3 &&
+               lastLlmAnswer.length() > 0 &&
                wordOverlapRatio(norm, normalizeForHalluc(lastLlmAnswer)) >
                    0.60f) {
       dropReason = "echo_overlap";
